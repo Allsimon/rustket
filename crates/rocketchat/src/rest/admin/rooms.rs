@@ -32,10 +32,12 @@ impl RestClient {
         paged_records(self, "rooms.adminRooms", &q, "rooms", page).await
     }
 
-    /// `rooms.adminRooms.getRoom` (room fields at the top level).
+    /// `rooms.adminRooms.getRoom` (room fields at the top level): the whole
+    /// body is the room, read through its gate within the element cap
+    /// ([`crate::Error::Refused`] past it or when the gate refuses it).
     pub async fn admin_room(&self, rid: &str) -> Result<AdminRoom> {
-        self.get("rooms.adminRooms.getRoom", &Query::new().push("rid", rid))
-            .await
+        let rb = self.get_request("rooms.adminRooms.getRoom", &Query::new().push("rid", rid));
+        crate::rest::record::root_record(self.root(rb).await?)
     }
 
     /// `rooms.autocomplete.adminRooms`: any room by name (needs

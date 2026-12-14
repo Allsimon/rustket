@@ -36,6 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still loads every room that mentions you, each within its own limit.
 - A server answer whose records would take more than 1 GiB of memory is
   refused as too large (a history page is then asked for in smaller pages).
+- Your own profile, a room opened in administration, a call's details and
+  the team suggestions are read within the same memory limit per record as
+  messages and rooms: one past it is refused as too large instead of being
+  read whole. A sign-in answer over 8 MiB is refused as too large (a real
+  one is about 2 KB).
+- Very large answers of server methods (the history and search of older
+  servers) are read without holding up other requests.
 - Flags that were removed in the last 30 days now count toward the space of
   synced data, and a new flag is refused (with a message) when that space is
   full; removed flags free it after 30 days. Removing a flag always works.

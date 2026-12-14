@@ -2,12 +2,14 @@
 
 use std::fmt;
 
+use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::record::{Found, NestedSlot, OneSlot, TextSlot, not_an_object, root_record};
 use super::{Credentials, Query, RestClient, field};
 use crate::auth::{TwoFactorCode, password_digest};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::models::{LoginServiceConfig, ServerInfo, User};
 
 /// `data` of a successful `POST /api/v1/login`.
@@ -136,11 +138,6 @@ impl LoginRequest {
     }
 }
 
-#[derive(Deserialize)]
-struct LoginEnvelope {
-    data: LoginResult,
-}
-
 impl RestClient {
     /// `GET /api/info`.
     pub async fn info(&self) -> Result<ServerInfo> {
@@ -163,10 +160,40 @@ impl RestClient {
 
     /// Raw `POST /api/v1/login`. On success the returned credentials are stored in
     /// the client.
+    ///
+    /// The answer is read in place, to 8 MiB ([`crate::Error::BodyTooLarge`]
+    /// past it): `userId` and `authToken` whole, never cut, and `me` through
+    /// its gate within the element cap (refused or invalid: `None`). An
+    /// error quotes nothing of the answer.
     pub async fn login_raw(&self, body: Value) -> Result<LoginResult> {
-        let env: LoginEnvelope = self.post("login", &body).await?;
-        self.set_credentials(Some(env.data.credentials()));
-        Ok(env.data)
+        let slots = (NestedSlot::new(
+            "data",
+            (
+                TextSlot::new("userId"),
+                TextSlot::new("authToken"),
+                OneSlot::<Option<User>>::new("me", self.element_cap()),
+            ),
+        ),);
+        let p = self
+            .in_place(self.post_request("login", &body), slots)
+            .await?;
+        let (data,) = p.slots;
+        let (user_id, auth_token, me) = match data.found {
+            Found::Object => data.inner,
+            Found::Missing => return Err(Error::Json(serde_json::Error::missing_field("data"))),
+            Found::Other => return Err(not_an_object()),
+        };
+        let text = |slot: TextSlot, key: &'static str| {
+            slot.found
+                .ok_or_else(|| Error::Json(serde_json::Error::missing_field(key)))
+        };
+        let data = LoginResult {
+            user_id: text(user_id, "userId")?,
+            auth_token: text(auth_token, "authToken")?,
+            me: me.kept().flatten(),
+        };
+        self.set_credentials(Some(data.credentials()));
+        Ok(data)
     }
 
     /// Logs in. On [`crate::Error::TwoFactorRequired`] repeat the same request with
@@ -271,9 +298,13 @@ impl RestClient {
         r
     }
 
-    /// `GET /api/v1/me`.
+    /// `GET /api/v1/me`: the whole body is the user, read through its gate
+    /// within the element cap ([`crate::Error::Refused`] past it or when the
+    /// gate refuses it, also for a few MiB of many small values). Streamed
+    /// past 8 MiB: a body past 64 MiB is still read when its weight fits.
     pub async fn me(&self) -> Result<User> {
-        self.get("me", &Query::new()).await
+        let v = self.root(self.get_request("me", &Query::new())).await?;
+        root_record(v)
     }
 
     /// `POST /api/v1/users.2fa.sendEmailCode` (public) — e-mails a new 2FA code.

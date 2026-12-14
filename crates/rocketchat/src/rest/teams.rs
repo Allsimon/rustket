@@ -172,14 +172,15 @@ impl RestClient {
             .await
     }
 
-    /// `teams.autocomplete`: main rooms whose name starts with `name`.
+    /// `teams.autocomplete`: main rooms whose name starts with `name`, each
+    /// through its gate within the element cap (a refused or invalid one is
+    /// left out; a missing `teams` is an empty list).
     pub async fn teams_autocomplete(&self, name: &str) -> Result<Vec<TeamAutocompleteItem>> {
-        let v: Value = self
-            .get("teams.autocomplete", &Query::new().push("name", name))
-            .await?;
-        Ok(crate::models::lenient::vec_from_value(
-            v.get("teams").cloned().unwrap_or_default(),
-        ))
+        self.items(
+            self.get_request("teams.autocomplete", &Query::new().push("name", name)),
+            "teams",
+        )
+        .await
     }
 
     /// `teams.update` (renames/retypes the main room too).

@@ -220,8 +220,9 @@ Verified against the dev server (Rocket.Chat 8.9.1) with curl and the live tests
     stops being built, the rest of it is skipped, and it is counted as `refused`, never as
     `dropped`: a refused message resets nothing. A single record past it is `Error::Refused`.
   - While a streamed answer is parsed, the parser holds at most a few bytes more than 512 MiB
-    of one string or key: the rest is dropped at a character boundary, and the element that
-    holds it is refused as if it were whole. (Text that is not UTF-8 has no such boundary: it
+    minus 256 of one string or key (a longer string puts its element past 512 MiB on its own):
+    the rest is dropped at a character boundary, and the element that holds it is refused as if
+    it were whole. (Text that is not UTF-8 has no such boundary: it
     is cut at any byte. Where it is read (a kept string, any key) the answer fails as invalid
     JSON, as it did before; in a value the reader skips it is skipped unchecked, in place as
     streamed.) A streamed answer nested deeper than 127 containers fails as invalid JSON, as
@@ -236,8 +237,16 @@ Verified against the dev server (Rocket.Chat 8.9.1) with curl and the live tests
     (refused and dropped elements cost nothing), and past the bound the read stops with
     `Error::BodyTooLarge`, in place, streamed and in a `method.call` frame alike. A page of 50
     legitimate 48-quote messages is charged about 314 MB.
+  - An answer that is one record as a whole (`/me`, `rooms.adminRooms.getRoom`,
+    `video-conference.info`) is read the same way, the whole top-level value as its one element:
+    `Error::Refused` past the element cap (512 MiB of weight, which a body of many small values,
+    e.g. a custom field of `[0,0,…]`, reaches at about 2 million values, a few MiB; a refused
+    `/me` fails the initial load), and kept past 64 MiB of body when its weight fits (streamed
+    past 8 MiB, no whole-body limit). A login answer is read in place to 8 MiB (`authToken` and
+    `userId` whole, `me` as an element; `Error::BodyTooLarge` past it); a real one is about 2 KB.
   - Every other JSON body is read to 64 MiB, a `method.call` body to 256 MiB (its DDP frame is
-    parsed once); past it, or when the decoded length is known to be larger, `Error::BodyTooLarge`.
+    parsed once, on a blocking thread past 8 MiB); past it, or when the decoded length is known
+    to be larger, `Error::BodyTooLarge`.
     Neither error carries anything the server sent. A 2xx `method.call` frame that is not a JSON
     object is an invalid-JSON error without content. An error answer keeps `error`,
     `errorType`, `message` and `reason` to 512 characters and `details` only under 64 KiB.

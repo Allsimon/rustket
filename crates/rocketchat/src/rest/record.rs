@@ -19,6 +19,11 @@
 //! collected so far and then the rest of the response through a bounded
 //! channel of chunks; a cancelled caller drops the response and the channel,
 //! and the parse ends on the closed channel.
+//!
+//! A response that is one record as a whole (`me`, an admin room, a video
+//! call) is read by [`RootSlot`]: the whole top-level value is the element.
+//! A `method.call` body is read whole (to [`METHOD_BODY_MAX`]); past
+//! [`PARSE_IN_PLACE_MAX`] its parses run on a blocking thread.
 
 use std::fmt;
 use std::io::{self, Read};
@@ -894,7 +899,7 @@ pub(crate) trait Slot: Send + 'static {
     ) -> std::result::Result<(), D::Error>;
 }
 
-/// The slots of one envelope (a tuple of [`Slot`]s).
+/// The slots of one envelope (a tuple of [`Slot`]s, or a [`RootSlot`]).
 pub(crate) trait Slots: Send + 'static {
     fn find(&self, key: &str) -> Option<usize>;
     fn reset(&mut self);
@@ -904,6 +909,22 @@ pub(crate) trait Slots: Send + 'static {
         map: &mut A,
         kept: &mut Kept,
     ) -> std::result::Result<(), A::Error>;
+
+    /// The whole body is one record ([`RootSlot`]): [`Self::read_root`]
+    /// reads it instead of the envelope's keys.
+    fn is_root(&self) -> bool {
+        false
+    }
+
+    /// Reads the whole body, its envelope scalars into `scalars`; only
+    /// called when [`Self::is_root`].
+    fn read_root<'de, D: Deserializer<'de>>(
+        &mut self,
+        d: D,
+        _scalars: &mut Scalars,
+    ) -> std::result::Result<(), D::Error> {
+        d.deserialize_any(IgnoredAny).map(drop)
+    }
 }
 
 struct SlotSeed<'a, S>(&'a mut S, &'a mut Kept);
@@ -1091,6 +1112,9 @@ impl<'de, S: Slots> DeserializeSeed<'de> for Envelope<'_, S> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+        if self.slots.is_root() {
+            return self.slots.read_root(d, self.scalars);
+        }
         d.deserialize_any(self)
     }
 }
@@ -1247,9 +1271,10 @@ impl<T: Record> Slot for OneSlot<T> {
     }
 }
 
-/// A whole `Value` under `key`, unbounded (bodies on the 64 MiB and
-/// `method.call` paths). Never through [`RestClient::records`]: the streamed
-/// path cuts strings past the element cap.
+/// A whole `Value` under `key`, unbounded (the frame of a `method.call`
+/// body). Read only from a body parsed whole ([`parse_slice`]), never
+/// through [`RestClient::records`]: the streamed path cuts strings past the
+/// element cap.
 pub(crate) struct ValueSlot {
     key: &'static str,
     pub(crate) found: Option<Value>,
@@ -1280,12 +1305,20 @@ impl Slot for ValueSlot {
     }
 }
 
-/// A string under `key` (`None` for any other value, consumed unbuilt).
-/// Never through [`RestClient::records`]: the streamed path cuts strings
-/// past the element cap.
-struct TextSlot {
+/// A string under `key` (`None` for any other value, consumed unbuilt),
+/// whole whatever its length. Read only from a body parsed whole
+/// ([`parse_slice`]: `method.call`, [`RestClient::in_place`]), never through
+/// [`RestClient::records`]: the streamed path cuts strings past the element
+/// cap.
+pub(crate) struct TextSlot {
     key: &'static str,
-    found: Option<String>,
+    pub(crate) found: Option<String>,
+}
+
+impl TextSlot {
+    pub(crate) fn new(key: &'static str) -> Self {
+        Self { key, found: None }
+    }
 }
 
 impl Slot for TextSlot {
@@ -1455,6 +1488,225 @@ impl<'de, S: Slots> Visitor<'de> for NestedVisitor<'_, S> {
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<(), A::Error> {
         self.0.found = Found::Object;
         read_map(map, &mut self.0.inner, None, self.1)
+    }
+}
+
+/// The whole body as one element: the top-level value, envelope scalars
+/// (`success`, `status`, …) included, built by [`Build`] within `cap` (a
+/// user's `status` and a call's `status` are fields of the record). The
+/// scalars are also read as an envelope's are, for the `success: false`
+/// check, also once the element is past its cap. `found` is the value, or
+/// `None` once it passed the cap (refused).
+pub(crate) struct RootSlot {
+    cap: u64,
+    pub(crate) found: Option<Value>,
+}
+
+impl RootSlot {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            cap: cap_of(cap),
+            found: None,
+        }
+    }
+}
+
+impl Slots for RootSlot {
+    fn find(&self, _key: &str) -> Option<usize> {
+        None
+    }
+
+    fn reset(&mut self) {
+        self.found = None;
+    }
+
+    fn read<'de, A: MapAccess<'de>>(
+        &mut self,
+        _i: usize,
+        map: &mut A,
+        _kept: &mut Kept,
+    ) -> std::result::Result<(), A::Error> {
+        map.next_value::<IgnoredAny>().map(drop)
+    }
+
+    fn is_root(&self) -> bool {
+        true
+    }
+
+    /// The element, bounded by the element cap: not charged to `kept`.
+    fn read_root<'de, D: Deserializer<'de>>(
+        &mut self,
+        d: D,
+        scalars: &mut Scalars,
+    ) -> std::result::Result<(), D::Error> {
+        let mut st = Weigh::new(self.cap);
+        let v = RootSeed {
+            st: &mut st,
+            scalars,
+        }
+        .deserialize(d)?;
+        self.found = (!st.over).then_some(v);
+        Ok(())
+    }
+}
+
+enum RootKey {
+    /// An envelope scalar ([`SCALAR_KEYS`]); the key while the element is
+    /// within its cap.
+    Scalar(usize, Option<String>),
+    Kept(String),
+    /// Past the cap: the value is skipped.
+    Skip,
+}
+
+struct RootKeySeed<'a>(&'a mut Weigh);
+
+impl<'de> DeserializeSeed<'de> for RootKeySeed<'_> {
+    type Value = RootKey;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<RootKey, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for RootKeySeed<'_> {
+    type Value = RootKey;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object key")
+    }
+
+    fn visit_str<E: de::Error>(self, s: &str) -> std::result::Result<RootKey, E> {
+        let scalar = SCALAR_KEYS.iter().position(|k| *k == s);
+        // A scalar is read even past the cap; any other key only before it.
+        let building = self.0.add(raw_key_weight(s.len()));
+        Ok(match scalar {
+            Some(j) => RootKey::Scalar(j, building.then(|| s.to_owned())),
+            None if building => RootKey::Kept(s.to_owned()),
+            None => RootKey::Skip,
+        })
+    }
+}
+
+/// The body of a [`RootSlot`]: [`Build`], and the envelope scalars of a
+/// top-level object taken as [`Scalars::read`] takes them.
+struct RootSeed<'a> {
+    st: &'a mut Weigh,
+    scalars: &'a mut Scalars,
+}
+
+impl<'de> DeserializeSeed<'de> for RootSeed<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for RootSeed<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, b: bool) -> std::result::Result<Value, E> {
+        Build(self.st).visit_bool(b)
+    }
+
+    fn visit_i64<E: de::Error>(self, n: i64) -> std::result::Result<Value, E> {
+        Build(self.st).visit_i64(n)
+    }
+
+    fn visit_u64<E: de::Error>(self, n: u64) -> std::result::Result<Value, E> {
+        Build(self.st).visit_u64(n)
+    }
+
+    fn visit_f64<E: de::Error>(self, n: f64) -> std::result::Result<Value, E> {
+        Build(self.st).visit_f64(n)
+    }
+
+    fn visit_str<E: de::Error>(self, s: &str) -> std::result::Result<Value, E> {
+        Build(self.st).visit_str(s)
+    }
+
+    fn visit_string<E: de::Error>(self, s: String) -> std::result::Result<Value, E> {
+        Build(self.st).visit_string(s)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<Value, E> {
+        Build(self.st).visit_unit()
+    }
+
+    fn visit_none<E: de::Error>(self) -> std::result::Result<Value, E> {
+        Build(self.st).visit_none()
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<Value, A::Error> {
+        Build(self.st).visit_seq(seq)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Value, A::Error> {
+        let RootSeed { st, scalars } = self;
+        scalars.object = true;
+        // `out` is `Some` exactly while the element is within the cap.
+        let mut out = st.add(raw_node_weight(0)).then(Map::new);
+        while let Some(key) = map.next_key_seed(RootKeySeed(&mut *st))? {
+            if st.over {
+                out = None;
+            }
+            match key {
+                RootKey::Scalar(j, k) => {
+                    // Room for the whole value while building, so that it
+                    // is built as any other; past the cap, a scalar's.
+                    let room = if st.over {
+                        SCALAR_WEIGHT_MAX
+                    } else {
+                        (st.cap - st.used).max(SCALAR_WEIGHT_MAX)
+                    };
+                    let mut local = Weigh::new(room);
+                    let v = map.next_value_seed(Build(&mut local))?;
+                    let small = !local.over && local.used <= SCALAR_WEIGHT_MAX;
+                    scalars.values[j] = small.then(|| v.clone());
+                    if local.over {
+                        st.over = true;
+                    } else {
+                        st.add(local.used);
+                    }
+                    match (out.as_mut(), k) {
+                        (Some(o), Some(k)) if !st.over => {
+                            o.insert(k, v);
+                        }
+                        _ => out = None,
+                    }
+                }
+                RootKey::Kept(k) => {
+                    let v = map.next_value_seed(Build(&mut *st))?;
+                    match out.as_mut() {
+                        Some(o) if !st.over => {
+                            o.insert(k, v);
+                        }
+                        _ => out = None,
+                    }
+                }
+                RootKey::Skip => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(out.map_or(Value::Null, Value::Object))
+    }
+}
+
+/// The model of a whole-body record ([`RootSlot`]) of a gated type: a
+/// refused one is [`Error::Refused`], an invalid one [`Error::Json`] with
+/// the gate's fixed text ([`bound::INVALID_TEXT`]), as its `Deserialize`
+/// on the body gave it.
+pub(crate) fn root_record<T: Record>(v: Value) -> Result<T> {
+    match T::from_element(v) {
+        Element::Kept(t, _) => Ok(t),
+        Element::Refused => Err(Error::Refused),
+        Element::Invalid(_) => Err(Error::Json(de::Error::custom(bound::INVALID_TEXT))),
     }
 }
 
@@ -1703,8 +1955,9 @@ impl Drop for Running {
     }
 }
 
-/// Streamed parses of this process: `(started, still running)`. For tests
-/// of cancellation only.
+/// Parses of this process on a blocking thread (streamed bodies and
+/// `method.call` bodies past [`PARSE_IN_PLACE_MAX`]): `(started, still
+/// running)`. For tests.
 #[doc(hidden)]
 pub fn streamed_parses() -> (usize, usize) {
     (
@@ -1741,7 +1994,8 @@ enum Pass {
 /// boundary, so the parser sees a valid string of `max + 1` to `max + 4`
 /// bytes (text that is not UTF-8 has no boundary: it is cut at any byte past
 /// that, and the parser refuses it where it reads it; a skipped string is
-/// not checked). `max` is at least every weight cap of the reader, so the
+/// not checked). `max` is [`guard_max`]: a string past it weighs more than
+/// the element cap on its own, and an envelope scalar is kept whole, so the
 /// value that holds such a string is refused (or an envelope key matches
 /// nothing) exactly as if it were whole. serde_json also keeps one byte per
 /// open container of a value it skips: the guard stops the body at a
@@ -1760,6 +2014,17 @@ struct Guard {
     /// The last escape was a leading surrogate: the string may not stop
     /// before its trailing half.
     after_high: bool,
+}
+
+/// The [`Guard`]'s `max` for an element cap of `cap`: a string of `L` bytes
+/// weighs `L + VALUE_COST` ([`raw_node_weight`]), so one of more than
+/// `cap − VALUE_COST` bytes puts any element that holds it past the cap,
+/// cut or whole; never below [`SCALAR_WEIGHT_MAX`], the cap of an envelope
+/// scalar. serde_json's scratch buffer for a string then stays under the
+/// cap (it doubles past it otherwise).
+fn guard_max(cap: usize) -> usize {
+    cap.saturating_sub(bound::VALUE_COST)
+        .max(SCALAR_WEIGHT_MAX as usize)
 }
 
 impl Guard {
@@ -1930,7 +2195,8 @@ async fn pump(mut resp: reqwest::Response, tx: mpsc::Sender<Bytes>) -> reqwest::
 /// and the channel, so the parse ends at its next read; when the parse ends
 /// first, the response is dropped on return. `deadline` is the call's own
 /// time limit, which also bounds a parse slower than the network. `cap` is
-/// the slots' element cap: the [`Guard`] cuts no string a cap would keep.
+/// the slots' element cap: the [`Guard`] cuts no string a cap would keep
+/// ([`guard_max`]).
 /// `kept_cap` is the answer's bound of kept bytes.
 #[allow(clippy::too_many_arguments)]
 async fn streamed<S: Slots>(
@@ -1949,7 +2215,7 @@ async fn streamed<S: Slots>(
         cur: Bytes::from(head),
         rx,
         read: 0,
-        guard: Guard::new(cap.max(SCALAR_WEIGHT_MAX as usize)),
+        guard: Guard::new(guard_max(cap)),
     };
     let mut parse = tokio::task::spawn_blocking(move || {
         let _running = Running::enter();
@@ -2005,6 +2271,24 @@ async fn streamed<S: Slots>(
     Ok(parsed)
 }
 
+/// The frame's parse of a `method.call` body into its `error` and
+/// `result`, and the frame's length in bytes.
+type MethodParsed<R> = (
+    std::result::Result<Parsed<(ValueSlot, R)>, ParseError>,
+    usize,
+);
+
+/// The DDP frame of a `method.call` body (a JSON string under `message`)
+/// and the frame's own parse; `None` without a frame. The frame's text is
+/// released on return.
+fn parse_method<R: Slot>(body: &[u8], result: R, kept_cap: usize) -> Option<MethodParsed<R>> {
+    let text = parse_slice(body, (TextSlot::new("message"),), kept_cap)
+        .ok()
+        .and_then(|p| p.slots.0.found)?;
+    let parsed = parse_slice(text.as_bytes(), (ValueSlot::new("error"), result), kept_cap);
+    Some((parsed, text.len()))
+}
+
 impl RestClient {
     /// The weight cap of one element ([`super::RestConfig::element_weight_cap`]).
     pub(crate) fn element_cap(&self) -> usize {
@@ -2033,6 +2317,31 @@ impl RestClient {
         }
         let cap = self.element_cap();
         streamed(resp, head, slots, status, reset, cap, kept_cap, deadline).await
+    }
+
+    /// Sends `rb` and reads its body, of at most [`PARSE_IN_PLACE_MAX`]
+    /// bytes ([`Error::BodyTooLarge`] past it), into `slots` from the
+    /// collected bytes: never streamed, so no string is cut (for
+    /// [`TextSlot`]s). Errors otherwise as [`Self::records`].
+    pub(crate) async fn in_place<S: Slots>(
+        &self,
+        rb: RequestBuilder,
+        slots: S,
+    ) -> Result<Parsed<S>> {
+        let kept_cap = self.config().answer_kept_cap;
+        let (resp, status, reset) = self.respond(rb).await?;
+        let body = read_capped(resp, PARSE_IN_PLACE_MAX).await?;
+        finish_in_place(&body, slots, status, reset, kept_cap)
+    }
+
+    /// The whole body as one element ([`RootSlot`]): [`Error::Refused`]
+    /// past the element cap. Errors otherwise as [`Self::records`].
+    pub(crate) async fn root(&self, rb: RequestBuilder) -> Result<Value> {
+        let p = self.records(rb, RootSlot::new(self.element_cap())).await?;
+        p.slots.found.ok_or_else(|| {
+            tracing::warn!("refusing a whole-body record past the weight cap");
+            Error::Refused
+        })
     }
 
     /// A paginated list of records under `key` (`count`, `offset` and
@@ -2159,7 +2468,8 @@ impl RestClient {
 
     /// A Meteor method over REST (`method.call`/`method.callAnon`), its body
     /// read to [`METHOD_BODY_MAX`] and its DDP frame (a JSON string inside
-    /// the body) parsed once, its `result` into `result`. Errors as before:
+    /// the body) parsed once, its `result` into `result`; a body past
+    /// [`PARSE_IN_PLACE_MAX`] is parsed on a blocking thread. Errors as before:
     /// a frame's `error` is a method error; a body without a frame is the
     /// error its status and body make; lists of `result` that keep more than
     /// [`super::RestConfig::answer_kept_cap`] bytes are
@@ -2206,30 +2516,37 @@ impl RestClient {
         // an HTTP error. A 2xx frame that is not a JSON object is an invalid
         // answer whose error quotes nothing of it.
         let kept_cap = self.config().answer_kept_cap;
-        let text = parse_slice(
-            &bytes,
-            (TextSlot {
-                key: "message",
-                found: None,
-            },),
-            kept_cap,
-        )
-        .ok()
-        .and_then(|p| p.slots.0.found);
-        let Some(text) = text else {
+        let (parsed, bytes) = if bytes.len() > PARSE_IN_PLACE_MAX {
+            // Off the async worker. A caller that goes away leaves the parse
+            // to run to its end (it holds the body it was given, no more),
+            // and its result is dropped.
+            let job = tokio::task::spawn_blocking(move || {
+                let _running = Running::enter();
+                (parse_method(&bytes, result, kept_cap), bytes)
+            });
+            match job.await {
+                Ok(r) => r,
+                Err(e) => match e.try_into_panic() {
+                    Ok(panic) => std::panic::resume_unwind(panic),
+                    Err(_) => return Err(Error::Protocol("response parse cancelled".into())),
+                },
+            }
+        } else {
+            (parse_method(&bytes, result, kept_cap), bytes)
+        };
+        let Some((parsed, text_len)) = parsed else {
             return Err(Error::from_response(
                 if ok_status { 500 } else { status },
                 None,
                 &bytes,
             ));
         };
-        let parsed = parse_slice(text.as_bytes(), (ValueSlot::new("error"), result), kept_cap);
         let (error, result) = match parsed {
             Ok(p) if p.scalars.object => p.slots,
             Ok(_) if ok_status => return Err(not_an_object()),
             Err(ParseError::TooLarge) => return Err(Error::BodyTooLarge),
             Err(ParseError::Json(e)) if ok_status => {
-                return Err(invalid_json(&e, text.len(), false));
+                return Err(invalid_json(&e, text_len, false));
             }
             _ => return Err(Error::from_response(status, None, &bytes)),
         };
@@ -2438,6 +2755,61 @@ mod tests {
             let out = guarded(&doc, max, 7).unwrap();
             assert!(serde_json::from_slice::<Value>(&out).is_err(), "{max}");
         }
+    }
+
+    /// A raw element, kept as it was read.
+    impl Record for Value {
+        fn from_element(v: Value) -> Element<Self> {
+            Element::Kept(v, None)
+        }
+    }
+
+    /// The guard cuts a string past `cap − VALUE_COST`: every element is
+    /// kept or refused as with the guard at `cap` and with no guard at all,
+    /// a bare string and one inside an object, at every length around both
+    /// lines (the guard's line at `cap − VALUE_COST`, the object's element
+    /// line at `cap − 2 · VALUE_COST − 1`).
+    #[test]
+    fn guard_cut_changes_no_element_outcome() {
+        let cap = 72 << 10;
+        assert!(cap - bound::VALUE_COST > SCALAR_WEIGHT_MAX as usize);
+        assert_eq!(guard_max(cap), cap - bound::VALUE_COST);
+        let outcome = |doc: &[u8], max: usize| {
+            let (_, rx) = mpsc::channel(1);
+            let reader = ChunkReader {
+                cur: Bytes::copy_from_slice(doc),
+                rx,
+                read: 0,
+                guard: Guard::new(max),
+            };
+            let p = parse_reader(
+                io::BufReader::new(reader),
+                (ListSlot::<Value>::new("items", cap),),
+                usize::MAX,
+            )
+            .unwrap();
+            let c = p.slots.0.found.unwrap();
+            (c.items, c.refused)
+        };
+        let line = 2 * bound::VALUE_COST + 1;
+        let lengths = (cap - line - 4..=cap - line + 4).chain(cap - 260..=cap + 2);
+        let (mut kept, mut refused) = (0, 0);
+        for len in lengths {
+            let s = "x".repeat(len);
+            for doc in [
+                format!(r#"{{"items":["{s}"]}}"#),
+                format!(r#"{{"items":[{{"a":"{s}"}}]}}"#),
+            ] {
+                let doc = doc.as_bytes();
+                let whole = outcome(doc, usize::MAX);
+                assert_eq!(outcome(doc, cap), whole, "{len}");
+                assert_eq!(outcome(doc, guard_max(cap)), whole, "{len}");
+                kept += whole.0.len();
+                refused += whole.1;
+            }
+        }
+        // Both outcomes occur on each side of the lines.
+        assert!(kept > 0 && refused > 0, "{kept} {refused}");
     }
 
     fn element(v: &str, cap: u64) -> (Value, bool, Times) {
