@@ -184,12 +184,31 @@ impl ServiceFields {
         })
     }
 
+    /// [`Self::parse`] of an owned value, without a copy.
+    pub fn parse_owned(custom_fields: Value) -> Option<Self> {
+        let Value::Object(fields) = custom_fields else {
+            return None;
+        };
+        fields.get(SERVICE_MARKER_KEY)?.as_object()?;
+        Some(Self { fields })
+    }
+
     pub fn marker(&self) -> ServiceMarker {
         self.fields
             .get(SERVICE_MARKER_KEY)
             .cloned()
             .and_then(lenient::try_convert)
             .unwrap_or_default()
+    }
+
+    /// Whether the marker's format is one this version knows: no `v`, or a
+    /// number up to [`SERVICE_FORMAT`]. A newer version's room is never
+    /// rewritten by a repair.
+    pub fn has_known_format(&self) -> bool {
+        self.fields
+            .get(SERVICE_MARKER_KEY)
+            .and_then(|m| m.get("v"))
+            .is_none_or(|v| v.as_u64().is_some_and(|v| v <= SERVICE_FORMAT))
     }
 
     /// Whether the marker names `uid` as the owner.
@@ -231,6 +250,105 @@ impl ServiceFields {
             }
         }
         Value::Object(fields)
+    }
+}
+
+/// Bytes of JSON (as the gate counts them, at most
+/// [`crate::bound::MAX_VALUE_DEPTH`] deep) of the `customFields` the
+/// recovery read keeps ([`ServiceRecovery`]): sixteen times the gate's
+/// bound of a room's or subscription's `customFields` (256 KiB). Past it the
+/// room stays unreadable.
+pub const RECOVERY_FIELDS_MAX: usize = 4 << 20;
+
+/// The user's subscription to a service room as the recovery read takes it
+/// (`subscriptions.getOne`, built by hand, not through the subscription's
+/// gate): the ids, the shape and `customFields` up to
+/// [`RECOVERY_FIELDS_MAX`]. The ids are refused past
+/// [`crate::bound::MAX_ID`] bytes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServiceRecovery {
+    rid: String,
+    /// `u._id`.
+    owner: String,
+    /// A private group, not a team or a discussion, the user an owner of it.
+    shape: bool,
+    /// `None`: no object marker, or past the bound (`over`).
+    fields: Option<ServiceFields>,
+    /// `customFields` past [`RECOVERY_FIELDS_MAX`] or deeper than allowed.
+    over: bool,
+}
+
+/// Why a [`ServiceRecovery`] was not made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryRefusal {
+    /// An id past [`crate::bound::MAX_ID`] bytes.
+    Refused,
+    /// Not an object, or an id missing or not a string.
+    Invalid,
+}
+
+impl ServiceRecovery {
+    /// Reads a subscription element. Only `customFields` is taken out of
+    /// it whole; the rest is read in place.
+    pub fn from_value(mut v: Value) -> Result<Self, RecoveryRefusal> {
+        let Some(o) = v.as_object_mut() else {
+            return Err(RecoveryRefusal::Invalid);
+        };
+        let id = |v: Option<&Value>| match v {
+            Some(Value::String(s)) if s.len() > crate::bound::MAX_ID => {
+                Err(RecoveryRefusal::Refused)
+            }
+            Some(Value::String(s)) => Ok(s.clone()),
+            _ => Err(RecoveryRefusal::Invalid),
+        };
+        let rid = id(o.get("rid"));
+        let owner = id(o.get("u").and_then(|u| u.get("_id")));
+        let (rid, owner) = match (rid, owner) {
+            (Ok(r), Ok(u)) => (r, u),
+            (Err(RecoveryRefusal::Refused), _) | (_, Err(RecoveryRefusal::Refused)) => {
+                return Err(RecoveryRefusal::Refused);
+            }
+            _ => return Err(RecoveryRefusal::Invalid),
+        };
+        let absent = |key: &str| o.get(key).is_none_or(Value::is_null);
+        let shape = o.get("t").and_then(Value::as_str) == Some("p")
+            && absent("prid")
+            && absent("teamId")
+            && o.get("teamMain").and_then(Value::as_bool) != Some(true)
+            && o.get("roles")
+                .and_then(Value::as_array)
+                .is_some_and(|r| r.iter().any(|r| r.as_str() == Some("owner")));
+        let custom = o.remove("customFields").unwrap_or(Value::Null);
+        let within = crate::bound::raw_json_size(
+            &custom,
+            RECOVERY_FIELDS_MAX,
+            crate::bound::MAX_VALUE_DEPTH,
+        )
+        .is_some();
+        Ok(Self {
+            rid,
+            owner,
+            shape,
+            fields: within.then(|| ServiceFields::parse_owned(custom)).flatten(),
+            over: !within,
+        })
+    }
+
+    /// The room id.
+    pub fn rid(&self) -> &str {
+        &self.rid
+    }
+
+    /// `customFields` were past [`RECOVERY_FIELDS_MAX`] (or too deep).
+    pub fn is_over(&self) -> bool {
+        self.over
+    }
+
+    /// The fields, when the subscription has the shape of `uid`'s own
+    /// service room and its marker names `uid`.
+    pub fn into_fields_of(self, uid: &str) -> Option<ServiceFields> {
+        let own = !uid.is_empty() && self.shape && self.owner == uid;
+        self.fields.filter(|f| own && f.is_owned_by(uid))
     }
 }
 

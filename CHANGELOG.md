@@ -55,6 +55,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Changes to flags, Later, reminders or mention groups that could not be
   stored because the sync room could not be read are sent as soon as it can
   be read again, without a new change or a restart.
+- A sync room grown past that size, mostly by removed flags (a removal is
+  kept for 30 days so that your other devices learn of it), is repaired once
+  per session: Rustket reads it with a larger limit (up to 4 MiB) and writes
+  back what any change would write, which drops the removals older than 30
+  days (90 for mention groups) and entries it cannot read, and keeps
+  everything else it holds (also data of newer Rustket versions). The sync
+  room then reads again and waiting changes go out.
 - A very large message, room or profile that an earlier version stored in
   the offline cache is read within a fixed memory limit at start; one
   larger still is left out of what is shown offline until the server sends

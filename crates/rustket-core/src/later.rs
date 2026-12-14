@@ -311,6 +311,7 @@ impl LaterBlob {
 
 impl SyncBlob for LaterBlob {
     const KEY: &'static str = rocketchat::models::LATER_KEY;
+    const FORMAT: u64 = LATER_FORMAT;
     const TOMBSTONE_TTL_MS: Option<i64> = Some(TOMBSTONE_TTL_MS);
 
     /// Lenient: anything that is not an object is empty; ids that cannot key

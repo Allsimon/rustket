@@ -333,7 +333,9 @@ impl ServerState {
         self.mention_groups.reset();
         self.later.reset();
         self.reminders.reset();
-        // `service` stays: a push of the old session may still hold its lock.
+        // `service` stays: a push or a recovery of the old session may still
+        // hold its lock. The recovery's state goes with the session.
+        self.service.end_session();
         self.reads.clear();
         self.main_view = None;
         self.inbox.reset();
@@ -373,6 +375,9 @@ impl ServerState {
         now: std::time::Instant,
     ) -> Option<iced::Task<service_sync::Outcome>> {
         self.session.as_ref()?;
+        if self.service.recovering() {
+            return None;
+        }
         let parts = self.service_parts(now)?;
         let h = self.session.as_ref()?;
         Some(service_sync::push_task(
@@ -381,6 +386,36 @@ impl ServerState {
             &self.service,
             parts,
         ))
+    }
+
+    /// Starts the recovery of a service room the gate cannot read
+    /// ([`service_sync::take_recovery`]), and the wake-up of a retry.
+    pub fn start_service_recovery(
+        &mut self,
+        now: std::time::Instant,
+    ) -> iced::Task<service_sync::RecoveryMsg> {
+        let Some(h) = self.session.clone() else {
+            return iced::Task::none();
+        };
+        let session = std::sync::Arc::as_ptr(&h.0) as usize;
+        let syncs: [&mut dyn service_sync::Syncing; 4] = [
+            &mut self.flags.sync,
+            &mut self.mention_groups,
+            &mut self.later,
+            &mut self.reminders,
+        ];
+        match service_sync::take_recovery(
+            &self.workspace,
+            &mut self.service,
+            &syncs,
+            self.generation,
+            session,
+            now,
+        ) {
+            Some(plan) => service_sync::recovery_task(&h, &self.service, plan)
+                .map(service_sync::RecoveryMsg::Done),
+            None => service_sync::recovery_wake(&mut self.service, now),
+        }
     }
 
     /// The parts of a push, when one key's time has come.

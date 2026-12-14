@@ -314,6 +314,7 @@ impl MentionGroupBlob {
 
 impl SyncBlob for MentionGroupBlob {
     const KEY: &'static str = rocketchat::models::MENTION_GROUPS_KEY;
+    const FORMAT: u64 = GROUPS_FORMAT;
     const TOMBSTONE_TTL_MS: Option<i64> = Some(TOMBSTONE_TTL_MS);
 
     /// Lenient: anything that is not an object is empty, ids that cannot key

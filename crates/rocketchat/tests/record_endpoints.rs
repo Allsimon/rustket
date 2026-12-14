@@ -984,6 +984,148 @@ async fn service_room_with_dropped_fields_is_unreadable() {
     );
 }
 
+/// The user's subscription to a service room, with `fields` as its
+/// `customFields`, as `subscriptions.getOne` answers.
+fn recovery_body(rid: &str, owner: &str, fields: &Value) -> String {
+    json!({"subscription": {"_id": "s", "rid": rid, "t": "p", "u": {"_id": owner},
+        "roles": ["owner"], "open": false, "customFields": fields}, "success": true})
+    .to_string()
+}
+
+/// The recovery read keeps `customFields` the gate drops (300 KiB): the
+/// same answer that the subscription's gate leaves unreadable gives the
+/// whole fields, the account's own.
+#[tokio::test]
+async fn service_recovery_reads_past_the_gate_bound() {
+    let fields = json!({"rustketService": {"v": 1, "owner": "U1"}, "pad": "x".repeat(300 * 1024),
+        "rustketOther": {"keep": [1, 2]}});
+    let c = serve(&recovery_body("R", "U1", &fields)).await;
+    let e = c.read_service_subscription("R").await.unwrap_err();
+    assert!(matches!(e, Error::ServiceDataUnreadable), "{e:?}");
+    let r = c
+        .read_service_fields_for_recovery("R")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.rid(), "R");
+    assert!(!r.is_over());
+    let f = r.clone().into_fields_of("U1").unwrap();
+    assert_eq!(f.to_custom_fields(), fields);
+    assert!(r.into_fields_of("U2").is_none(), "another user's");
+    // Not subscribed (left, deleted): nothing.
+    let c = serve(r#"{"subscription": null, "success": true}"#).await;
+    assert!(
+        c.read_service_fields_for_recovery("R")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// Past its own bound (4 MiB of JSON, depth 16) the room stays
+/// unreadable; an id past 255 bytes is refused; a subscription without the
+/// shape of the user's own service room gives no fields.
+#[tokio::test]
+async fn service_recovery_stops_past_its_own_bound() {
+    use rocketchat::models::RECOVERY_FIELDS_MAX;
+    let marker = json!({"v": 1, "owner": "U1"});
+    let padded = |n: usize| json!({"rustketService": marker, "pad": "x".repeat(n)});
+    // At the bound (the gate's count: the string and its two quotes, the
+    // key and four, the objects' braces) and one byte past it.
+    let fixed = 2 + ("rustketService".len() + 4) + ("pad".len() + 4) + 2;
+    let marker_len = 2 + ("v".len() + 4) + 20 + ("owner".len() + 4) + 4;
+    let at = RECOVERY_FIELDS_MAX - fixed - marker_len;
+    let c = serve(&recovery_body("R", "U1", &padded(at))).await;
+    let r = c.read_service_fields_for_recovery("R").await.unwrap();
+    assert!(r.unwrap().into_fields_of("U1").is_some(), "within");
+    let c = serve(&recovery_body("R", "U1", &padded(at + 1))).await;
+    let e = c.read_service_fields_for_recovery("R").await.unwrap_err();
+    assert!(matches!(e, Error::ServiceDataUnreadable), "{e:?}");
+    let c = serve(&recovery_body("R", "U1", &padded(5 << 20))).await;
+    let e = c.read_service_fields_for_recovery("R").await.unwrap_err();
+    assert!(matches!(e, Error::ServiceDataUnreadable), "{e:?}");
+    // Sixteen levels with `customFields` itself, and seventeen.
+    let deep = |n: usize| {
+        let mut d = json!(1);
+        for _ in 0..n {
+            d = json!([d]);
+        }
+        json!({"rustketService": marker, "d": d})
+    };
+    let c = serve(&recovery_body("R", "U1", &deep(14))).await;
+    let r = c.read_service_fields_for_recovery("R").await.unwrap();
+    assert!(r.unwrap().into_fields_of("U1").is_some(), "16 deep");
+    let c = serve(&recovery_body("R", "U1", &deep(15))).await;
+    let e = c.read_service_fields_for_recovery("R").await.unwrap_err();
+    assert!(matches!(e, Error::ServiceDataUnreadable), "{e:?}");
+    // Ids past their bound: refused, never cut.
+    let long = "R".repeat(256);
+    let c = serve(&recovery_body(&long, "U1", &padded(10))).await;
+    let e = c.read_service_fields_for_recovery("R").await.unwrap_err();
+    assert!(matches!(e, Error::Refused), "{e:?}");
+    let c = serve(&recovery_body("R", &"U".repeat(256), &padded(10))).await;
+    let e = c.read_service_fields_for_recovery("R").await.unwrap_err();
+    assert!(matches!(e, Error::Refused), "{e:?}");
+    let at_bound = "R".repeat(255);
+    let c = serve(&recovery_body(&at_bound, "U1", &padded(10))).await;
+    let r = c
+        .read_service_fields_for_recovery("R")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.rid(), at_bound);
+    // Not the shape of the user's own service room.
+    let shaped = |patch: Value| {
+        let mut v: Value = serde_json::from_str(&recovery_body("R", "U1", &padded(10))).unwrap();
+        for (k, x) in patch.as_object().unwrap() {
+            v["subscription"][k] = x.clone();
+        }
+        v.to_string()
+    };
+    for patch in [
+        json!({"t": "c"}),
+        json!({"roles": []}),
+        json!({"prid": "P"}),
+        json!({"teamId": "T"}),
+        json!({"teamMain": true}),
+        json!({"u": {"_id": "U2"}}),
+    ] {
+        let c = serve(&shaped(patch.clone())).await;
+        let r = c
+            .read_service_fields_for_recovery("R")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(r.into_fields_of("U1").is_none(), "{patch}");
+    }
+    let c = serve(&shaped(
+        json!({"prid": null, "teamId": null, "teamMain": false}),
+    ))
+    .await;
+    let r = c
+        .read_service_fields_for_recovery("R")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r.into_fields_of("U1").is_some(), "nulls are absent");
+    // No marker, or a marker naming another user.
+    let c = serve(&recovery_body("R", "U1", &json!({"pad": "x"}))).await;
+    let r = c
+        .read_service_fields_for_recovery("R")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r.into_fields_of("U1").is_none());
+    let other = json!({"rustketService": {"v": 1, "owner": "U2"}});
+    let c = serve(&recovery_body("R", "U1", &other)).await;
+    let r = c
+        .read_service_fields_for_recovery("R")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r.into_fields_of("U1").is_none());
+}
+
 /// `isLastOwner` beside a flattened gated room stays the team's.
 #[tokio::test]
 async fn team_room_of_user_keeps_is_last_owner() {

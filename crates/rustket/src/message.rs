@@ -128,6 +128,9 @@ pub enum Message {
     Flags(ServerId, u64, crate::workspace::flags::Msg),
     /// A push of the synced keys finished: server, session epoch, result.
     ServicePushed(ServerId, u64, crate::workspace::service_sync::Outcome),
+    /// The recovery of an unreadable service room: server, session epoch,
+    /// message.
+    ServiceRecovery(ServerId, u64, crate::workspace::service_sync::RecoveryMsg),
     /// Mention group sync message: server, session epoch, message.
     MentionGroups(ServerId, u64, crate::workspace::mention_groups::Msg),
     /// The server's checks of a mention group the Settings asked for.
