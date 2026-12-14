@@ -250,6 +250,14 @@ pub struct SessionOptions {
     pub stream_retry_max: Duration,
     /// Largest accepted DDP frame. Rocket.Chat stream payloads are small.
     pub max_message_size: usize,
+    /// Raw weight (`bound::value_weight`) up to which a DDP frame is built
+    /// into its `Value`; a heavier one is dropped as it is read, nothing of it
+    /// kept: no event, and a method call whose result it is fails with
+    /// [`Error::Refused`]. A room's `lastMessage`, a message's `md` and
+    /// every array or object under a key inside `attachments` are weighed
+    /// apart: past what is left minus a reserve of this weight / 32 each is
+    /// read as none and the rest is kept (`rest::record`).
+    pub max_frame_weight: u64,
     /// Also subscribe the legacy `{rid}/typing` room event. 8.9 accepts the
     /// subscription, but no current client publishes to it (and a publish with the
     /// legacy shape is not relayed), so it is off by default.
@@ -271,6 +279,7 @@ impl Default for SessionOptions {
             stream_retry_min: Duration::from_secs(2),
             stream_retry_max: Duration::from_secs(300),
             max_message_size: 16 << 20,
+            max_frame_weight: crate::bound::ELEMENT_HARD_CAP as u64,
             legacy_typing: false,
         }
     }
@@ -731,6 +740,10 @@ impl Session {
         config.subscribe_timeout = options.subscribe_timeout;
         config.broadcast_capacity = options.feed_capacity;
         config.max_message_size = options.max_message_size;
+        let cap = options.max_frame_weight;
+        config.frame_reader = Some(Arc::new(move |text: &str| {
+            crate::rest::value_within(text, cap).map(|(v, _)| v)
+        }));
         let hook_core = Arc::downgrade(&core);
         let config = config.on_connected(move |handle| {
             let core = hook_core.upgrade();
@@ -1220,6 +1233,7 @@ fn map_call_error(e: CallError) -> Error {
         )),
         CallError::Timeout => Error::Timeout("DDP method call"),
         CallError::Closed => Error::Protocol("session closed".into()),
+        CallError::TooLarge => Error::Refused,
     }
 }
 

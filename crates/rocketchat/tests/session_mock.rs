@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
+use rocketchat::models::Message as RcMessage;
 use rocketchat::session::{
-    BackoffConfig, ConnectionState, ResyncReason, Session, SessionEvent, SessionEvents,
-    SessionOptions, global_subscriptions, room_subscriptions, stream_params,
+    BackoffConfig, ConnectionState, OmnichannelEvent, ResyncReason, Session, SessionEvent,
+    SessionEvents, SessionOptions, global_subscriptions, room_subscriptions, stream_params,
 };
 use rocketchat::{Credentials, Error, ServerUrl, TlsConfig};
 use serde_json::{Value, json};
@@ -275,7 +276,6 @@ impl Mock {
     }
 
     /// Sends one text frame of `prefix`, `body` and `suffix` as raw bytes.
-    #[cfg(target_os = "linux")]
     fn send_raw(&self, prefix: &str, body: Arc<Vec<u8>>, suffix: &str) {
         let st = self.state.lock().unwrap();
         let out = Out::Raw(prefix.to_owned(), body, suffix.to_owned());
@@ -1250,6 +1250,362 @@ async fn user_data_hints_refresh_me_rate_limited() {
     session.close().await;
 }
 
+// ===== frames past the session's weight cap =====
+
+/// `n` zeros, comma-separated: 2.2 million of them weigh more than the
+/// default cap (`bound::ELEMENT_HARD_CAP`) in a 4.4 MB text.
+fn zeros(n: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 * n);
+    for i in 0..n {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.push(b'0');
+    }
+    out
+}
+
+const HEAVY_ZEROS: usize = 2_200_000;
+const SLOT: &str = "@@SLOT@@";
+
+/// A fixture frame on `event` with the values at the given paths (keys from
+/// its first object argument) replaced, one of them holding the placeholder
+/// [`SLOT`]: the text before and after it.
+fn split_fixture(name: &str, event: Option<&str>, edits: &[(&[&str], Value)]) -> (String, String) {
+    let text = std::fs::read_to_string(format!(
+        "{}/tests/fixtures/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let mut v: Value = serde_json::from_str(&text).unwrap();
+    if let Some(event) = event {
+        v["fields"]["eventName"] = json!(event);
+    }
+    let args = v["fields"]["args"].as_array_mut().unwrap();
+    let arg = args.iter_mut().find(|a| a.is_object()).unwrap();
+    for (path, value) in edits {
+        let mut at = &mut *arg;
+        for key in *path {
+            at = &mut at[*key];
+        }
+        *at = value.clone();
+    }
+    let text = v.to_string();
+    let (a, b) = text.split_once(&format!("\"{SLOT}\"")).unwrap();
+    (a.to_owned(), b.to_owned())
+}
+
+/// Sends a plain message `id` on `stream-room-messages` and returns every
+/// event before it.
+async fn until_marker(mock: &Mock, events: &mut SessionEvents, id: &str) -> Vec<SessionEvent> {
+    mock.event(
+        "stream-room-messages",
+        "__my_messages__",
+        json!([{"_id": id, "rid": "pub", "msg": "x"}, {"roomParticipant": true, "roomType": "c"}]),
+    );
+    tokio::time::timeout(WAIT, async {
+        let mut seen = Vec::new();
+        loop {
+            match events.recv().await.expect("event stream ended") {
+                SessionEvent::Message { message, .. } if message.id == id => return seen,
+                e => seen.push(e),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for the marker")
+}
+
+/// Sends the frame `a` + `slot` + `b` and returns the events it gave (the
+/// marker after it on the same connection, with no resync).
+async fn events_of(
+    mock: &Mock,
+    events: &mut SessionEvents,
+    (a, b): &(String, String),
+    slot: &Arc<Vec<u8>>,
+    marker: &str,
+) -> Vec<SessionEvent> {
+    mock.send_raw(a, Arc::clone(slot), b);
+    let seen = until_marker(mock, events, marker).await;
+    assert!(!seen.iter().any(is_resync), "{marker}");
+    assert_eq!(mock.conn_count(), 1);
+    seen
+}
+
+/// The room or inquiry of an event, with its last message.
+fn room_or_inquiry(e: &SessionEvent) -> Option<(String, Option<RcMessage>)> {
+    match e {
+        SessionEvent::RoomChanged { room, .. } => {
+            Some((format!("{room:?}"), room.last_message.as_deref().cloned()))
+        }
+        SessionEvent::Omnichannel(OmnichannelEvent::InquiryQueue { inquiry, .. }) => Some((
+            format!("{inquiry:?}"),
+            inquiry.last_message.as_deref().cloned(),
+        )),
+        _ => None,
+    }
+}
+
+fn messages(seen: &[SessionEvent]) -> Vec<RcMessage> {
+    seen.iter()
+        .filter_map(|e| match e {
+            SessionEvent::Message { message, .. } => Some((**message).clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The core's `rustket_core::actions::edit_source` (out of this crate's
+/// reach), for unencrypted messages.
+fn edit_source(m: &RcMessage) -> &str {
+    m.attachments
+        .as_ref()
+        .and_then(|a| a.first())
+        .and_then(|a| a.description.as_deref())
+        .unwrap_or(&m.msg)
+}
+
+/// What `edit_source` reads from the full message as sent: the first
+/// attachment's description, otherwise `msg`.
+fn edit_source_sent(msg: &Value) -> &str {
+    msg["attachments"][0]["description"]
+        .as_str()
+        .or(msg["msg"].as_str())
+        .unwrap()
+}
+
+/// A quote as the server builds one (`createQuoteAttachment`): the quoted
+/// message's text, `md` and attachments copied.
+fn quote_of(text: &str, md: Value, attachments: Value) -> Value {
+    json!({"text": text, "md": md, "message_link": "https://chat.example/c/pub?msg=q",
+        "author_name": "bob", "author_icon": "/avatar/bob", "attachments": attachments,
+        "ts": "2026-01-01T00:00:00.000Z"})
+}
+
+/// A message whose `md` holds 2.2 million zeros (past the default cap)
+/// arrives without its `md`, on `stream-room-messages` and as the last
+/// message of a room or an inquiry; a message quoting it, or quoting one
+/// heavy in its attachment's container or its `translations`, or quoting a
+/// quote of it, arrives without the quote's copied part; a pin notice
+/// without the pinned message's copied `content`; a message with a heavy
+/// container beside its attachment's caption without that container. Each equals what the same frame gives with that
+/// part `null`, the edit's source text is that of the full message, and the
+/// events after it arrive on the same connection with no resync.
+#[tokio::test]
+async fn a_heavy_md_or_quoted_part_is_dropped_not_the_message() {
+    let mock = Mock::start().await;
+    let (session, mut events) = start(&mock).await;
+    let heavy =
+        Arc::new(format!("[{}]", String::from_utf8(zeros(HEAVY_ZEROS)).unwrap()).into_bytes());
+    let null = Arc::new(b"null".to_vec());
+    let slot = json!(SLOT);
+    let mut n = 0;
+    let mut marker = || {
+        n += 1;
+        format!("marker{n}")
+    };
+    let msgs = "ddp/my_messages_new.json";
+    let msg_key: &[&str] = &["msg"];
+    let atts: &[&str] = &["attachments"];
+    // A case: the parts of the frame with the heavy slot, and those of the
+    // frame that gives what it must give with `null` in the slot.
+    let own_md = vec![(msg_key, json!("")), (&["md"][..], slot.clone())];
+    let quote = vec![(atts, json!([quote_of("big", slot.clone(), json!([]))]))];
+    let quoted_file = |atts_of: Value| vec![(atts, json!([quote_of("file", json!([]), atts_of)]))];
+    let quote_quote = vec![(
+        atts,
+        json!([quote_of(
+            "outer",
+            json!([]),
+            json!([quote_of("big", slot.clone(), json!([]))])
+        )]),
+    )];
+    let mut translated = quote_of("tr", json!([]), json!([]));
+    translated["translations"] = json!({"en": slot});
+    let translated = vec![(atts, json!([translated]))];
+    let t_key: &[&str] = &["t"];
+    let pin = vec![
+        (msg_key, json!("")),
+        (t_key, json!("message_pinned")),
+        (
+            atts,
+            json!([{"text": "pinned", "author_name": "bob", "author_icon": "/avatar/bob",
+                "content": {"algorithm": "rc.v2.aes-sha2", "ciphertext": slot},
+                "ts": "2026-01-01T00:00:00.000Z"}]),
+        ),
+    ];
+    let caption = vec![(
+        atts,
+        json!([{"type": "file", "title": "f.png", "description": "a caption", "x": slot}]),
+    )];
+    type Edits<'a> = Vec<(&'a [&'a str], Value)>;
+    let quoted = quoted_file(json!([{"description": "d", "x": slot}]));
+    let cases: Vec<(&str, Edits, Edits)> = vec![
+        ("own md", own_md.clone(), own_md),
+        ("quote", quote.clone(), quote),
+        (
+            "quote of one heavy in its attachment",
+            quoted.clone(),
+            quoted,
+        ),
+        ("quote of a quote", quote_quote.clone(), quote_quote),
+        ("quote's translations", translated.clone(), translated),
+        ("pin notice", pin.clone(), pin),
+        ("caption", caption.clone(), caption),
+    ];
+    for (case, edits, want_edits) in cases {
+        let frame = split_fixture(msgs, None, &edits);
+        let want = split_fixture(msgs, None, &want_edits);
+        let want = messages(&events_of(&mock, &mut events, &want, &null, &marker()).await);
+        let got = messages(&events_of(&mock, &mut events, &frame, &heavy, &marker()).await);
+        assert_eq!(got.len(), 1, "{case}");
+        assert_eq!(format!("{got:?}"), format!("{want:?}"), "{case}");
+        let full: Value = serde_json::from_str(&format!(
+            "{}{}{}",
+            frame.0,
+            String::from_utf8_lossy(&heavy),
+            frame.1
+        ))
+        .unwrap();
+        assert_eq!(
+            edit_source(&got[0]),
+            edit_source_sent(&full["fields"]["args"][0]),
+            "{case}"
+        );
+        let m = &got[0];
+        match case {
+            "own md" => {
+                assert!(m.md.is_none() && m.attachments.is_none(), "{case}");
+                continue;
+            }
+            "pin notice" => {
+                let a = &m.attachments.as_ref().unwrap()[0];
+                assert_eq!(a.text.as_deref(), Some("pinned"));
+                assert!(
+                    a.content
+                        .as_ref()
+                        .is_some_and(|c| c["ciphertext"].is_null())
+                );
+                continue;
+            }
+            "caption" => {
+                assert_eq!(edit_source(m), "a caption");
+                continue;
+            }
+            _ => {}
+        }
+        assert_eq!(m.msg, "hello @cap-a-1794072787233", "{case}");
+        let q = &m.attachments.as_ref().unwrap()[0];
+        assert_eq!(q.author_name.as_deref(), Some("bob"), "{case}");
+        assert!(
+            q.message_link.as_deref().unwrap().ends_with("msg=q"),
+            "{case}"
+        );
+        match case {
+            "quote" => assert!(q.text.as_deref() == Some("big") && q.md.is_none()),
+            "quote of a quote" => {
+                assert_eq!(q.text.as_deref(), Some("outer"));
+                let inner = &q.attachments.as_ref().unwrap()[0];
+                assert!(inner.text.as_deref() == Some("big") && inner.md.is_none());
+            }
+            "quote's translations" => assert_eq!(q.text.as_deref(), Some("tr")),
+            _ => {
+                assert_eq!(q.text.as_deref(), Some("file"));
+                let inner = &q.attachments.as_ref().unwrap()[0];
+                assert_eq!(inner.description.as_deref(), Some("d"));
+            }
+        }
+    }
+    // Rooms and inquiries: a last message heavy in its `md` is kept without
+    // it; one heavy in its own keys is absent.
+    let event = format!("{UID}/rooms-changed");
+    let cases = [
+        ("ddp/rooms_changed_updated.json", Some(event.as_str())),
+        ("omnichannel/ddp/inquiry_changed_queued.json", None),
+    ];
+    let lm: &[&str] = &["lastMessage"];
+    let lm_md: &[&str] = &["lastMessage", "md"];
+    let lm_own: &[&str] = &["lastMessage", "x"];
+    for (name, ev) in cases {
+        let sent = |edits: &[(&[&str], Value)]| split_fixture(name, ev, edits);
+        let rooms = |seen: Vec<SessionEvent>| -> Vec<_> {
+            seen.iter().filter_map(room_or_inquiry).collect()
+        };
+        let frame = sent(&[(lm_md, slot.clone())]);
+        let want = rooms(events_of(&mock, &mut events, &frame, &null, &marker()).await);
+        let got = rooms(events_of(&mock, &mut events, &frame, &heavy, &marker()).await);
+        assert_eq!(want.len(), 1, "{name}");
+        assert_eq!(got[0].0, want[0].0, "{name}");
+        let kept = got[0].1.as_ref().expect("the last message is kept");
+        assert!(kept.md.is_none() && !kept.id.is_empty(), "{name}");
+        let frame = sent(&[(lm, slot.clone())]);
+        let want = rooms(events_of(&mock, &mut events, &frame, &null, &marker()).await);
+        let frame = sent(&[(lm_own, slot.clone())]);
+        let got = rooms(events_of(&mock, &mut events, &frame, &heavy, &marker()).await);
+        assert_eq!(want.len(), 1, "{name}");
+        assert_eq!(got, want, "{name}");
+        assert!(got[0].1.is_none(), "{name}");
+    }
+    session.close().await;
+}
+
+/// A message heavy in its own top-level keys (its `content`, or a key no
+/// reader uses, 16 MiB of zeros: the gate would drop the key and keep the
+/// message) gives no event; the next event arrives, on the same connection,
+/// with no resync.
+#[tokio::test]
+async fn a_message_heavy_outside_its_md_gives_no_event() {
+    let mock = Mock::start().await;
+    let (session, mut events) = start(&mock).await;
+    let heavy =
+        Arc::new(format!("[{}]", String::from_utf8(zeros(HEAVY_ZEROS)).unwrap()).into_bytes());
+    let content: &[&str] = &["content"];
+    let frame = split_fixture(
+        "ddp/my_messages_new.json",
+        None,
+        &[(
+            content,
+            json!({"algorithm": "rc.v2.aes-sha2", "ciphertext": SLOT}),
+        )],
+    );
+    let seen = events_of(&mock, &mut events, &frame, &heavy, "after own").await;
+    assert!(seen.is_empty(), "{seen:?}");
+    let prefix = r#"{"msg":"changed","collection":"stream-room-messages","id":"id","fields":{"eventName":"__my_messages__","args":[{"_id":"dense","rid":"pub","msg":"x","pad":["#;
+    let suffix = r#"]},{"roomParticipant":true,"roomType":"c"}]}}"#;
+    let n = ((16 << 20) - prefix.len() - suffix.len()) / 2;
+    let frame = (prefix.to_owned(), suffix.to_owned());
+    let seen = events_of(&mock, &mut events, &frame, &Arc::new(zeros(n)), "after pad").await;
+    assert!(seen.is_empty(), "{seen:?}");
+    session.close().await;
+}
+
+/// A method result past `SessionOptions::max_frame_weight` fails at once
+/// with `Error::Refused` (the call's own timeout is a minute); the session
+/// goes on.
+#[tokio::test]
+async fn a_result_past_the_cap_is_refused() {
+    let mock = Mock::start().await;
+    mock.state.lock().unwrap().method =
+        Box::new(|v| (v["method"] == "big").then(|| json!({"result": "x".repeat(100_000)})));
+    let opts = SessionOptions {
+        max_frame_weight: 64 << 10,
+        call_timeout: Duration::from_secs(60),
+        ..options()
+    };
+    let (session, mut events) = start_with(&mock, opts).await.unwrap();
+    expect(&mut events, |e| matches!(e, SessionEvent::Ready { .. })).await;
+    let r = tokio::time::timeout(WAIT, session.call("big", vec![]))
+        .await
+        .expect("the call waited");
+    assert!(matches!(r, Err(Error::Refused)), "{r:?}");
+    let r = tokio::time::timeout(WAIT, session.call("small", vec![]))
+        .await
+        .unwrap();
+    assert_eq!(r.unwrap(), Value::Null);
+    assert_eq!(mock.conn_count(), 1);
+    session.close().await;
+}
+
 /// The JSON text of a message quoting `n` messages of 4,990 ⚡ each, as the
 /// server stores it (the design's legitimate maximum is 56 quotes), written
 /// as text so that no freed tree is left for the probe's parse to reuse.
@@ -1323,6 +1679,11 @@ fn dense(shape: &str, n: usize) -> Vec<u8> {
         "arr0" => "[0]",
         "obj0" => r#"{"":0}"#,
         "mix" => "",
+        // Small containers under keys inside `attachments` (each weighed
+        // apart): one per entry, eight nested, and a deep and wide mix.
+        "att1" => r#"{"a":{"":0}}"#,
+        "att8" => r#"{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"":0}}}}}}}}}"#,
+        "attmix" => r#"{"a":[{"b":{"":0}},{"c":{}}],"d":{"e":[0],"f":{"g":{"":0}}}}"#,
         _ => panic!("unknown shape {shape}"),
     };
     let mut out = Vec::new();
@@ -1345,10 +1706,14 @@ fn dense(shape: &str, n: usize) -> Vec<u8> {
 /// (the driver's parse and routing, then the session's decode with the
 /// borrowed gate, or the method call's caller), over the resident memory
 /// before it. The frame is built before and written raw by the mock. The case
-/// comes from `BB4_FRAME`: `quotes` (the 56-quote message on
+/// comes from `BB4_FRAME` (the frame cap from `BW_CAP`, `max` for none):
+/// `quotes` (the 56-quote message on
 /// `stream-room-messages`, as the server sends it), `quotes-esc` (the same
-/// message as the design counted it, see [`quotes_text`]), or `<result|changed>:<shape>:<MiB>` (a frame of
-/// that size whose `result` or `args` is an array of `shape`, see [`dense`]).
+/// message as the design counted it, see [`quotes_text`]), or
+/// `<result|changed|ping|room|att>:<shape>:<MiB>` (a frame of that size
+/// whose `result`, `args`, unread key `x` of a `ping`, a room's
+/// `lastMessage.md`, or a message's `attachments` is an array of `shape`,
+/// see [`dense`]).
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore]
@@ -1356,8 +1721,15 @@ async fn probe_frame_memory() {
     let case = std::env::var("BB4_FRAME").unwrap_or_else(|_| "quotes".into());
     let parts: Vec<&str> = case.split(':').collect();
     let mock = Mock::start().await;
+    // `BW_CAP`: the frame cap (`max`: none, the whole frame is built).
+    let cap = match std::env::var("BW_CAP").as_deref() {
+        Ok("max") => u64::MAX,
+        Ok(n) => n.parse().unwrap(),
+        Err(_) => SessionOptions::default().max_frame_weight,
+    };
     let opts = SessionOptions {
         max_message_size: 32 << 20,
+        max_frame_weight: cap,
         ..options()
     };
     let (session, mut events) = start_with(&mock, opts).await.unwrap();
@@ -1374,14 +1746,29 @@ async fn probe_frame_memory() {
         )
     } else {
         let size: usize = parts[2].parse::<usize>().unwrap() << 20;
-        let (prefix, suffix) = if parts[0] == "result" {
+        let (prefix, suffix) = match parts[0] {
             // `{"msg":"result","id":"N","result":[` with an id of a few digits.
-            (
+            "result" => (
                 r#"{"msg":"result","id":"123","result":["#.to_owned(),
                 "]}".to_owned(),
-            )
-        } else {
-            (changed.to_owned(), "]}}".to_owned())
+            ),
+            // A key no message reads.
+            "ping" => (r#"{"msg":"ping","x":["#.to_owned(), "]}".to_owned()),
+            // A message whose attachments are the array.
+            "att" => (
+                format!(
+                    r#"{changed}{{"_id":"M","rid":"pub","msg":"","u":{{"_id":"u","username":"u"}},"attachments":["#
+                ),
+                r#"]},{"roomParticipant":true,"roomType":"c"}]}}"#.to_owned(),
+            ),
+            // A room whose last message holds the array.
+            "room" => (
+                format!(
+                    r#"{{"msg":"changed","collection":"stream-notify-user","id":"id","fields":{{"eventName":"{UID}/rooms-changed","args":["updated",{{"_id":"R","t":"c","name":"r","lastMessage":{{"_id":"L","rid":"R","msg":"","md":["#
+                ),
+                r#"]}}]}}"#.to_owned(),
+            ),
+            _ => (changed.to_owned(), "]}}".to_owned()),
         };
         let one = dense(parts[1], 1).len() + 1;
         let n = (size - prefix.len() - suffix.len() + 1) / one;
@@ -1401,8 +1788,10 @@ async fn probe_frame_memory() {
     let (base, _) = rss();
     let start = std::time::Instant::now();
     let what = if kind == "result" {
-        let v = session.call("bb4probe", vec![]).await.unwrap();
-        format!("result of {} values", v.as_array().unwrap().len())
+        match session.call("bb4probe", vec![]).await {
+            Ok(v) => format!("result of {} values", v.as_array().unwrap().len()),
+            Err(e) => format!("result {e:?}"),
+        }
     } else {
         mock.send_raw(&prefix, body, &suffix);
         mock.event(
@@ -1412,17 +1801,29 @@ async fn probe_frame_memory() {
         );
         let mut seen = Vec::new();
         loop {
-            let SessionEvent::Message { message, .. } =
-                expect(&mut events, |e| matches!(e, SessionEvent::Message { .. })).await
-            else {
-                unreachable!()
-            };
-            seen.push(message.id.clone());
-            if message.id == "marker" {
-                break;
+            match expect(&mut events, |e| {
+                matches!(
+                    e,
+                    SessionEvent::Message { .. } | SessionEvent::RoomChanged { .. }
+                )
+            })
+            .await
+            {
+                SessionEvent::Message { message, .. } => {
+                    seen.push(message.id.clone());
+                    if message.id == "marker" {
+                        break;
+                    }
+                }
+                SessionEvent::RoomChanged { room, .. } => seen.push(format!(
+                    "room {} last message {}",
+                    room.id,
+                    room.last_message.is_some()
+                )),
+                _ => unreachable!(),
             }
         }
-        format!("messages {seen:?}")
+        format!("events {seen:?}")
     };
     let took = start.elapsed();
     let (now, peak) = rss();

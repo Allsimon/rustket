@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use serde::de::DeserializeOwned;
+use serde::de::{self, DeserializeOwned};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -183,6 +183,174 @@ fn or_default<T: DeserializeOwned + Default>(map: &mut Map<String, Value>, key: 
 /// A field without a default: absent is a refusal.
 fn required<T: DeserializeOwned>(map: &mut Map<String, Value>, key: &str) -> Option<T> {
     serde_json::from_value(map.remove(key)?).ok()
+}
+
+/// Longest `msg` or `id` an [`Envelope`] keeps, in bytes.
+pub(crate) const ENVELOPE_FIELD_MAX: usize = 1024;
+
+/// The envelope of a frame the reader refused: its `msg` and `id`, read by
+/// [`Envelope::of`] without building anything else of the frame.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Envelope {
+    pub(crate) msg: Option<String>,
+    pub(crate) id: Option<String>,
+}
+
+impl Envelope {
+    /// One pass over `text` that keeps only a top-level `msg` and `id`, each
+    /// when it is a string of at most [`ENVELOPE_FIELD_MAX`] bytes; every
+    /// other value is skipped unbuilt. `None` (no envelope, never an error)
+    /// when the text is not an object, is malformed, or has either key twice,
+    /// of another type or longer.
+    pub(crate) fn of(text: &str) -> Option<Self> {
+        let mut de = serde_json::Deserializer::from_str(text);
+        serde::Deserializer::deserialize_any(&mut de, EnvelopeVisitor).ok()?
+    }
+}
+
+struct EnvelopeVisitor;
+
+impl<'de> de::Visitor<'de> for EnvelopeVisitor {
+    type Value = Option<Envelope>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a DDP frame")
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut out = Envelope::default();
+        let mut usable = true;
+        let (mut seen_msg, mut seen_id) = (false, false);
+        while let Some(key) = map.next_key::<EnvelopeKey>()? {
+            let (slot, seen) = match key {
+                EnvelopeKey::Msg => (&mut out.msg, &mut seen_msg),
+                EnvelopeKey::Id => (&mut out.id, &mut seen_id),
+                EnvelopeKey::Other => {
+                    map.next_value::<de::IgnoredAny>()?;
+                    continue;
+                }
+            };
+            let v = map.next_value::<ShortString>()?.0;
+            usable &= !*seen && v.is_some();
+            *seen = true;
+            *slot = v;
+        }
+        Ok(usable.then_some(out))
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+}
+
+enum EnvelopeKey {
+    Msg,
+    Id,
+    Other,
+}
+
+impl<'de> Deserialize<'de> for EnvelopeKey {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl de::Visitor<'_> for V {
+            type Value = EnvelopeKey;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object key")
+            }
+
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<EnvelopeKey, E> {
+                Ok(match s {
+                    "msg" => EnvelopeKey::Msg,
+                    "id" => EnvelopeKey::Id,
+                    _ => EnvelopeKey::Other,
+                })
+            }
+        }
+        d.deserialize_str(V)
+    }
+}
+
+/// A string of at most [`ENVELOPE_FIELD_MAX`] bytes; `None` for a longer one
+/// or any other value (skipped unbuilt).
+struct ShortString(Option<String>);
+
+impl<'de> Deserialize<'de> for ShortString {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> de::Visitor<'de> for V {
+            type Value = ShortString;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<ShortString, E> {
+                Ok(ShortString(
+                    (s.len() <= ENVELOPE_FIELD_MAX).then(|| s.to_owned()),
+                ))
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<ShortString, A::Error> {
+                while map
+                    .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(ShortString(None))
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<ShortString, A::Error> {
+                while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                Ok(ShortString(None))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<ShortString, E> {
+                Ok(ShortString(None))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<ShortString, E> {
+                Ok(ShortString(None))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<ShortString, E> {
+                Ok(ShortString(None))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<ShortString, E> {
+                Ok(ShortString(None))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<ShortString, E> {
+                Ok(ShortString(None))
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 #[derive(Debug)]
@@ -603,6 +771,23 @@ mod tests {
                 *messages.entry(kind).or_default() += 1;
             }
         }
+        // The driver's parse, with no reader and with a reader that parses
+        // as `serde_json` does, gives the same messages.
+        let plain: crate::FrameReader = std::sync::Arc::new(|t| serde_json::from_str(t).map(Some));
+        for text in &texts {
+            let want = match single(text) {
+                Taken::Message(m) => Some(m),
+                _ => None,
+            };
+            for reader in [None, Some(&plain)] {
+                let got = match crate::driver::parse_frame(reader, text) {
+                    crate::driver::Parsed::Message(m) => Some(format!("{m:?}")),
+                    crate::driver::Parsed::Ignored => None,
+                    crate::driver::Parsed::Refused => panic!("refused"),
+                };
+                assert_eq!(got, want, "{}", &text[..text.len().min(300)]);
+            }
+        }
         // The corpus reaches every variant and the fixtures' frames.
         assert!(fixtures > 400, "{fixtures}");
         assert_eq!(messages.len(), 14, "{messages:?}");
@@ -683,5 +868,77 @@ mod tests {
         };
         let data = raw.into_data(DataKind::Changed);
         assert_eq!(data.args().unwrap()[0].as_str().unwrap().as_ptr(), at);
+    }
+
+    /// The envelope of a refused frame: `msg` and `id` when each is a string
+    /// of at most 1 KiB given once, wherever it stands; otherwise none.
+    #[test]
+    fn the_envelope_is_read_without_the_payload() {
+        let env = |msg: Option<&str>, id: Option<&str>| {
+            Some(Envelope {
+                msg: msg.map(str::to_owned),
+                id: id.map(str::to_owned),
+            })
+        };
+        let heavy = format!("[{}0]", "0,".repeat(1000));
+        let long = "x".repeat(ENVELOPE_FIELD_MAX + 1);
+        let max = "x".repeat(ENVELOPE_FIELD_MAX);
+        let cases: Vec<(String, Option<Envelope>)> = vec![
+            (
+                format!(r#"{{"msg":"result","id":"7","result":{heavy}}}"#),
+                env(Some("result"), Some("7")),
+            ),
+            // After the heavy key, escaped, at the length limit.
+            (
+                format!(r#"{{"result":{heavy},"id":"7","msg":"res\u0075lt"}}"#),
+                env(Some("result"), Some("7")),
+            ),
+            (
+                format!(r#"{{"msg":"changed","id":"{max}"}}"#),
+                env(Some("changed"), Some(&max)),
+            ),
+            // Missing.
+            (format!(r#"{{"fields":{heavy}}}"#), env(None, None)),
+            (
+                format!(r#"{{"msg":"changed","fields":{heavy}}}"#),
+                env(Some("changed"), None),
+            ),
+            // Too long, another type, twice: no envelope.
+            (format!(r#"{{"msg":"result","id":"{long}"}}"#), None),
+            (format!(r#"{{"msg":"{long}","id":"7"}}"#), None),
+            (format!(r#"{{"msg":"result","id":{{"a":{heavy}}}}}"#), None),
+            (format!(r#"{{"msg":"result","id":{heavy}}}"#), None),
+            (r#"{"msg":"result","id":7}"#.to_owned(), None),
+            (r#"{"msg":"result","id":null}"#.to_owned(), None),
+            (r#"{"msg":"result","id":"7","id":"7"}"#.to_owned(), None),
+            (
+                r#"{"msg":"result","msg":"result","id":"7"}"#.to_owned(),
+                None,
+            ),
+            // Not an object, or not JSON.
+            (heavy.clone(), None),
+            (r#""result""#.to_owned(), None),
+            (r#"{"msg":"result","id":"7""#.to_owned(), None),
+            (String::new(), None),
+            (format!("{}{}", "[".repeat(200), "]".repeat(200)), None),
+        ];
+        for (text, want) in cases {
+            assert_eq!(Envelope::of(&text), want, "{}", &text[..text.len().min(80)]);
+        }
+        // A 16 MiB `id`, escaped or not, and a 16 MiB key.
+        let big = "y".repeat(16 << 20);
+        assert_eq!(
+            Envelope::of(&format!(r#"{{"msg":"result","id":"{big}"}}"#)),
+            None
+        );
+        let escaped = "\\n".repeat(4 << 20);
+        assert_eq!(
+            Envelope::of(&format!(r#"{{"msg":"result","id":"{escaped}"}}"#)),
+            None
+        );
+        assert_eq!(
+            Envelope::of(&format!(r#"{{"{big}":1,"msg":"ping"}}"#)),
+            env(Some("ping"), None)
+        );
     }
 }

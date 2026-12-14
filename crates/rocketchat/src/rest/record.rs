@@ -8,7 +8,12 @@
 //! ([`OneSlot`]) or an object of more slots ([`NestedSlot`]). Each element is
 //! built as a `Value` while its weight (`bound::value_weight`, §3.3.3) is
 //! counted; once the weight passes the cap the element stops being built,
-//! the rest of it is skipped and it is refused. Its raw `ts` and `_updatedAt`
+//! the rest of it is skipped and it is refused, except that a `lastMessage`,
+//! an `md`, or an array or object under a key inside `attachments`, past
+//! what is left of the cap minus a reserve (the cap / 32) is read as `null`
+//! ([`value_of`]): the room is kept
+//! without its last message, the message without its formatting data or a
+//! quote's or pin notice's copied parts. Its raw `ts` and `_updatedAt`
 //! are taken whatever its fate. Its type's [`Record::from_element`] then
 //! makes the model. Each element a list keeps is charged against the
 //! answer's bound of kept bytes ([`super::RestConfig::answer_kept_cap`]):
@@ -360,14 +365,41 @@ struct Weigh {
     used: u64,
     cap: u64,
     over: bool,
+    /// How many `attachments` values the one being read is inside
+    /// ([`value_of`]): from 1 on, every array or object under a key is
+    /// weighed apart.
+    nest: u32,
+    /// What a value weighed apart leaves of the weigher around it
+    /// ([`Apart`]): the element's cap / [`RESERVE_DIVISOR`], taken where the
+    /// element's weigher is made and the same in every weigher nested in it.
+    reserve: u64,
 }
 
+/// An element's cap over this is the room a value weighed apart leaves to
+/// the rest of its level (16 MiB at [`bound::ELEMENT_HARD_CAP`]).
+const RESERVE_DIVISOR: u64 = 32;
+
 impl Weigh {
+    /// The weigher of an element (a list's entry, a root record, a frame).
     fn new(cap: u64) -> Self {
         Self {
             used: 0,
             cap,
             over: false,
+            nest: 0,
+            reserve: cap / RESERVE_DIVISOR,
+        }
+    }
+
+    /// A weigher for a part of the element `self` is reading: its own
+    /// `cap`, the element's reserve.
+    fn nested(&self, cap: u64) -> Self {
+        Self {
+            used: 0,
+            cap,
+            over: false,
+            nest: 0,
+            reserve: self.reserve,
         }
     }
 
@@ -532,7 +564,7 @@ impl<'de> Visitor<'de> for Build<'_> {
                 skip_map(map)?;
                 return Ok(Value::Null);
             };
-            let v = map.next_value_seed(Build(&mut *st))?;
+            let v = value_of(&mut map, &key, st)?;
             if st.over {
                 drop(out);
                 skip_map(map)?;
@@ -544,12 +576,180 @@ impl<'de> Visitor<'de> for Build<'_> {
     }
 }
 
+/// The value of `key` in an object that [`Build`] (or a seed built on it)
+/// reads within `st`. Weighed apart: at any depth the value of `lastMessage`
+/// (a room's or an inquiry's last message) and of `md`; and inside an
+/// `attachments` value (`st.nest > 0`) the value of every key that is an
+/// array or an object, whatever its name ([`Apart`]): what a quote or a pin
+/// notice copies from another message (`md`, `attachments`, `translations`,
+/// `content`, ...) sits there, so one member's heavy message would otherwise
+/// take every message quoting or pinning it with it. Never apart: a scalar
+/// inside `attachments` (the `description` an edit starts from is never
+/// dropped on its own), the entries of a list, and a message's own keys
+/// (its `attachments`, `content`, `translations`): a message heavy there is
+/// refused whole. A value weighed apart is built with a weigher of its own
+/// against what is left of the cap minus the element's reserve (its cap /
+/// [`RESERVE_DIVISOR`]): if it fits, it is kept and charged to `st`; if not,
+/// nothing of it is kept, the rest of it is only scanned and it is `Null`
+/// (charged as one), as if the server had not sent that key. Apart values
+/// nest: an inner one is weighed against what is left of the one around it,
+/// minus the same reserve. So a record is read as `serde_json` reads it when
+/// every apart value ends with the reserve to spare at its level (always up
+/// to cap × (1 − depth / 32), depth counting the apart levels: a quote's is 1
+/// plus its `md` tree's depth, since every `value` array inside an
+/// attachment is apart), and it is refused only when its own part (one value
+/// per dropped part) passes the cap, or passes the reserve after a kept
+/// apart value. `st.nest` counts the `attachments` values being read.
+fn value_of<'de, A: MapAccess<'de>>(
+    map: &mut A,
+    key: &str,
+    st: &mut Weigh,
+) -> std::result::Result<Value, A::Error> {
+    let raise = key == "attachments";
+    if matches!(key, "lastMessage" | "md") {
+        return map.next_value_seed(Apart {
+            st,
+            raise: false,
+            scalars: true,
+        });
+    }
+    if st.nest > 0 {
+        return map.next_value_seed(Apart {
+            st,
+            raise,
+            scalars: false,
+        });
+    }
+    st.nest += u32::from(raise);
+    let v = map.next_value_seed(Build(&mut *st));
+    st.nest -= u32::from(raise);
+    v
+}
+
+/// One value weighed apart from `st` ([`value_of`]): an array or an object
+/// is built with a weigher of its own; a scalar too when `scalars`, otherwise
+/// it is built within `st` by [`Build`]'s own visitor, as if not apart (no
+/// allocation, the same weight). The seed learns which it is when serde calls
+/// its visitor. `raise`: the value is an `attachments` value.
+struct Apart<'a> {
+    st: &'a mut Weigh,
+    raise: bool,
+    scalars: bool,
+}
+
+impl Apart<'_> {
+    /// Builds the value with a weigher of its own, against what is left of
+    /// `st` minus the element's reserve, and charges it to `st`; past that
+    /// (or with no more than the reserve left) it is `Null`. The reserve is
+    /// what the rest of `st`'s level always keeps after a kept apart value,
+    /// so a copied part sized to what is left does not by itself make the
+    /// record around it (a quoting message, a pin notice, a room through
+    /// the keys after its `lastMessage`) fail. That record is still refused
+    /// when its own part after the kept value weighs more than the reserve,
+    /// and other members can grow a quoting message's or a pin notice's own
+    /// part that far (tens of thousands of reactions or thread followers);
+    /// a room's keys after its `lastMessage` stay far under it.
+    fn apart<E>(
+        self,
+        build: impl FnOnce(Build<'_>) -> std::result::Result<Value, E>,
+    ) -> std::result::Result<Value, E> {
+        let st = self.st;
+        let left = st.cap.saturating_sub(st.used);
+        let mut apart = st.nested(left.saturating_sub(st.reserve));
+        apart.nest = st.nest + u32::from(self.raise);
+        let v = build(Build(&mut apart))?;
+        if apart.over {
+            st.add(raw_node_weight(0));
+            Ok(Value::Null)
+        } else {
+            st.add(apart.used);
+            Ok(v)
+        }
+    }
+
+    fn scalar<E>(
+        self,
+        build: impl FnOnce(Build<'_>) -> std::result::Result<Value, E>,
+    ) -> std::result::Result<Value, E> {
+        if self.scalars {
+            self.apart(build)
+        } else {
+            build(Build(self.st))
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Apart<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Apart<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, b: bool) -> std::result::Result<Value, E> {
+        self.scalar(|v| v.visit_bool(b))
+    }
+
+    fn visit_i64<E: de::Error>(self, n: i64) -> std::result::Result<Value, E> {
+        self.scalar(|b| b.visit_i64(n))
+    }
+
+    fn visit_u64<E: de::Error>(self, n: u64) -> std::result::Result<Value, E> {
+        self.scalar(|b| b.visit_u64(n))
+    }
+
+    fn visit_f64<E: de::Error>(self, n: f64) -> std::result::Result<Value, E> {
+        self.scalar(|b| b.visit_f64(n))
+    }
+
+    fn visit_str<E: de::Error>(self, s: &str) -> std::result::Result<Value, E> {
+        self.scalar(|b| b.visit_str(s))
+    }
+
+    fn visit_string<E: de::Error>(self, s: String) -> std::result::Result<Value, E> {
+        self.scalar(|b| b.visit_string(s))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<Value, E> {
+        self.scalar(|b| b.visit_unit())
+    }
+
+    fn visit_none<E: de::Error>(self) -> std::result::Result<Value, E> {
+        self.scalar(|b| b.visit_none())
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> std::result::Result<Value, D::Error> {
+        self.deserialize(d)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<Value, A::Error> {
+        self.apart(|b| b.visit_seq(seq))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<Value, A::Error> {
+        self.apart(|b| b.visit_map(map))
+    }
+}
+
 /// One whole JSON text built by [`Build`] within `cap` of raw weight: the
 /// value and its weight, or `None` once the cap was passed (what was built
 /// is released and the rest of the text is only scanned). Up to the cap it
 /// errors as `serde_json::from_str::<Value>` does, trailing characters
-/// included; past it the rest is checked for syntax only (no depth limit,
-/// no number range), so such a text is over the cap, not an error.
+/// included, except inside a value weighed apart that is dropped (it does not
+/// fit, or it is the 32nd nested apart level, which has nothing left): the
+/// rest of that value is skipped by `serde_json`'s iterative `ignore_value`,
+/// which checks syntax only (no depth limit, no number range), so a light
+/// text over 128 deep under 32 apart levels is `Ok` (with `null` there)
+/// where `from_str` errors. Past the cap the rest is checked the same way,
+/// so such a text is over the cap, not an error.
 pub(crate) fn value_within(text: &str, cap: u64) -> serde_json::Result<(Option<Value>, u64)> {
     let mut weigh = Weigh::new(cap);
     let mut de = serde_json::Deserializer::from_str(text);
@@ -724,7 +924,7 @@ impl<'de> Visitor<'de> for ElementSeed<'_> {
                     } else {
                         (st.cap - st.used).max(TIME_PROBE_WEIGHT)
                     };
-                    let mut local = Weigh::new(room);
+                    let mut local = st.nested(room);
                     let v = map.next_value_seed(Build(&mut local))?;
                     let at = (!local.over).then(|| raw_time(&v)).flatten();
                     match t {
@@ -744,7 +944,7 @@ impl<'de> Visitor<'de> for ElementSeed<'_> {
                     }
                 }
                 ElementKey::Kept(k) => {
-                    let v = map.next_value_seed(Build(&mut *st))?;
+                    let v = value_of(&mut map, &k, st)?;
                     match out.as_mut() {
                         Some(o) if !st.over => {
                             o.insert(k, v);
@@ -1664,7 +1864,7 @@ impl<'de> Visitor<'de> for RootSeed<'_> {
                     } else {
                         (st.cap - st.used).max(SCALAR_WEIGHT_MAX)
                     };
-                    let mut local = Weigh::new(room);
+                    let mut local = st.nested(room);
                     let v = map.next_value_seed(Build(&mut local))?;
                     let small = !local.over && local.used <= SCALAR_WEIGHT_MAX;
                     scalars.values[j] = small.then(|| v.clone());
@@ -1681,7 +1881,7 @@ impl<'de> Visitor<'de> for RootSeed<'_> {
                     }
                 }
                 RootKey::Kept(k) => {
-                    let v = map.next_value_seed(Build(&mut *st))?;
+                    let v = value_of(&mut map, &k, st)?;
                     match out.as_mut() {
                         Some(o) if !st.over => {
                             o.insert(k, v);
@@ -2855,6 +3055,650 @@ mod tests {
         // The last key wins.
         let (_, _, t) = element(r#"{"ts":{"$date":5},"ts":{"$date":7}}"#, 1 << 20);
         assert_eq!(t.ts.unwrap().timestamp_millis(), 7);
+    }
+
+    /// A `lastMessage` is weighed apart, at any depth, by [`Build`], by an
+    /// element of a list and by [`value_within`]: past what is left of the
+    /// cap it is `null` (charged as one) and every later key is read; one
+    /// that fits is kept and charged; the record's own content past the cap
+    /// still refuses it; with the key twice the last one wins.
+    #[test]
+    fn a_last_message_is_weighed_apart() {
+        let heavy = json!({"_id": "m", "msg": "x".repeat(5_000)});
+        let light = json!({"_id": "m", "msg": "hi"});
+        let room = |lm: &Value| json!({"_id": "r", "t": "c", "lastMessage": lm, "name": "after"});
+        let cap = 4_000;
+        let none = room(&Value::Null);
+        let w_none = bound::value_weight(&none);
+        let text = room(&heavy).to_string();
+        let (out, st) = build(&room(&heavy), cap);
+        assert_eq!((out, st.over, st.used), (none.clone(), false, w_none));
+        let (out, over, _) = element(&text, cap);
+        assert_eq!((out, over), (none.clone(), false));
+        assert_eq!(
+            value_within(&text, cap).unwrap(),
+            (Some(none.clone()), w_none)
+        );
+        // Nested as in a DDP frame of `rooms-changed`.
+        let frame = |lm: &Value| json!({"msg": "changed", "fields": {"args": ["updated", room(lm)]}, "z": 1});
+        let (out, w) = value_within(&frame(&heavy).to_string(), cap).unwrap();
+        assert_eq!(out, Some(frame(&Value::Null)));
+        assert_eq!(w, bound::value_weight(&frame(&Value::Null)));
+
+        // A last message that fits: kept and charged.
+        let lit = room(&light);
+        let w_lit = bound::value_weight(&lit);
+        let (out, st) = build(&lit, cap);
+        assert_eq!((out, st.over, st.used), (lit.clone(), false, w_lit));
+        assert_eq!(
+            element(&lit.to_string(), cap).0,
+            lit.clone(),
+            "an element of a list"
+        );
+        // One byte short (cap 1,826, reserve 57): the last message still fits
+        // what is left minus the reserve and is kept, and the keys after it
+        // (`name` and `t`, 523: heavier than the reserve at this cap) pass
+        // the cap by one: the room's own part passes the reserve after a
+        // kept part, so it is refused.
+        let (out, st) = build(&lit, w_lit - 1);
+        assert_eq!((out, st.over), (Value::Null, true));
+
+        // The room's own content past the cap: refused, with or without a
+        // last message.
+        let mut own = room(&light);
+        own["pad"] = json!("p".repeat(3_000));
+        assert!(build(&own, cap).1.over);
+        assert!(element(&own.to_string(), cap).1);
+        assert_eq!(value_within(&own.to_string(), cap).unwrap().0, None);
+
+        // Twice: the last one wins.
+        let twice = |a: &Value, b: &Value| {
+            format!(r#"{{"_id":"r","lastMessage":{a},"n":1,"lastMessage":{b}}}"#)
+        };
+        let (out, _) = value_within(&twice(&heavy, &light), cap).unwrap();
+        assert_eq!(out, Some(json!({"_id": "r", "lastMessage": light, "n": 1})));
+        let (out, _) = value_within(&twice(&light, &heavy), cap).unwrap();
+        assert_eq!(out, Some(json!({"_id": "r", "lastMessage": null, "n": 1})));
+        let (out, over, _) = element(&twice(&light, &heavy), cap);
+        assert_eq!(out, json!({"_id": "r", "lastMessage": null, "n": 1}));
+        assert!(!over);
+        // Any other key past the cap refuses the value as before.
+        let other = json!({"_id": "r", "lastMessages": heavy});
+        assert_eq!(value_within(&other.to_string(), cap).unwrap().0, None);
+    }
+
+    /// `md` is weighed apart at any depth, and inside `attachments` every
+    /// array or object under a key: a message heavy in its `md`, in a
+    /// container of its attachment or in a quote's or pin notice's copied
+    /// parts is kept without them; one heavy in a string of its attachment or
+    /// in its own keys is refused; apart values nest, a dropped inner one is
+    /// charged as one `Null` to the outer one, and a dropped outer one holds
+    /// nothing of its inner ones.
+    #[test]
+    fn md_and_quoted_attachments_are_weighed_apart() {
+        let cap = 6_000;
+        let heavy = json!("x".repeat(8_000));
+        let weigh = |v: &Value| value_within(&v.to_string(), cap).unwrap();
+        // The message's own `md`.
+        let msg = |md: &Value| json!({"_id": "m", "msg": "", "md": md, "n": 1});
+        let (out, w) = weigh(&msg(&json!([heavy])));
+        assert_eq!(out, Some(msg(&Value::Null)));
+        assert_eq!(w, bound::value_weight(&msg(&Value::Null)));
+        // A quote as the server builds it: the quoted message's `md` and
+        // `attachments` copied; and a quote of a quote.
+        let quote = |md: &Value, atts: &Value| {
+            json!({"text": "t", "md": md, "message_link": "l", "author_name": "a",
+                "attachments": atts, "ts": "2026-01-01T00:00:00.000Z"})
+        };
+        let quoting = |q: &Value| json!({"_id": "q", "msg": "see", "attachments": [q]});
+        for q in [
+            quote(&json!([heavy]), &json!([])),
+            quote(&json!([]), &json!([{"x": heavy}])),
+            quote(&json!([]), &json!([quote(&json!([heavy]), &json!([]))])),
+        ] {
+            let (out, _) = weigh(&quoting(&q));
+            let out = out.expect("the quoting message is kept");
+            let kept = &out["attachments"][0];
+            assert_eq!(out["msg"], "see");
+            assert_eq!(
+                (&kept["text"], &kept["author_name"]),
+                (&json!("t"), &json!("a"))
+            );
+            assert_eq!(kept["message_link"], "l");
+            assert!(
+                !serde_json::to_string(&out)
+                    .unwrap()
+                    .contains(&"x".repeat(100))
+            );
+        }
+        // The heavy part one level down: the inner value is dropped, the
+        // outer kept and charged with one `Null` in its place.
+        let inner = quoting(&quote(
+            &json!([]),
+            &json!([quote(&json!([heavy]), &json!([]))]),
+        ));
+        let want = quoting(&quote(
+            &json!([]),
+            &json!([quote(&Value::Null, &json!([]))]),
+        ));
+        assert_eq!(
+            weigh(&inner),
+            (Some(want.clone()), bound::value_weight(&want))
+        );
+        // A quote of a quote of a message heavy in its own attachment: the
+        // innermost quote's copied attachments dropped, both quotes kept.
+        let file = |atts: Value| quote(&json!([]), &atts);
+        let deep = quoting(&quote(&json!([]), &json!([file(json!([{"x": heavy}]))])));
+        let want = quoting(&quote(&json!([]), &json!([file(Value::Null)])));
+        assert_eq!(
+            weigh(&deep),
+            (Some(want.clone()), bound::value_weight(&want))
+        );
+        // A quote's attachments past the cap with a light `md` inside: the
+        // outer dropped, nothing of the inner kept.
+        let outer = quoting(&quote(
+            &json!([]),
+            &json!([{"md": ["light"], "pad": heavy}]),
+        ));
+        let want = quoting(&quote(&json!([]), &Value::Null));
+        assert_eq!(weigh(&outer).0, Some(want));
+        // An `md` within the cap but past what the keys before it left of
+        // it: dropped, the message kept.
+        let padded = json!({"_id": "p", "alias": "y".repeat(3_000), "md": ["z".repeat(3_000)]});
+        let want = json!({"_id": "p", "alias": "y".repeat(3_000), "md": null});
+        assert_eq!(
+            weigh(&padded),
+            (Some(want.clone()), bound::value_weight(&want))
+        );
+        // Inside `attachments` every array or object under a key is apart,
+        // whatever its name; a scalar never is.
+        let own = |att: Value| json!({"_id": "f", "msg": "", "attachments": [att]});
+        // A container beside a caption: dropped, the caption kept.
+        let (out, w) = weigh(&own(json!({"description": "d", "x": [heavy]})));
+        let want = own(json!({"description": "d", "x": null}));
+        assert_eq!((out, w), (Some(want.clone()), bound::value_weight(&want)));
+        // A quote's copied `translations` (`createQuoteAttachment`) and a pin
+        // notice's copied `content` (`pinMessage`).
+        let quoted =
+            |tr: Value| quoting(&json!({"text": "t", "translations": tr, "author_name": "a"}));
+        let want = quoted(Value::Null);
+        assert_eq!(
+            weigh(&quoted(json!({"en": heavy}))),
+            (Some(want.clone()), bound::value_weight(&want))
+        );
+        let pin = |content: Value| {
+            json!({"_id": "p", "t": "message_pinned", "msg": "", "attachments": [
+                {"text": "t", "author_name": "a", "content": content, "ts": "2026-01-01T00:00:00.000Z"}]})
+        };
+        let want = pin(Value::Null);
+        let heavy_content = json!({"algorithm": "rc.v2.aes-sha2", "ciphertext": heavy});
+        assert_eq!(
+            weigh(&pin(heavy_content.clone())),
+            (Some(want.clone()), bound::value_weight(&want))
+        );
+        // A string of an attachment past the cap refuses the element: it is
+        // never read as `null`.
+        let caption = own(json!({"description": heavy}));
+        assert_eq!(weigh(&caption).0, None);
+        assert!(element(&caption.to_string(), cap).1);
+        let own_string = own(json!({"description": "d", "x": heavy}));
+        assert_eq!(weigh(&own_string).0, None);
+        // A message's own keys are never apart: heavy in its top-level
+        // `content`, `translations` or an unknown key, it is refused whole.
+        for key in ["content", "translations", "x"] {
+            let mut top = json!({"_id": "f", "msg": "", "attachments": []});
+            top[key] = json!({"k": [heavy]});
+            assert_eq!(weigh(&top).0, None, "{key}");
+            assert!(element(&top.to_string(), cap).1, "{key}");
+        }
+        // `attachments` outside any `attachments` is not apart, at any depth
+        // of other keys.
+        let deep = json!({"a": {"b": [{"attachments": [{"x": heavy}]}]}});
+        assert_eq!(weigh(&deep).0, None);
+        // A room whose last message is heavy in its own keys: no last
+        // message; heavy in its `md`: the last message without it.
+        let room = |lm: &Value| json!({"_id": "r", "lastMessage": lm, "name": "after"});
+        assert_eq!(weigh(&room(&own_string)).0, Some(room(&Value::Null)));
+        let md_heavy = msg(&json!([heavy]));
+        assert_eq!(weigh(&room(&md_heavy)).0, Some(room(&msg(&Value::Null))));
+    }
+
+    /// The weight [`value_within`] counts for `text`, read whole.
+    fn weight_of(text: &str) -> u64 {
+        value_within(text, u64::MAX).unwrap().1
+    }
+
+    // Decision A4: a value weighed apart is built against what is left minus
+    // the element's reserve (cap / 32), so a copied part sized to what is left
+    // no longer makes the record around it fail by itself (G1), at every
+    // apart level; the record still fails when its own part after the kept
+    // part passes the reserve (decision A5: accepted).
+
+    /// The cap of the brim tests below and its reserve.
+    const BRIM_CAP: u64 = 32_768;
+    const BRIM_R: u64 = BRIM_CAP / 32;
+    const T: &str = "2026-01-01T00:00:00.000Z";
+
+    fn parsed(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// A room as `rooms-changed` sends it: `lm` and more keys after its
+    /// `lastMessage` (`Rooms.ts` sets both in one `$set`).
+    fn brim_room(lm: &str) -> String {
+        format!(
+            r#"{{"_id":"r","t":"c","name":"general","lastMessage":{lm},"lm":{{"$date":1765700000000}},"usersCount":3}}"#
+        )
+    }
+
+    /// The weight of `brim_room`'s keys after its `lastMessage`.
+    fn brim_room_tail() -> u64 {
+        bound::value_weight(&json!({"lm": {"$date": 1_765_700_000_000_u64}, "usersCount": 3})) - 256
+    }
+
+    /// A last message of weight `w` (at least 775).
+    fn plain_message(w: u64) -> String {
+        let base = weight_of(r#"{"_id":"m","msg":""}"#);
+        json!({"_id": "m", "msg": "x".repeat((w - base) as usize)}).to_string()
+    }
+
+    /// G1's input: the quote shape at cap 6,000 with an `md` of 17, 16, 15
+    /// and 14 nulls. R = 187; 1,564 before the `md` value (4,436 left, 4,249
+    /// for the `md`), 537 after it (`message_link`, `author_name`); an `md`
+    /// of n nulls weighs 256 × (n + 1). The same shape at a cap whose
+    /// reserve passes its tail is never refused.
+    #[test]
+    fn a_quote_sized_to_what_is_left_is_kept_without_its_md() {
+        let quoting = |n: usize| {
+            let md = serde_json::to_string(&vec![Value::Null; n]).unwrap();
+            format!(
+                r#"{{"_id":"q","msg":"see","attachments":[{{"text":"t","md":{md},"message_link":"l","author_name":"a"}}]}}"#
+            )
+        };
+        let without_md = json!({"_id": "q", "msg": "see", "attachments": [
+            {"text": "t", "md": null, "message_link": "l", "author_name": "a"}]});
+        let w_without = bound::value_weight(&without_md);
+        assert_eq!(w_without, 2_357);
+        let at = |n: usize, cap: u64| value_within(&quoting(n), cap).unwrap();
+        // 16 (4,352): fits what is left but not what is left minus R:
+        // dropped, the message kept (at c038bff: kept, then 6,185 at
+        // `message_link`, refused).
+        assert_eq!(at(16, 6_000), (Some(without_md.clone()), w_without));
+        assert!(!element(&quoting(16), 6_000).1);
+        // 17 (4,608): past what is left, dropped (as at c038bff).
+        assert_eq!(at(17, 6_000), (Some(without_md.clone()), w_without));
+        // 15 (4,096): fits with R to spare (340 left after it), so it is
+        // kept; the message's own 537 after it pass R and the cap (6,197):
+        // refused, as at c038bff. A4's own limit: at this cap R (187) is
+        // less than what this shape carries after its `md`.
+        assert_eq!(at(15, 6_000).0, None);
+        // 14 (3,840): the whole message fits (5,941): read as serde_json.
+        assert_eq!(at(14, 6_000), (Some(parsed(&quoting(14))), 5_941));
+        // At cap 19,200 (R 600, more than the 537 after the `md`): 17,036
+        // for the `md`, kept whole up to 65 nulls (16,896; 18,997 in all),
+        // dropped from 66 on (66 and 67 refused at c038bff).
+        for n in 0..=80 {
+            let (out, w) = at(n, 19_200);
+            if n <= 65 {
+                assert_eq!(out, Some(parsed(&quoting(n))), "{n}");
+                assert_eq!(w, bound::value_weight(&parsed(&quoting(n))));
+            } else {
+                assert_eq!((out, w), (Some(without_md.clone()), w_without), "{n}");
+            }
+        }
+    }
+
+    /// A pin notice (`pinMessage.ts`) whose copied `content` is sized to
+    /// the brim of what is left: kept without it (at c038bff the keys after
+    /// it passed the cap: refused). With exactly R to spare it is read
+    /// whole; one more and it is dropped.
+    #[test]
+    fn a_pin_notice_sized_to_the_brim_is_kept() {
+        let (cap, r) = (BRIM_CAP, BRIM_R);
+        let pin = |content: &str| {
+            format!(
+                r#"{{"_id":"p","t":"message_pinned","msg":"","u":{{"_id":"u1","username":"pinner"}},"attachments":[{{"text":"hello","author_name":"mallory","author_icon":"/avatar/mallory","content":{content},"ts":"{T}"}}],"_updatedAt":"{T}"}}"#
+            )
+        };
+        let content = |w: u64| {
+            let base = weight_of(r#"{"algorithm":"rc.v2.aes-sha2","ciphertext":""}"#);
+            json!({"algorithm": "rc.v2.aes-sha2", "ciphertext": "x".repeat((w - base) as usize)})
+                .to_string()
+        };
+        let tail = bound::value_weight(&json!({"ts": T, "_updatedAt": T})) - 256;
+        let w_null = weight_of(&pin("null"));
+        let left = cap - (w_null - 256 - tail);
+        let want = parsed(&pin("null"));
+        let brim = pin(&content(left));
+        assert_eq!(
+            value_within(&brim, cap).unwrap(),
+            (Some(want.clone()), w_null)
+        );
+        let (out, over, _) = element(&brim, cap);
+        assert_eq!((out, over), (want.clone(), false));
+        let spare = pin(&content(left - r));
+        assert_eq!(value_within(&spare, cap).unwrap().0, Some(parsed(&spare)));
+        let over = pin(&content(left - r + 1));
+        assert_eq!(value_within(&over, cap).unwrap().0, Some(want));
+    }
+
+    /// A room whose `lastMessage` is sized to the brim: kept with `lm` and
+    /// its other fields, without the last message (at c038bff `lm` after it
+    /// passed the cap: refused); as an element of a list and inside a
+    /// `rooms-changed` frame.
+    #[test]
+    fn a_room_sized_to_the_brim_keeps_lm() {
+        let cap = BRIM_CAP;
+        let frame = |lm: &str| {
+            format!(
+                r#"{{"msg":"changed","collection":"stream-notify-user","id":"id","fields":{{"eventName":"uid/rooms-changed","args":["updated",{}]}}}}"#,
+                brim_room(lm)
+            )
+        };
+        let sized = |text: &dyn Fn(&str) -> String| {
+            let before = weight_of(&text("null")) - 256 - brim_room_tail();
+            text(&plain_message(cap - before))
+        };
+        for text in [&brim_room as &dyn Fn(&str) -> String, &frame] {
+            let got = value_within(&sized(text), cap).unwrap();
+            assert_eq!(got, (Some(parsed(&text("null"))), weight_of(&text("null"))));
+        }
+        let (out, over, _) = element(&sized(&brim_room), cap);
+        assert!(!over);
+        assert_eq!(out, parsed(&brim_room("null")));
+        assert_eq!(out["lm"], json!({"$date": 1_765_700_000_000_u64}));
+        assert_eq!(
+            (&out["name"], &out["usersCount"]),
+            (&json!("general"), &json!(3))
+        );
+    }
+
+    /// The reserve at the inner level: a last message quoting a message
+    /// whose copied `md` is sized to the brim of the `lastMessage` weigher,
+    /// and to that brim less the weigher's cap / 32 (what a reserve taken
+    /// from the nested weigher's cap would keep): the last message is kept
+    /// without that `md`. With R to spare at both levels the room is read
+    /// whole.
+    #[test]
+    fn the_reserve_holds_inside_a_last_message() {
+        let (cap, r) = (BRIM_CAP, BRIM_R);
+        let lm = |md: &str| {
+            format!(
+                r#"{{"_id":"m","msg":"see","attachments":[{{"text":"t","md":{md},"message_link":"l","author_name":"a"}}],"ts":"{T}"}}"#
+            )
+        };
+        let md = |w: u64| json!(["y".repeat((w - 512) as usize)]).to_string();
+        // The `lastMessage` weigher's cap, and its weight before the `md`.
+        let c1 = cap - (weight_of(&brim_room("null")) - 256 - brim_room_tail()) - r;
+        let l_tail =
+            bound::value_weight(&json!({"message_link": "l", "author_name": "a", "ts": T})) - 256;
+        let u1 = weight_of(&lm("null")) - 256 - l_tail;
+        let want = parsed(&brim_room(&lm("null")));
+        for w in [c1 - u1, c1 - u1 - c1 / 32, c1 - u1 - r + 1] {
+            let text = brim_room(&lm(&md(w)));
+            assert_eq!(
+                value_within(&text, cap).unwrap().0,
+                Some(want.clone()),
+                "{w}"
+            );
+            assert_eq!(element(&text, cap).0, want, "{w}");
+        }
+        let text = brim_room(&lm(&md(c1 - u1 - r)));
+        assert_eq!(value_within(&text, cap).unwrap().0, Some(parsed(&text)));
+    }
+
+    /// An element whose own part passes the cap is still refused, also with
+    /// its last message dropped; and one whose own part after a kept last
+    /// message passes R.
+    #[test]
+    fn an_element_heavy_in_its_own_part_is_refused() {
+        let (cap, r) = (BRIM_CAP, BRIM_R);
+        let own = brim_room(&plain_message(100_000)).replace("general", &"g".repeat(cap as usize));
+        assert_eq!(value_within(&own, cap).unwrap().0, None);
+        assert!(element(&own, cap).1);
+        let before = weight_of(&brim_room("null")) - 256 - brim_room_tail();
+        let kept = brim_room(&plain_message(cap - before - r));
+        // The last message fits with R to spare, the rest is read whole.
+        assert_eq!(value_within(&kept, cap).unwrap().0, Some(parsed(&kept)));
+        let heavy_tail = kept.replace(
+            r#""usersCount":3"#,
+            &format!(r#""topic":"{}""#, "z".repeat(r as usize)),
+        );
+        assert_eq!(value_within(&heavy_tail, cap).unwrap().0, None);
+        assert!(element(&heavy_tail, cap).1);
+    }
+
+    /// [`value_within`] at the frame cap against `serde_json::from_str` on
+    /// generated texts: valid ones (numbers of every form, escapes and
+    /// surrogate pairs, repeated keys, the keys weighed apart (`lastMessage`,
+    /// `md`, escaped too, and keys inside nested `attachments`) that fit,
+    /// white space, depth around the limit) give the same value, and cut or
+    /// extended ones the same kind of error.
+    #[test]
+    fn value_within_equals_the_value_parse_on_generated_texts() {
+        struct Gen(u64);
+        impl Gen {
+            fn next(&mut self, n: u64) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (self.0 >> 33) % n
+            }
+            fn pick<'a>(&mut self, xs: &[&'a str]) -> &'a str {
+                xs[self.next(xs.len() as u64) as usize]
+            }
+            fn value(&mut self, depth: u32, out: &mut String) {
+                let ws = [" ", "", "\n", "\t", ""];
+                out.push_str(self.pick(&ws));
+                match if depth == 0 {
+                    self.next(3)
+                } else {
+                    self.next(6)
+                } {
+                    0 => out.push_str(self.pick(&[
+                        "0",
+                        "-0",
+                        "-0.0",
+                        "1e2",
+                        "1E+2",
+                        "2.5e-308",
+                        "1.7976931348623157e308",
+                        "18446744073709551615",
+                        "18446744073709551616",
+                        "-9223372036854775808",
+                        "-9223372036854775809",
+                        "123456789012345678901234567890",
+                        "0.1",
+                        "true",
+                        "false",
+                        "null",
+                    ])),
+                    1 | 2 => {
+                        out.push('"');
+                        for _ in 0..self.next(4) {
+                            out.push_str(self.pick(&[
+                                "a",
+                                "é",
+                                "😀",
+                                r"\n",
+                                r#"\""#,
+                                r"\\",
+                                r"\/",
+                                r"é",
+                                r"😀",
+                                r"\u0000",
+                                "lastMessage",
+                            ]));
+                        }
+                        out.push('"');
+                    }
+                    3 | 4 => {
+                        out.push('{');
+                        for i in 0..self.next(4) {
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            let key = self.pick(&[
+                                "a",
+                                "a",
+                                "lastMessage",
+                                "lastMessage",
+                                "\\u0061",
+                                "_id",
+                                "md",
+                                "\\u006dd",
+                                "attachments",
+                                "attachments",
+                                "attachments",
+                                "translations",
+                                "content",
+                            ]);
+                            out.push_str(&format!("\"{key}\":"));
+                            self.value(depth - 1, out);
+                        }
+                        out.push('}');
+                    }
+                    _ => {
+                        out.push('[');
+                        for i in 0..self.next(4) {
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            self.value(depth - 1, out);
+                        }
+                        out.push(']');
+                    }
+                }
+                out.push_str(self.pick(&ws));
+            }
+        }
+        /// Whether `v` has an array or object under a key inside an
+        /// `attachments` value (what is weighed apart there).
+        fn apart_inside(v: &Value, inside: bool) -> bool {
+            match v {
+                Value::Object(m) => m.iter().any(|(k, v)| {
+                    (inside && (v.is_array() || v.is_object()))
+                        || apart_inside(v, inside || k == "attachments")
+                }),
+                Value::Array(a) => a.iter().any(|v| apart_inside(v, inside)),
+                _ => false,
+            }
+        }
+        /// Whether anything of `text` may be weighed apart (also in a value
+        /// a repeated key replaced): a key that may be read as one of the
+        /// names, or `attachments`.
+        fn may_be_apart(text: &str) -> bool {
+            ["lastMessage", "md", "u006d", "attachments"]
+                .iter()
+                .any(|k| text.contains(k))
+        }
+        // At any cap: never a value over it, no panic; with nothing weighed
+        // apart the reserve plays no part, so it is `serde_json`'s value
+        // exactly when the text's read weight (a key twice counted twice)
+        // fits.
+        let any_cap = |text: &str, plain: Option<&Value>| -> bool {
+            let w = plain.map(|_| value_within(text, u64::MAX).unwrap().1);
+            let caps = [0, 1, 255, 256, 600, 2_000, 10_000]
+                .into_iter()
+                .chain(w.into_iter().flat_map(|w| [w / 2, w.saturating_sub(1), w]));
+            for cap in caps {
+                if let Ok((v, used)) = value_within(text, cap) {
+                    if let Some(v) = &v {
+                        assert!(used <= cap, "{cap} {text}");
+                        // More than the value's own weight only with a
+                        // key twice (each copy is counted).
+                        assert!(bound::value_weight(v) <= used, "{cap} {text}");
+                    }
+                    if let (Some(p), Some(w)) = (plain, w)
+                        && !may_be_apart(text)
+                    {
+                        assert_eq!(v.as_ref(), (w <= cap).then_some(p), "{cap} {text}");
+                    }
+                }
+            }
+            plain.is_some() && !may_be_apart(text)
+        };
+        // At the frame cap the reserve (16 MiB) cannot bite: every text is
+        // under 64 KiB (asserted) with at most six apart levels, so each
+        // apart value ends with far more than the reserve to spare
+        // (512 MiB × (1 − 7/32) is more than any of them weighs).
+        let (mut ok, mut err, mut inside, mut capped) = (0, 0, 0, 0);
+        let mut same = |text: &str| {
+            assert!(text.len() < 64 << 10);
+            let plain = serde_json::from_str::<Value>(text);
+            capped += usize::from(any_cap(text, plain.as_ref().ok()));
+            match (value_within(text, bound::ELEMENT_HARD_CAP as u64), plain) {
+                (Ok((Some(v), _)), Ok(p)) => {
+                    assert_eq!(v, p, "{text}");
+                    ok += 1;
+                    inside += usize::from(apart_inside(&p, false));
+                }
+                (Err(a), Err(b)) => {
+                    assert_eq!(a.classify(), b.classify(), "{text}");
+                    err += 1;
+                }
+                (a, b) => panic!("{a:?} against {b:?} for {text}"),
+            }
+        };
+        let mut g = Gen(7);
+        for _ in 0..4_000 {
+            let mut text = String::new();
+            g.value(5, &mut text);
+            same(&text);
+            // Cut and extended.
+            let cut = g.next(text.len() as u64 + 1) as usize;
+            if text.is_char_boundary(cut) {
+                same(&text[..cut]);
+            }
+            same(&format!(
+                "{text}{}",
+                g.pick(&["x", "}", "]", ",", " ", "{}"])
+            ));
+        }
+        same("");
+        same(r#""\ud800""#);
+        same("1e400");
+        // Depth around the limit. The `lastMessage` chains are invalid texts
+        // (no innermost value): from the 32nd level on they are skipped by
+        // `serde_json`'s `ignore_value`, which has no depth check, so they
+        // fail as a syntax error there and no longer reach the depth limit
+        // through `Apart` (the `[` chains do, through `Build`). The exception
+        // of `value_within`'s doc: a valid text over 128 deep under 32 apart
+        // levels would be `Ok` here and an error for `from_str`; none is
+        // generated.
+        for k in [126, 127, 128, 129] {
+            same(&format!("{}{}", "[".repeat(k), "]".repeat(k)));
+            same(&format!(
+                "{}{}",
+                "{\"lastMessage\":".repeat(k),
+                "}".repeat(k)
+            ));
+        }
+        // Where the reserve bites by depth alone: the value of the 32nd
+        // nested `lastMessage` has nothing left once 32 reserves are taken
+        // (cap × (1 − 32/32)), so it is `null`; up to 31 levels the value
+        // is read whole.
+        let chain = |k: usize, inner: &str| {
+            format!("{}{inner}{}", "{\"lastMessage\":".repeat(k), "}".repeat(k))
+        };
+        let cap = bound::ELEMENT_HARD_CAP as u64;
+        for k in [30, 31] {
+            let want = serde_json::from_str::<Value>(&chain(k, "0")).unwrap();
+            assert_eq!(value_within(&chain(k, "0"), cap).unwrap().0, Some(want));
+        }
+        let cut = serde_json::from_str::<Value>(&chain(32, "null")).unwrap();
+        for k in [32, 33, 40] {
+            assert_eq!(
+                value_within(&chain(k, "0"), cap).unwrap().0,
+                Some(cut.clone())
+            );
+        }
+        println!("valid {ok}, invalid {err}, apart inside {inside}, every cap {capped}");
+        assert!(
+            ok > 2_000 && err > 2_000 && inside > 100 && capped > 500,
+            "{ok} {err} {inside} {capped}"
+        );
     }
 
     #[test]

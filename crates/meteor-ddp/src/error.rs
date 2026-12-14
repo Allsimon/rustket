@@ -23,6 +23,11 @@ pub enum CallError {
     /// The client was closed.
     #[error("client closed")]
     Closed,
+    /// The result frame was refused by the
+    /// [`frame_reader`](crate::DdpConfig::frame_reader) as too heavy to read.
+    /// The server ran the call; its result is lost.
+    #[error("method result too large")]
+    TooLarge,
 }
 
 /// Error of a subscription request.
@@ -242,6 +247,7 @@ mod tests {
         }
         assert!(!HookError::from(CallError::Timeout).is_fatal());
         assert!(!HookError::from(CallError::Disconnected).is_fatal());
+        assert!(!HookError::from(CallError::TooLarge).is_fatal());
         let e = HookError::from(server(json!(403)));
         assert_eq!(
             e.server_error().map(MeteorError::code).as_deref(),
