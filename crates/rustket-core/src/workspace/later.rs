@@ -99,9 +99,12 @@ impl Workspace {
     /// message is not starred here although its room's last complete
     /// starred scan finished after the entry was written (unstarred on
     /// another client). They are invisible; at the cap they are forgotten
-    /// first. Nothing while the index is capped or Later does not track.
+    /// first. Nothing while the index is capped or Later does not track,
+    /// and nothing while a bound service room cannot be read: the entries
+    /// are then its last readable copy, and a forget derived from them
+    /// would be written once it reads again.
     pub fn later_orphans(&self) -> Vec<String> {
-        if !self.later_tracking || self.later_index.is_full() {
+        if !self.later_tracking || self.later_index.is_full() || self.service_unreadable {
             return Vec::new();
         }
         let orphan = |mid: &str, rid: Option<&str>, stamp: &crate::service_sync::Stamp| {

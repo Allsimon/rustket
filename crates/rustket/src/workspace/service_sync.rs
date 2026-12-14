@@ -589,6 +589,13 @@ pub struct BlobSync<K: ServiceKey> {
     pub(super) spaced_until: Option<Instant>,
     /// Given up with this error, until the next edit or session.
     pub(super) failed: Option<String>,
+    /// Given up because a service room could not be read
+    /// ([`Error::ServiceDataUnreadable`]): also resumed once the workspace,
+    /// having shown the room unreadable since, reads it again
+    /// ([`Self::observe`]).
+    pub(super) failed_unreadable: bool,
+    /// The workspace showed the service data unreadable since that give-up.
+    pub(super) unreadable_seen: bool,
     /// A service room a push created or found (the subscription may not
     /// have arrived yet).
     pub(super) created: Option<String>,
@@ -618,9 +625,7 @@ impl<K: ServiceKey> BlobSync<K> {
         self.recent = K::Blob::default();
         self.recent_seen = false;
         self.verify_at = None;
-        self.failed = None;
-        self.failures = 0;
-        self.retry_at = None;
+        self.clear_failure();
         self.due = None;
     }
 
@@ -679,9 +684,7 @@ impl<K: ServiceKey> BlobSync<K> {
         self.overlay = next;
         self.rev += 1;
         self.due = Some(now + COALESCE);
-        self.failed = None;
-        self.failures = 0;
-        self.retry_at = None;
+        self.clear_failure();
         self.apply(ws);
         Ok(true)
     }
@@ -710,12 +713,19 @@ impl<K: ServiceKey> BlobSync<K> {
         self.pushing = None;
         self.timer = None;
         self.created = None;
-        self.failed = None;
-        self.failures = 0;
-        self.retry_at = None;
+        self.clear_failure();
         self.spaced_until = None;
         // The next session reads the store again.
         self.confirmed = K::Blob::default();
+    }
+
+    /// Forgets a give-up and the failures before it.
+    fn clear_failure(&mut self) {
+        self.failed = None;
+        self.failed_unreadable = false;
+        self.unreadable_seen = false;
+        self.failures = 0;
+        self.retry_at = None;
     }
 
     pub(super) fn apply(&mut self, ws: &mut Workspace) {
@@ -735,8 +745,21 @@ impl<K: ServiceKey> BlobSync<K> {
     }
 
     /// Follows the workspace's blob: prunes the overlay and checks recently
-    /// written entries.
+    /// written entries. A push given up because a service room could not be
+    /// read resumes once the workspace, having shown the service data
+    /// unreadable after the give-up, reads it again: each resume needs the
+    /// room to turn readable once more (a change on the server), so a room
+    /// the push still cannot read costs at most [`MAX_OTHER_FAILURES`]
+    /// pushes per such turn.
     pub(super) fn observe(&mut self, ws: &Workspace, now: Instant) {
+        if self.failed_unreadable {
+            if ws.service_data_unreadable() {
+                self.unreadable_seen = true;
+            } else if self.unreadable_seen {
+                tracing::debug!(key = K::LOG, "service sync: the service room reads again");
+                self.clear_failure();
+            }
+        }
         let now_ms = now_ms();
         let rev = ws.revision(K::DIRTY);
         if self.blob_rev != Some(rev) {
@@ -984,6 +1007,8 @@ impl<K: ServiceKey> BlobSync<K> {
         if give_up {
             tracing::warn!(key = K::LOG, error = %f, "service sync: cannot store on the server");
             self.failed = Some(f.user_text());
+            self.failed_unreadable = matches!(e, Error::ServiceDataUnreadable);
+            self.unreadable_seen = false;
             self.retry_at = None;
             return vec![Out::Failed(f)];
         }
@@ -1155,6 +1180,20 @@ pub fn take_parts(
     Some(parts)
 }
 
+/// The fields a push starts from without a request: what the rooms'
+/// subscriptions show now. Never the workspace's copies of unreadable
+/// rooms (`Workspace::service_copies`): they are for display only, and a
+/// write merged over them could replace newer data on the server.
+fn push_seeds(ws: &Workspace, rooms: &[String]) -> Vec<(String, ServiceFields)> {
+    rooms
+        .iter()
+        .filter_map(|rid| {
+            let f = ws.room(rid)?.sub.as_ref()?.service_fields()?;
+            Some((rid.clone(), f))
+        })
+        .collect()
+}
+
 /// Runs one combined push of `parts` ([`take_parts`]).
 pub fn push_task(
     ws: &Workspace,
@@ -1170,11 +1209,7 @@ pub fn push_task(
         .iter()
         .find_map(|p| p.account.clone())
         .unwrap_or_default();
-    let seeds = rooms.iter().filter_map(|rid| {
-        let f = ws.room(rid)?.sub.as_ref()?.service_fields()?;
-        Some((rid.clone(), f))
-    });
-    let seeds: Vec<_> = seeds.collect();
+    let seeds = push_seeds(ws, &rooms);
     let binding = ws.me().map(ServiceBinding::of).unwrap_or_default();
     let store = ServiceStore::new(h.rest().clone(), uid, &rooms)
         .with_seeds(seeds)
@@ -1640,6 +1675,182 @@ mod tests {
             status: 502,
             body: String::new()
         }));
+    }
+
+    /// `me`, live, with the service room `svc` bound and as `readable`
+    /// says: its fields, or dropped by the gate (`customFields` past their
+    /// bounds).
+    fn bound_ws(readable: bool) -> Workspace {
+        let mut me = User {
+            id: "me".into(),
+            username: Some("me".into()),
+            ..Default::default()
+        };
+        me.settings = serde_json::from_value(serde_json::json!({
+            "preferences": { "dontAskAgainList": [
+                { "action": "rustket-service-room:svc", "label": "Rustket sync" },
+            ] },
+        }))
+        .unwrap();
+        let mut ws = Workspace::new();
+        ws.apply_me(me);
+        ws.apply_connection(ConnectionState::Connected);
+        set_svc(&mut ws, readable);
+        ws
+    }
+
+    fn set_svc(ws: &mut Workspace, readable: bool) {
+        use rocketchat::models::{RoomType, Subscription, UserRef};
+        use rustket_core::workspace::Change;
+        let mut f = ServiceFields::new("me");
+        f.set(
+            FLAGS_KEY,
+            serde_json::json!({ "rooms": { "A": { "c": "red", "t": 5 } } }),
+        );
+        let fields = readable.then(|| f.to_custom_fields());
+        let me = UserRef {
+            id: "me".into(),
+            username: Some("me".into()),
+            name: None,
+        };
+        let mut sub = Subscription {
+            id: "sub-svc".into(),
+            rid: "svc".into(),
+            name: "rustket-sync-me".into(),
+            t: RoomType::Private,
+            u: me.clone(),
+            roles: Some(vec!["owner".into()]),
+            custom_fields: fields.clone(),
+            ..Default::default()
+        };
+        sub.bounded.custom_fields_dropped = !readable;
+        let mut room = Room {
+            id: "svc".into(),
+            t: RoomType::Private,
+            u: Some(me),
+            users_count: Some(1),
+            custom_fields: fields,
+            ..Default::default()
+        };
+        room.bounded.custom_fields_dropped = !readable;
+        ws.apply_subscription(Change::Updated, sub);
+        ws.apply_room(Change::Updated, room);
+        assert_eq!(ws.service_data_unreadable(), !readable);
+    }
+
+    /// A push starts from what the subscriptions show: the copy the
+    /// workspace shows for an unreadable room is never a seed.
+    #[test]
+    fn fallback_never_seeds_a_push() {
+        let mut ws = bound_ws(true);
+        let rooms = ws.service_rooms().to_vec();
+        assert_eq!(push_seeds(&ws, &rooms).len(), 1, "a readable room seeds");
+        set_svc(&mut ws, false);
+        assert_eq!(ws.service_copies().count(), 1);
+        assert_eq!(
+            ws.room_flag("A"),
+            Some(rustket_core::flags::FlagColor::Red),
+            "shown from the copy"
+        );
+        let rooms = ws.service_rooms().to_vec();
+        assert_eq!(rooms, ["svc"]);
+        assert!(push_seeds(&ws, &rooms).is_empty());
+    }
+
+    /// Runs the pushes of `s` until it gives up, each failing with `e`
+    /// (the planner's times, as `take_parts` sees them; `follow` between,
+    /// as every update calls it). Returns the time of the last.
+    fn fail_until_given_up(
+        s: &mut BlobSync<ToyKey>,
+        ws: &mut Workspace,
+        e: fn() -> Error,
+        mut now: Instant,
+    ) -> Instant {
+        for _ in 0..MAX_OTHER_FAILURES {
+            now = match s.plan(ws, now) {
+                Next::Push => now,
+                Next::Wait(at) => at,
+                Next::Idle => panic!("idle before giving up: {:?}", s.status()),
+            };
+            let parts = take_parts(ws, &mut [&mut *s], now).unwrap();
+            assert_eq!(parts.len(), 1);
+            let out = s.pushed(s.epoch, Err(PushFailure::Store(Failure::from(e()))), now);
+            s.follow(ws, None, now);
+            if !out.is_empty() {
+                break;
+            }
+        }
+        assert!(matches!(s.status(), Status::Failed(_)), "{:?}", s.status());
+        assert_eq!(s.plan(ws, now + MAX_PAUSE), Next::Idle);
+        now
+    }
+
+    /// A push given up because the service room could not be read goes out
+    /// again, without a new edit, once the workspace (which showed the room
+    /// unreadable) reads it again: on the next `follow`, which every update
+    /// runs (`App::after_update` → `tick`). Each resume needs such a turn:
+    /// a push that keeps failing while the room reads gives up for good.
+    #[test]
+    fn a_sync_stopped_by_an_unreadable_room_resumes_when_it_reads() {
+        let mut ws = bound_ws(false);
+        let mut s = toy_synced();
+        let t0 = Instant::now();
+        s.edit(&mut ws, &room("r1"), "dev", t0).unwrap();
+        let now = fail_until_given_up(&mut s, &mut ws, || Error::ServiceDataUnreadable, t0);
+        s.follow(&mut ws, None, now);
+        assert!(matches!(s.status(), Status::Failed(_)));
+        // The room reads again.
+        set_svc(&mut ws, true);
+        s.follow(&mut ws, None, now);
+        assert_eq!(s.status(), Status::Pending);
+        assert_eq!(s.plan(&ws, now + PUSH_SPACING), Next::Push);
+        // Its pushes fail the same way while the workspace reads it: given
+        // up, and no resume without a new turn.
+        let now = fail_until_given_up(
+            &mut s,
+            &mut ws,
+            || Error::ServiceDataUnreadable,
+            now + PUSH_SPACING,
+        );
+        s.follow(&mut ws, None, now + MAX_PAUSE);
+        assert!(matches!(s.status(), Status::Failed(_)));
+        set_svc(&mut ws, false);
+        s.follow(&mut ws, None, now);
+        assert!(matches!(s.status(), Status::Failed(_)));
+        set_svc(&mut ws, true);
+        s.follow(&mut ws, None, now);
+        assert_eq!(s.status(), Status::Pending);
+    }
+
+    /// Other give-ups keep waiting for an edit, a session or an account
+    /// change, also when the service room turns unreadable and reads again:
+    /// a refusal of the server, and a refused own record (an own `/me` past
+    /// the bound from `read_service_binding`, `Error::Refused`; before 9a a
+    /// serde error, which gave up the same way).
+    #[test]
+    fn other_give_ups_still_wait_for_an_edit() {
+        let unauthorized = || Error::Unauthorized {
+            message: None,
+            code: None,
+        };
+        for (n, e) in [unauthorized as fn() -> Error, || Error::Refused]
+            .into_iter()
+            .enumerate()
+        {
+            let mut ws = bound_ws(true);
+            let mut s = toy_synced();
+            let t0 = Instant::now();
+            s.edit(&mut ws, &room("r1"), "dev", t0).unwrap();
+            let now = fail_until_given_up(&mut s, &mut ws, e, t0);
+            for readable in [false, true] {
+                set_svc(&mut ws, readable);
+                s.follow(&mut ws, None, now);
+                assert!(matches!(s.status(), Status::Failed(_)), "{n}");
+                assert_eq!(s.plan(&ws, now + MAX_PAUSE), Next::Idle, "{n}");
+            }
+            s.edit(&mut ws, &room("r2"), "dev", now).unwrap();
+            assert_eq!(s.status(), Status::Pending, "{n}");
+        }
     }
 
     #[test]

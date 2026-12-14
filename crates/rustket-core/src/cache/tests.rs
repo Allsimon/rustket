@@ -2640,3 +2640,135 @@ fn probe_m1_m2_stored_reads() {
         }
     }
 }
+
+fn service_copy(owner: &str, pad: usize) -> rocketchat::models::ServiceFields {
+    let mut f = rocketchat::models::ServiceFields::new(owner);
+    f.set(
+        rocketchat::models::FLAGS_KEY,
+        json!({ "rooms": { "A": { "c": "red", "t": 5 } }, "pad": "x".repeat(pad) }),
+    );
+    f
+}
+
+fn stored_copies(db: &CacheDb) -> Option<String> {
+    use rusqlite::OptionalExtension;
+    db.conn_ref()
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'service_copies'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap()
+}
+
+/// The service copies come back as written (a full snapshot leaves them
+/// alone; a subscription the gate made unreadable comes back unreadable).
+/// A list past [`MAX_SERVICE_COPIES_BYTES`] is not written and deletes the
+/// older row; a stored row past it, one that does not parse or is not a
+/// list is skipped whole, an entry without a bounded rid or a marker
+/// alone. An account change and "Clear" remove the row.
+#[test]
+fn service_copies_roundtrip_and_are_capped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("srv");
+    let mut db = open(&dir, "u1");
+    let copies = vec![
+        ("S1".to_owned(), service_copy("u1", 10)),
+        ("S2".to_owned(), service_copy("u1", 20)),
+    ];
+    db.write(Batch {
+        service_copies: Some(copies.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    db.write(Batch {
+        full: Some(Box::new(fixture_state())),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut unreadable = sub("S1", "rustket-sync-u1", RoomType::Private);
+    unreadable.bounded.custom_fields_dropped = true;
+    db.write(Batch {
+        rooms: vec![("S1".into(), Some(unreadable), None)],
+        ..Default::default()
+    })
+    .unwrap();
+    let back = db.load_state().unwrap();
+    assert_eq!(back.service_copies, copies);
+    let s1 = back.subscriptions.iter().find(|s| s.rid == "S1").unwrap();
+    assert!(s1.bounded.custom_fields_dropped && s1.custom_fields.is_none());
+
+    // Two copies of 600 KiB: over the bound, not written, the older row gone.
+    db.write(Batch {
+        service_copies: Some(vec![
+            ("S1".into(), service_copy("u1", 600 << 10)),
+            ("S2".into(), service_copy("u1", 600 << 10)),
+        ]),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(stored_copies(&db), None);
+    assert!(db.load_state().unwrap().service_copies.is_empty());
+    // Just within the bound: kept.
+    let near = MAX_SERVICE_COPIES_BYTES - 300;
+    db.write(Batch {
+        service_copies: Some(vec![("S1".into(), service_copy("u1", near))]),
+        ..Default::default()
+    })
+    .unwrap();
+    let text = stored_copies(&db).unwrap();
+    assert!(text.len() <= MAX_SERVICE_COPIES_BYTES && text.len() > near);
+    assert_eq!(db.load_state().unwrap().service_copies.len(), 1);
+    // None to keep: the row goes.
+    db.write(Batch {
+        service_copies: Some(Vec::new()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(stored_copies(&db), None);
+
+    // Rows written by someone else.
+    let put = |db: &CacheDb, text: &str| {
+        db.conn_ref()
+            .execute(
+                "INSERT INTO meta (key, value) VALUES ('service_copies', ?1)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                [text],
+            )
+            .unwrap();
+    };
+    let good = json!({ "rid": "S1", "customFields": service_copy("u1", 0).to_custom_fields() });
+    let big = json!([good, { "rid": "S2", "customFields": {
+        "rustketService": { "v": 1, "owner": "u1" }, "pad": "x".repeat(2 << 20)
+    } }]);
+    put(&db, &big.to_string());
+    assert!(db.load_state().unwrap().service_copies.is_empty(), "2 MiB");
+    put(&db, "[{\"rid\": \"S1\", ");
+    assert!(db.load_state().unwrap().service_copies.is_empty(), "broken");
+    put(&db, &json!({ "rid": "S1" }).to_string());
+    assert!(
+        db.load_state().unwrap().service_copies.is_empty(),
+        "no list"
+    );
+    let mixed = json!([
+        good,
+        { "rid": "x".repeat(256), "customFields": service_copy("u1", 0).to_custom_fields() },
+        { "rid": "", "customFields": service_copy("u1", 0).to_custom_fields() },
+        { "rid": "S3", "customFields": { "rustketFlags": {} } },
+        { "rid": "S4" },
+        { "rid": 5, "customFields": service_copy("u1", 0).to_custom_fields() },
+        "S5",
+    ]);
+    put(&db, &mixed.to_string());
+    let back = db.load_state().unwrap().service_copies;
+    assert_eq!(back, [("S1".to_owned(), service_copy("u1", 0))]);
+
+    // "Clear", and another account, remove it.
+    db.clear().unwrap();
+    assert_eq!(stored_copies(&db), None);
+    put(&db, &json!([good]).to_string());
+    drop(db);
+    let db = open(&dir, "u2");
+    assert_eq!(stored_copies(&db), None);
+}

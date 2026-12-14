@@ -290,7 +290,12 @@ Verified against the dev server (Rocket.Chat 8.9.1) with curl and the live tests
   makes an editor field read-only and keeps the cut text from being sent back. A service room
   whose marker was dropped reads `Unreadable`; only a room the account bound is then taken for
   its service room (hidden, its reads fail with `Error::ServiceDataUnreadable` instead of
-  creating a second room), never a room by its shape alone.
+  creating a second room), never a room by its shape alone. Its data is then the room's last
+  readable fields (`Workspace::service_copies`, kept in the cache's `meta` row `service_copies`,
+  at most 1 MiB, read with `bound::read_stored` and `ServiceFields::parse`): shown, never a
+  seed of a write; a copy goes when the binding drops its room, its marker names someone else
+  or the server no longer lists the room. A push given up on such a room resumes once the
+  workspace reads the room again.
 - **Stored rows** (`bound::read_stored`): the cache reads a row of a gated kind with the record
   transport's builder before `bound::from_cache`; a stored row whose raw weight passes
   `bound::MAX_STORED_WEIGHT` (128 MiB) while it is read is skipped without being held, like a

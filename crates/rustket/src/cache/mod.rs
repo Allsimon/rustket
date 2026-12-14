@@ -560,6 +560,9 @@ fn full_state(ws: &Workspace) -> CachedState {
         // Written separately (`collect_threads`, `collect_later`).
         threads: Default::default(),
         later: Default::default(),
+        // Written beside it (`collect_documents`): a full write of the
+        // documents leaves the stored copies alone.
+        service_copies: Vec::new(),
     }
 }
 
@@ -577,6 +580,15 @@ fn permissions(ws: &Workspace) -> Vec<Permission> {
 /// Documents of the changed areas (all of them after an initial load).
 fn collect_documents(ws: &Workspace, full: bool, batch: &mut Batch) {
     let ch: &Changes = ws.pending_changes();
+    // The service copies go with the room rows that changed them (one
+    // batch, one transaction); a full write carries them too.
+    if full || ch.areas.contains(Dirty::SERVICE) {
+        batch.service_copies = Some(
+            ws.service_copies()
+                .map(|(rid, f)| (rid.to_owned(), f.clone()))
+                .collect(),
+        );
+    }
     if full || ch.areas.contains(Dirty::ALL) {
         batch.full = Some(Box::new(full_state(ws)));
         return;
@@ -1683,6 +1695,88 @@ mod tests {
         });
         s.cache.outbox_restored = true;
         s
+    }
+
+    /// The service copies are written when they change, in the batch of
+    /// the room rows that changed them, and with every full write; a row
+    /// that changes without changing them (the room turned unreadable)
+    /// leaves the stored copies alone.
+    #[test]
+    fn service_copies_go_out_with_the_rows_that_changed_them() {
+        use rocketchat::models::{RoomType, ServiceFields, Subscription, UserRef};
+        use rustket_core::workspace::Change;
+        let me = UserRef {
+            id: "me".into(),
+            username: Some("me".into()),
+            name: None,
+        };
+        let mut user = rocketchat::models::User {
+            id: "me".into(),
+            username: Some("me".into()),
+            ..Default::default()
+        };
+        user.settings = serde_json::from_value(serde_json::json!({
+            "preferences": { "dontAskAgainList": [
+                { "action": "rustket-service-room:svc", "label": "Rustket sync" },
+            ] },
+        }))
+        .unwrap();
+        let fields = ServiceFields::new("me");
+        let svc = |readable: bool| {
+            let cf = readable.then(|| fields.to_custom_fields());
+            let mut sub = Subscription {
+                id: "sub-svc".into(),
+                rid: "svc".into(),
+                name: "rustket-sync-me".into(),
+                t: RoomType::Private,
+                u: me.clone(),
+                roles: Some(vec!["owner".into()]),
+                custom_fields: cf.clone(),
+                ..Default::default()
+            };
+            sub.bounded.custom_fields_dropped = !readable;
+            let mut room = rocketchat::models::Room {
+                id: "svc".into(),
+                t: RoomType::Private,
+                u: Some(me.clone()),
+                users_count: Some(1),
+                custom_fields: cf,
+                ..Default::default()
+            };
+            room.bounded.custom_fields_dropped = !readable;
+            (sub, room)
+        };
+        let mut ws = Workspace::new();
+        ws.apply_me(user);
+        ws.take_changes();
+        let (sub, room) = svc(true);
+        ws.apply_subscription(Change::Inserted, sub);
+        ws.apply_room(Change::Inserted, room);
+        let mut batch = Batch::default();
+        collect_documents(&ws, false, &mut batch);
+        assert_eq!(
+            batch.service_copies,
+            Some(vec![("svc".into(), fields.clone())])
+        );
+        assert!(
+            batch
+                .rooms
+                .iter()
+                .any(|(rid, s, _)| rid == "svc" && s.is_some())
+        );
+        ws.take_changes();
+        let (sub, room) = svc(false);
+        ws.apply_subscription(Change::Updated, sub);
+        ws.apply_room(Change::Updated, room);
+        assert!(ws.service_data_unreadable());
+        let mut batch = Batch::default();
+        collect_documents(&ws, false, &mut batch);
+        assert!(batch.rooms.iter().any(|(rid, _, _)| rid == "svc"));
+        assert_eq!(batch.service_copies, None);
+        let mut batch = Batch::default();
+        collect_documents(&ws, true, &mut batch);
+        assert!(batch.full.is_some());
+        assert_eq!(batch.service_copies.map(|c| c.len()), Some(1));
     }
 
     #[test]

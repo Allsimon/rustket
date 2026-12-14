@@ -49,6 +49,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- When Rustket's sync room grows past what Rustket reads, flags, Later,
+  reminders and mention groups stay visible after a restart (as they were
+  last read; changes still cannot be stored until it can be read again).
+- Changes to flags, Later, reminders or mention groups that could not be
+  stored because the sync room could not be read are sent as soon as it can
+  be read again, without a new change or a restart.
 - A very large message, room or profile that an earlier version stored in
   the offline cache is read within a fixed memory limit at start; one
   larger still is left out of what is shown offline until the server sends

@@ -91,8 +91,11 @@ impl Dirty {
     pub const SCHEDULED: Self = Self(1 << 21);
     /// Thread parents applied live or from REST (see [`Changes::parents`]).
     pub const PARENTS: Self = Self(1 << 22);
-    pub const ALL: Self = Self((1 << 23) - 1);
-    const BITS: usize = 23;
+    /// The last readable fields of the bound service rooms (see
+    /// [`Workspace::service_copies`]), which the offline cache keeps.
+    pub const SERVICE: Self = Self(1 << 23);
+    pub const ALL: Self = Self((1 << 24) - 1);
+    const BITS: usize = 24;
 
     pub fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -378,9 +381,13 @@ pub struct Workspace {
     /// The user's own service rooms, primary first (an unreadable one before
     /// them, see [`Workspace::service_data_unreadable`]).
     service_rooms: Vec<String>,
-    /// A bound service room's marker is unreadable: the blobs are the last
-    /// ones read and stay until it is readable again.
+    /// A bound service room's marker is unreadable: the blobs show its last
+    /// readable copy, or stay as they were, until it is readable again.
     service_unreadable: bool,
+    /// The last readable fields of each bound service room, by rid: shown
+    /// in place of a room that reads as unreadable (also after a restart,
+    /// from the offline cache). Never a seed of a write, never written.
+    service_fallback: std::collections::BTreeMap<String, rocketchat::models::ServiceFields>,
     /// Unread messages and thread mentions of the All unreads and Activity
     /// views (memory only). Kept while the views are closed, so reopening
     /// one fetches nothing loaded; dropped with the workspace on sign-out.

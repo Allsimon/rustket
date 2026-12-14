@@ -7,9 +7,10 @@
 //! or E2E keys), subscriptions and rooms, custom emoji and statuses, the
 //! newest [`MESSAGES_PER_TIMELINE`] messages of recently opened rooms and
 //! threads (least recently used ones are evicted beyond a total size), the
-//! sidebar's thread data ([`CachedThreads`]) and the persistent outbox
-//! (pending text messages with their client ids, and scheduled messages
-//! with their send time).
+//! sidebar's thread data ([`CachedThreads`]), the last readable fields of
+//! the account's service rooms ([`CachedState::service_copies`]) and the
+//! persistent outbox (pending text messages with their client ids, and
+//! scheduled messages with their send time).
 //!
 //! Tokens and secrets never go here (they stay in the secret store).
 //! End-to-end encrypted messages are stored as the server sent them
@@ -33,11 +34,11 @@ use std::path::{Path, PathBuf};
 
 use rocketchat::RcDate;
 use rocketchat::models::{
-    CustomEmoji, CustomUserStatus, Message, Permission, Role, Room, ServerInfo, Setting,
-    Subscription, User,
+    CustomEmoji, CustomUserStatus, Message, Permission, Role, Room, ServerInfo, ServiceFields,
+    Setting, Subscription, User,
 };
 
-pub use db::{CacheDb, OpenReport, SCHEMA_VERSION, destroy, dir_size};
+pub use db::{CacheDb, MAX_SERVICE_COPIES_BYTES, OpenReport, SCHEMA_VERSION, destroy, dir_size};
 pub use worker::{CacheHandle, Opened};
 
 use crate::ServerId;
@@ -149,6 +150,9 @@ pub struct CachedState {
     pub threads: CachedThreads,
     /// The Later view's messages and scans.
     pub later: CachedLater,
+    /// The last readable fields of the bound service rooms, by rid
+    /// (`Workspace::service_copies`).
+    pub service_copies: Vec<(String, ServiceFields)>,
 }
 
 /// What the Later view had loaded: starred messages (and copies of messages
@@ -354,6 +358,8 @@ pub struct Batch {
     pub threads: Option<CachedThreads>,
     /// Replaces the Later view's data.
     pub later: Option<CachedLater>,
+    /// Replaces the stored service copies (`Workspace::service_copies`).
+    pub service_copies: Option<Vec<(String, ServiceFields)>>,
 }
 
 impl Batch {
@@ -372,6 +378,7 @@ impl Batch {
             && self.interrupted_uploads.is_none()
             && self.threads.is_none()
             && self.later.is_none()
+            && self.service_copies.is_none()
     }
 
     /// Folds a later batch into this one (later values win).
@@ -418,7 +425,8 @@ impl Batch {
             custom_statuses,
             outbox,
             interrupted_uploads,
-            threads
+            threads,
+            service_copies
         );
         if let Some(l) = later.later {
             match self.later.as_mut() {
