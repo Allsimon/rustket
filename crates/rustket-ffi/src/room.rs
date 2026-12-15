@@ -68,6 +68,9 @@ pub(crate) struct RoomShared {
     /// A thread handle's thread, set by the actor before `open_thread`
     /// answers; never set on a room handle.
     pub(crate) tmid: OnceLock<String>,
+    /// The handle's room: set when the handle is made, or for
+    /// `Account.open_target` by the actor before it answers.
+    pub(crate) rid: OnceLock<String>,
 }
 
 impl RoomShared {
@@ -85,6 +88,7 @@ impl RoomShared {
             notify,
             closed: AtomicBool::new(false),
             tmid: OnceLock::new(),
+            rid: OnceLock::new(),
         })
     }
 
@@ -119,7 +123,6 @@ impl RoomShared {
 /// caller that stops waiting never stops the work (a message is still sent).
 #[derive(uniffi::Object)]
 pub struct Room {
-    rid: String,
     handle: u64,
     account: Arc<AccountShared>,
     shared: Arc<RoomShared>,
@@ -127,8 +130,14 @@ pub struct Room {
 
 impl Room {
     pub(crate) fn new(rid: String, account: Arc<AccountShared>, shared: Arc<RoomShared>) -> Self {
+        let _ = shared.rid.set(rid);
+        Self::unresolved(account, shared)
+    }
+
+    /// A handle whose room the actor names (`shared.rid`) when it opens it
+    /// (`Account.open_target`).
+    pub(crate) fn unresolved(account: Arc<AccountShared>, shared: Arc<RoomShared>) -> Self {
         Self {
-            rid,
             handle: NEXT_HANDLE.fetch_add(1, Ordering::Relaxed),
             account,
             shared,
@@ -173,13 +182,19 @@ impl Room {
     }
 
     /// The timeline before the actor published one.
+    /// The handle's room id (empty only before an `open_target` answered,
+    /// when no caller holds the handle).
+    fn rid_str(&self) -> &str {
+        self.shared.rid.get().map_or("", String::as_str)
+    }
+
     fn placeholder(&self) -> TimelineSnapshot {
         TimelineSnapshot {
-            rid: self.rid.clone(),
+            rid: self.rid_str().to_owned(),
             epoch: 0,
             version: 0,
             header: RoomHeader {
-                name: crate::dto::text::sanitize_bidi(&self.rid).into_owned(),
+                name: crate::dto::text::sanitize_bidi(self.rid_str()).into_owned(),
                 kind: RoomKind::Channel,
                 avatar_url: String::new(),
                 topic: None,
@@ -191,6 +206,7 @@ impl Room {
                 unread_threads: Vec::new(),
                 upload: UploadAvailability::Blocked,
                 upload_max_bytes: None,
+                join: None,
             },
             rows: Vec::new(),
             has_more_before: false,
@@ -210,7 +226,7 @@ impl Room {
 impl Room {
     /// The room id (on a thread handle too).
     pub fn rid(&self) -> String {
-        self.rid.clone()
+        self.rid_str().to_owned()
     }
 
     /// The thread of a handle `Account.open_thread` returned (the parent's
@@ -367,6 +383,38 @@ impl Room {
         self.ask(|reply| RoomCmd::Retry {
             handle,
             id: message_id,
+            reply,
+        })
+        .await
+    }
+
+    /// Joins the previewed room of this handle (`RoomHeader.join` says
+    /// whether the user may, and whether a code is asked) with `code`, the
+    /// room's join code when it asks for one (ignored when blank). Once
+    /// this returns, the handle's published timeline shows the room joined
+    /// (`send` no longer `NotJoined`, `join` `None`), the room is in the
+    /// room list and its history loads as a member's. Joining a room the
+    /// user has joined already does nothing. A second call while a join of
+    /// the room runs waits for it: answered from its success, else run
+    /// with its own code. When the user's subscription cannot be read after
+    /// the server joined, the call waits for the session to bring it (at
+    /// most 10 seconds), then answers the read's error (`RateLimited`,
+    /// `Network`, `Timeout`, `Server`): the join may have gone through, and
+    /// a retry is harmless. Refused, with nothing joined:
+    /// `UnknownRoom` after `detach` or on a thread handle; `NotSignedIn`;
+    /// `CleartextNotAllowed`; `NotConnected` without a client;
+    /// `Refused { NotAllowed }` where `RoomHeader.join` is `None` (not a
+    /// channel or discussion) or the server refuses; `Refused
+    /// { WrongJoinCode }` for a missing or wrong code (checked by the
+    /// server; a blank one when the header asks for a code, before any
+    /// request); `InvalidArgument` for a code over 1,024 bytes. The code
+    /// reaches no log line and no error text. Cancelling the call (Kotlin)
+    /// does not stop the join.
+    pub async fn join(&self, code: Option<String>) -> Result<(), FfiError> {
+        let handle = self.handle;
+        self.ask(|reply| RoomCmd::Join {
+            handle,
+            code: code.map(crate::account::rooms::JoinCode),
             reply,
         })
         .await
@@ -693,7 +741,7 @@ impl Room {
         // Made first: when the caller stops waiting, dropping it closes the
         // list the actor may have opened meanwhile.
         let list = Arc::new(ThreadList::new(
-            self.rid.clone(),
+            self.rid_str().to_owned(),
             self.account.clone(),
             shared.clone(),
         ));

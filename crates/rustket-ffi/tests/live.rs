@@ -2479,3 +2479,234 @@ fn live_thread_list_filters() {
     drop(r);
     assert_eq!(logout(&alice), Ok(()));
 }
+
+// --- finding people and rooms (F7) -----------------------------------------------
+
+/// Proves the reads of the find slice against the real server: alice finds
+/// bob (as a person, or as their direct room when one exists: it stays
+/// between the dev users), finds a private group of hers by its name, pages
+/// the directory's channels, people and teams with the server's own sort
+/// and counts, checks room names, and has the abilities a `user` has.
+#[test]
+fn live_find_and_directory() {
+    use rustket_ffi::{Abilities, DirectoryKind, DirectoryQuery, DirectoryRowKind, DirectorySort};
+    let Some(server) = server() else { return };
+    let alice_rest = Rest::login(&server, "alice");
+    let room = alice_rest.group_named(
+        format!("f7-{}", rocketchat::ids::random_id_len(10).to_lowercase()),
+        &["bob"],
+    );
+    let device = Device::new(&server, "live-find");
+    let (alice, rec) = device.signed_in("alice");
+    wait_list(&rec, "the room in the list", |l| {
+        row_of(l, &room.rid).is_some()
+    });
+    assert_eq!(
+        alice.state().abilities,
+        Abilities {
+            create_channel: true,
+            create_private: true,
+            create_direct: true,
+            directory_rooms: true,
+            directory_people: true,
+        }
+    );
+    let find = |text: &str| {
+        let (a, text) = (alice.clone(), text.to_owned());
+        call("find", async move { a.find(text).await }).unwrap()
+    };
+
+    let found = find("bob");
+    assert!(found.complete);
+    let as_person = found.people.iter().any(|p| p.user.username == "bob");
+    let as_room = found
+        .rooms
+        .iter()
+        .any(|r| r.kind == rustket_ffi::RoomKind::Direct && r.name == "bob");
+    assert!(as_person || as_room, "{found:?}");
+    assert!(!found.people.iter().any(|p| p.user.username == "alice"));
+
+    let found = find(&room.name);
+    let row = found
+        .rooms
+        .iter()
+        .find(|r| r.rid == room.rid)
+        .unwrap_or_else(|| panic!("{found:?}"));
+    assert!(row.joined && !row.hidden && !row.archived);
+    assert_eq!(row.kind, rustket_ffi::RoomKind::Private);
+    assert_eq!(row.name, room.name);
+
+    let page = |kind, text: &str, sort| {
+        let a = alice.clone();
+        let q = DirectoryQuery {
+            kind,
+            text: text.to_owned(),
+            sort,
+            ascending: true,
+            offset: 0,
+        };
+        call("directory", async move { a.directory(q).await }).unwrap()
+    };
+    let channels = page(DirectoryKind::Channels, "", DirectorySort::Name);
+    assert!(channels.rows.len() <= 25);
+    assert!(channels.total >= channels.rows.len() as u64);
+    assert!(
+        channels
+            .rows
+            .iter()
+            .any(|r| r.name == "general" && r.joined),
+        "{channels:?}"
+    );
+    let people = page(DirectoryKind::People, "bob", DirectorySort::Username);
+    let bob = people
+        .rows
+        .iter()
+        .find(|r| r.username.as_deref() == Some("bob"))
+        .unwrap_or_else(|| panic!("{people:?}"));
+    assert_eq!(bob.kind, DirectoryRowKind::User);
+    assert!(!format!("{people:?}").contains('@'), "an e-mail crossed");
+    let teams = page(DirectoryKind::Teams, "", DirectorySort::Members);
+    assert!(
+        teams
+            .rows
+            .iter()
+            .all(|r| matches!(r.kind, DirectoryRowKind::Team { .. }))
+    );
+
+    let check = |name: &str| {
+        let (a, name) = (alice.clone(), name.to_owned());
+        call(
+            "check_room_name",
+            async move { a.check_room_name(name).await },
+        )
+        .unwrap()
+    };
+    use rustket_ffi::NameCheck;
+    assert_eq!(check("general"), NameCheck::Taken);
+    assert_eq!(check(&room.name), NameCheck::Taken);
+    assert_eq!(check(&format!("{}-free", room.name)), NameCheck::Ok);
+    assert_eq!(check("bad name!"), NameCheck::Invalid);
+    assert_eq!(check("  "), NameCheck::Empty);
+    assert_eq!(logout(&alice), Ok(()));
+}
+
+/// The writes of the find slice on the real server: bob makes a public
+/// channel through the facade; alice finds it, opens it as a preview, joins
+/// and posts into it; alice makes a private group with bob and opens her
+/// direct room with bob by user name. Everything made is deleted
+/// afterwards, except the direct room between the two dev users (it exists
+/// already on the dev server).
+#[test]
+fn live_open_create_join() {
+    use rustket_ffi::{JoinOffer, NewRoom, RoomTarget, SendAvailability};
+    let Some(server) = server() else { return };
+    let suffix = rocketchat::ids::random_id_len(10).to_lowercase();
+    let bob_rest = Rest::login(&server, "bob");
+    let alice_rest = Rest::login(&server, "alice");
+    let bob_device = Device::new(&server, "live-writes-bob");
+    let (bob, _bob_rec) = bob_device.signed_in("bob");
+    let channel_name = format!("f7-{suffix}");
+    let (b, n) = (bob.clone(), channel_name.clone());
+    let new = |name: String, private: bool, members: Vec<String>| NewRoom {
+        private,
+        name,
+        topic: Some("f7 topic".into()),
+        members,
+        read_only: false,
+        broadcast: false,
+    };
+    let made = call("create_room", async move {
+        b.create_room(new(n, false, Vec::new())).await
+    });
+    // Removed on every way out, also after an error once the server made it.
+    let _channel_guard = bob_rest.guard_made(&made, &channel_name);
+    let channel = made.unwrap();
+    assert!(row_of(&bob.room_list(), &channel).is_some());
+
+    let alice_device = Device::new(&server, "live-writes-alice");
+    let (alice, alice_rec) = alice_device.signed_in("alice");
+    let (a, n) = (alice.clone(), channel_name.clone());
+    let found = call("find", async move { a.find(n).await }).unwrap();
+    let row = found
+        .rooms
+        .iter()
+        .find(|r| r.rid == channel)
+        .unwrap_or_else(|| panic!("{found:?}"));
+    assert!(!row.joined);
+
+    let obs = support::rooms::RoomRec::new();
+    let (a, o, rid) = (alice.clone(), obs.clone(), channel.clone());
+    let room = call("open_target", async move {
+        a.open_target(RoomTarget::Room { rid }, o).await
+    })
+    .unwrap();
+    assert_eq!(room.rid(), channel);
+    let header = room.snapshot().header;
+    assert_eq!(header.send, SendAvailability::NotJoined);
+    assert_eq!(
+        header.join,
+        Some(JoinOffer {
+            code_required: false
+        })
+    );
+    assert_eq!(header.topic.as_deref(), Some("f7 topic"));
+    assert!(row_of(&alice.room_list(), &channel).is_none());
+
+    let r = room.clone();
+    call("join", async move { r.join(None).await }).unwrap();
+    let header = room.snapshot().header;
+    assert_eq!(header.send, SendAvailability::Allowed);
+    assert_eq!(header.join, None);
+    assert!(row_of(&alice.room_list(), &channel).is_some());
+    let msg = unique("f7-hello");
+    let (r, t) = (room.clone(), msg.clone());
+    let id = call("send", async move { r.send(t, Default::default()).await }).unwrap();
+    wait_timeline(&obs, "alice's message sent", |t| {
+        t.rows
+            .iter()
+            .any(|r| r.id == id && r.delivery == Delivery::Sent)
+    });
+    room.detach();
+
+    let group_name = format!("f7-{suffix}-p");
+    let (a, n) = (alice.clone(), group_name.clone());
+    let made = call("create_room", async move {
+        a.create_room(new(n, true, vec!["bob".into()])).await
+    });
+    let _group_guard = alice_rest.guard_made(&made, &group_name);
+    let group = made.unwrap();
+    assert!(row_of(&alice.room_list(), &group).is_some());
+    let (room, _obs) = open(&alice, &group);
+    assert_eq!(room.snapshot().header.kind, rustket_ffi::RoomKind::Private);
+    room.detach();
+    // The name is taken now.
+    let (a, n) = (alice.clone(), group_name.clone());
+    assert_eq!(
+        call("create_room", async move {
+            a.create_room(new(n, true, Vec::new())).await
+        }),
+        Err(FfiError::Refused {
+            refusal: rustket_ffi::Refusal::NameTaken
+        })
+    );
+
+    let obs = support::rooms::RoomRec::new();
+    let (a, o) = (alice.clone(), obs.clone());
+    let dm = call("open_target", async move {
+        a.open_target(
+            RoomTarget::User {
+                username: "@bob".into(),
+            },
+            o,
+        )
+        .await
+    })
+    .unwrap();
+    assert_eq!(dm.snapshot().header.kind, rustket_ffi::RoomKind::Direct);
+    wait_list(&alice_rec, "the direct room listed", |l| {
+        row_of(l, &dm.rid()).is_some()
+    });
+    dm.detach();
+    assert_eq!(logout(&alice), Ok(()));
+    assert_eq!(logout(&bob), Ok(()));
+}

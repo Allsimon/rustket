@@ -381,7 +381,51 @@ pub struct AccountSnapshot {
     /// The login screen; set while the account is signed out, `Restoring`
     /// or `WaitingForSecrets`, not when `Failed`. Look at `phase` first.
     pub login: Option<LoginScreen>,
+    /// What the signed-in user may start or browse; all false while signed
+    /// out and until the server's permissions are loaded.
+    pub abilities: Abilities,
 }
+
+/// What the signed-in user may do, from the server's permissions and the
+/// user's roles (republished with the state whenever they change). Show a
+/// button or a directory tab only when its ability is on: the calls it
+/// starts refuse with `Refused { NotAllowed }` otherwise.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, uniffi::Record)]
+pub struct Abilities {
+    /// Create a public channel (`create-c`).
+    pub create_channel: bool,
+    /// Create a private group (`create-p`).
+    pub create_private: bool,
+    /// Start a direct message (`create-d`).
+    pub create_direct: bool,
+    /// Browse the directory's channels (`view-c-room`). Its teams need no
+    /// permission.
+    pub directory_rooms: bool,
+    /// Browse the directory's people (`view-outside-room` and
+    /// `view-d-room`).
+    pub directory_people: bool,
+}
+
+impl Abilities {
+    /// The abilities in `ws` (all false while its permissions are not
+    /// loaded: a permission the workspace does not know is not granted).
+    pub(crate) fn of(ws: &rustket_core::Workspace) -> Self {
+        use rustket_core::permissions::{self as p, has_permission};
+        Self {
+            create_channel: p::can_create_channel(ws),
+            create_private: p::can_create_group(ws),
+            create_direct: p::can_create_dm(ws),
+            directory_rooms: has_permission(ws, p::ids::VIEW_C_ROOM, None),
+            directory_people: has_permission(ws, VIEW_OUTSIDE_ROOM, None)
+                && has_permission(ws, VIEW_D_ROOM, None),
+        }
+    }
+}
+
+/// The server's permissions behind the directory's people
+/// (`browseChannels.ts`, `getUsers`).
+const VIEW_OUTSIDE_ROOM: &str = "view-outside-room";
+const VIEW_D_ROOM: &str = "view-d-room";
 
 /// Where an account is in its life: signing in, signed in, failed.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]

@@ -355,6 +355,7 @@ fn suspend(actor: &mut Actor) -> Option<Closing> {
         actor.life.net_due = None;
         actor.timers.abort_all();
         browser::suspend(actor);
+        super::find::suspended(actor);
         rooms::drop_watches(actor);
         if let Some(closing) = session::stop(actor) {
             actor.life.closing = Some(closing);

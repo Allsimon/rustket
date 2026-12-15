@@ -186,6 +186,18 @@ pub enum Refusal {
     /// paging). A refusal of a thread call by the server stays
     /// `NotAllowed`. Sentence: "Threads are turned off on this server."
     ThreadsOff,
+    /// A room of that name exists already, possibly archived
+    /// (`Account.create_room`; the server's `error-duplicate-channel-name`,
+    /// `error-archived-duplicate-name`). Sentence: "This name is taken."
+    NameTaken,
+    /// The server's name rules refuse the name (`Account.create_room`:
+    /// checked first as `check_room_name` reads them, then the server's
+    /// `error-invalid-room-name`). Sentence: "This name cannot be used."
+    NameInvalid,
+    /// The room asks for a join code and the one given was missing or
+    /// wrong (`Room.join`; the server's `error-code-required`,
+    /// `error-code-invalid`). Sentence: "The code is wrong."
+    WrongJoinCode,
     /// Another refusal of the server, without a kind of its own.
     Other,
 }
@@ -549,6 +561,12 @@ fn refusal_of(code: Option<&str>) -> Refusal {
             Refusal::UploadsOff
         }
         "error-file-too-large" => Refusal::FileTooLarge,
+        "error-duplicate-channel-name" | "error-archived-duplicate-name" => Refusal::NameTaken,
+        "error-invalid-room-name" => Refusal::NameInvalid,
+        "error-code-required" | "error-code-invalid" => Refusal::WrongJoinCode,
+        // A workspace that requires encrypted private groups: this version
+        // creates none.
+        "error-encrypted-private-rooms-enforced" => Refusal::NotAllowed,
         "error-invalid-file-type" => Refusal::FileTypeNotAllowed,
         // An app installed on the server refused the file.
         "error-app-prevented" => Refusal::NotAllowed,
@@ -1065,7 +1083,23 @@ mod tests {
             ),
             (
                 r#"{"success":false,"error":"A channel with name 'secret plans' exists [error-duplicate-channel-name]","errorType":"error-duplicate-channel-name"}"#,
-                Refusal::Other,
+                Refusal::NameTaken,
+            ),
+            (
+                r#"{"success":false,"error":"There's an archived channel with name secret [error-archived-duplicate-name]","errorType":"error-archived-duplicate-name"}"#,
+                Refusal::NameTaken,
+            ),
+            (
+                r#"{"success":false,"error":"secret plans is not a valid room name. [error-invalid-room-name]","errorType":"error-invalid-room-name"}"#,
+                Refusal::NameInvalid,
+            ),
+            (
+                r#"{"success":false,"error":"Invalid code [error-code-invalid]","errorType":"error-code-invalid","details":{"method":"joinRoom"}}"#,
+                Refusal::WrongJoinCode,
+            ),
+            (
+                r#"{"success":false,"error":"Code required [error-code-required]","errorType":"error-code-required"}"#,
+                Refusal::WrongJoinCode,
             ),
         ] {
             let mapped = FfiError::of_action(&E::from_response(400, None, body.as_bytes()));

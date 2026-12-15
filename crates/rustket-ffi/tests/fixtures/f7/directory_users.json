@@ -1,0 +1,27 @@
+{
+  "result": [
+    {
+      "_id": "SLiu9igvh94B9T9Xu",
+      "createdAt": "2026-11-07T15:59:48.056Z",
+      "username": "bob",
+      "name": "Bob"
+    },
+    {
+      "_id": "7j72ZLvMHKiAeuv9k",
+      "createdAt": "2026-12-03T10:56:50.112Z",
+      "username": "jonas",
+      "name": "Jonas Berg",
+      "avatarETag": "XW37C3Rs9BTfptv3L"
+    },
+    {
+      "_id": "vvZtZfwJPSs79RgfJ",
+      "createdAt": "2026-11-15T15:39:01.802Z",
+      "username": "sb-1794757141761-e69i",
+      "name": "Real sb-1794757141761-e69i"
+    }
+  ],
+  "count": 3,
+  "offset": 0,
+  "total": 3,
+  "success": true
+}

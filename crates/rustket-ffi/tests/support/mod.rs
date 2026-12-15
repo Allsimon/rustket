@@ -3,6 +3,7 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 pub mod account;
+pub mod find;
 pub mod live;
 pub mod mock_rc;
 pub mod rooms;

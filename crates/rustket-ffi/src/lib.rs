@@ -58,6 +58,10 @@ pub use account::{Account, AccountObserver};
 pub use dto::account::*;
 pub use dto::actions::{MessageAction, ReactionUsers, Reactor, WhoReacted};
 pub use dto::attachment::{Attachment, AttachmentContent, FileMedia};
+pub use dto::find::{
+    DirectoryKind, DirectoryPage, DirectoryQuery, DirectoryRow, DirectoryRowKind, DirectorySort,
+    FindResults, FoundPerson, FoundRoom, NameCheck, NewRoom, RoomTarget, UserRow,
+};
 pub use dto::rich::{BlockKind, EmojiRef, MentionKind, MentionRef, RichText, TextBlock, TextSpan};
 pub use dto::room_list::{
     BadgeVariant, FoldedMark, Indicator, PreviewKind, RoomKind, RoomListPrefs, RoomListSnapshot,
@@ -66,9 +70,9 @@ pub use dto::room_list::{
 pub use dto::text::{LocalizedText, TextArg, TextLabel, TextValue};
 pub use dto::thread_list::{ThreadFilter, ThreadListRow, ThreadListSnapshot};
 pub use dto::timeline::{
-    Asset, Author, Delivery, FollowState, MAX_UNREAD_THREADS, MessageBody, MessageRow, Participant,
-    ReactionStub, RoomClosedReason, RoomHeader, RoomReading, SendAvailability, SendOptions,
-    ThreadInfo, ThreadMark, ThreadSummary, TimelineSnapshot, UploadAvailability,
+    Asset, Author, Delivery, FollowState, JoinOffer, MAX_UNREAD_THREADS, MessageBody, MessageRow,
+    Participant, ReactionStub, RoomClosedReason, RoomHeader, RoomReading, SendAvailability,
+    SendOptions, ThreadInfo, ThreadMark, ThreadSummary, TimelineSnapshot, UploadAvailability,
 };
 pub use dto::upload::{FileOptions, FileToSend, UploadRow, UploadState};
 pub use error::{AuthRejection, ErrorInfo, ErrorKind, FfiError, Refusal, StorageFailure};

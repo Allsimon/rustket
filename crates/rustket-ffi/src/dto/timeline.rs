@@ -171,6 +171,19 @@ pub struct RoomHeader {
     /// The server's largest file in bytes (`FileUpload_MaxFileSize`);
     /// `None` without a limit. A larger file is refused `FileTooLarge`.
     pub upload_max_bytes: Option<u64>,
+    /// The user has not joined the room (`send` is `NotJoined`, a preview)
+    /// and may join it with `Room.join`: a channel, or a discussion.
+    /// `None` otherwise, and always on a thread handle (join on the room's
+    /// handle).
+    pub join: Option<JoinOffer>,
+}
+
+/// How a previewed room may be joined (`RoomHeader.join`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct JoinOffer {
+    /// The room asks for a join code (its password) and the user may not
+    /// join without one: ask for it and pass it to `Room.join`.
+    pub code_required: bool,
 }
 
 /// Whether the user can send a file into the room (`RoomHeader.upload`).
@@ -716,7 +729,9 @@ pub(crate) fn thread_snapshot(input: &ThreadInput<'_>) -> Option<TimelineSnapsho
             .cloned()
             .unwrap_or_else(|| generic_error(e))
     });
-    let header = header(ws, input.url, input.rid, real_names, input.scheme);
+    let mut header = header(ws, input.url, input.rid, real_names, input.scheme);
+    // A thread handle joins nothing (`Room.join` refuses it).
+    header.join = None;
     let following = t
         .parent()
         .filter(|p| header.threads && p.t.as_deref() != Some("rm"))
@@ -909,6 +924,11 @@ pub(crate) fn header(
         UploadAvailability::Allowed
     };
     let upload_max_bytes = ws.settings().file_upload_max_size();
+    let join = (send == SendAvailability::NotJoined && permissions::can_join(ws, rid)).then(|| {
+        JoinOffer {
+            code_required: permissions::needs_join_code(ws, rid),
+        }
+    });
     let Some(entry) = ws.room(rid) else {
         // Not synced yet (a room opened from a link).
         return RoomHeader {
@@ -931,6 +951,7 @@ pub(crate) fn header(
             unread_threads,
             upload,
             upload_max_bytes,
+            join,
         };
     };
     // Drawn as the room-list row is (`room_list::item`), without the row's
@@ -976,6 +997,7 @@ pub(crate) fn header(
         unread_threads,
         upload,
         upload_max_bytes,
+        join,
     }
 }
 
@@ -2295,6 +2317,7 @@ mod tests {
                 unread_threads: Vec::new(),
                 upload: UploadAvailability::Allowed,
                 upload_max_bytes: Some(104_857_600),
+                join: None,
             }
         );
 
@@ -2415,6 +2438,7 @@ mod tests {
                 unread_threads: Vec::new(),
                 upload: UploadAvailability::Blocked,
                 upload_max_bytes: Some(104_857_600),
+                join: None,
             }
         );
     }

@@ -37,6 +37,7 @@ use super::actor::{Actor, Cmd, Done, Reply};
 use super::reading;
 
 mod lists;
+mod targets;
 mod threads;
 mod uploads;
 
@@ -47,6 +48,7 @@ use crate::error::{ErrorInfo, Refusal};
 use crate::room::{Room, RoomObserver, RoomShared};
 use crate::thread_list::ListShared;
 use crate::{FfiError, runtime};
+pub(crate) use targets::JoinCode;
 pub(super) use threads::HandleKind;
 use threads::{OpenThread, Opening};
 pub(crate) use uploads::UploadOp;
@@ -177,11 +179,35 @@ pub(crate) enum RoomCmd {
         handle: u64,
         cmd: super::actions::ActCmd,
     },
+    /// `Account.open_target`: handle `handle`, whose room the result names.
+    /// No `Debug`: the target's names are the user's.
+    OpenTarget {
+        target: crate::dto::find::RoomTarget,
+        handle: u64,
+        shared: Arc<RoomShared>,
+        reply: Reply<()>,
+    },
+    /// `Account.create_room`. No `Debug`: the texts are the user's.
+    Create {
+        room: crate::dto::find::NewRoom,
+        reply: Reply<String>,
+    },
+    /// `Room.join`. No `Debug`: the code is the room's password.
+    Join {
+        handle: u64,
+        code: Option<JoinCode>,
+        reply: Reply<()>,
+    },
     /// The facade's tests: row (e)'s grace period (`None` keeps it) and a
     /// step of the rooms' clock ([`now`]).
     TestClock {
         grace: Option<Duration>,
         advance: Duration,
+    },
+    /// The facade's tests: how long a creation or a join waits for the
+    /// user's subscription (`targets`).
+    TestWait {
+        wait: Duration,
     },
 }
 
@@ -226,6 +252,8 @@ pub(crate) enum RoomDone {
     Act(super::actions::ActDone),
     /// Upload work came back (`uploads`).
     Upload(uploads::UpDone),
+    /// A write of `targets` came back.
+    Target(targets::TargetDone),
     /// Row (e)'s grace period of an open room ended ([`Grace`]).
     GraceOver {
         epoch: u64,
@@ -327,6 +355,8 @@ pub(super) struct RoomsState {
     prefs: Option<(u64, Prefs)>,
     /// The account's uploads, by room and thread (`uploads`).
     uploads: uploads::Uploads,
+    /// Opens, creations and joins whose request runs (`targets`).
+    targets: targets::Targets,
     /// The reading rule the open rooms last followed
     /// (`ui.mark_read_on_open`), to act when it changes.
     rule: Option<bool>,
@@ -645,6 +675,19 @@ pub(super) fn handle(actor: &mut Actor, cmd: RoomCmd) {
             }
         }
         RoomCmd::Act { handle, cmd } => super::actions::handle(actor, handle, cmd),
+        RoomCmd::OpenTarget {
+            target,
+            handle,
+            shared,
+            reply,
+        } => targets::open_target(actor, target, handle, shared, reply),
+        RoomCmd::Create { room, reply } => targets::create(actor, room, reply),
+        RoomCmd::Join {
+            handle,
+            code,
+            reply,
+        } => targets::join(actor, handle, code, reply),
+        RoomCmd::TestWait { wait } => targets::set_wait(actor, wait),
         RoomCmd::TestClock { grace, advance } => {
             if grace.is_some() {
                 actor.rooms.grace = grace;
@@ -712,6 +755,7 @@ pub(super) fn done(actor: &mut Actor, done: RoomDone) {
         }
         RoomDone::Act(done) => super::actions::done(actor, done),
         RoomDone::Upload(done) => uploads::done(actor, done),
+        RoomDone::Target(done) => targets::done(actor, done),
         RoomDone::Resolved {
             epoch,
             handle,
@@ -1015,8 +1059,11 @@ fn room_filled(actor: &mut Actor, b: &RoomBefore) {
 /// The session goes (the app is suspended): every open room drops its
 /// watch, which unsubscribes; the next session's [`on_reconnect`] watches
 /// again. What was reported before counts no more (rule B), and every open
-/// room catches up ([`start_catch_up`]).
+/// room catches up ([`start_catch_up`]). A creation or a join waiting for
+/// its subscription answers its read's error (`targets::suspended`).
 pub(super) fn drop_watches(actor: &mut Actor) {
+    // No session brings a subscription now.
+    targets::suspended(actor);
     start_catch_up(actor);
     threads::suspended(actor);
     for rid in open_rids(actor) {
@@ -1051,6 +1098,7 @@ pub(super) fn workspace_replaced(actor: &mut Actor) {
     actor.rooms.lists.clear();
     actor.rooms.failed.clear();
     uploads::clear(actor);
+    targets::workspace_replaced(actor);
     // A dropped reply would reach its caller as `AccountStopped`.
     for (_, o) in std::mem::take(&mut actor.rooms.opening) {
         answer(actor, o.reply, Err(FfiError::NotSignedIn));
@@ -1106,6 +1154,7 @@ pub(super) fn after_changes(actor: &mut Actor, changes: &Changes) {
     if changes.areas.contains(Dirty::TIMELINES) || !changes.rooms.is_empty() {
         prune_failed(actor);
     }
+    targets::check_waits(actor);
     publish(actor);
     uploads::publish(actor);
 }
@@ -1213,6 +1262,7 @@ fn close_handle(actor: &mut Actor, handle: u64) {
         // The caller stopped waiting: its answer, when it comes, opens
         // nothing.
         actor.rooms.opening.remove(&handle);
+        targets::forget(actor, handle);
         return;
     };
     let rid = match of {

@@ -1,0 +1,132 @@
+{
+  "users": [],
+  "rooms": [
+    {
+      "_id": "6b07ebf5941c9f15775d3633",
+      "fname": "core-in-1795681269256-zna7",
+      "name": "core-in-1795681269256-zna7",
+      "t": "c",
+      "lastMessage": {
+        "_id": "DQRHtxMaYnDkumdXL",
+        "msg": "@all heads up",
+        "rid": "6b07ebf5941c9f15775d3633",
+        "ts": "2026-11-26T08:21:11.727Z",
+        "u": {
+          "_id": "rPtrpnTDwryHfekQf",
+          "username": "core-inb-1795681267878-qjju",
+          "name": "Name core-inb-1795681267878-qjju"
+        },
+        "_updatedAt": "2026-11-26T08:21:11.950Z",
+        "md": [
+          {
+            "type": "PARAGRAPH",
+            "value": [
+              {
+                "type": "MENTION_USER",
+                "value": {
+                  "type": "PLAIN_TEXT",
+                  "value": "all"
+                }
+              },
+              {
+                "type": "PLAIN_TEXT",
+                "value": " heads up"
+              }
+            ]
+          }
+        ],
+        "mentions": [
+          {
+            "_id": "all",
+            "username": "all"
+          }
+        ],
+        "channels": [],
+        "urls": []
+      }
+    },
+    {
+      "_id": "6af68c5ed8438713876e971c",
+      "fname": "design",
+      "name": "design",
+      "t": "c",
+      "lastMessage": {
+        "rid": "6af68c5ed8438713876e971c",
+        "msg": "On it",
+        "ts": "2026-11-13T04:04:51.462Z",
+        "u": {
+          "_id": "ZedCqshJg54xQekjG",
+          "username": "priya",
+          "name": "Priya Raman"
+        },
+        "_id": "Y926xqCbKYw3nsLxQ",
+        "_updatedAt": "2026-11-13T04:04:51.466Z",
+        "md": [
+          {
+            "type": "PARAGRAPH",
+            "value": [
+              {
+                "type": "PLAIN_TEXT",
+                "value": "On it"
+              }
+            ]
+          }
+        ],
+        "mentions": [],
+        "channels": [],
+        "urls": []
+      }
+    },
+    {
+      "_id": "6af68c5ed8438713876e9715",
+      "fname": "engineering",
+      "name": "engineering",
+      "t": "c",
+      "lastMessage": {
+        "rid": "6af68c5ed8438713876e9715",
+        "msg": "**Heads-up:** the staging database is in maintenance tonight at 22:00 UTC. _Expect about 5 minutes of read-only mode._",
+        "ts": "2026-11-13T04:04:50.380Z",
+        "u": {
+          "_id": "BH4ZNw8AYiBsoksKC",
+          "username": "sam",
+          "name": "Sam Okafor"
+        },
+        "_id": "NqPcGnHh8XzjwT5dJ",
+        "_updatedAt": "2026-11-13T04:04:50.385Z",
+        "md": [
+          {
+            "type": "PARAGRAPH",
+            "value": [
+              {
+                "type": "BOLD",
+                "value": [
+                  {
+                    "type": "PLAIN_TEXT",
+                    "value": "Heads-up:"
+                  }
+                ]
+              },
+              {
+                "type": "PLAIN_TEXT",
+                "value": " the staging database is in maintenance tonight at 22:00 UTC. "
+              },
+              {
+                "type": "ITALIC",
+                "value": [
+                  {
+                    "type": "PLAIN_TEXT",
+                    "value": "Expect about 5 minutes of read-only mode."
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "mentions": [],
+        "channels": [],
+        "urls": []
+      }
+    }
+  ],
+  "success": true
+}
