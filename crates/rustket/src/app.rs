@@ -1372,6 +1372,7 @@ impl App {
                 Ok(()) => Task::none(),
                 Err(e) => {
                     tracing::warn!(server = %sid, error = %e, "rooms.favorite failed");
+                    use crate::room::panel::common::RoomActionView as _;
                     let title = crate::room::panel::common::RoomAction::Favorite(on).label();
                     self.toast(
                         BannerKind::Error,

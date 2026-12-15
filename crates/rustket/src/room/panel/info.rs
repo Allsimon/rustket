@@ -13,7 +13,7 @@ use rustket_ui::theme::{SPACE_1, SPACE_2, SPACE_3, SPACE_4, TEXT_TITLE, font_sem
 use rustket_ui::widget::{ChipKind, divider};
 
 use super::Kind;
-use super::common::{self, RoomAction};
+use super::common::{self, RoomAction, RoomActionView};
 use crate::error::Res;
 use crate::room::timeline::{Viewer, ViewerMsg};
 use crate::room::{Action, Effect, UpdateCtx, ViewCtx};

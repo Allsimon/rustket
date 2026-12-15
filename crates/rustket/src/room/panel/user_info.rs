@@ -1,14 +1,14 @@
 //! User profile (`users.info`) with direct message / mention and, when
 //! permitted in this room, moderation actions.
 
-use chrono::{FixedOffset, Utc};
 use iced::widget::{column, container, row, scrollable, text};
 use iced::{Alignment, Element, Length};
-use rocketchat::models::{RoomType, User, UserStatus};
+use rocketchat::models::{RoomType, User};
 use rocketchat::rest::UserLookup;
 use rust_i18n::t;
 use rustket_core::own_state::{self, OwnState};
 use rustket_core::permissions::{self, ids};
+use rustket_core::room_details;
 use rustket_core::workspace::{Changes, Workspace};
 use rustket_ui::icon::Icon;
 use rustket_ui::style;
@@ -283,24 +283,7 @@ fn report_card<'a>(username: &str, r: &'a ReportDraft) -> Element<'a, Msg> {
     .into()
 }
 
-/// `HH:MM` at the user's UTC offset (hours).
-pub fn local_time(offset_hours: f64, clock_24h: bool) -> Option<String> {
-    let secs = (offset_hours * 3600.0).round() as i32;
-    let tz = FixedOffset::east_opt(secs)?;
-    let now = Utc::now().with_timezone(&tz);
-    let time = if clock_24h {
-        now.format("%H:%M").to_string()
-    } else {
-        now.format("%-I:%M %p").to_string()
-    };
-    let sign = if secs < 0 { '-' } else { '+' };
-    let (h, m) = (secs.abs() / 3600, (secs.abs() % 3600) / 60);
-    Some(if m == 0 {
-        format!("{time} (UTC{sign}{h})")
-    } else {
-        format!("{time} (UTC{sign}{h}:{m:02})")
-    })
-}
+pub use rustket_core::room_details::local_time;
 
 /// User info beside a list of several rooms' messages (All unreads,
 /// Activity, Later): a click on a name there shows who it is without
@@ -493,12 +476,7 @@ impl UserInfo {
             Msg::Roles(r) => {
                 match r {
                     Ok(list) => {
-                        let username = self.username.as_str();
-                        self.room_roles = list
-                            .into_iter()
-                            .find(|r| r.u.username.as_deref() == Some(username))
-                            .map(|r| r.roles)
-                            .unwrap_or_default();
+                        self.room_roles = room_details::roles_of(list, &self.username);
                         self.roles_state = RolesState::Loaded;
                     }
                     Err(e) => {
@@ -700,18 +678,8 @@ impl UserInfo {
         };
         let ws = ctx.workspace;
         let name = user.display_name().to_owned();
-        let status = ws
-            .presence()
-            .get(&user.id)
-            .map(|p| p.status)
-            .or(user.status)
-            .unwrap_or(UserStatus::Offline);
-        let status_text = ws
-            .presence()
-            .get(&user.id)
-            .and_then(|p| p.status_text.clone())
-            .or(user.status_text.clone())
-            .filter(|s| !s.trim().is_empty());
+        let status = room_details::user_status(ws, &user.id, user.status);
+        let status_text = room_details::user_status_text(ws, &user.id, user.status_text.as_deref());
 
         // Same initials as the header and the sidebar.
         let avatar_name = common::user_display(
@@ -753,7 +721,7 @@ impl UserInfo {
             .map(|r| (common::role_label(r), ChipKind::Primary))
             .collect();
         for r in user.roles.iter().flatten() {
-            if r != "user" {
+            if room_details::card_server_role(r) {
                 roles.push((common::role_label(r), ChipKind::Neutral));
             }
         }
@@ -1062,14 +1030,6 @@ mod tests {
         assert_eq!(block_offer(&ws, "r", "u-dev", "dev"), None);
         assert!(can_report(&ws, "u-dev"));
         assert!(!can_report(&ws, "me"));
-    }
-
-    #[test]
-    fn local_time_formats_offset() {
-        let s = local_time(5.5, true).unwrap();
-        assert!(s.ends_with("(UTC+5:30)"), "{s}");
-        let s = local_time(-3.0, true).unwrap();
-        assert!(s.ends_with("(UTC-3)"), "{s}");
     }
 
     /// Opening or closing the panel keeps the main view's widget state

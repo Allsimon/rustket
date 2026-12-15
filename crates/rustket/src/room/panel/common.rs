@@ -4,10 +4,9 @@
 use chrono::Local;
 use iced::widget::{button, column, container, mouse_area, row, scrollable, text, text_input};
 use iced::{Alignment, Element, Length, Theme};
-use rocketchat::models::{RoomType, UserStatus};
-use rocketchat::{RcDate, RestClient};
+use rocketchat::RcDate;
+use rocketchat::models::UserStatus;
 use rust_i18n::t;
-use rustket_core::permissions;
 use rustket_core::room_list;
 use rustket_core::workspace::Workspace;
 use rustket_ui::icon::{self, Icon};
@@ -24,23 +23,30 @@ use rustket_ui::widget::{
 use crate::error::Failure;
 use crate::room::{Effect, ViewCtx};
 
-/// Room-level actions offered by the header menu and the info panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RoomAction {
-    Favorite(bool),
-    MarkRead,
-    Hide,
-    Leave,
-    Delete,
+pub use rustket_core::room_details::{RoomAction, is_favorite, room_action_allowed};
+
+/// The desktop's side of a [`RoomAction`]: whether it asks first, its
+/// texts, icon and the effects after it succeeded.
+pub trait RoomActionView: Copy {
+    /// Actions that ask for confirmation first.
+    fn needs_confirm(self) -> bool;
+    fn confirm_text(self, room: &str) -> String;
+    fn label(self) -> String;
+    fn icon(self) -> Icon;
+    fn danger(self) -> bool;
+    /// Toast after success (`None`: nothing to say).
+    fn done_text(self) -> Option<String>;
+    /// Effects after the action succeeded: a toast, and leaving a hidden room
+    /// (it is gone from the sidebar; the web navigates home).
+    fn done_action<M>(self) -> crate::room::Action<M>;
 }
 
-impl RoomAction {
-    /// Actions that ask for confirmation first.
-    pub fn needs_confirm(self) -> bool {
+impl RoomActionView for RoomAction {
+    fn needs_confirm(self) -> bool {
         matches!(self, Self::Hide | Self::Leave | Self::Delete)
     }
 
-    pub fn confirm_text(self, room: &str) -> String {
+    fn confirm_text(self, room: &str) -> String {
         match self {
             Self::Hide => t!("room_panel.confirm_hide", room = room).into_owned(),
             Self::Leave => t!("room_panel.confirm_leave", room = room).into_owned(),
@@ -49,7 +55,7 @@ impl RoomAction {
         }
     }
 
-    pub fn label(self) -> String {
+    fn label(self) -> String {
         match self {
             Self::Favorite(true) => t!("room_panel.favorite"),
             Self::Favorite(false) => t!("room_panel.unfavorite"),
@@ -61,7 +67,7 @@ impl RoomAction {
         .into_owned()
     }
 
-    pub fn icon(self) -> Icon {
+    fn icon(self) -> Icon {
         match self {
             Self::Favorite(true) => Icon::Star,
             Self::Favorite(false) => Icon::StarOff,
@@ -72,22 +78,11 @@ impl RoomAction {
         }
     }
 
-    pub fn danger(self) -> bool {
+    fn danger(self) -> bool {
         matches!(self, Self::Leave | Self::Delete)
     }
 
-    pub async fn run(self, rest: RestClient, rid: String) -> rocketchat::Result<()> {
-        match self {
-            Self::Favorite(f) => rest.rooms_favorite(&rid, f).await,
-            Self::MarkRead => rest.subscriptions_read(&rid).await,
-            Self::Hide => rest.rooms_hide(&rid).await,
-            Self::Leave => rest.rooms_leave(&rid).await,
-            Self::Delete => rest.rooms_delete(&rid).await,
-        }
-    }
-
-    /// Toast after success (`None`: nothing to say).
-    pub fn done_text(self) -> Option<String> {
+    fn done_text(self) -> Option<String> {
         match self {
             Self::Favorite(_) | Self::MarkRead => None,
             Self::Hide => Some(t!("room_panel.hidden_ok").into_owned()),
@@ -95,12 +90,8 @@ impl RoomAction {
             Self::Delete => Some(t!("room_panel.deleted_ok").into_owned()),
         }
     }
-}
 
-impl RoomAction {
-    /// Effects after the action succeeded: a toast, and leaving a hidden room
-    /// (it is gone from the sidebar; the web navigates home).
-    pub fn done_action<M>(self) -> crate::room::Action<M> {
+    fn done_action<M>(self) -> crate::room::Action<M> {
         let mut out = match self.done_text() {
             Some(s) => crate::room::Action::effect(ok_toast(s)),
             None => crate::room::Action::none(),
@@ -110,32 +101,6 @@ impl RoomAction {
         }
         out
     }
-}
-
-/// Whether `action` is offered for `rid` (the web client's rules).
-pub fn room_action_allowed(ws: &Workspace, rid: &str, action: RoomAction) -> bool {
-    let Some(entry) = ws.room(rid) else {
-        return false;
-    };
-    let joined = entry.sub.is_some();
-    match action {
-        RoomAction::Favorite(_) => joined && ws.settings().bool_or("Favorite_Rooms", true),
-        RoomAction::Hide => joined,
-        RoomAction::MarkRead => entry.sub.as_ref().is_some_and(|s| s.unread > 0 || s.alert),
-        RoomAction::Leave => {
-            let perm = match entry.room_type() {
-                RoomType::Channel => "leave-c",
-                RoomType::Private => "leave-p",
-                _ => return false,
-            };
-            joined && permissions::has_permission(ws, perm, Some(rid))
-        }
-        RoomAction::Delete => permissions::can_delete_room(ws, rid),
-    }
-}
-
-pub fn is_favorite(ws: &Workspace, rid: &str) -> bool {
-    ws.subscription(rid).is_some_and(|s| s.f)
 }
 
 /// User-facing text of a failed call, with friendlier wording for known codes.
