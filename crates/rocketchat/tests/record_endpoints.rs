@@ -8,6 +8,7 @@
 
 mod common;
 
+use common::bodies::{call_info, call_member_id, with_pad};
 use common::{Chunks, chunk, serve_stream};
 use rocketchat::bound;
 use rocketchat::models::admin::{
@@ -983,6 +984,148 @@ async fn service_room_with_dropped_fields_is_unreadable() {
     );
 }
 
+/// The user's subscription to a service room, with `fields` as its
+/// `customFields`, as `subscriptions.getOne` answers.
+fn recovery_body(rid: &str, owner: &str, fields: &Value) -> String {
+    json!({"subscription": {"_id": "s", "rid": rid, "t": "p", "u": {"_id": owner},
+        "roles": ["owner"], "open": false, "customFields": fields}, "success": true})
+    .to_string()
+}
+
+/// The recovery read keeps `customFields` the gate drops (300 KiB): the
+/// same answer that the subscription's gate leaves unreadable gives the
+/// whole fields, the account's own.
+#[tokio::test]
+async fn service_recovery_reads_past_the_gate_bound() {
+    let fields = json!({"rustketService": {"v": 1, "owner": "U1"}, "pad": "x".repeat(300 * 1024),
+        "rustketOther": {"keep": [1, 2]}});
+    let c = serve(&recovery_body("R", "U1", &fields)).await;
+    let e = c.read_service_subscription("R").await.unwrap_err();
+    assert!(matches!(e, Error::ServiceDataUnreadable), "{e:?}");
+    let r = c
+        .read_service_fields_for_recovery("R")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.rid(), "R");
+    assert!(!r.is_over());
+    let f = r.clone().into_fields_of("U1").unwrap();
+    assert_eq!(f.to_custom_fields(), fields);
+    assert!(r.into_fields_of("U2").is_none(), "another user's");
+    // Not subscribed (left, deleted): nothing.
+    let c = serve(r#"{"subscription": null, "success": true}"#).await;
+    assert!(
+        c.read_service_fields_for_recovery("R")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// Past its own bound (4 MiB of JSON, depth 16) the room stays
+/// unreadable; an id past 255 bytes is refused; a subscription without the
+/// shape of the user's own service room gives no fields.
+#[tokio::test]
+async fn service_recovery_stops_past_its_own_bound() {
+    use rocketchat::models::RECOVERY_FIELDS_MAX;
+    let marker = json!({"v": 1, "owner": "U1"});
+    let padded = |n: usize| json!({"rustketService": marker, "pad": "x".repeat(n)});
+    // At the bound (the gate's count: the string and its two quotes, the
+    // key and four, the objects' braces) and one byte past it.
+    let fixed = 2 + ("rustketService".len() + 4) + ("pad".len() + 4) + 2;
+    let marker_len = 2 + ("v".len() + 4) + 20 + ("owner".len() + 4) + 4;
+    let at = RECOVERY_FIELDS_MAX - fixed - marker_len;
+    let c = serve(&recovery_body("R", "U1", &padded(at))).await;
+    let r = c.read_service_fields_for_recovery("R").await.unwrap();
+    assert!(r.unwrap().into_fields_of("U1").is_some(), "within");
+    let c = serve(&recovery_body("R", "U1", &padded(at + 1))).await;
+    let e = c.read_service_fields_for_recovery("R").await.unwrap_err();
+    assert!(matches!(e, Error::ServiceDataUnreadable), "{e:?}");
+    let c = serve(&recovery_body("R", "U1", &padded(5 << 20))).await;
+    let e = c.read_service_fields_for_recovery("R").await.unwrap_err();
+    assert!(matches!(e, Error::ServiceDataUnreadable), "{e:?}");
+    // Sixteen levels with `customFields` itself, and seventeen.
+    let deep = |n: usize| {
+        let mut d = json!(1);
+        for _ in 0..n {
+            d = json!([d]);
+        }
+        json!({"rustketService": marker, "d": d})
+    };
+    let c = serve(&recovery_body("R", "U1", &deep(14))).await;
+    let r = c.read_service_fields_for_recovery("R").await.unwrap();
+    assert!(r.unwrap().into_fields_of("U1").is_some(), "16 deep");
+    let c = serve(&recovery_body("R", "U1", &deep(15))).await;
+    let e = c.read_service_fields_for_recovery("R").await.unwrap_err();
+    assert!(matches!(e, Error::ServiceDataUnreadable), "{e:?}");
+    // Ids past their bound: refused, never cut.
+    let long = "R".repeat(256);
+    let c = serve(&recovery_body(&long, "U1", &padded(10))).await;
+    let e = c.read_service_fields_for_recovery("R").await.unwrap_err();
+    assert!(matches!(e, Error::Refused), "{e:?}");
+    let c = serve(&recovery_body("R", &"U".repeat(256), &padded(10))).await;
+    let e = c.read_service_fields_for_recovery("R").await.unwrap_err();
+    assert!(matches!(e, Error::Refused), "{e:?}");
+    let at_bound = "R".repeat(255);
+    let c = serve(&recovery_body(&at_bound, "U1", &padded(10))).await;
+    let r = c
+        .read_service_fields_for_recovery("R")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.rid(), at_bound);
+    // Not the shape of the user's own service room.
+    let shaped = |patch: Value| {
+        let mut v: Value = serde_json::from_str(&recovery_body("R", "U1", &padded(10))).unwrap();
+        for (k, x) in patch.as_object().unwrap() {
+            v["subscription"][k] = x.clone();
+        }
+        v.to_string()
+    };
+    for patch in [
+        json!({"t": "c"}),
+        json!({"roles": []}),
+        json!({"prid": "P"}),
+        json!({"teamId": "T"}),
+        json!({"teamMain": true}),
+        json!({"u": {"_id": "U2"}}),
+    ] {
+        let c = serve(&shaped(patch.clone())).await;
+        let r = c
+            .read_service_fields_for_recovery("R")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(r.into_fields_of("U1").is_none(), "{patch}");
+    }
+    let c = serve(&shaped(
+        json!({"prid": null, "teamId": null, "teamMain": false}),
+    ))
+    .await;
+    let r = c
+        .read_service_fields_for_recovery("R")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r.into_fields_of("U1").is_some(), "nulls are absent");
+    // No marker, or a marker naming another user.
+    let c = serve(&recovery_body("R", "U1", &json!({"pad": "x"}))).await;
+    let r = c
+        .read_service_fields_for_recovery("R")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r.into_fields_of("U1").is_none());
+    let other = json!({"rustketService": {"v": 1, "owner": "U2"}});
+    let c = serve(&recovery_body("R", "U1", &other)).await;
+    let r = c
+        .read_service_fields_for_recovery("R")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r.into_fields_of("U1").is_none());
+}
+
 /// `isLastOwner` beside a flattened gated room stays the team's.
 #[tokio::test]
 async fn team_room_of_user_keeps_is_last_owner() {
@@ -1034,39 +1177,6 @@ async fn serve_as(body: &str, uid: Option<&str>) -> RestClient {
     c
 }
 
-/// A `video-conference.info` body of `n` members, `me` first and then
-/// `m1`..; `heavy` sets every field of a member, its strings at their
-/// bounds.
-fn call_info(n: usize, heavy: bool) -> String {
-    let users: Vec<Value> = (0..n)
-        .map(|i| {
-            let mut u = json!({"_id": call_member_id(i), "username": format!("user{i}"),
-                               "ts": "2026-11-08T00:00:00.000Z", "joined": true});
-            if heavy {
-                u["name"] = json!("😀".repeat(bound::MAX_LABEL));
-                u["username"] = json!(format!("{i:0>255}"));
-                u["avatarETag"] = json!("e".repeat(bound::MAX_TOKEN));
-                for k in ["joinedAt", "declinedAt", "leftAt", "ringingAt"] {
-                    u[k] = json!("2026-11-08T00:00:00.000Z");
-                }
-                u["declined"] = json!(false);
-            }
-            u
-        })
-        .collect();
-    json!({"_id": "c1", "type": "videoconference", "rid": "R", "status": 1,
-           "providerName": "jitsi", "users": users, "success": true})
-    .to_string()
-}
-
-fn call_member_id(i: usize) -> String {
-    if i == 0 {
-        "me".to_owned()
-    } else {
-        format!("m{i}")
-    }
-}
-
 /// The member ids of [`call_info`] at the server's places `r`, in order.
 fn server_order(r: std::ops::Range<usize>) -> Vec<String> {
     r.map(call_member_id).collect()
@@ -1105,8 +1215,9 @@ async fn videoconf_info_keeps_the_signed_in_member() {
 
 /// `video-conference.info` reads what the whole-body read gave (the gate's
 /// `Deserialize` on the body), signed in or not: an API error envelope is
-/// [`Error::Api`]; a call whose `_id` is over 255 bytes and a body that is
-/// not an object are [`Error::Json`] with the gate's fixed texts; an object
+/// [`Error::Api`]; a call whose `_id` is over 255 bytes is [`Error::Refused`]
+/// (before: [`Error::Json`] with the gate's refusal text) and a body that is
+/// not an object [`Error::Json`] with the gate's fixed text; an object
 /// without the call's keys, `users` that is not an array and non-object
 /// entries in a long list read as before.
 #[tokio::test]
@@ -1140,6 +1251,7 @@ async fn videoconf_info_errors_as_before() {
         for uid in [Some("me"), None] {
             let r = serve_as(&body, uid).await.videoconf_info("c1").await;
             match (&r, &old) {
+                (Err(Error::Refused), Err(o)) => assert_eq!(o.to_string(), bound::REFUSED_TEXT),
                 (Err(Error::Json(e)), Err(o)) => assert_eq!(e.to_string(), o.to_string()),
                 (Ok(new), Ok(o)) if uid.is_none() || o.users.len() < 1_000 => assert_eq!(new, o),
                 (Ok(new), Ok(o)) => {
@@ -1773,4 +1885,154 @@ async fn files_and_direct_members_through_records() {
     assert_eq!((p.offset, p.total), (25, 60));
     assert!(p.has_more());
     assert!(p.items[1].content.is_none() && p.items[1].content_dropped);
+}
+
+// ===== whole-body records (commit 9a) =====
+
+/// A whole-body record past the element cap is [`Error::Refused`] (the
+/// whole-body parse kept it); a failed envelope past the cap is still the
+/// server's error.
+#[tokio::test]
+async fn a_root_record_past_the_element_cap_is_refused() {
+    let heavy = json!({"x": "c".repeat(HEAVY_PAD)});
+    let mut me = value(&fixture("me.json"));
+    me["customFields"] = heavy.clone();
+    let me = me.to_string();
+    assert!(serde_json::from_str::<User>(&me).is_ok());
+    let r = serve_small(&me).await.me().await;
+    assert!(matches!(r, Err(Error::Refused)), "{r:?}");
+    let room = with_pad(&fixture("admin/rooms_admin_get_room.json"), HEAVY_PAD);
+    assert!(serde_json::from_str::<AdminRoom>(&room).is_ok());
+    let r = serve_small(&room).await.admin_room("GENERAL").await;
+    assert!(matches!(r, Err(Error::Refused)), "{r:?}");
+    let call = with_pad(&call_info(3, false), HEAVY_PAD);
+    assert!(serde_json::from_str::<VideoConference>(&call).is_ok());
+    let c = serve_small(&call).await;
+    c.set_credentials(Some(Credentials::new("me", "SECRET-AUTH-TOKEN")));
+    let r = c.videoconf_info("c1").await;
+    assert!(matches!(r, Err(Error::Refused)), "{r:?}");
+    // The record's own `status` is read with it; an error envelope after
+    // the cap was passed is the server's error.
+    let failed = format!(
+        r#"{{"pad":"{}","success":false,"error":"error-x"}}"#,
+        "p".repeat(HEAVY_PAD)
+    );
+    let r = serve_small(&failed).await.me().await;
+    assert!(
+        matches!(&r, Err(Error::Api { error: Some(e), .. }) if e == "error-x"),
+        "{r:?}"
+    );
+}
+
+/// `teams.autocomplete` through the record transport: the fixture reads as
+/// before; a room past the element cap is left out, the others kept.
+#[tokio::test]
+async fn teams_autocomplete_drops_only_the_refused_room() {
+    let body = fixture("teams/teams_autocomplete.json");
+    let got = serve(&body).await.teams_autocomplete("tvt").await.unwrap();
+    assert!(!got.is_empty());
+    assert_eq!(
+        got,
+        old_items::<rocketchat::models::TeamAutocompleteItem>(&body, "teams")
+    );
+    let room =
+        |id: &str, pad: usize| json!({"_id": id, "name": id, "t": "c", "pad": "p".repeat(pad)});
+    let body = json!({"teams": [room("a", 0), room("heavy", HEAVY_PAD), room(&"l".repeat(300), 0), room("b", 0)],
+                      "success": true})
+    .to_string();
+    let old = old_items::<rocketchat::models::TeamAutocompleteItem>(&body, "teams");
+    assert_eq!(ids(&old, |t| &t.id), ["a", "heavy", "b"]);
+    let got = serve_small(&body)
+        .await
+        .teams_autocomplete("x")
+        .await
+        .unwrap();
+    assert_eq!(ids(&got, |t| &t.id), ["a", "b"]);
+}
+
+/// A `POST /login` answer with `userId` and `authToken` of `token`.
+fn login_body(token: &str, me: Value) -> String {
+    json!({"status": "success", "data": {"userId": "U1", "authToken": token, "me": me}}).to_string()
+}
+
+/// Login reads `data`'s `userId` and `authToken` whole and `me` through its
+/// gate: the fixtures read as the whole-body parse, a long token is never
+/// cut, a refused or invalid `me` is `None`, an answer past 8 MiB is
+/// [`Error::BodyTooLarge`] (never streamed, never cut), and an answer
+/// without the ids is an error that leaves the client's credentials.
+#[tokio::test]
+async fn login_reads_data_through_slots() {
+    for name in ["login_success.json", "login_status_expiry.json"] {
+        let body = fixture(name);
+        let old: rocketchat::rest::LoginResult =
+            serde_json::from_value(value(&body)["data"].clone()).unwrap();
+        let c = serve(&body).await;
+        let new = c.login_raw(json!({})).await.unwrap();
+        assert_eq!(
+            (&new.user_id, &new.auth_token, &new.me),
+            (&old.user_id, &old.auth_token, &old.me),
+            "{name}"
+        );
+        assert!(new.me.is_some(), "{name}");
+        assert_eq!(c.credentials(), Some(old.credentials()), "{name}");
+    }
+    let me = value(&fixture("me.json"));
+    let long = "t".repeat(100 << 10);
+    let got = serve_small(&login_body(&long, me.clone()))
+        .await
+        .login_raw(json!({}))
+        .await
+        .unwrap();
+    assert_eq!(got.auth_token, long);
+    let got = serve(&login_body(&long, me.clone()))
+        .await
+        .login_raw(json!({}))
+        .await
+        .unwrap();
+    assert_eq!(got.auth_token, long);
+    assert_eq!(
+        got.me,
+        Some(serde_json::from_value::<User>(me.clone()).unwrap())
+    );
+    let mut refused = me.clone();
+    refused["_id"] = json!("i".repeat(300));
+    let mut heavy = me.clone();
+    heavy["customFields"] = json!({"x": "c".repeat(HEAVY_PAD)});
+    for me in [refused, heavy, json!(null), json!("me"), json!([1])] {
+        let c = serve_small(&login_body("tok", me.clone())).await;
+        let got = c.login_raw(json!({})).await.unwrap();
+        assert_eq!(
+            (got.user_id.as_str(), got.auth_token.as_str()),
+            ("U1", "tok")
+        );
+        assert!(got.me.is_none(), "{me}");
+    }
+    // Past 8 MiB: refused before any parse, the token never cut.
+    let big = login_body(&"t".repeat((8 << 20) + 1), me.clone());
+    let c = serve_small(&big).await;
+    let r = c.login_raw(json!({})).await;
+    assert!(matches!(r, Err(Error::BodyTooLarge)), "{:?}", r.map(|_| ()));
+    assert_eq!(c.user_id().as_deref(), Some("UID123"));
+    for body in [
+        json!({"status": "success", "data": {"authToken": "tok"}}),
+        json!({"status": "success", "data": {"userId": 5, "authToken": "tok"}}),
+        json!({"status": "success", "data": {"userId": "U1"}}),
+        json!({"status": "success"}),
+        json!({"status": "success", "data": "x"}),
+        json!([1]),
+    ] {
+        let c = serve(&body.to_string()).await;
+        let r = c.login_raw(json!({})).await;
+        assert!(
+            matches!(r, Err(Error::Json(_))),
+            "{body}: {:?}",
+            r.map(|_| ())
+        );
+        assert_eq!(c.user_id().as_deref(), Some("UID123"), "{body}");
+    }
+    let r = serve(r#"{"status":"error","message":"Unauthorized"}"#)
+        .await
+        .login_raw(json!({}))
+        .await;
+    assert!(r.is_err());
 }

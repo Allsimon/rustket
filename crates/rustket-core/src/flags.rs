@@ -500,6 +500,7 @@ impl FlagBlob {
 
 impl SyncBlob for FlagBlob {
     const KEY: &'static str = rocketchat::models::FLAGS_KEY;
+    const FORMAT: u64 = FLAGS_FORMAT;
     const TOMBSTONE_TTL_MS: Option<i64> = Some(TOMBSTONE_TTL_MS);
 
     fn from_value_at(v: Option<&Value>, now_ms: i64) -> Self {

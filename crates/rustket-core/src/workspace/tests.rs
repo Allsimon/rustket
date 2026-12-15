@@ -1617,3 +1617,327 @@ fn unreadable_room_is_a_service_room_only_when_bound() {
     assert_eq!(ws.service_rooms(), ["M", "SVC"]);
     assert_eq!(ws.room_flag("A"), Some(FlagColor::Red));
 }
+
+// --- service data kept across a restart (the fallback copies) -------------------
+
+/// `u1` with a binding that names `rids`.
+fn bound_me(rids: &[&str]) -> User {
+    let mut u = me("u1", "alice");
+    let list: Vec<_> = rids
+        .iter()
+        .map(|r| serde_json::json!({ "action": format!("rustket-service-room:{r}"), "label": "Rustket sync" }))
+        .collect();
+    u.settings =
+        serde_json::from_value(serde_json::json!({ "preferences": { "dontAskAgainList": list } }))
+            .unwrap();
+    u
+}
+
+/// `u1`'s service room `rid` (sub and room), holding `fields`, or as the
+/// gate leaves it when its `customFields` are past their bounds (`None`).
+fn svc_parts(
+    rid: &str,
+    fields: Option<&rocketchat::models::ServiceFields>,
+) -> (Subscription, Room) {
+    let mut s = sub(rid, &format!("rustket-sync-u1-{rid}"), RoomType::Private);
+    s.u.id = "u1".into();
+    s.open = false;
+    s.roles = Some(vec!["owner".into()]);
+    s.custom_fields = fields.map(rocketchat::models::ServiceFields::to_custom_fields);
+    s.bounded.custom_fields_dropped = fields.is_none();
+    let mut r = crate::test_util::service_room(&s, "u1", 1);
+    r.bounded.custom_fields_dropped = fields.is_none();
+    (s, r)
+}
+
+/// Service fields of `u1` with a flag on room `A` (`color`), a mention
+/// group, a Later status and a reminder in an hour.
+fn svc_fields(color: &str) -> rocketchat::models::ServiceFields {
+    use rocketchat::models::{FLAGS_KEY, LATER_KEY, MENTION_GROUPS_KEY, REMINDERS_KEY};
+    use serde_json::json;
+    let far = chrono::Utc::now().timestamp_millis() + 3_600_000;
+    let mut f = rocketchat::models::ServiceFields::new("u1");
+    f.set(
+        FLAGS_KEY,
+        json!({ "rooms": { "A": { "c": color, "t": 5 } } }),
+    );
+    f.set(
+        MENTION_GROUPS_KEY,
+        json!({ "v": 1, "groups": { "g1": { "n": "backend", "u": ["bob"], "t": 5, "d": "a" } } }),
+    );
+    f.set(
+        LATER_KEY,
+        json!({ "v": 1, "seeded": {"t": 1000, "d": "a"}, "status": {
+            "m1": { "r": "A", "s": "done", "t": 5, "d": "a" }
+        }, "due": {} }),
+    );
+    f.set(
+        REMINDERS_KEY,
+        json!({ "v": 1, "items": { "m2": { "r": "A", "at": far, "t": 5, "d": "a" } } }),
+    );
+    f
+}
+
+fn copies_of(ws: &Workspace) -> Vec<(String, rocketchat::models::ServiceFields)> {
+    ws.service_copies()
+        .map(|(r, f)| (r.to_owned(), f.clone()))
+        .collect()
+}
+
+type Shown = (
+    crate::flags::Flags,
+    crate::mention_groups::MentionGroups,
+    crate::later::LaterBlob,
+    crate::reminders::Reminders,
+);
+
+fn shown(ws: &Workspace) -> Shown {
+    (
+        ws.flags().clone(),
+        ws.mention_groups().clone(),
+        ws.later().clone(),
+        ws.reminders().clone(),
+    )
+}
+
+/// A bound service room read once keeps a copy of its fields; after a
+/// restart in which the cache holds it unreadable (the gate dropped its
+/// `customFields`), flags, mention groups, Later and reminders show that
+/// copy, also once the server's data is in and the room is still
+/// unreadable. When it reads again, its own data replaces the copy.
+#[test]
+fn unreadable_bound_room_shows_the_last_readable_data_after_a_restart() {
+    use crate::cache::CachedState;
+    use crate::flags::FlagColor;
+    let fields = svc_fields("red");
+    let (s, r) = svc_parts("SVC", Some(&fields));
+    let mut ws = Workspace::new();
+    ws.apply_me(bound_me(&["SVC"]));
+    ws.apply_subscription(Change::Inserted, sub("A", "a", RoomType::Channel));
+    ws.apply_subscription(Change::Inserted, s);
+    ws.apply_room(Change::Inserted, r);
+    assert_eq!(ws.room_flag("A"), Some(FlagColor::Red));
+    assert!(ws.take_changes().areas.contains(Dirty::SERVICE));
+    let copies = copies_of(&ws);
+    assert_eq!(copies, [("SVC".to_owned(), fields.clone())]);
+    let before = shown(&ws);
+    assert!(!before.1.is_empty() && !before.3.is_empty());
+    assert!(before.2.is_seeded());
+
+    // The restart: the cached rows are the unreadable ones.
+    let (us, ur) = svc_parts("SVC", None);
+    let state = CachedState {
+        me: Some(bound_me(&["SVC"])),
+        subscriptions: vec![sub("A", "a", RoomType::Channel), us.clone()],
+        rooms: vec![ur.clone()],
+        service_copies: copies.clone(),
+        ..Default::default()
+    };
+    let mut ws = Workspace::new();
+    assert!(ws.apply_cached(state.clone()));
+    assert!(ws.service_data_unreadable());
+    assert_eq!(ws.service_rooms(), ["SVC"]);
+    assert_eq!(shown(&ws), before);
+    // Without a copy: nothing to show (as before copies were kept).
+    let mut bare = Workspace::new();
+    bare.apply_cached(CachedState {
+        service_copies: Vec::new(),
+        ..state
+    });
+    assert!(bare.service_data_unreadable());
+    assert!(bare.flags().is_empty() && bare.reminders().is_empty());
+
+    // The server's data: still unreadable, still the copy.
+    ws.take_changes();
+    ws.apply_initial(InitialData {
+        me: bound_me(&["SVC"]),
+        subscriptions: vec![sub("A", "a", RoomType::Channel), us],
+        rooms: vec![ur],
+        next_since: Some(ts(1)),
+        ..Default::default()
+    });
+    assert!(ws.service_data_unreadable());
+    assert_eq!(shown(&ws), before);
+    assert_eq!(copies_of(&ws), copies);
+
+    // It reads again, with newer data: shown, and kept as the copy.
+    let newer = svc_fields("blue");
+    let (s, r) = svc_parts("SVC", Some(&newer));
+    ws.take_changes();
+    ws.apply_subscription(Change::Updated, s);
+    ws.apply_room(Change::Updated, r);
+    assert!(!ws.service_data_unreadable());
+    assert_eq!(ws.room_flag("A"), Some(FlagColor::Blue));
+    assert_eq!(copies_of(&ws), [("SVC".to_owned(), newer)]);
+    assert!(ws.take_changes().areas.contains(Dirty::SERVICE));
+}
+
+/// A stored copy (forged, or left over) shows nothing unless its room is
+/// bound, reads as unreadable and the copy's marker names the user: a copy
+/// of an unbound room, of a readable room, of a room the binding dropped
+/// (across a restart, or while running) or of another owner goes, and the
+/// readable room's own data wins.
+#[test]
+fn fallback_is_used_only_for_a_bound_unreadable_room() {
+    use crate::cache::CachedState;
+    use crate::flags::FlagColor;
+    use rocketchat::models::{FLAGS_KEY, ServiceFields};
+    let mut forged = ServiceFields::new("u1");
+    forged.set(
+        FLAGS_KEY,
+        serde_json::json!({ "rooms": { "F": { "c": "green", "t": 9 } } }),
+    );
+    let real = svc_fields("red");
+    let (svc, svc_room) = svc_parts("SVC", Some(&real));
+    // N: unreadable and of the shape, never bound.
+    let (n, n_room) = svc_parts("N", None);
+    // M: bound and unreadable.
+    let (m, m_room) = svc_parts("M", None);
+    let state = |binding: &[&str], copies: Vec<(String, ServiceFields)>| CachedState {
+        me: Some(bound_me(binding)),
+        subscriptions: vec![
+            sub("A", "a", RoomType::Channel),
+            svc.clone(),
+            n.clone(),
+            m.clone(),
+        ],
+        rooms: vec![svc_room.clone(), n_room.clone(), m_room.clone()],
+        service_copies: copies,
+        ..Default::default()
+    };
+
+    // Copies of an unbound room and of a readable room: neither is shown,
+    // the readable room's own fields replace its copy.
+    let mut ws = Workspace::new();
+    ws.apply_cached(state(
+        &["SVC"],
+        vec![("N".into(), forged.clone()), ("SVC".into(), forged.clone())],
+    ));
+    assert!(!ws.service_data_unreadable());
+    assert_eq!(ws.room_flag("A"), Some(FlagColor::Red));
+    assert_eq!(ws.room_flag("F"), None);
+    assert_eq!(copies_of(&ws), [("SVC".to_owned(), real.clone())]);
+
+    // A copy whose marker names another user, for the bound unreadable M:
+    // not shown, and gone.
+    let foreign = ServiceFields::parse(Some(&serde_json::json!({
+        "rustketService": { "v": 1, "owner": "u2" },
+        "rustketFlags": { "rooms": { "F": { "c": "green", "t": 9 } } },
+    })))
+    .unwrap();
+    let mut ws = Workspace::new();
+    ws.apply_cached(state(&["SVC", "M"], vec![("M".into(), foreign)]));
+    assert!(ws.service_data_unreadable());
+    assert_eq!(ws.room_flag("F"), None);
+    assert!(ws.flags().is_empty(), "no copy of M: as before");
+    assert_eq!(copies_of(&ws), [("SVC".to_owned(), real.clone())]);
+
+    // A copy of M that outlived M's binding (the cached `/me` no longer
+    // names it): M is an ordinary room, the copy goes.
+    let mut ws = Workspace::new();
+    ws.apply_cached(state(&["SVC"], vec![("M".into(), forged.clone())]));
+    assert!(!ws.service_data_unreadable());
+    assert!(!ws.is_service_room("M"));
+    assert_eq!(ws.room_flag("F"), None);
+    assert_eq!(copies_of(&ws), [("SVC".to_owned(), real.clone())]);
+
+    // Bound, its copy is shown; the binding drops it while running: gone,
+    // and the change is marked for the cache.
+    let mut ws = Workspace::new();
+    ws.apply_cached(state(&["SVC", "M"], vec![("M".into(), forged.clone())]));
+    assert!(ws.service_data_unreadable());
+    assert_eq!(ws.room_flag("F"), Some(FlagColor::Green));
+    assert_eq!(ws.room_flag("A"), Some(FlagColor::Red));
+    ws.take_changes();
+    ws.apply_me(bound_me(&["SVC"]));
+    assert!(!ws.service_data_unreadable());
+    assert_eq!(ws.room_flag("F"), None);
+    assert_eq!(copies_of(&ws), [("SVC".to_owned(), real)]);
+    assert!(ws.take_changes().areas.contains(Dirty::SERVICE));
+}
+
+/// A bound service room whose cached rows were skipped at start (commit
+/// 8a: past the read cap) is not there: nothing is shown from its copy,
+/// which stays for when the server's rows arrive; nothing is pushed
+/// meanwhile (`from_cache`). Once the server's data is in, a bound room
+/// it no longer lists loses its copy.
+#[test]
+fn a_skipped_service_row_keeps_its_copy_until_the_server_answers() {
+    use crate::cache::CachedState;
+    use crate::flags::FlagColor;
+    let fields = svc_fields("red");
+    let (us, ur) = svc_parts("SVC", None);
+    let state = CachedState {
+        me: Some(bound_me(&["SVC"])),
+        subscriptions: vec![sub("A", "a", RoomType::Channel)],
+        rooms: Vec::new(),
+        service_copies: vec![("SVC".into(), fields.clone())],
+        ..Default::default()
+    };
+    let mut ws = Workspace::new();
+    ws.apply_cached(state.clone());
+    assert!(ws.from_cache());
+    assert!(!ws.service_data_unreadable());
+    assert!(ws.service_rooms().is_empty());
+    assert!(ws.flags().is_empty());
+    assert_eq!(copies_of(&ws), [("SVC".to_owned(), fields.clone())]);
+    // The server lists it, unreadable: its copy shows.
+    ws.apply_initial(InitialData {
+        me: bound_me(&["SVC"]),
+        subscriptions: vec![sub("A", "a", RoomType::Channel), us],
+        rooms: vec![ur],
+        next_since: Some(ts(1)),
+        ..Default::default()
+    });
+    assert!(ws.service_data_unreadable());
+    assert_eq!(ws.room_flag("A"), Some(FlagColor::Red));
+    // The server does not list it: the copy goes.
+    let mut ws = Workspace::new();
+    ws.apply_cached(state);
+    ws.apply_initial(InitialData {
+        me: bound_me(&["SVC"]),
+        subscriptions: vec![sub("A", "a", RoomType::Channel)],
+        next_since: Some(ts(1)),
+        ..Default::default()
+    });
+    assert!(copies_of(&ws).is_empty());
+    assert!(ws.take_changes().areas.contains(Dirty::SERVICE));
+}
+
+/// Later entries shown from the copy of an unreadable service room yield
+/// no orphans (a forget derived from them would be written once the room
+/// reads again); the same entries read from the room do.
+#[test]
+fn later_orphans_wait_while_the_service_room_cannot_be_read() {
+    use crate::cache::CachedState;
+    use rocketchat::models::{LATER_KEY, ServiceFields};
+    let mut fields = ServiceFields::new("u1");
+    fields.set(
+        LATER_KEY,
+        serde_json::json!({ "v": 1, "seeded": {"t": 500, "d": "a"}, "status": {
+            "x": { "r": "A", "s": "done", "t": 1000, "d": "a" }
+        }, "due": {} }),
+    );
+    let (us, ur) = svc_parts("SVC", None);
+    let mut ws = Workspace::new();
+    ws.apply_cached(CachedState {
+        me: Some(bound_me(&["SVC"])),
+        subscriptions: vec![sub("A", "a", RoomType::Channel), us],
+        rooms: vec![room("A", "a", RoomType::Channel), ur],
+        service_copies: vec![("SVC".into(), fields.clone())],
+        ..Default::default()
+    });
+    ws.set_later_tracking(true);
+    // A complete scan of A after the entry, without the star.
+    let started = Instant::now();
+    ws.apply_starred_page("A", Vec::new(), started);
+    ws.finish_starred_scan("A", Vec::<String>::new(), started, None);
+    assert!(ws.service_data_unreadable());
+    assert!(ws.later().status.contains_key("x"), "shown from the copy");
+    assert!(ws.later_orphans().is_empty());
+    let (s, r) = svc_parts("SVC", Some(&fields));
+    ws.apply_subscription(Change::Updated, s);
+    ws.apply_room(Change::Updated, r);
+    assert!(!ws.service_data_unreadable());
+    assert_eq!(ws.later_orphans(), ["x"]);
+}

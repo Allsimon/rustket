@@ -108,11 +108,12 @@ impl RestClient {
     /// the signed-in user's entries are moved to the end first, so a member
     /// the server rings again in place (`ringMember`), early in a long list,
     /// is still found by the core's ring check. A shorter list keeps the
-    /// server's order. Errors as the gate's `Deserialize` gives them (its
-    /// fixed texts in [`Error::Json`]).
+    /// server's order. The body is read within the element cap; past it, or
+    /// when the gate refuses the call, [`Error::Refused`]; an invalid call
+    /// is [`Error::Json`] with the gate's fixed text.
     pub async fn videoconf_info(&self, call_id: &str) -> Result<VideoConference> {
         let mut v = self
-            .send_value(self.get_request(
+            .root(self.get_request(
                 "video-conference.info",
                 &Query::new().push("callId", call_id),
             ))
@@ -120,8 +121,7 @@ impl RestClient {
         if let Some(me) = self.user_id() {
             own_members_last(&mut v, &me);
         }
-        bound::from_value::<VideoConference>(v, &bound::VIDEO_CONFERENCE)
-            .map_err(|e| Error::Json(serde::de::Error::custom(e.fixed_text())))
+        super::record::root_record(v)
     }
 
     /// `video-conference.list`: call history of a room, newest first.

@@ -208,8 +208,9 @@ fn with_offline_fallback(requested: &[&str], mut users: Vec<UserSummary>) -> Vec
 }
 
 /// Everything a freshly logged-in workspace needs. `me`, `subscriptions.get` and
-/// `rooms.get` are essential (their failure fails the load); everything else is
-/// fetched concurrently and failures become [`SyncWarning`]s.
+/// `rooms.get` are essential (their failure fails the load, also a `me` refused
+/// past the element cap: `RestClient::me`); everything else is fetched
+/// concurrently and failures become [`SyncWarning`]s.
 pub async fn initial_load(rest: &RestClient) -> rocketchat::Result<InitialData> {
     let started_at = Some(std::time::Instant::now());
     let local_start = RcDate::now();

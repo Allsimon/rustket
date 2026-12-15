@@ -956,3 +956,177 @@ async fn service_keys_pushed_back_to_back_keep_each_other() {
     })
     .await;
 }
+
+/// A service room grown past what the gate reads (2,600 thread flags of
+/// DMs removed 40 days ago) is repaired by one recovery: the read past the
+/// gate's bound, the write of what the next ordinary write would store.
+/// The server then sends the subscription and room changes that make a
+/// workspace read the room again (the premise of the recovery, checked
+/// here on the real server). The live flags, a young removal, the marker
+/// and a key of another version stay; only the expired removals go. A
+/// throwaway user of its own: no shared account's data or preferences
+/// change, and the user and its room are deleted afterwards.
+#[tokio::test]
+async fn service_room_past_the_bound_recovers() {
+    use rocketchat::models::{FLAGS_KEY, ServiceBinding};
+    use rocketchat::{Session, SessionEvent, SessionOptions};
+    use rustket::workspace::flags::PUSH_ATTEMPTS;
+    use rustket::workspace::service_sync::{ServiceStore, key_checks};
+    use rustket_core::flags::{self, FlagBlob, FlagColor, FlagEdit};
+    use rustket_core::service_sync::{LastWrite, Recovered, recover_locked};
+    use rustket_core::workspace::{Change, ConnectionState};
+
+    const DAY_MS: i64 = 24 * 3600 * 1000;
+
+    with_env(|env| async move {
+        let (rest, uid, _) = env.user("recover", "Recover-Pass-1").await;
+        // The service room, created and bound by a first push.
+        let mut first = FlagBlob::default();
+        let edit = FlagEdit::Room {
+            rid: "Rfirst".into(),
+            color: Some(FlagColor::Red),
+        };
+        first.edit(&FlagBlob::default(), &edit, 10, "devA").unwrap();
+        let mut store = ServiceStore::new(rest.clone(), uid.clone(), &[]);
+        flags::push(&mut store, &first, PUSH_ATTEMPTS)
+            .await
+            .unwrap();
+        let rid = store.rid().unwrap().to_owned();
+        env.room(&rid);
+        let small = rest.read_service_fields(&rid).await.unwrap().unwrap();
+
+        // Grown past the gate's bound.
+        let now = chrono::Utc::now().timestamp_millis();
+        let old = now - 40 * DAY_MS;
+        let mut threads: serde_json::Map<String, Value> = (0..2_600)
+            .map(|n| {
+                let room = format!("u{n:0>16}v{n:0>16}");
+                let e = json!({"c": null, "rid": room, "t": old, "d": "Zx9Yw8Vu7Ts6Rq5Po"});
+                (format!("T{n:0>16}"), e)
+            })
+            .collect();
+        threads.insert(
+            "Tyoung".into(),
+            json!({"c": null, "rid": "Ryoung", "t": now - DAY_MS, "d": "devA"}),
+        );
+        let rooms: serde_json::Map<String, Value> = (0..30)
+            .map(|n| {
+                (
+                    format!("R{n:0>16}"),
+                    json!({"c": "blue", "t": old, "d": "devA"}),
+                )
+            })
+            .collect();
+        let crowded = json!({"v": 1, "rooms": rooms, "threads": threads, "names": {}});
+        let mut big = small.clone();
+        big.set(FLAGS_KEY, crowded.clone());
+        big.set("rustketProbe", json!({"keep": [1, 2]}));
+        let echo = rest
+            .groups_set_custom_fields(&rid, &big.to_custom_fields())
+            .await
+            .unwrap();
+        assert!(echo.bounded.custom_fields_dropped, "past the gate's bound");
+        let e = rest.read_service_subscription(&rid).await.unwrap_err();
+        assert!(matches!(e, Error::ServiceDataUnreadable), "{e:?}");
+
+        // A workspace that reads the room as unreadable, and a session that
+        // brings what the server sends from now on.
+        let me = rest.me().await.unwrap();
+        let binding = ServiceBinding::of(&me);
+        assert!(binding.contains(&rid));
+        let mut ws = rustket_core::Workspace::new();
+        ws.apply_me(me);
+        ws.apply_connection(ConnectionState::Connected);
+        ws.apply_subscription(
+            Change::Updated,
+            rest.subscriptions_get_one(&rid).await.unwrap(),
+        );
+        ws.apply_room(Change::Updated, rest.rooms_info(&rid).await.unwrap());
+        assert!(ws.service_data_unreadable());
+        let tls = TlsConfig::new().build().unwrap();
+        let (session, mut events) = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            Session::start(
+                env.server.clone(),
+                &tls,
+                rest.credentials().unwrap(),
+                SessionOptions::default(),
+            ),
+        )
+        .await
+        .expect("session start timed out")
+        .expect("session start");
+        loop {
+            let e = tokio::time::timeout(std::time::Duration::from_secs(30), events.recv())
+                .await
+                .expect("no Ready")
+                .expect("events ended");
+            if matches!(e, SessionEvent::Ready { .. }) {
+                break;
+            }
+        }
+
+        // The recovery.
+        let lock = tokio::sync::Mutex::new(LastWrite::Nothing);
+        let mut store = ServiceStore::new(rest.clone(), uid.clone(), std::slice::from_ref(&rid))
+            .with_binding(binding);
+        let done = recover_locked(&lock, &mut store, &uid, &key_checks(), now)
+            .await
+            .unwrap();
+        assert_eq!(done, Recovered::Wrote(vec![FLAGS_KEY]));
+        assert!(matches!(*lock.lock().await, LastWrite::Wrote { .. }));
+
+        // What the server sends for the room, applied as the app applies
+        // it, until the workspace reads the room again.
+        let mut seen = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while ws.service_data_unreadable() {
+            let e = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("the room never read again")
+                .expect("events ended");
+            match &e {
+                SessionEvent::SubscriptionChanged { kind, sub } if sub.rid == rid => {
+                    seen.push(format!(
+                        "subscription {kind:?} readable={}",
+                        !sub.bounded.custom_fields_dropped && sub.custom_fields.is_some()
+                    ));
+                }
+                SessionEvent::RoomChanged { kind, room } if room.id == rid => {
+                    seen.push(format!(
+                        "room {kind:?} readable={}",
+                        !room.bounded.custom_fields_dropped && room.custom_fields.is_some()
+                    ));
+                }
+                _ => continue,
+            }
+            rustket_core::session::apply_event(&mut ws, &e);
+        }
+        eprintln!("events after the recovery write: {seen:?}");
+        assert!(
+            seen.iter().any(|s| s.starts_with("subscription")),
+            "{seen:?}"
+        );
+        assert!(seen.iter().any(|s| s.starts_with("room")), "{seen:?}");
+        assert!(ws.service_rooms().first() == Some(&rid));
+        let shown = ws.flag_blob();
+        assert_eq!(shown.rooms.len(), 30);
+
+        // On the server: only the expired removals went.
+        let after = rest.read_service_fields(&rid).await.unwrap().unwrap();
+        assert_eq!(after.marker(), small.marker());
+        assert_eq!(after.get("rustketProbe"), Some(&json!({"keep": [1, 2]})));
+        let before = FlagBlob::from_value_at(Some(&crowded), now);
+        let kept = FlagBlob::from_value_at(after.get(FLAGS_KEY), now);
+        assert_eq!(kept.rooms, before.rooms, "every live flag");
+        assert_eq!(kept.threads.keys().collect::<Vec<_>>(), ["Tyoung"]);
+        assert!(
+            rest.read_service_subscription(&rid)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        session.close().await;
+    })
+    .await;
+}

@@ -72,7 +72,8 @@ impl Workspace {
 
     /// Whether a bound service room's marker is unreadable (the gate dropped
     /// its `customFields`): its rid comes first in [`Self::service_rooms`],
-    /// the blobs are the last ones read, and nothing may be written.
+    /// the blobs show its last readable copy ([`Self::service_copies`]) or
+    /// stay as they were, and nothing may be written.
     pub fn service_data_unreadable(&self) -> bool {
         self.service_unreadable
     }
@@ -83,6 +84,48 @@ impl Workspace {
         self.rooms.get(rid).is_some_and(RoomEntry::is_service_room)
     }
 
+    /// The last readable fields of each bound service room, by rid (see
+    /// [`Self::refresh_service_data`]): what the offline cache keeps so that
+    /// a room that cannot be read after a restart still shows its data.
+    /// Display only: never a seed of a write, never written to the server.
+    pub fn service_copies(
+        &self,
+    ) -> impl Iterator<Item = (&str, &rocketchat::models::ServiceFields)> {
+        self.service_fallback.iter().map(|(r, f)| (r.as_str(), f))
+    }
+
+    /// Keeps [`Self::service_copies`] in step: a copy whose room the
+    /// binding no longer names, whose marker does not name the user, or
+    /// (once the server's data is in, not before or while the offline cache
+    /// shows: a cached row may have been skipped) whose room is gone goes; a bound room that reads as the service room
+    /// replaces its copy. Untouched while the user is not known.
+    fn follow_service_copies(
+        &mut self,
+        uid: &str,
+        binding: &rocketchat::models::ServiceBinding,
+        readable: &[(String, rocketchat::models::ServiceFields)],
+    ) {
+        let rooms = &self.rooms;
+        // The server's list is in: a room it does not hold is gone.
+        let listed = self.last_sync.is_some() && !self.from_cache;
+        let before = self.service_fallback.len();
+        self.service_fallback.retain(|rid, f| {
+            binding.contains(rid)
+                && f.is_owned_by(uid)
+                && (!listed || rooms.get(rid).is_some_and(|e| e.sub.is_some()))
+        });
+        let mut changed = self.service_fallback.len() != before;
+        for (rid, f) in readable.iter().filter(|(rid, _)| binding.contains(rid)) {
+            if self.service_fallback.get(rid) != Some(f) {
+                self.service_fallback.insert(rid.clone(), f.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            self.mark(Dirty::SERVICE);
+        }
+    }
+
     /// Reads the synced blobs from the user's service rooms: those the
     /// account bound in its preferences (`rocketchat::models::ServiceBinding`).
     /// One pass over the trusted subscriptions fills every blob.
@@ -90,10 +133,11 @@ impl Workspace {
     /// A bound room whose marker is unreadable (the gate dropped its
     /// `customFields`) is never read as "no data": its rid stays first in
     /// [`Self::service_rooms`], so that whoever reads or writes the primary
-    /// meets the error, and the blobs stay as they were. Only a room the
-    /// binding names: an unreadable marker shows nothing, so the unbound
-    /// account's trust of older rooms ([`ServiceBinding::trusts`]) does not
-    /// apply to it.
+    /// meets the error. Its data is the room's last readable copy
+    /// ([`Self::service_copies`]); without one the blobs stay as they were.
+    /// Only a room the binding names: an unreadable marker shows nothing, so
+    /// the unbound account's trust of older rooms ([`ServiceBinding::trusts`])
+    /// does not apply to it.
     ///
     /// [`ServiceBinding::trusts`]: rocketchat::models::ServiceBinding::trusts
     pub(super) fn refresh_service_data(&mut self) {
@@ -133,7 +177,10 @@ impl Workspace {
                 unreadable.sort();
                 let subs =
                     rocketchat::models::trusted_service_subscriptions(entries(), &me.id, &binding);
-                let copies: Vec<_> = subs.iter().filter_map(|s| s.service_fields()).collect();
+                let copies: Vec<_> = subs
+                    .iter()
+                    .filter_map(|s| Some((s.rid.clone(), s.service_fields()?)))
+                    .collect();
                 (
                     subs.into_iter().map(|s| s.rid.clone()).collect(),
                     copies,
@@ -142,13 +189,30 @@ impl Workspace {
             }
             None => (Vec::new(), Vec::new(), Vec::new()),
         };
+        if let Some(uid) = self.me.as_ref().map(|m| m.id.clone()) {
+            self.follow_service_copies(&uid, &binding, &copies);
+        }
+        let mut copies: Vec<_> = copies.into_iter().map(|(_, f)| f).collect();
         self.service_unreadable = !unreadable.is_empty();
         if self.service_unreadable {
-            tracing::debug!(rooms = unreadable.len(), "service room marker unreadable");
+            // The last readable copy of every unreadable room, or nothing.
+            let last: Option<Vec<_>> = unreadable
+                .iter()
+                .map(|rid| self.service_fallback.get(rid).cloned())
+                .collect();
+            tracing::debug!(
+                rooms = unreadable.len(),
+                copies = last.is_some(),
+                "service room marker unreadable"
+            );
             self.service_rooms = unreadable.into_iter().chain(rids).collect();
-            return;
+            match last {
+                Some(last) => copies.extend(last),
+                None => return,
+            }
+        } else {
+            self.service_rooms = rids;
         }
-        self.service_rooms = rids;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let flags: FlagBlob = crate::service_sync::stored(&copies, now_ms);
         if self.flag_blob != flags {

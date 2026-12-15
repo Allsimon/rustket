@@ -204,6 +204,7 @@ impl ReminderBlob {
 
 impl SyncBlob for ReminderBlob {
     const KEY: &'static str = rocketchat::models::REMINDERS_KEY;
+    const FORMAT: u64 = REMINDERS_FORMAT;
     const TOMBSTONE_TTL_MS: Option<i64> = Some(TOMBSTONE_TTL_MS);
 
     /// Lenient: anything that is not an object is empty; ids that cannot key

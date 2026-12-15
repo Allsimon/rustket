@@ -264,6 +264,64 @@ impl ServiceStore {
         }
         Err(Error::Protocol("no free name for the service room".into()))
     }
+
+    /// Adds the fields of the other service rooms to `copies` (their seeds,
+    /// else `subscriptions.getOne`); one that cannot be read is left out.
+    async fn read_extra(&mut self, copies: &mut Vec<ServiceFields>) -> Result<(), Error> {
+        for rid in &self.extra {
+            if let Some(f) = self.seeds.get(rid) {
+                copies.push(f.clone());
+                continue;
+            }
+            match self.rest.read_service_subscription(rid).await {
+                Ok(f) => {
+                    if let Some(f) = f.flatten() {
+                        copies.push(f.clone());
+                        self.seeds.insert(rid.clone(), f);
+                    }
+                }
+                Err(e) if e.is_transient() => return Err(e),
+                Err(e) => {
+                    tracing::debug!(%rid, error = %e, "service sync: extra service room unreadable")
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The recovery's read ([`core::recover_locked`]): only rooms the binding
+/// the store was given names (nothing is bound or looked up), the primary
+/// through [`RestClient::read_service_fields_for_recovery`], kept only when
+/// its subscription has the shape of the account's own service room and its
+/// marker names the account; the other rooms from the server as a push
+/// reads them (the store has no seeds: a recovery never starts from the
+/// workspace's copies).
+impl core::Recovering for ServiceStore {
+    async fn read_for_recovery(&mut self) -> Result<Option<Vec<ServiceFields>>, Error> {
+        let Some(rid) = self.rid.clone().filter(|r| self.binding.contains(r)) else {
+            return Ok(None);
+        };
+        self.extra.retain(|r| self.binding.contains(r));
+        // Every room is bound: a write never looks the binding up.
+        self.vetted = true;
+        let Some(read) = self.rest.read_service_fields_for_recovery(&rid).await? else {
+            tracing::debug!(%rid, "service recovery: the service room is gone");
+            return Ok(None);
+        };
+        if read.rid() != rid {
+            tracing::warn!(%rid, "service recovery: the answer is another room's");
+            return Ok(None);
+        }
+        let Some(fields) = read.into_fields_of(&self.uid) else {
+            tracing::warn!(%rid, "service recovery: not the account's own service room");
+            return Ok(None);
+        };
+        self.fields = Some(fields.clone());
+        let mut copies = vec![fields];
+        self.read_extra(&mut copies).await?;
+        Ok(Some(copies))
+    }
 }
 
 impl FieldsStore for ServiceStore {
@@ -296,24 +354,7 @@ impl FieldsStore for ServiceStore {
                 }
             }
         }
-        for rid in &self.extra {
-            if let Some(f) = self.seeds.get(rid) {
-                copies.push(f.clone());
-                continue;
-            }
-            match self.rest.read_service_subscription(rid).await {
-                Ok(f) => {
-                    if let Some(f) = f.flatten() {
-                        copies.push(f.clone());
-                        self.seeds.insert(rid.clone(), f);
-                    }
-                }
-                Err(e) if e.is_transient() => return Err(e),
-                Err(e) => {
-                    tracing::debug!(%rid, error = %e, "service sync: extra service room unreadable")
-                }
-            }
-        }
+        self.read_extra(&mut copies).await?;
         Ok(copies)
     }
 
@@ -589,6 +630,13 @@ pub struct BlobSync<K: ServiceKey> {
     pub(super) spaced_until: Option<Instant>,
     /// Given up with this error, until the next edit or session.
     pub(super) failed: Option<String>,
+    /// Given up because a service room could not be read
+    /// ([`Error::ServiceDataUnreadable`]): also resumed once the workspace,
+    /// having shown the room unreadable since, reads it again
+    /// ([`Self::observe`]).
+    pub(super) failed_unreadable: bool,
+    /// The workspace showed the service data unreadable since that give-up.
+    pub(super) unreadable_seen: bool,
     /// A service room a push created or found (the subscription may not
     /// have arrived yet).
     pub(super) created: Option<String>,
@@ -618,9 +666,7 @@ impl<K: ServiceKey> BlobSync<K> {
         self.recent = K::Blob::default();
         self.recent_seen = false;
         self.verify_at = None;
-        self.failed = None;
-        self.failures = 0;
-        self.retry_at = None;
+        self.clear_failure();
         self.due = None;
     }
 
@@ -679,9 +725,7 @@ impl<K: ServiceKey> BlobSync<K> {
         self.overlay = next;
         self.rev += 1;
         self.due = Some(now + COALESCE);
-        self.failed = None;
-        self.failures = 0;
-        self.retry_at = None;
+        self.clear_failure();
         self.apply(ws);
         Ok(true)
     }
@@ -710,12 +754,19 @@ impl<K: ServiceKey> BlobSync<K> {
         self.pushing = None;
         self.timer = None;
         self.created = None;
-        self.failed = None;
-        self.failures = 0;
-        self.retry_at = None;
+        self.clear_failure();
         self.spaced_until = None;
         // The next session reads the store again.
         self.confirmed = K::Blob::default();
+    }
+
+    /// Forgets a give-up and the failures before it.
+    fn clear_failure(&mut self) {
+        self.failed = None;
+        self.failed_unreadable = false;
+        self.unreadable_seen = false;
+        self.failures = 0;
+        self.retry_at = None;
     }
 
     pub(super) fn apply(&mut self, ws: &mut Workspace) {
@@ -735,8 +786,21 @@ impl<K: ServiceKey> BlobSync<K> {
     }
 
     /// Follows the workspace's blob: prunes the overlay and checks recently
-    /// written entries.
+    /// written entries. A push given up because a service room could not be
+    /// read resumes once the workspace, having shown the service data
+    /// unreadable after the give-up, reads it again: each resume needs the
+    /// room to turn readable once more (a change on the server), so a room
+    /// the push still cannot read costs at most [`MAX_OTHER_FAILURES`]
+    /// pushes per such turn.
     pub(super) fn observe(&mut self, ws: &Workspace, now: Instant) {
+        if self.failed_unreadable {
+            if ws.service_data_unreadable() {
+                self.unreadable_seen = true;
+            } else if self.unreadable_seen {
+                tracing::debug!(key = K::LOG, "service sync: the service room reads again");
+                self.clear_failure();
+            }
+        }
         let now_ms = now_ms();
         let rev = ws.revision(K::DIRTY);
         if self.blob_rev != Some(rev) {
@@ -984,6 +1048,8 @@ impl<K: ServiceKey> BlobSync<K> {
         if give_up {
             tracing::warn!(key = K::LOG, error = %f, "service sync: cannot store on the server");
             self.failed = Some(f.user_text());
+            self.failed_unreadable = matches!(e, Error::ServiceDataUnreadable);
+            self.unreadable_seen = false;
             self.retry_at = None;
             return vec![Out::Failed(f)];
         }
@@ -1026,9 +1092,253 @@ pub fn pause_on_rate_limit(o: &Outcome, syncs: &mut [&mut dyn Syncing], now: Ins
 /// What every synced key of a server shares (`ServerState::service`).
 #[derive(Debug, Default)]
 pub struct Shared {
-    /// Held by a push for its whole read-merge-write loop; holds what this
-    /// client last wrote ([`core::push_locked`]).
+    /// Held by a push for its whole read-merge-write loop, and by a
+    /// recovery for its read, check, compaction and write; holds what this
+    /// client last wrote ([`core::push_locked`], [`core::recover_locked`]).
     lock: Arc<tokio::sync::Mutex<LastWrite>>,
+    /// The recovery of a service room the gate cannot read ([`take_recovery`]).
+    recovery: Recovery,
+}
+
+/// Transient failures of a room's recovery after which it is not tried
+/// again in the session.
+const RECOVERY_ATTEMPTS: u32 = 4;
+
+/// The recovery state of a server: one recovery per session and room, kept
+/// in memory only (a new session, an account change or a restart of the app
+/// may try once more; a try of a room still past even the recovery's bound
+/// costs one read and no write).
+#[derive(Debug, Default)]
+struct Recovery {
+    /// The session and account `done` belongs to.
+    session: Option<RecoveryKey>,
+    /// Rooms whose recovery ended in this session.
+    done: std::collections::BTreeSet<String>,
+    /// The room whose recovery runs: no push of the server starts meanwhile.
+    running: Option<String>,
+    /// Transient failures of `running`'s room, and when it is tried again.
+    failures: u32,
+    retry_at: Option<Instant>,
+    /// The wake-up set for `retry_at`.
+    timer: Option<Instant>,
+}
+
+/// The session a recovery belongs to: the server's generation, the session
+/// handle's `Arc` address and the account. The generation goes up with
+/// every sign-out (`ServerState::reset`) and before every new session after
+/// one ended (Retry), so every session after the first comes with a higher
+/// one; no path of the app is known to start a second session at one
+/// generation. The address is a second guard should one appear (the
+/// session subscription is keyed by the whole `SessionSpec`, so a spec
+/// changed at one generation would start a new session). A freed address
+/// can come back with the next session; the generation cannot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryKey {
+    generation: u64,
+    session: usize,
+    uid: String,
+}
+
+/// A recovery [`take_recovery`] started, for [`recovery_task`].
+#[derive(Debug, Clone)]
+pub struct RecoveryPlan {
+    key: RecoveryKey,
+    uid: String,
+    /// The service rooms, the one to recover first.
+    rooms: Vec<String>,
+    binding: ServiceBinding,
+}
+
+/// What a recovery did, for [`recovery_done`].
+#[derive(Debug, Clone)]
+pub struct RecoveryOutcome {
+    key: RecoveryKey,
+    rid: String,
+    res: Result<core::Recovered, Failure>,
+}
+
+/// Messages of the recovery.
+#[derive(Debug, Clone)]
+pub enum RecoveryMsg {
+    Done(RecoveryOutcome),
+    /// The retry time set for `at` came.
+    Wake {
+        at: Instant,
+    },
+}
+
+impl Shared {
+    /// A recovery runs: no push of the server starts.
+    pub fn recovering(&self) -> bool {
+        self.recovery.running.is_some()
+    }
+
+    /// The session ended (`ServerState::reset`): its recovery state goes,
+    /// so a recovery still in flight, whose result is dropped as stale,
+    /// leaves nothing running and the next session may push and recover.
+    /// The lock stays: that recovery's task may still hold it, as a push
+    /// of the old session may, and a push or recovery of the next session
+    /// waits for it there. That is enough: every step of the old task runs
+    /// under the lock, so nothing of the next session reads or writes the
+    /// room between them, and its result changes nothing here
+    /// ([`recovery_done`] ignores another session's key).
+    pub fn end_session(&mut self) {
+        self.recovery = Recovery::default();
+    }
+}
+
+/// The recovery to start now, if any: the workspace is live (connected,
+/// not from the cache, `me` known), shows a service room the gate cannot
+/// read, the first of its service rooms is bound to the account and both
+/// its subscription and room have the shape of the account's own service
+/// room, no push of the server is in flight, no recovery runs, and this
+/// room's recovery has not ended in this session (`generation`: the
+/// server's, `session`: the session's `Arc` address; see [`RecoveryKey`]).
+/// Marks it running.
+pub fn take_recovery(
+    ws: &Workspace,
+    shared: &mut Shared,
+    syncs: &[&mut dyn Syncing],
+    generation: u64,
+    session: usize,
+    now: Instant,
+) -> Option<RecoveryPlan> {
+    let me = ws.me()?;
+    let key = RecoveryKey {
+        generation,
+        session,
+        uid: me.id.clone(),
+    };
+    let r = &mut shared.recovery;
+    if r.session.as_ref() != Some(&key) {
+        *r = Recovery {
+            session: Some(key.clone()),
+            ..Recovery::default()
+        };
+    }
+    if r.running.is_some()
+        || r.retry_at.is_some_and(|at| now < at)
+        || me.id.is_empty()
+        || ws.from_cache()
+        || *ws.connection() != ConnectionState::Connected
+        || !ws.service_data_unreadable()
+        || syncs.iter().any(|s| s.busy())
+    {
+        return None;
+    }
+    let rid = ws.service_rooms().first()?;
+    let binding = ServiceBinding::of(me);
+    let entry = ws.room(rid)?;
+    let own_unreadable = entry
+        .sub
+        .as_ref()
+        .zip(entry.room.as_ref())
+        .is_some_and(|(s, r)| {
+            rocketchat::models::own_service_verdict(s, r, &me.id) == ServiceVerdict::Unreadable
+        });
+    if r.done.contains(rid) || !binding.contains(rid) || !own_unreadable {
+        return None;
+    }
+    r.running = Some(rid.clone());
+    r.retry_at = None;
+    tracing::debug!(%rid, "service recovery: reading the service room");
+    Some(RecoveryPlan {
+        key,
+        uid: me.id.clone(),
+        rooms: ws.service_rooms().to_vec(),
+        binding,
+    })
+}
+
+/// Runs a recovery ([`core::recover_locked`]) over the server's lock.
+pub fn recovery_task(
+    h: &SessionHandle,
+    shared: &Shared,
+    plan: RecoveryPlan,
+) -> Task<RecoveryOutcome> {
+    let store = ServiceStore::new(h.rest().clone(), plan.uid.clone(), &plan.rooms)
+        .with_binding(plan.binding);
+    let lock = shared.lock.clone();
+    let (key, uid) = (plan.key, plan.uid);
+    let rid = plan.rooms.first().cloned().unwrap_or_default();
+    Task::perform(
+        async move {
+            let mut store = store;
+            core::recover_locked(&lock, &mut store, &uid, &key_checks(), now_ms())
+                .await
+                .map_err(Failure::from)
+        },
+        move |res| RecoveryOutcome { key, rid, res },
+    )
+}
+
+/// Applies a recovery's result: the room's recovery ends, unless a
+/// transient failure lets it try again (at most [`RECOVERY_ATTEMPTS`]
+/// times, after [`retry_delay`] or the server's rate-limit pause).
+pub fn recovery_done(shared: &mut Shared, o: &RecoveryOutcome, now: Instant) {
+    let r = &mut shared.recovery;
+    if r.session.as_ref() != Some(&o.key) || r.running.as_deref() != Some(o.rid.as_str()) {
+        return;
+    }
+    r.running = None;
+    match &o.res {
+        Ok(done) => {
+            tracing::debug!(rid = %o.rid, ?done, "service recovery: done");
+        }
+        Err(f) => {
+            let e = f.error();
+            let wait = rate_limit_wait(e).or_else(|| {
+                (e.is_transient() || matches!(e, Error::Http(_) | Error::Io(_)))
+                    .then(|| retry_delay(r.failures + 1))
+            });
+            if let Some(wait) = wait
+                && r.failures + 1 < RECOVERY_ATTEMPTS
+            {
+                tracing::debug!(rid = %o.rid, error = %f, "service recovery: failed, retrying");
+                r.failures += 1;
+                r.retry_at = Some(now + wait);
+                return;
+            }
+            tracing::debug!(rid = %o.rid, error = %f, "service recovery: given up");
+        }
+    }
+    r.failures = 0;
+    r.retry_at = None;
+    r.done.insert(o.rid.clone());
+}
+
+/// A wake-up at the recovery's retry time ([`recovery_wake_at`]).
+pub fn recovery_wake(shared: &mut Shared, now: Instant) -> Task<RecoveryMsg> {
+    let Some(at) = recovery_wake_at(shared, now) else {
+        return Task::none();
+    };
+    Task::perform(
+        tokio::time::sleep(at.saturating_duration_since(now)),
+        move |_| RecoveryMsg::Wake { at },
+    )
+}
+
+/// The retry time to set a wake-up for, if one is needed: while it is
+/// still ahead, no recovery runs and none is set for it. A retry time that
+/// has passed needs none: `App::update` runs `after_update`, and with it
+/// `ServerState::start_service_recovery`, after every message, so the
+/// first update that finds the recovery possible starts it; the wake-up
+/// only brings the update that reaches the time.
+fn recovery_wake_at(shared: &mut Shared, now: Instant) -> Option<Instant> {
+    let r = &mut shared.recovery;
+    let at = r.retry_at.filter(|&at| r.running.is_none() && now < at)?;
+    if r.timer == Some(at) {
+        return None;
+    }
+    r.timer = Some(at);
+    Some(at)
+}
+
+/// The wake-up set for `at` fired.
+pub fn recovery_woken(shared: &mut Shared, at: Instant) {
+    if shared.recovery.timer == Some(at) {
+        shared.recovery.timer = None;
+    }
 }
 
 /// One key's part of a combined push.
@@ -1093,6 +1403,8 @@ pub trait Syncing {
     fn wants_push(&self, ws: &Workspace, now: Instant) -> bool;
     /// The key has edits to store and can join a push now.
     fn ready(&self, ws: &Workspace) -> bool;
+    /// A push of the key is in flight.
+    fn busy(&self) -> bool;
     /// Joins the push: marks it in flight and hands over the overlay.
     fn start(&mut self) -> Outgoing;
     /// No push before `until` ([`pause_on_rate_limit`]).
@@ -1108,6 +1420,10 @@ impl<K: ServiceKey> Syncing for BlobSync<K> {
 
     fn ready(&self, ws: &Workspace) -> bool {
         BlobSync::ready(self, ws)
+    }
+
+    fn busy(&self) -> bool {
+        self.in_flight
     }
 
     fn start(&mut self) -> Outgoing {
@@ -1155,6 +1471,20 @@ pub fn take_parts(
     Some(parts)
 }
 
+/// The fields a push starts from without a request: what the rooms'
+/// subscriptions show now. Never the workspace's copies of unreadable
+/// rooms (`Workspace::service_copies`): they are for display only, and a
+/// write merged over them could replace newer data on the server.
+fn push_seeds(ws: &Workspace, rooms: &[String]) -> Vec<(String, ServiceFields)> {
+    rooms
+        .iter()
+        .filter_map(|rid| {
+            let f = ws.room(rid)?.sub.as_ref()?.service_fields()?;
+            Some((rid.clone(), f))
+        })
+        .collect()
+}
+
 /// Runs one combined push of `parts` ([`take_parts`]).
 pub fn push_task(
     ws: &Workspace,
@@ -1170,11 +1500,7 @@ pub fn push_task(
         .iter()
         .find_map(|p| p.account.clone())
         .unwrap_or_default();
-    let seeds = rooms.iter().filter_map(|rid| {
-        let f = ws.room(rid)?.sub.as_ref()?.service_fields()?;
-        Some((rid.clone(), f))
-    });
-    let seeds: Vec<_> = seeds.collect();
+    let seeds = push_seeds(ws, &rooms);
     let binding = ws.me().map(ServiceBinding::of).unwrap_or_default();
     let store = ServiceStore::new(h.rest().clone(), uid, &rooms)
         .with_seeds(seeds)
@@ -1329,6 +1655,7 @@ mod tests {
 
     impl SyncBlob for Toy {
         const KEY: &'static str = "rustketToy";
+        const FORMAT: u64 = rustket_core::flags::FLAGS_FORMAT;
         fn from_value_at(v: Option<&Value>, now_ms: i64) -> Self {
             Self(FlagBlob::from_value_at(v, now_ms))
         }
@@ -1642,6 +1969,917 @@ mod tests {
         }));
     }
 
+    /// `me`, live, with the service room `svc` bound and as `readable`
+    /// says: its fields, or dropped by the gate (`customFields` past their
+    /// bounds).
+    fn bound_ws(readable: bool) -> Workspace {
+        let mut me = User {
+            id: "me".into(),
+            username: Some("me".into()),
+            ..Default::default()
+        };
+        me.settings = serde_json::from_value(serde_json::json!({
+            "preferences": { "dontAskAgainList": [
+                { "action": "rustket-service-room:svc", "label": "Rustket sync" },
+            ] },
+        }))
+        .unwrap();
+        let mut ws = Workspace::new();
+        ws.apply_me(me);
+        ws.apply_connection(ConnectionState::Connected);
+        set_svc(&mut ws, readable);
+        ws
+    }
+
+    fn set_svc(ws: &mut Workspace, readable: bool) {
+        use rocketchat::models::{RoomType, Subscription, UserRef};
+        use rustket_core::workspace::Change;
+        let mut f = ServiceFields::new("me");
+        f.set(
+            FLAGS_KEY,
+            serde_json::json!({ "rooms": { "A": { "c": "red", "t": 5 } } }),
+        );
+        let fields = readable.then(|| f.to_custom_fields());
+        let me = UserRef {
+            id: "me".into(),
+            username: Some("me".into()),
+            name: None,
+        };
+        let mut sub = Subscription {
+            id: "sub-svc".into(),
+            rid: "svc".into(),
+            name: "rustket-sync-me".into(),
+            t: RoomType::Private,
+            u: me.clone(),
+            roles: Some(vec!["owner".into()]),
+            custom_fields: fields.clone(),
+            ..Default::default()
+        };
+        sub.bounded.custom_fields_dropped = !readable;
+        let mut room = Room {
+            id: "svc".into(),
+            t: RoomType::Private,
+            u: Some(me),
+            users_count: Some(1),
+            custom_fields: fields,
+            ..Default::default()
+        };
+        room.bounded.custom_fields_dropped = !readable;
+        ws.apply_subscription(Change::Updated, sub);
+        ws.apply_room(Change::Updated, room);
+        assert_eq!(ws.service_data_unreadable(), !readable);
+    }
+
+    /// A push starts from what the subscriptions show: the copy the
+    /// workspace shows for an unreadable room is never a seed.
+    #[test]
+    fn fallback_never_seeds_a_push() {
+        let mut ws = bound_ws(true);
+        let rooms = ws.service_rooms().to_vec();
+        assert_eq!(push_seeds(&ws, &rooms).len(), 1, "a readable room seeds");
+        set_svc(&mut ws, false);
+        assert_eq!(ws.service_copies().count(), 1);
+        assert_eq!(
+            ws.room_flag("A"),
+            Some(rustket_core::flags::FlagColor::Red),
+            "shown from the copy"
+        );
+        let rooms = ws.service_rooms().to_vec();
+        assert_eq!(rooms, ["svc"]);
+        assert!(push_seeds(&ws, &rooms).is_empty());
+    }
+
+    /// Runs the pushes of `s` until it gives up, each failing with `e`
+    /// (the planner's times, as `take_parts` sees them; `follow` between,
+    /// as every update calls it). Returns the time of the last.
+    fn fail_until_given_up(
+        s: &mut BlobSync<ToyKey>,
+        ws: &mut Workspace,
+        e: fn() -> Error,
+        mut now: Instant,
+    ) -> Instant {
+        for _ in 0..MAX_OTHER_FAILURES {
+            now = match s.plan(ws, now) {
+                Next::Push => now,
+                Next::Wait(at) => at,
+                Next::Idle => panic!("idle before giving up: {:?}", s.status()),
+            };
+            let parts = take_parts(ws, &mut [&mut *s], now).unwrap();
+            assert_eq!(parts.len(), 1);
+            let out = s.pushed(s.epoch, Err(PushFailure::Store(Failure::from(e()))), now);
+            s.follow(ws, None, now);
+            if !out.is_empty() {
+                break;
+            }
+        }
+        assert!(matches!(s.status(), Status::Failed(_)), "{:?}", s.status());
+        assert_eq!(s.plan(ws, now + MAX_PAUSE), Next::Idle);
+        now
+    }
+
+    /// A push given up because the service room could not be read goes out
+    /// again, without a new edit, once the workspace (which showed the room
+    /// unreadable) reads it again: on the next `follow`, which every update
+    /// runs (`App::after_update` → `tick`). Each resume needs such a turn:
+    /// a push that keeps failing while the room reads gives up for good.
+    #[test]
+    fn a_sync_stopped_by_an_unreadable_room_resumes_when_it_reads() {
+        let mut ws = bound_ws(false);
+        let mut s = toy_synced();
+        let t0 = Instant::now();
+        s.edit(&mut ws, &room("r1"), "dev", t0).unwrap();
+        let now = fail_until_given_up(&mut s, &mut ws, || Error::ServiceDataUnreadable, t0);
+        s.follow(&mut ws, None, now);
+        assert!(matches!(s.status(), Status::Failed(_)));
+        // The room reads again.
+        set_svc(&mut ws, true);
+        s.follow(&mut ws, None, now);
+        assert_eq!(s.status(), Status::Pending);
+        assert_eq!(s.plan(&ws, now + PUSH_SPACING), Next::Push);
+        // Its pushes fail the same way while the workspace reads it: given
+        // up, and no resume without a new turn.
+        let now = fail_until_given_up(
+            &mut s,
+            &mut ws,
+            || Error::ServiceDataUnreadable,
+            now + PUSH_SPACING,
+        );
+        s.follow(&mut ws, None, now + MAX_PAUSE);
+        assert!(matches!(s.status(), Status::Failed(_)));
+        set_svc(&mut ws, false);
+        s.follow(&mut ws, None, now);
+        assert!(matches!(s.status(), Status::Failed(_)));
+        set_svc(&mut ws, true);
+        s.follow(&mut ws, None, now);
+        assert_eq!(s.status(), Status::Pending);
+    }
+
+    /// Other give-ups keep waiting for an edit, a session or an account
+    /// change, also when the service room turns unreadable and reads again:
+    /// a refusal of the server, and a refused own record (an own `/me` past
+    /// the bound from `read_service_binding`, `Error::Refused`; before 9a a
+    /// serde error, which gave up the same way).
+    #[test]
+    fn other_give_ups_still_wait_for_an_edit() {
+        let unauthorized = || Error::Unauthorized {
+            message: None,
+            code: None,
+        };
+        for (n, e) in [unauthorized as fn() -> Error, || Error::Refused]
+            .into_iter()
+            .enumerate()
+        {
+            let mut ws = bound_ws(true);
+            let mut s = toy_synced();
+            let t0 = Instant::now();
+            s.edit(&mut ws, &room("r1"), "dev", t0).unwrap();
+            let now = fail_until_given_up(&mut s, &mut ws, e, t0);
+            for readable in [false, true] {
+                set_svc(&mut ws, readable);
+                s.follow(&mut ws, None, now);
+                assert!(matches!(s.status(), Status::Failed(_)), "{n}");
+                assert_eq!(s.plan(&ws, now + MAX_PAUSE), Next::Idle, "{n}");
+            }
+            s.edit(&mut ws, &room("r2"), "dev", now).unwrap();
+            assert_eq!(s.status(), Status::Pending, "{n}");
+        }
+    }
+
+    /// One service room in memory, shared by the stores of pushes and of a
+    /// recovery, written like the server does it (whole-object
+    /// replacement): what each store did, in order.
+    #[derive(Default)]
+    struct Script {
+        stored: Option<ServiceFields>,
+        log: Vec<(&'static str, &'static str)>,
+    }
+
+    /// A store over a [`Script`] that checks every read and write runs
+    /// under the server's lock and yields after it (so that concurrent
+    /// tasks would interleave there if nothing kept them apart).
+    struct ScriptStore {
+        who: &'static str,
+        room: Arc<std::sync::Mutex<Script>>,
+        lock: Arc<tokio::sync::Mutex<LastWrite>>,
+        last: LastWrite,
+        fields: Option<ServiceFields>,
+    }
+
+    impl ScriptStore {
+        fn new(who: &'static str, room: &Arc<std::sync::Mutex<Script>>, shared: &Shared) -> Self {
+            Self {
+                who,
+                room: room.clone(),
+                lock: shared.lock.clone(),
+                last: LastWrite::Nothing,
+                fields: None,
+            }
+        }
+
+        async fn step(&mut self, what: &'static str) -> Option<ServiceFields> {
+            assert!(
+                self.lock.try_lock().is_err(),
+                "{} {what} outside the lock",
+                self.who
+            );
+            let stored = {
+                let mut room = self.room.lock().unwrap();
+                room.log.push((self.who, what));
+                room.stored.clone()
+            };
+            tokio::task::yield_now().await;
+            stored
+        }
+    }
+
+    impl FieldsStore for ScriptStore {
+        type Error = Error;
+
+        async fn read(&mut self) -> Result<Vec<ServiceFields>, Error> {
+            self.fields = self.step("read").await;
+            Ok(self.fields.clone().into_iter().collect())
+        }
+
+        async fn write(&mut self, values: &[(&'static str, Value)]) -> Result<(), Error> {
+            self.step("write").await;
+            let mut f = self
+                .fields
+                .take()
+                .unwrap_or_else(|| ServiceFields::new("me"));
+            for (k, v) in values {
+                f.set(k, v.clone());
+            }
+            self.room.lock().unwrap().stored = Some(f.clone());
+            self.last = LastWrite::Wrote {
+                rid: "svc".into(),
+                fields: f,
+            };
+            Ok(())
+        }
+    }
+
+    impl Remembering for ScriptStore {
+        fn remember(&mut self, last: LastWrite) {
+            self.last = last;
+        }
+
+        fn last(&self) -> &LastWrite {
+            &self.last
+        }
+    }
+
+    impl core::Recovering for ScriptStore {
+        async fn read_for_recovery(&mut self) -> Result<Option<Vec<ServiceFields>>, Error> {
+            self.fields = self.step("recovery read").await;
+            Ok(self.fields.clone().map(|f| vec![f]))
+        }
+    }
+
+    /// The fields of a service room past the gate's bound: the marker, a
+    /// live flag, 2,600 thread flags of DMs removed 40 days ago and a key
+    /// of another version.
+    fn crowded_fields() -> ServiceFields {
+        let mut flags = removed_flags(2_600, 40 * DAY_MS).to_value_at(0);
+        flags["rooms"] = serde_json::json!({ "A": { "c": "red", "t": 5, "d": "dev" } });
+        let mut f = ServiceFields::new("me");
+        f.set(FLAGS_KEY, flags);
+        f.set("rustketProbe", serde_json::json!({ "keep": true }));
+        f
+    }
+
+    fn script(fields: ServiceFields) -> Arc<std::sync::Mutex<Script>> {
+        Arc::new(std::sync::Mutex::new(Script {
+            stored: Some(fields),
+            log: Vec::new(),
+        }))
+    }
+
+    fn recovery_key(generation: u64, session: usize, uid: &str) -> RecoveryKey {
+        RecoveryKey {
+            generation,
+            session,
+            uid: uid.into(),
+        }
+    }
+
+    fn outcome_of(plan: &RecoveryPlan, res: Result<core::Recovered, Error>) -> RecoveryOutcome {
+        RecoveryOutcome {
+            key: plan.key.clone(),
+            rid: plan.rooms[0].clone(),
+            res: res.map_err(Failure::from),
+        }
+    }
+
+    /// One recovery per session and room: it starts only while no push is
+    /// in flight, none starts while it runs (`Shared::recovering`, which
+    /// `ServerState::start_service_push` asks), and every step of it (read,
+    /// check, compaction, write) runs under the server's lock, so a push
+    /// started at the same time runs wholly before or after it. A
+    /// transient failure is tried again a few times, after a delay.
+    #[tokio::test]
+    async fn recovery_runs_once_per_session_under_the_lock() {
+        let mut ws = bound_ws(false);
+        let mut s = toy_synced();
+        let mut shared = Shared::default();
+        let t0 = Instant::now();
+        // A push in flight: not yet.
+        s.edit(&mut ws, &room("r1"), "dev", t0).unwrap();
+        let _parts = take_parts(&ws, &mut [&mut s], t0 + COALESCE).unwrap();
+        assert!(take_recovery(&ws, &mut shared, &[&mut s], 0, 1, t0).is_none());
+        s.pushed(
+            s.epoch,
+            Err(PushFailure::Store(Failure::from(
+                Error::ServiceDataUnreadable,
+            ))),
+            t0,
+        );
+        let plan = take_recovery(&ws, &mut shared, &[&mut s], 0, 1, t0).unwrap();
+        assert_eq!(plan.rooms, ["svc"]);
+        assert_eq!(plan.uid, "me");
+        assert!(shared.recovering(), "no push starts now");
+        assert!(take_recovery(&ws, &mut shared, &[&mut s], 0, 1, t0).is_none());
+
+        // The recovery and two pushes at once over one lock.
+        let svc = script(crowded_fields());
+        let keys = key_checks();
+        let mut rec = ScriptStore::new("recovery", &svc, &shared);
+        let mut p1 = ScriptStore::new("push 1", &svc, &shared);
+        let mut p2 = ScriptStore::new("push 2", &svc, &shared);
+        let lock = shared.lock.clone();
+        let toy_part = |n: &str| -> Vec<Box<dyn Part>> {
+            let mut t = Toy::default();
+            t.apply_edit(&Toy::default(), &room(n), 10, "dev").unwrap();
+            vec![Box::new(t)]
+        };
+        let (pa, pb) = (toy_part("p1"), toy_part("p2"));
+        let (r1, done, r2) = tokio::join!(
+            core::push_locked(&lock, &mut p1, &pa, PUSH_ATTEMPTS, now_ms()),
+            core::recover_locked(&lock, &mut rec, "me", &keys, now_ms()),
+            core::push_locked(&lock, &mut p2, &pb, PUSH_ATTEMPTS, now_ms()),
+        );
+        r1.unwrap();
+        r2.unwrap();
+        assert_eq!(done.unwrap(), core::Recovered::Wrote(vec![FLAGS_KEY]));
+        let log = svc.lock().unwrap().log.clone();
+        for who in ["recovery", "push 1", "push 2"] {
+            let at: Vec<usize> = (0..log.len()).filter(|&i| log[i].0 == who).collect();
+            assert!(
+                at.windows(2).all(|w| w[1] == w[0] + 1),
+                "{who} interleaved: {log:?}"
+            );
+        }
+        let steps = |who| {
+            log.iter()
+                .filter(|(w, _)| *w == who)
+                .map(|(_, s)| *s)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(steps("recovery"), ["recovery read", "write"]);
+        let stored = svc.lock().unwrap().stored.clone().unwrap();
+        assert_eq!(
+            stored.get("rustketProbe"),
+            Some(&serde_json::json!({ "keep": true }))
+        );
+        let flags = FlagBlob::from_value_at(stored.get(FLAGS_KEY), now_ms());
+        assert!(flags.threads.is_empty() && flags.rooms.contains_key("A"));
+
+        // Done: not again in this session, also while the room still reads
+        // as unreadable; pushes may start again.
+        recovery_done(
+            &mut shared,
+            &outcome_of(&plan, Ok(core::Recovered::Wrote(vec![FLAGS_KEY]))),
+            t0,
+        );
+        assert!(!shared.recovering());
+        assert!(take_recovery(&ws, &mut shared, &[&mut s], 0, 1, t0).is_none());
+
+        // A new session (a session restart, another account): once more.
+        let plan = take_recovery(&ws, &mut shared, &[&mut s], 0, 2, t0).unwrap();
+        // While it runs, a result of another session changes nothing:
+        // another address, another generation at the same address, another
+        // account (each differs from the running key in one part).
+        for key in [
+            recovery_key(0, 7, "me"),
+            recovery_key(1, 2, "me"),
+            recovery_key(0, 2, "you"),
+        ] {
+            for res in [
+                Ok(core::Recovered::Unchanged),
+                Err(Failure::from(Error::Timeout("read"))),
+            ] {
+                let stale = RecoveryOutcome {
+                    key: key.clone(),
+                    rid: "svc".into(),
+                    res,
+                };
+                recovery_done(&mut shared, &stale, t0);
+                let r = &shared.recovery;
+                assert_eq!(r.running.as_deref(), Some("svc"), "{key:?}");
+                assert!(r.done.is_empty(), "{key:?}");
+                assert_eq!((r.failures, r.retry_at), (0, None), "{key:?}");
+            }
+        }
+        // A transient failure: tried again after a delay, a few times,
+        // then not in this session.
+        let mut now = t0;
+        for n in 1..RECOVERY_ATTEMPTS {
+            recovery_done(
+                &mut shared,
+                &outcome_of(&plan, Err(Error::Timeout("read"))),
+                now,
+            );
+            assert!(!shared.recovering());
+            assert!(
+                take_recovery(&ws, &mut shared, &[&mut s], 0, 2, now).is_none(),
+                "{n}"
+            );
+            now += retry_delay(n);
+            assert!(
+                take_recovery(&ws, &mut shared, &[&mut s], 0, 2, now).is_some(),
+                "{n}"
+            );
+        }
+        recovery_done(
+            &mut shared,
+            &outcome_of(&plan, Err(Error::Timeout("read"))),
+            now,
+        );
+        assert!(take_recovery(&ws, &mut shared, &[&mut s], 0, 2, now + MAX_PAUSE).is_none());
+        // Anything else ends it at once.
+        let plan = take_recovery(&ws, &mut shared, &[&mut s], 0, 3, now).unwrap();
+        recovery_done(
+            &mut shared,
+            &outcome_of(&plan, Err(Error::ServiceDataUnreadable)),
+            now,
+        );
+        assert!(take_recovery(&ws, &mut shared, &[&mut s], 0, 3, now + MAX_PAUSE).is_none());
+    }
+
+    /// A sign-out while a recovery runs (its result is then dropped as
+    /// stale) ends the recovery with the session, also when the next
+    /// session's handle gets the old one's address: nothing runs, pushes
+    /// may start, the room may be recovered again, and a late result of the
+    /// old session changes nothing.
+    #[test]
+    fn a_sign_out_ends_the_recovery_also_at_the_same_address() {
+        let ws = bound_ws(false);
+        let mut s = toy_synced();
+        let mut shared = Shared::default();
+        let t0 = Instant::now();
+        let old = take_recovery(&ws, &mut shared, &[&mut s], 0, 1, t0).unwrap();
+        assert!(shared.recovering());
+        // `ServerState::reset`.
+        shared.end_session();
+        assert!(!shared.recovering(), "a push may start");
+        // The next session, at the same address.
+        let new = take_recovery(&ws, &mut shared, &[&mut s], 1, 1, t0).unwrap();
+        assert!(shared.recovering());
+        recovery_done(
+            &mut shared,
+            &outcome_of(&old, Ok(core::Recovered::Unchanged)),
+            t0,
+        );
+        assert!(shared.recovering(), "the old session's result is ignored");
+        recovery_done(
+            &mut shared,
+            &outcome_of(&new, Ok(core::Recovered::Unchanged)),
+            t0,
+        );
+        assert!(!shared.recovering());
+        assert!(take_recovery(&ws, &mut shared, &[&mut s], 1, 1, t0).is_none());
+    }
+
+    /// A new session at a new generation while a recovery runs, without
+    /// `end_session` (the session ended and the user pressed Retry, which
+    /// bumps the generation without `ServerState::reset`), also at the old
+    /// address: the state is replaced, nothing of the old session stays, the
+    /// room may be recovered at once, and the old result changes nothing.
+    #[test]
+    fn a_new_generation_replaces_a_running_recovery() {
+        let ws = bound_ws(false);
+        let mut s = toy_synced();
+        let mut shared = Shared::default();
+        let t0 = Instant::now();
+        let first = take_recovery(&ws, &mut shared, &[&mut s], 0, 1, t0).unwrap();
+        recovery_done(
+            &mut shared,
+            &outcome_of(&first, Err(Error::Timeout("read"))),
+            t0,
+        );
+        let at = t0 + retry_delay(1);
+        assert_eq!(recovery_wake_at(&mut shared, t0), Some(at));
+        let old = take_recovery(&ws, &mut shared, &[&mut s], 0, 1, at).unwrap();
+        assert_eq!(shared.recovery.failures, 1);
+        // Retry: generation 1, the same address.
+        let new = take_recovery(&ws, &mut shared, &[&mut s], 1, 1, at);
+        assert!(new.is_some(), "the new session recovers the room at once");
+        let r = &shared.recovery;
+        assert_eq!(r.session, Some(recovery_key(1, 1, "me")));
+        assert_eq!(r.running.as_deref(), Some("svc"));
+        assert_eq!((r.failures, r.retry_at, r.timer), (0, None, None));
+        assert!(r.done.is_empty());
+        recovery_done(
+            &mut shared,
+            &outcome_of(&old, Ok(core::Recovered::Unchanged)),
+            at,
+        );
+        assert!(shared.recovering(), "the old session's result is ignored");
+        assert!(shared.recovery.done.is_empty());
+        let new = new.unwrap();
+        recovery_done(
+            &mut shared,
+            &outcome_of(&new, Err(Error::Timeout("read"))),
+            at,
+        );
+        assert_eq!(shared.recovery.failures, 1, "counted from the new session");
+    }
+
+    /// What `ServerState::start_service_recovery` does at session 1 of
+    /// generation 0, without a session: a recovery it starts (`Ok`), or
+    /// the wake-up it sets (`Err`, `None` for none).
+    fn start_or_wake(
+        ws: &Workspace,
+        shared: &mut Shared,
+        s: &mut BlobSync<ToyKey>,
+        now: Instant,
+    ) -> Result<RecoveryPlan, Option<Instant>> {
+        match take_recovery(ws, shared, &[&mut *s], 0, 1, now) {
+            Some(plan) => Ok(plan),
+            None => Err(recovery_wake_at(shared, now)),
+        }
+    }
+
+    /// A recovery of `svc` that failed once for a moment: its retry time,
+    /// and the wake-up set for it once.
+    fn failed_once(
+        ws: &Workspace,
+        shared: &mut Shared,
+        s: &mut BlobSync<ToyKey>,
+        t0: Instant,
+    ) -> Instant {
+        let plan = start_or_wake(ws, shared, s, t0).unwrap();
+        recovery_done(shared, &outcome_of(&plan, Err(Error::Timeout("read"))), t0);
+        let at = t0 + retry_delay(1);
+        assert_eq!(shared.recovery.retry_at, Some(at));
+        assert_eq!(start_or_wake(ws, shared, s, t0).unwrap_err(), Some(at));
+        assert_eq!(
+            start_or_wake(ws, shared, s, t0).unwrap_err(),
+            None,
+            "one wake-up while it is set"
+        );
+        at
+    }
+
+    /// Before the retry time one wake-up is set; once it fired and the time
+    /// has passed, an update that cannot start the retry (offline) sets
+    /// none, and the first one that can starts it.
+    #[test]
+    fn a_passed_retry_time_sets_no_wake_up_while_offline() {
+        let mut ws = bound_ws(false);
+        let mut s = toy_synced();
+        let mut shared = Shared::default();
+        let t0 = Instant::now();
+        let at = failed_once(&ws, &mut shared, &mut s, t0);
+        recovery_woken(&mut shared, at);
+        ws.apply_connection(ConnectionState::Disconnected);
+        for n in 0..3u32 {
+            let now = at + Duration::from_millis(u64::from(n));
+            assert_eq!(
+                start_or_wake(&ws, &mut shared, &mut s, now).unwrap_err(),
+                None
+            );
+            assert_eq!(shared.recovery.timer, None, "{n}");
+        }
+        ws.apply_connection(ConnectionState::Connected);
+        let plan = start_or_wake(&ws, &mut shared, &mut s, at + Duration::from_millis(3));
+        assert!(plan.is_ok(), "the retry starts at once");
+        assert!(shared.recovering());
+        assert_eq!(shared.recovery.timer, None);
+    }
+
+    /// A room that reads again after a failed recovery needs no retry: no
+    /// wake-up is set once the time has passed, at any update.
+    #[test]
+    fn a_room_that_reads_again_sets_no_wake_up() {
+        let mut ws = bound_ws(false);
+        let mut s = toy_synced();
+        let mut shared = Shared::default();
+        let t0 = Instant::now();
+        let at = failed_once(&ws, &mut shared, &mut s, t0);
+        set_svc(&mut ws, true);
+        assert!(!ws.service_data_unreadable());
+        recovery_woken(&mut shared, at);
+        for n in 0..3u32 {
+            let now = at + Duration::from_secs(u64::from(n));
+            assert_eq!(
+                start_or_wake(&ws, &mut shared, &mut s, now).unwrap_err(),
+                None
+            );
+            assert_eq!(shared.recovery.timer, None, "{n}");
+        }
+        assert!(!shared.recovering());
+    }
+
+    /// A wake-up that comes before its time sets one for the rest of it.
+    #[test]
+    fn an_early_wake_up_waits_for_the_rest_once() {
+        let ws = bound_ws(false);
+        let mut s = toy_synced();
+        let mut shared = Shared::default();
+        let t0 = Instant::now();
+        let at = failed_once(&ws, &mut shared, &mut s, t0);
+        let early = at - Duration::from_millis(500);
+        recovery_woken(&mut shared, at);
+        assert_eq!(
+            start_or_wake(&ws, &mut shared, &mut s, early).unwrap_err(),
+            Some(at)
+        );
+        assert_eq!(
+            start_or_wake(&ws, &mut shared, &mut s, early).unwrap_err(),
+            None
+        );
+        // A wake-up of an older time leaves this one set.
+        recovery_woken(&mut shared, t0);
+        assert_eq!(shared.recovery.timer, Some(at));
+        recovery_woken(&mut shared, at);
+        assert!(start_or_wake(&ws, &mut shared, &mut s, at).is_ok());
+    }
+
+    /// Requests a [`mock_server`] received: method and path, and the body.
+    type Seen = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+
+    /// A plain HTTP server on localhost, one connection per request:
+    /// `groups.setCustomFields` gets [`group`], every other request `sub`.
+    async fn mock_server(sub: Value) -> (RestClient, Seen) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Seen = Arc::default();
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let log = log.clone();
+                let sub = sub.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let head_end = loop {
+                        let n = sock.read(&mut chunk).await.unwrap();
+                        assert!(n > 0, "connection closed mid-request");
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < head_end + len {
+                        let n = sock.read(&mut chunk).await.unwrap();
+                        assert!(n > 0, "connection closed mid-body");
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let line = head.lines().next().unwrap_or_default();
+                    let path = line.split(' ').take(2).collect::<Vec<_>>().join(" ");
+                    let body = serde_json::from_slice(&buf[head_end..head_end + len])
+                        .unwrap_or(Value::Null);
+                    let reply = if path.contains("setCustomFields") {
+                        group().to_string()
+                    } else {
+                        sub.to_string()
+                    };
+                    log.lock().unwrap().push((path, body));
+                    let out = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    sock.write_all(out.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        let tls = rocketchat::TlsConfig::new().build().unwrap();
+        let url = rocketchat::ServerUrl::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let rest = RestClient::new(url, &tls).unwrap();
+        rest.set_credentials(Some(rocketchat::Credentials::new("me", "token")));
+        (rest, seen)
+    }
+
+    /// The user's subscription to `svc`, as `subscriptions.getOne` answers
+    /// it, with the crowded fields; `patch` changes its top-level keys.
+    fn getone(patch: Value) -> Value {
+        let mut sub = serde_json::json!({
+            "_id": "s", "rid": "svc", "t": "p", "u": { "_id": "me", "username": "me" },
+            "roles": ["owner"], "open": false,
+            "customFields": crowded_fields().to_custom_fields(),
+        });
+        for (k, v) in patch.as_object().unwrap() {
+            sub[k] = v.clone();
+        }
+        serde_json::json!({ "subscription": sub, "success": true })
+    }
+
+    /// The group as `groups.setCustomFields` answers it: small fields.
+    fn group() -> Value {
+        serde_json::json!({ "group": {
+            "_id": "svc", "t": "p", "usersCount": 1, "u": { "_id": "me" },
+            "customFields": ServiceFields::new("me").to_custom_fields(),
+        }, "success": true })
+    }
+
+    /// The recovery reads and writes only the account's own bound room:
+    /// a room the binding it was given does not name is never even read
+    /// (nothing is bound or looked up for it), and a subscription that is
+    /// another room's, another user's, not shaped like the user's own
+    /// service room, or whose marker names someone else is never written.
+    /// The account's own room is read once and written once, with the
+    /// compacted fields. The workspace never plans one for a room it does
+    /// not read as the account's own bound service room.
+    #[tokio::test]
+    async fn recovery_never_writes_an_unbound_or_foreign_room() {
+        let keys = key_checks();
+        let bound = bound_ws(false).me().map(ServiceBinding::of).unwrap();
+        let run = |rest: RestClient, binding: ServiceBinding| async move {
+            let lock = tokio::sync::Mutex::new(LastWrite::Nothing);
+            let mut store =
+                ServiceStore::new(rest, "me", &["svc".to_owned()]).with_binding(binding);
+            core::recover_locked(&lock, &mut store, "me", &key_checks(), now_ms()).await
+        };
+        // Not bound: no request at all.
+        let (rest, seen) = mock_server(getone(serde_json::json!({}))).await;
+        let done = run(rest, ServiceBinding::default()).await.unwrap();
+        assert_eq!(done, core::Recovered::Skipped);
+        assert!(seen.lock().unwrap().is_empty());
+        // Read, never written.
+        let foreign = [
+            getone(serde_json::json!({ "rid": "other" })),
+            getone(serde_json::json!({ "u": { "_id": "someone" } })),
+            getone(serde_json::json!({ "roles": [] })),
+            getone(serde_json::json!({ "t": "c" })),
+            getone(serde_json::json!({ "teamId": "T" })),
+            getone(serde_json::json!({ "customFields": {
+                "rustketService": { "v": 1, "owner": "someone" },
+                "rustketFlags": removed_flags(2_600, 40 * DAY_MS).to_value_at(0),
+            } })),
+        ];
+        for (n, answer) in foreign.into_iter().enumerate() {
+            let (rest, seen) = mock_server(answer).await;
+            let done = run(rest, bound.clone()).await.unwrap();
+            assert_eq!(done, core::Recovered::Skipped, "{n}");
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "{n}: {seen:?}");
+            assert!(
+                seen[0]
+                    .0
+                    .starts_with("GET /api/v1/subscriptions.getOne?roomId=svc"),
+                "{n}"
+            );
+        }
+        // The account's own: one read, one write of the compacted fields.
+        let (rest, seen) = mock_server(getone(serde_json::json!({}))).await;
+        let done = run(rest, bound.clone()).await.unwrap();
+        assert_eq!(done, core::Recovered::Wrote(vec![FLAGS_KEY]));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[1].0, "POST /api/v1/groups.setCustomFields");
+        let sent = &seen[1].1;
+        assert_eq!(sent["roomId"], "svc");
+        let mut expected = crowded_fields();
+        let values = core::compact(std::slice::from_ref(&expected), &keys, now_ms()).unwrap();
+        for (k, v) in values {
+            expected.set(k, v);
+        }
+        assert_eq!(sent["customFields"], expected.to_custom_fields());
+        drop(seen);
+
+        // The planner: only a room the workspace reads as the account's own
+        // bound service room.
+        let mut shared = Shared::default();
+        let mut s = toy_synced();
+        let t0 = Instant::now();
+        let mut unbound = bound_ws(false);
+        unbound.apply_me(User {
+            id: "me".into(),
+            username: Some("me".into()),
+            ..Default::default()
+        });
+        assert!(!unbound.service_data_unreadable());
+        assert!(take_recovery(&unbound, &mut shared, &[&mut s], 0, 1, t0).is_none());
+        let mut foreign = bound_ws(true);
+        let mut f = ServiceFields::new("me");
+        f.set(FLAGS_KEY, serde_json::json!({}));
+        {
+            use rocketchat::models::{RoomType, UserRef};
+            use rustket_core::workspace::Change;
+            let mut room = Room {
+                id: "svc".into(),
+                t: RoomType::Private,
+                u: Some(UserRef {
+                    id: "someone".into(),
+                    username: Some("someone".into()),
+                    name: None,
+                }),
+                users_count: Some(1),
+                ..Default::default()
+            };
+            room.bounded.custom_fields_dropped = true;
+            foreign.apply_room(Change::Updated, room);
+        }
+        assert!(!foreign.service_data_unreadable());
+        assert!(take_recovery(&foreign, &mut shared, &[&mut s], 0, 1, t0).is_none());
+        // Not live: from the cache, or not connected.
+        let mut offline = bound_ws(false);
+        offline.apply_connection(ConnectionState::Disconnected);
+        assert!(take_recovery(&offline, &mut shared, &[&mut s], 0, 1, t0).is_none());
+        assert!(take_recovery(&bound_ws(false), &mut shared, &[&mut s], 0, 1, t0).is_some());
+    }
+
+    /// The whole sequence: an edit whose pushes give up because the room
+    /// cannot be read, the recovery (no push starts while it runs), its
+    /// write, the subscription and room events that make the workspace read
+    /// the room again (as the dev server sends them after
+    /// `groups.setCustomFields`), then the pending edit goes out with the
+    /// next push, without a new edit. Before those events the workspace
+    /// still reads the room as unreadable: nothing is derived from it
+    /// (`later_orphans` stays empty).
+    #[tokio::test]
+    async fn recovery_then_the_overlay_goes_out() {
+        let mut ws = bound_ws(false);
+        let mut s = toy_synced();
+        let mut shared = Shared::default();
+        let t0 = Instant::now();
+        s.edit(&mut ws, &room("r1"), "dev", t0).unwrap();
+        let now = fail_until_given_up(&mut s, &mut ws, || Error::ServiceDataUnreadable, t0);
+        s.follow(&mut ws, None, now);
+        assert!(matches!(s.status(), Status::Failed(_)));
+
+        let plan = take_recovery(&ws, &mut shared, &[&mut s], 0, 1, now).unwrap();
+        assert!(shared.recovering());
+        let svc = script(crowded_fields());
+        let mut rec = ScriptStore::new("recovery", &svc, &shared);
+        let lock = shared.lock.clone();
+        let done = core::recover_locked(&lock, &mut rec, "me", &key_checks(), now_ms()).await;
+        assert_eq!(
+            done.as_ref().unwrap(),
+            &core::Recovered::Wrote(vec![FLAGS_KEY])
+        );
+        recovery_done(&mut shared, &outcome_of(&plan, done), now);
+        assert!(!shared.recovering(), "pushes may start again");
+        assert!(matches!(*lock.lock().await, LastWrite::Wrote { .. }));
+
+        // The write is stored; the events are not in yet.
+        s.follow(&mut ws, None, now);
+        assert!(ws.service_data_unreadable());
+        assert!(ws.later_orphans().is_empty());
+        assert!(matches!(s.status(), Status::Failed(_)));
+        assert_eq!(s.plan(&ws, now + MAX_PAUSE), Next::Idle);
+
+        // The subscription and room events with the fields as written.
+        set_svc(&mut ws, true);
+        s.follow(&mut ws, None, now);
+        assert_eq!(s.status(), Status::Pending);
+        let at = now + PUSH_SPACING;
+        assert_eq!(s.plan(&ws, at), Next::Push);
+        let parts = take_parts(&ws, &mut [&mut s], at).unwrap();
+        let parts: Vec<Box<dyn Part>> = parts.into_iter().map(|p| p.part).collect();
+        let mut push = ScriptStore::new("push", &svc, &shared);
+        let copies = core::push_locked(&lock, &mut push, &parts, PUSH_ATTEMPTS, now_ms())
+            .await
+            .unwrap();
+        let stored: Toy = core::stored(&copies, now_ms());
+        assert!(
+            stored.covers_at(s.overlay(), now_ms()),
+            "the pending edit is stored"
+        );
+        let log = svc.lock().unwrap().log.clone();
+        assert_eq!(
+            log,
+            [
+                ("recovery", "recovery read"),
+                ("recovery", "write"),
+                ("push", "read"),
+                ("push", "write"),
+                ("push", "read")
+            ]
+        );
+        let f = svc.lock().unwrap().stored.clone().unwrap();
+        assert_eq!(
+            f.get("rustketProbe"),
+            Some(&serde_json::json!({ "keep": true }))
+        );
+        assert!(
+            FlagBlob::from_value_at(f.get(FLAGS_KEY), now_ms())
+                .rooms
+                .contains_key("A")
+        );
+    }
+
     #[test]
     fn a_rate_limit_pauses_every_key_of_the_server() {
         let mut ws = ws();
@@ -1684,5 +2922,312 @@ mod tests {
         };
         pause_on_rate_limit(&o, &mut [&mut other], t0);
         assert_eq!(other.paused_until, None);
+    }
+
+    /// A local Rocket.Chat answering just enough for a session to start
+    /// (as `tests/server_policy_flows.rs`): `/api/v1/me`, empty lists, and
+    /// the DDP connect, login, subscriptions and method calls.
+    async fn session_server() -> rocketchat::ServerUrl {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(serve_session(stream));
+            }
+        });
+        rocketchat::ServerUrl::parse(&format!("http://127.0.0.1:{port}")).unwrap()
+    }
+
+    async fn serve_session(mut stream: tokio::net::TcpStream) {
+        use iced::futures::{SinkExt, StreamExt};
+        use serde_json::json;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        let mut head = [0u8; 16];
+        let n = stream.peek(&mut head).await.unwrap_or(0);
+        if head[..n].starts_with(b"GET /api/") {
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                }
+            }
+            let body = if req.starts_with(b"GET /api/v1/me") {
+                json!({"_id": "U1", "username": "u1", "success": true})
+            } else {
+                json!({"settings": [], "count": 0, "offset": 0, "total": 0, "success": true})
+            }
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            return;
+        }
+        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+            return;
+        };
+        let text = |v: Value| Ws::text(v.to_string());
+        if ws.send(text(json!({"server_id": "0"}))).await.is_err() {
+            return;
+        }
+        while let Some(Ok(frame)) = ws.next().await {
+            let Ws::Text(t) = frame else {
+                if matches!(frame, Ws::Close(_)) {
+                    break;
+                }
+                continue;
+            };
+            let v: Value = serde_json::from_str(&t).unwrap_or_default();
+            let id = v["id"].clone();
+            let reply = match v["msg"].as_str().unwrap_or_default() {
+                "connect" => Some(json!({"msg": "connected", "session": "s1"})),
+                "ping" => Some(json!({"msg": "pong", "id": id})),
+                "method" if v["method"] == "login" => Some(
+                    json!({"msg": "result", "id": id, "result": {"id": "U1", "token": "T-U1", "type": "resume"}}),
+                ),
+                "method" => Some(json!({"msg": "result", "id": id, "result": null})),
+                "sub" => Some(json!({"msg": "ready", "subs": [id]})),
+                _ => None,
+            };
+            if let Some(r) = reply
+                && ws.send(text(r)).await.is_err()
+            {
+                break;
+            }
+        }
+    }
+
+    /// A session of [`session_server`]; its events are never read.
+    async fn session_of(url: &rocketchat::ServerUrl) -> SessionHandle {
+        let tls = rocketchat::TlsConfig::new().build().unwrap();
+        let (session, events) = tokio::time::timeout(
+            Duration::from_secs(10),
+            rocketchat::Session::start(
+                url.clone(),
+                &tls,
+                rocketchat::Credentials::new("U1", "T-U1"),
+                rocketchat::SessionOptions::default(),
+            ),
+        )
+        .await
+        .expect("the session did not start")
+        .unwrap();
+        std::mem::forget(events);
+        SessionHandle::new(Arc::new(session))
+    }
+
+    /// A server of [`session_server`], signed out.
+    async fn server_state() -> (crate::workspace::ServerState, rocketchat::ServerUrl) {
+        let url = session_server().await;
+        let entry = rustket_core::config::ServerEntry {
+            id: rustket_core::ServerId("s1".into()),
+            url: url.to_string(),
+            ..Default::default()
+        };
+        let s = crate::workspace::ServerState::from_entry(&entry, &Default::default()).unwrap();
+        (s, url)
+    }
+
+    /// Signs `s` in with `h`: its service room bound and unreadable, one
+    /// flag edit waiting to be pushed.
+    fn signed_in(s: &mut crate::workspace::ServerState, h: SessionHandle, t0: Instant) {
+        s.credentials = Some(rocketchat::Credentials::new("U1", "T-U1"));
+        s.session = Some(h);
+        s.workspace = bound_ws(false);
+        s.flags
+            .sync
+            .follow_account(Some("me"), |_| FlagBlob::default());
+        assert!(
+            s.flags
+                .sync
+                .edit(&mut s.workspace, &room("r1"), "dev", t0)
+                .unwrap()
+        );
+    }
+
+    /// `ServerState::start_service_push` starts no push while a recovery
+    /// runs, and does once it ended.
+    #[tokio::test]
+    async fn no_push_starts_while_the_recovery_runs() {
+        let (mut s, url) = server_state().await;
+        let t0 = Instant::now();
+        let h = session_of(&url).await;
+        let key = recovery_key(s.generation, Arc::as_ptr(&h.0) as usize, "me");
+        signed_in(&mut s, h, t0);
+        let at = t0 + COALESCE + Duration::from_secs(1);
+        let _task = s.start_service_recovery(t0);
+        assert!(s.service.recovering(), "the recovery started");
+        assert!(s.start_service_push(at).is_none(), "no push meanwhile");
+        let done = RecoveryOutcome {
+            key,
+            rid: "svc".into(),
+            res: Ok(core::Recovered::Unchanged),
+        };
+        recovery_done(&mut s.service, &done, t0);
+        assert!(!s.service.recovering());
+        let _again = s.start_service_recovery(t0);
+        assert!(!s.service.recovering(), "once per session");
+        assert!(s.start_service_push(at).is_some(), "the push goes after it");
+    }
+
+    /// `ServerState::start_service_recovery` after a failed recovery: one
+    /// wake-up before the retry time, none after it while the retry cannot
+    /// start (offline), and the retry at the first update that can. The
+    /// tasks it returns say the same: a recovery or a wake-up is one unit
+    /// (`Task::perform`, kept by `map`), nothing is `Task::none()`'s zero.
+    #[tokio::test]
+    async fn the_server_sets_no_wake_up_for_a_passed_retry_time() {
+        let (mut s, url) = server_state().await;
+        let t0 = Instant::now();
+        let h = session_of(&url).await;
+        let key = recovery_key(s.generation, Arc::as_ptr(&h.0) as usize, "me");
+        signed_in(&mut s, h, t0);
+        let task = s.start_service_recovery(t0);
+        assert!(s.service.recovering());
+        assert_eq!(task.units(), 1, "the recovery");
+        let failed = RecoveryOutcome {
+            key,
+            rid: "svc".into(),
+            res: Err(Failure::from(Error::Timeout("read"))),
+        };
+        recovery_done(&mut s.service, &failed, t0);
+        let at = t0 + retry_delay(1);
+        s.workspace.apply_connection(ConnectionState::Disconnected);
+        let wake = s.start_service_recovery(t0);
+        assert_eq!(
+            s.service.recovery.timer,
+            Some(at),
+            "a wake-up before the time"
+        );
+        assert_eq!(wake.units(), 1, "the wake-up's task");
+        recovery_woken(&mut s.service, at);
+        for n in 0..3u32 {
+            let none = s.start_service_recovery(at + Duration::from_millis(u64::from(n)));
+            assert_eq!(s.service.recovery.timer, None, "{n}");
+            assert_eq!(none.units(), 0, "no task after the time: {n}");
+            assert!(!s.service.recovering());
+        }
+        s.workspace.apply_connection(ConnectionState::Connected);
+        let retry = s.start_service_recovery(at + Duration::from_millis(3));
+        assert!(s.service.recovering(), "the retry starts at once");
+        assert_eq!(retry.units(), 1, "the retry's task");
+    }
+
+    /// The task `start_service_recovery` returns runs `recovery_task`
+    /// against the mock server: its outcome carries the state's key (a
+    /// generation that is not 0, the handle's address, the account) and
+    /// the planned room, so `recovery_done` ends the recovery.
+    #[tokio::test]
+    async fn the_recovery_task_answers_with_the_plans_key() {
+        use iced::futures::StreamExt;
+        let (mut s, url) = server_state().await;
+        let t0 = Instant::now();
+        // A sign-out came before (`ServerState::reset` raises it).
+        s.generation += 1;
+        let h = session_of(&url).await;
+        let key = recovery_key(s.generation, Arc::as_ptr(&h.0) as usize, "me");
+        signed_in(&mut s, h, t0);
+        let task = s.start_service_recovery(t0);
+        assert!(s.service.recovering());
+        assert_eq!(s.service.recovery.session, Some(key.clone()));
+        let mut stream = iced_runtime::task::into_stream(task).expect("the recovery's task");
+        let msg = tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(action) = stream.next().await {
+                if let iced_runtime::Action::Output(m) = action {
+                    return Some(m);
+                }
+            }
+            None
+        })
+        .await
+        .expect("the recovery did not end in time")
+        .expect("the task ended without an outcome");
+        let RecoveryMsg::Done(o) = msg else {
+            panic!("not the recovery's outcome");
+        };
+        assert_eq!(o.key, key, "the state's key");
+        assert_eq!(o.rid, "svc", "the planned room");
+        // The mock answers `subscriptions.getOne` with an empty list's body,
+        // no `subscription` key: a protocol error, not transient, so the
+        // recovery gives the room up (no retry).
+        assert!(
+            matches!(&o.res, Err(f) if matches!(f.error(), Error::Protocol(_))),
+            "{:?}",
+            o.res
+        );
+        recovery_done(&mut s.service, &o, t0);
+        assert!(!s.service.recovering());
+        assert!(s.service.recovery.done.contains("svc"), "given up");
+        assert_eq!(
+            (s.service.recovery.failures, s.service.recovery.retry_at),
+            (0, None)
+        );
+    }
+
+    /// The session ends while a recovery runs and the user presses Retry
+    /// (`App::update`, `RetryConnection` without a session: no `reset`, the
+    /// generation goes up); the next session's handle gets the old address
+    /// (here: the same handle comes back). `start_service_recovery` plans
+    /// again under the new generation, and the old result changes nothing.
+    #[tokio::test]
+    async fn after_retry_the_next_session_recovers_again() {
+        let (mut s, url) = server_state().await;
+        let t0 = Instant::now();
+        let h = session_of(&url).await;
+        let old = recovery_key(s.generation, Arc::as_ptr(&h.0) as usize, "me");
+        signed_in(&mut s, h.clone(), t0);
+        let _task = s.start_service_recovery(t0);
+        assert!(s.service.recovering());
+        // `ServerEvent::Ended`.
+        s.session = None;
+        s.workspace.apply_connection(ConnectionState::Disconnected);
+        // `RetryConnection`.
+        s.sync_pins();
+        s.start_error = None;
+        s.generation += 1;
+        // `ServerEvent::Ready`, and the session connects.
+        s.session = Some(h);
+        s.workspace.apply_connection(ConnectionState::Connected);
+        let _task = s.start_service_recovery(t0);
+        assert!(s.service.recovering());
+        let new = recovery_key(s.generation, old.session, "me");
+        assert_eq!(s.service.recovery.session, Some(new), "planned again");
+        let late = RecoveryOutcome {
+            key: old,
+            rid: "svc".into(),
+            res: Ok(core::Recovered::Unchanged),
+        };
+        recovery_done(&mut s.service, &late, t0);
+        assert!(s.service.recovering(), "the old result is ignored");
+        assert!(s.service.recovery.done.is_empty());
+    }
+
+    /// A sign-out while a recovery runs (its result comes back with the
+    /// old generation and is dropped) leaves nothing running: the next
+    /// session pushes, and may recover the room again.
+    #[tokio::test]
+    async fn a_sign_out_during_the_recovery_lets_the_next_session_push() {
+        let (mut s, url) = server_state().await;
+        let t0 = Instant::now();
+        let at = t0 + COALESCE + Duration::from_secs(1);
+        signed_in(&mut s, session_of(&url).await, t0);
+        let _task = s.start_service_recovery(t0);
+        assert!(s.service.recovering());
+        s.reset();
+        assert!(!s.service.recovering());
+        signed_in(&mut s, session_of(&url).await, t0);
+        let push = s.start_service_push(at);
+        assert!(push.is_some(), "the next session pushes");
+        // It meets the unreadable room and gives up.
+        let unreadable = PushFailure::Store(Failure::from(Error::ServiceDataUnreadable));
+        let epoch = s.flags.sync.epoch;
+        s.flags.sync.pushed(epoch, Err(unreadable), at);
+        let _task = s.start_service_recovery(at);
+        assert!(s.service.recovering(), "and may recover the room");
     }
 }

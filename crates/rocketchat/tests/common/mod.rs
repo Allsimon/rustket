@@ -1,6 +1,8 @@
 //! In-process HTTP(S) test servers.
 #![allow(clippy::unwrap_used, dead_code)]
 
+pub mod bodies;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 

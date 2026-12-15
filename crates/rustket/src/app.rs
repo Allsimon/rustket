@@ -1138,6 +1138,7 @@ impl App {
             Message::Threads(sid, epoch, m) => self.on_threads(sid, epoch, m),
             Message::Flags(sid, epoch, m) => self.on_flags(sid, epoch, m),
             Message::ServicePushed(sid, epoch, o) => self.on_service_pushed(sid, epoch, o),
+            Message::ServiceRecovery(sid, epoch, m) => self.on_service_recovery(sid, epoch, m),
             Message::MentionGroups(sid, epoch, m) => self.on_mention_groups(sid, epoch, m),
             Message::MentionGroupChecked(sid, check, report) => {
                 self.mention_group_checked(sid, *check, report)

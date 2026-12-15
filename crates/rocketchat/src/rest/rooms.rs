@@ -3,12 +3,13 @@
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use super::record::{Element, Record};
 use super::{Query, RestClient};
 use crate::RcDate;
 use crate::error::{Error, Result};
 use crate::models::{
-    BINDING_PREFERENCE, FileItem, Paginated, Room, RoomType, ServiceBinding, ServiceFields,
-    Subscription, UpdatedSince, UserSummary,
+    BINDING_PREFERENCE, FileItem, Paginated, RecoveryRefusal, Room, RoomType, ServiceBinding,
+    ServiceFields, ServiceRecovery, Subscription, UpdatedSince, UserSummary,
 };
 
 /// First server version with `POST im.blockUser`.
@@ -310,6 +311,30 @@ impl RestClient {
         }
     }
 
+    /// The service room's subscription read for the recovery of a room the
+    /// gate cannot read ([`ServiceRecovery`]): `customFields` up to
+    /// [`crate::models::RECOVERY_FIELDS_MAX`] bytes of JSON instead of the
+    /// gate's bound; the transport's element cap applies first.
+    /// `Ok(None)`: not subscribed; [`Error::ServiceDataUnreadable`]: past
+    /// even this bound; [`Error::Refused`]: an id past
+    /// [`crate::bound::MAX_ID`] bytes, or the element past the cap.
+    pub async fn read_service_fields_for_recovery(
+        &self,
+        rid: &str,
+    ) -> Result<Option<ServiceRecovery>> {
+        let found: Option<ServiceRecovery> = self
+            .get_one(
+                "subscriptions.getOne",
+                &Query::new().push("roomId", rid),
+                "subscription",
+            )
+            .await?;
+        match found {
+            Some(r) if r.is_over() => Err(Error::ServiceDataUnreadable),
+            found => Ok(found),
+        }
+    }
+
     /// Writes the whole `fields` object and returns what the server stored, as
     /// echoed by the response.
     pub async fn write_service_fields(
@@ -470,6 +495,23 @@ impl RestClient {
         let body = create_discussion_body(prid, pmid, name, reply, users);
         self.post_one("rooms.createDiscussion", &body, "discussion")
             .await
+    }
+}
+
+/// Built by hand from the element ([`ServiceRecovery::from_value`]), not
+/// through the subscription's gate.
+impl Record for ServiceRecovery {
+    fn from_element(v: Value) -> Element<Self> {
+        match ServiceRecovery::from_value(v) {
+            Ok(r) => Element::Kept(r, None),
+            Err(RecoveryRefusal::Refused) => {
+                tracing::debug!("service recovery: an id past its bound");
+                Element::Refused
+            }
+            Err(RecoveryRefusal::Invalid) => {
+                Element::Invalid(serde::de::Error::custom("not a subscription"))
+            }
+        }
     }
 }
 

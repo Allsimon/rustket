@@ -135,6 +135,28 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// A recovery of an unreadable service room ended, or its retry time
+    /// came: the update that follows starts what is due (`after_update`).
+    pub(super) fn on_service_recovery(
+        &mut self,
+        sid: ServerId,
+        epoch: u64,
+        m: crate::workspace::service_sync::RecoveryMsg,
+    ) -> Task<Message> {
+        use crate::workspace::service_sync::{RecoveryMsg, recovery_done, recovery_woken};
+        let Some(s) = self.servers.get_mut(&sid) else {
+            return Task::none();
+        };
+        if !s.is_current(epoch) {
+            return Task::none();
+        }
+        match m {
+            RecoveryMsg::Done(o) => recovery_done(&mut s.service, &o, Instant::now()),
+            RecoveryMsg::Wake { at } => recovery_woken(&mut s.service, at),
+        }
+        Task::none()
+    }
+
     /// Applies a flag edit of the user: shown at once, stored on the server
     /// by the flag sync (`after_update` persists it until then).
     pub(super) fn set_flag(

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rocketchat::bound::{self, Bounded, GateError, Profile};
-use rocketchat::models::Message;
+use rocketchat::models::{Message, ServiceFields};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -111,6 +111,13 @@ const KIND_LATER_SCAN: &str = "later_scan";
 const META_USER: &str = "user_id";
 const META_SAVED_AT: &str = "saved_at";
 const META_UPLOADS: &str = "interrupted_uploads";
+/// The service copies (`CachedState::service_copies`): JSON
+/// `[{"rid": …, "customFields": {…}}]`.
+const META_SERVICE_COPIES: &str = "service_copies";
+/// Bytes of the stored service copies past which the row is neither
+/// written nor read: four copies at the gate's 256 KiB bound of
+/// `customFields`.
+pub const MAX_SERVICE_COPIES_BYTES: usize = 1 << 20;
 /// `outbox.queued`: 0 failed, 1 queued, 2 queued and possibly delivered;
 /// plus [`QUEUED_SCHEDULED`] for a scheduled message that fell due (an
 /// older Rustket reads any non-zero value as queued).
@@ -561,6 +568,9 @@ impl CacheDb {
         if let Some(later) = &batch.later {
             write_later(&tx, later)?;
         }
+        if let Some(copies) = &batch.service_copies {
+            write_service_copies(&tx, copies)?;
+        }
         for (t, stamp) in batch.timelines.iter().zip(stamps) {
             write_timeline(&tx, t, stamp)?;
         }
@@ -645,7 +655,65 @@ impl CacheDb {
                 starred: self.docs(KIND_THREAD_STARRED)?,
             },
             later: self.load_later()?,
+            service_copies: self.load_service_copies()?,
         })
+    }
+
+    /// The stored service copies. A row over [`MAX_SERVICE_COPIES_BYTES`]
+    /// is not loaded; one that does not parse ([`bound::read_stored`]) is
+    /// skipped whole, and an entry without a rid of at most
+    /// [`bound::MAX_ID`] bytes or without a service marker
+    /// ([`ServiceFields::parse`]) alone. Each is logged without content.
+    fn load_service_copies(&self) -> Result<Vec<(String, ServiceFields)>> {
+        let row: Option<(Option<String>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT CASE WHEN length(CAST(value AS BLOB)) <= ?2 THEN value END,
+                        length(CAST(value AS BLOB))
+                 FROM meta WHERE key = ?1",
+                params![META_SERVICE_COPIES, MAX_SERVICE_COPIES_BYTES as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let text = match row {
+            None => return Ok(Vec::new()),
+            Some((Some(text), _)) => text,
+            Some((None, bytes)) => {
+                tracing::debug!(bytes, "oversized service copies skipped");
+                return Ok(Vec::new());
+            }
+        };
+        let list = match bound::read_stored(&text) {
+            Ok(bound::Stored::Kept(serde_json::Value::Array(list), _)) => list,
+            Ok(bound::Stored::Kept(..)) => {
+                tracing::debug!("service copies skipped: not a list");
+                return Ok(Vec::new());
+            }
+            Ok(bound::Stored::Over(weight)) => {
+                tracing::debug!(weight, "oversized service copies skipped");
+                return Ok(Vec::new());
+            }
+            Err(e) => {
+                tracing::debug!(error = %rocketchat::SafeJsonError(&e), "unreadable service copies");
+                return Ok(Vec::new());
+            }
+        };
+        let mut out = Vec::new();
+        let mut skipped = 0usize;
+        for entry in &list {
+            let rid = entry
+                .get("rid")
+                .and_then(serde_json::Value::as_str)
+                .filter(|r| !r.is_empty() && r.len() <= bound::MAX_ID);
+            match (rid, ServiceFields::parse(entry.get("customFields"))) {
+                (Some(rid), Some(fields)) => out.push((rid.to_owned(), fields)),
+                _ => skipped += 1,
+            }
+        }
+        if skipped > 0 {
+            tracing::debug!(skipped, "service copies skipped");
+        }
+        Ok(out)
     }
 
     /// Later's messages and scans. A message row [`gated`] skips leaves its
@@ -1025,6 +1093,30 @@ fn write_full(tx: &Transaction<'_>, s: &CachedState) -> Result<()> {
     for rid in rids.iter().filter(|r| !known.contains(r.as_str())) {
         drop_room_later(tx, rid)?;
     }
+    Ok(())
+}
+
+/// Replaces the stored service copies; none, or more than
+/// [`MAX_SERVICE_COPIES_BYTES`] (never read back), delete the row, so an
+/// older one is never shown in their place.
+fn write_service_copies(tx: &Transaction<'_>, copies: &[(String, ServiceFields)]) -> Result<()> {
+    let list: Vec<serde_json::Value> = copies
+        .iter()
+        .map(|(rid, f)| serde_json::json!({ "rid": rid, "customFields": f.to_custom_fields() }))
+        .collect();
+    let text = to_json(&list)?;
+    if list.is_empty() || text.len() > MAX_SERVICE_COPIES_BYTES {
+        if !list.is_empty() {
+            tracing::debug!(bytes = text.len(), "service copies too large to keep");
+        }
+        tx.execute("DELETE FROM meta WHERE key = ?1", [META_SERVICE_COPIES])?;
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![META_SERVICE_COPIES, text],
+    )?;
     Ok(())
 }
 

@@ -163,6 +163,11 @@ impl App {
             let task = s.reminders.tick(&mut s.workspace, s.session.as_ref(), now);
             let rsid = sid.clone();
             tasks.push(task.map(move |m| Message::ReminderSync(rsid.clone(), epoch, m)));
+            // A service room the gate cannot read is recovered before any
+            // push (none starts while it runs).
+            let task = s.start_service_recovery(now);
+            let vsid = sid.clone();
+            tasks.push(task.map(move |m| Message::ServiceRecovery(vsid.clone(), epoch, m)));
             if let Some(task) = s.start_service_push(now) {
                 let psid = sid.clone();
                 tasks.push(task.map(move |o| Message::ServicePushed(psid.clone(), epoch, o)));

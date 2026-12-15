@@ -205,6 +205,10 @@ pub fn entries<'a>(
 pub trait SyncBlob: Clone + Default + PartialEq + std::fmt::Debug + Send + Sync + 'static {
     /// The `customFields` key.
     const KEY: &'static str;
+    /// The format this version writes (the blob's `v`); a stored blob with
+    /// another `v` that is not a number up to it was written by a newer
+    /// version.
+    const FORMAT: u64;
     /// Tombstones older than this are dropped when writing (`None`: kept).
     const TOMBSTONE_TTL_MS: Option<i64> = None;
 
@@ -448,12 +452,18 @@ fn shows(seed: &ServiceFields, written: &ServiceFields, keys: &[KeyCheck], now_m
     rest_seed == rest_written
 }
 
-/// One synced key as [`LastWrite::trusts`] compares it.
+/// One synced key as [`LastWrite::trusts`] compares it and [`compact`]
+/// rewrites it.
 #[derive(Debug, Clone, Copy)]
 pub struct KeyCheck {
     key: &'static str,
+    /// [`SyncBlob::FORMAT`].
+    format: u64,
     /// The first stored value holds every entry of the second.
     covers: fn(Option<&Value>, Option<&Value>, i64) -> bool,
+    /// What a write of the key with nothing pending stores over the copies
+    /// ([`Part::next`] of an empty blob).
+    next: fn(&[ServiceFields], i64) -> Value,
 }
 
 impl KeyCheck {
@@ -465,11 +475,115 @@ impl KeyCheck {
     pub fn of<B: SyncBlob>() -> Self {
         Self {
             key: B::KEY,
+            format: B::FORMAT,
             covers: |have, want, now_ms| {
                 B::from_value_at(have, now_ms).covers_at(&B::from_value_at(want, now_ms), now_ms)
             },
+            next: |copies, now_ms| Part::next(&B::default(), copies, now_ms),
         }
     }
+
+    /// The key's blob in `f` is absent or of a format this version knows.
+    fn known_in(&self, f: &ServiceFields) -> bool {
+        f.get(self.key)
+            .and_then(|b| b.get("v"))
+            .is_none_or(|v| v.as_u64().is_some_and(|v| v <= self.format))
+    }
+}
+
+/// The values a recovery writes over `copies` (the service room it read
+/// first, then the user's other service rooms): for each of `keys` whose
+/// stored value in the first copy is longer than what the next ordinary
+/// write of the key stores ([`Part::next`] with nothing pending), that
+/// value. An ordinary write drops expired tombstones (unless a copy still
+/// holds a live entry under their key, [`written`]) and what this version
+/// does not read as an entry (malformed entries, ids that cannot key one,
+/// stamps more than [`MAX_FUTURE_MS`] ahead); it keeps every other entry of
+/// every copy, a blob's unknown top-level keys and its format. A key absent in the first
+/// copy is not written, nor a key whose blob in any copy has a format this
+/// version does not know ([`SyncBlob::FORMAT`]); the other keys of the
+/// fields are not touched. `None`: nothing is shorter.
+pub fn compact(
+    copies: &[ServiceFields],
+    keys: &[KeyCheck],
+    now_ms: i64,
+) -> Option<Vec<(&'static str, Value)>> {
+    let first = copies.first()?;
+    let values: Vec<(&'static str, Value)> = keys
+        .iter()
+        .filter(|k| copies.iter().all(|f| k.known_in(f)))
+        .filter_map(|k| {
+            let old = first.get(k.key)?;
+            let next = (k.next)(copies, now_ms);
+            (key_bytes(k.key, &next) < key_bytes(k.key, old)).then_some((k.key, next))
+        })
+        .collect();
+    (!values.is_empty()).then_some(values)
+}
+
+/// A [`Remembering`] store that can read its primary service room past the
+/// gate's bound, for [`recover_locked`].
+pub trait Recovering: Remembering {
+    /// The stored copies for a recovery, read from the server, the primary
+    /// first: `None` when there is nothing it may rewrite (the primary is
+    /// gone, not bound, not the account's own room, or past even the
+    /// recovery's bound). After `Some`, [`FieldsStore::write`] writes the
+    /// primary as read here.
+    fn read_for_recovery(
+        &mut self,
+    ) -> impl Future<Output = Result<Option<Vec<ServiceFields>>, Self::Error>> + Send;
+}
+
+/// What a recovery did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recovered {
+    /// Nothing it may rewrite: gone, not the account's own room, or a
+    /// marker of a format this version does not know.
+    Skipped,
+    /// Nothing would be shorter: nothing written.
+    Unchanged,
+    /// These keys were written.
+    Wrote(Vec<&'static str>),
+}
+
+/// The recovery of `uid`'s primary service room, every step under the
+/// server's lock (as [`push_locked`]): read it ([`Recovering`]), check that
+/// its marker names `uid` in a format this version knows, [`compact`] it
+/// and write the result once.
+pub async fn recover_locked<S: Recovering>(
+    lock: &tokio::sync::Mutex<LastWrite>,
+    store: &mut S,
+    uid: &str,
+    keys: &[KeyCheck],
+    now_ms: i64,
+) -> Result<Recovered, S::Error> {
+    let mut last = lock.lock().await;
+    store.remember(last.clone());
+    let res = recover(store, uid, keys, now_ms).await;
+    *last = store.last().clone();
+    res
+}
+
+async fn recover<S: Recovering>(
+    store: &mut S,
+    uid: &str,
+    keys: &[KeyCheck],
+    now_ms: i64,
+) -> Result<Recovered, S::Error> {
+    let Some(copies) = store.read_for_recovery().await? else {
+        return Ok(Recovered::Skipped);
+    };
+    match copies.first() {
+        Some(f) if f.is_owned_by(uid) && f.has_known_format() => {}
+        _ => return Ok(Recovered::Skipped),
+    }
+    let Some(values) = compact(&copies, keys, now_ms) else {
+        return Ok(Recovered::Unchanged);
+    };
+    store.write(&values).await?;
+    Ok(Recovered::Wrote(
+        values.into_iter().map(|(k, _)| k).collect(),
+    ))
 }
 
 #[cfg(test)]
@@ -504,6 +618,7 @@ pub(crate) mod tests {
 
     impl SyncBlob for Toy {
         const KEY: &'static str = "rustketToy";
+        const FORMAT: u64 = 1;
         const TOMBSTONE_TTL_MS: Option<i64> = Some(TTL);
 
         fn from_value_at(v: Option<&Value>, _now_ms: i64) -> Self {
@@ -691,6 +806,21 @@ pub(crate) mod tests {
                 self.room.stored = Some(self.clobbers.remove(0));
             }
             Ok(())
+        }
+    }
+
+    /// The recovery's read: always the room itself, never a seed.
+    impl Recovering for Store<'_> {
+        async fn read_for_recovery(&mut self) -> Result<Option<Vec<ServiceFields>>, Down> {
+            if self.fail {
+                return Err(Down);
+            }
+            self.room.reads += 1;
+            self.last_read = self.room.stored.clone();
+            Ok(self
+                .last_read
+                .clone()
+                .map(|f| std::iter::once(f).chain(self.extra.clone()).collect()))
         }
     }
 
@@ -985,6 +1115,203 @@ pub(crate) mod tests {
             tomb.budget_bytes(now + 2 * TTL),
             toy(&[]).budget_bytes(now + 2 * TTL)
         );
+    }
+
+    const DAY_MS: i64 = 24 * 3600 * 1000;
+
+    /// Flags as an account that removed many in the last weeks has them:
+    /// `removed` thread flags of DMs removed at `removed_at`, `live` room
+    /// flags set 40 days before `now`, one thread flag removed a day before
+    /// `now`, and a top-level key of a newer version.
+    fn crowded_flags(removed: usize, removed_at: i64, live: usize, now: i64) -> Value {
+        let mut threads: Map<String, Value> = (0..removed)
+            .map(|n| {
+                let rid = format!("u{n:0>16}v{n:0>16}");
+                let e = json!({"c": null, "rid": rid, "t": removed_at, "d": "Zx9Yw8Vu7Ts6Rq5Po"});
+                (format!("T{n:0>16}"), e)
+            })
+            .collect();
+        threads.insert(
+            "Tyoung".into(),
+            json!({"c": null, "rid": "Ryoung", "t": now - DAY_MS, "d": "dev"}),
+        );
+        let rooms: Map<String, Value> = (0..live)
+            .map(|n| {
+                let e = json!({"c": "red", "t": now - 40 * DAY_MS, "d": "dev"});
+                (format!("R{n:0>16}"), e)
+            })
+            .collect();
+        json!({"v": 1, "rooms": rooms, "threads": threads, "names": {}, "future": {"x": 1}})
+    }
+
+    /// The recovery drops removal records past their expiry and nothing
+    /// else: the live flags, a removal younger than 30 days, a removal
+    /// another service room still needs (it holds the live flag), the
+    /// flags' own unknown key, and every other key of the fields stay as
+    /// they were. What it writes is what the next ordinary write stores: a
+    /// recovery followed by a push leaves the same fields as the push
+    /// alone. A key that does not shrink is not written.
+    #[tokio::test]
+    async fn compact_drops_only_expired_tombstones() {
+        let now = 1_000 * DAY_MS;
+        let raw = crowded_flags(3_000, now - 40 * DAY_MS, 100, now);
+        let toy_live = toy(&[("a", Some("1"), now - 40 * DAY_MS)]).to_value_at(now);
+        let fields = fields_with(&[
+            (FlagBlob::KEY, raw.clone()),
+            (Toy::KEY, toy_live.clone()),
+            ("rustketProbe", json!({"keep": [1, 2]})),
+        ]);
+        let keys = keys();
+        let values = compact(std::slice::from_ref(&fields), &keys, now).unwrap();
+        assert_eq!(values.len(), 1, "only the flags shrink");
+        let (key, value) = &values[0];
+        assert_eq!(*key, FlagBlob::KEY);
+        // Exactly what a write of the key with nothing pending stores.
+        assert_eq!(
+            *value,
+            Part::next(&FlagBlob::default(), std::slice::from_ref(&fields), now)
+        );
+        let before = FlagBlob::from_value_at(Some(&raw), now);
+        let after = FlagBlob::from_value_at(Some(value), now);
+        assert_eq!(after.rooms, before.rooms, "every live flag");
+        assert_eq!(after.rooms.len(), 100);
+        assert_eq!(
+            after.threads.keys().collect::<Vec<_>>(),
+            ["Tyoung"],
+            "the young removal only"
+        );
+        assert_eq!(value["future"], json!({"x": 1}));
+        assert_eq!(value["v"], json!(1));
+        assert!(after.covers_at(&before, now));
+
+        // Recovered, then a new flag pushed; and the push alone.
+        let new_flag = flag("Rnew", FlagColor::Blue, now);
+        let mut recovered = Room {
+            stored: Some(fields.clone()),
+            writes: 0,
+            reads: 0,
+        };
+        let lock = tokio::sync::Mutex::new(LastWrite::Nothing);
+        let mut s = Store::new(&mut recovered, None);
+        let done = recover_locked(&lock, &mut s, "me", &keys, now)
+            .await
+            .unwrap();
+        assert_eq!(done, Recovered::Wrote(vec![FlagBlob::KEY]));
+        assert_eq!(recovered.writes, 1);
+        let stored = recovered.stored.clone().unwrap();
+        let mut expected = fields.clone();
+        expected.set(FlagBlob::KEY, value.clone());
+        assert_eq!(stored, expected, "the marker and every other key as before");
+        let mut s = Store::new(&mut recovered, None);
+        push_all(&mut s, &[boxed(&new_flag)], 3, now).await.unwrap();
+        let mut plain = Room {
+            stored: Some(fields.clone()),
+            writes: 0,
+            reads: 0,
+        };
+        let mut s = Store::new(&mut plain, None);
+        push_all(&mut s, &[boxed(&new_flag)], 3, now).await.unwrap();
+        assert_eq!(recovered.stored, plain.stored);
+
+        // Nothing shrinks any more: nothing is written.
+        assert!(compact(std::slice::from_ref(&stored), &keys, now).is_none());
+        let mut again = Room {
+            stored: Some(stored.clone()),
+            writes: 0,
+            reads: 0,
+        };
+        let mut s = Store::new(&mut again, None);
+        let done = recover_locked(&lock, &mut s, "me", &keys, now)
+            .await
+            .unwrap();
+        assert_eq!((done, again.writes), (Recovered::Unchanged, 0));
+
+        // Another service room still holds a live flag under an expired
+        // removal: that removal stays (else the flag would come back).
+        let other = fields_with(&[(
+            FlagBlob::KEY,
+            json!({"threads": {"T0000000000000007": {"c": "red", "rid": "x", "t": 5, "d": "old"}}}),
+        )]);
+        let values = compact(&[fields.clone(), other], &keys, now).unwrap();
+        let kept = FlagBlob::from_value_at(Some(&values[0].1), now);
+        assert_eq!(
+            kept.threads.keys().collect::<Vec<_>>(),
+            ["T0000000000000007", "Tyoung"]
+        );
+        assert!(kept.threads["T0000000000000007"].color.is_none());
+    }
+
+    /// A newer version's data is never rewritten: a marker of a format
+    /// above this version's (or not a number) leaves the room alone, a key
+    /// whose blob has a newer format in any copy is not written while the
+    /// other keys are, and a room whose marker names another user is left
+    /// alone.
+    #[tokio::test]
+    async fn compact_skips_a_newer_format() {
+        let now = 1_000 * DAY_MS;
+        let flags = crowded_flags(500, now - 40 * DAY_MS, 3, now);
+        let toys = toy(&[("a", None, 5), ("b", Some("1"), 5)]).to_value_at(0);
+        let keys = keys();
+        let with_marker = |marker: Value, flags: &Value| {
+            let mut f = ServiceFields::parse(Some(&json!({"rustketService": marker}))).unwrap();
+            f.set(FlagBlob::KEY, flags.clone());
+            f.set(Toy::KEY, toys.clone());
+            f
+        };
+        let lock = tokio::sync::Mutex::new(LastWrite::Nothing);
+        for marker in [
+            json!({"v": 2, "owner": "me"}),
+            json!({"v": "1", "owner": "me"}),
+            json!({"v": 1, "owner": "someone"}),
+        ] {
+            let fields = with_marker(marker.clone(), &flags);
+            let mut room = Room {
+                stored: Some(fields.clone()),
+                writes: 0,
+                reads: 0,
+            };
+            let mut s = Store::new(&mut room, None);
+            let done = recover_locked(&lock, &mut s, "me", &keys, now)
+                .await
+                .unwrap();
+            assert_eq!(done, Recovered::Skipped, "{marker}");
+            assert_eq!((room.writes, room.stored), (0, Some(fields)), "{marker}");
+        }
+        // Without `v` (older versions) the marker is known.
+        let fields = with_marker(json!({"owner": "me"}), &flags);
+        assert!(fields.has_known_format());
+
+        // The flags of a newer format, here or in another room: only the
+        // toy key (expired removal `a`) is written.
+        let mut newer = flags.clone();
+        newer["v"] = json!(2);
+        let fields = with_marker(json!({"v": 1, "owner": "me"}), &newer);
+        let mut room = Room {
+            stored: Some(fields.clone()),
+            writes: 0,
+            reads: 0,
+        };
+        let mut s = Store::new(&mut room, None);
+        let done = recover_locked(&lock, &mut s, "me", &keys, now)
+            .await
+            .unwrap();
+        assert_eq!(done, Recovered::Wrote(vec![Toy::KEY]));
+        let stored = room.stored.unwrap();
+        assert_eq!(stored.get(FlagBlob::KEY), Some(&newer));
+        assert_eq!(
+            Toy::from_value_at(stored.get(Toy::KEY), now),
+            toy(&[("b", Some("1"), 5)])
+        );
+        let fields = with_marker(json!({"v": 1, "owner": "me"}), &flags);
+        let other = fields_with(&[(FlagBlob::KEY, json!({"v": 3}))]);
+        let values = compact(&[fields.clone(), other], &keys, now).unwrap();
+        assert_eq!(
+            values.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            [Toy::KEY]
+        );
+        // The same fields of a known format: both shrink.
+        let values = compact(&[fields], &keys, now).unwrap();
+        assert_eq!(values.len(), 2);
     }
 
     #[test]

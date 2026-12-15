@@ -160,6 +160,7 @@ impl Workspace {
             saved_at: _,
             threads,
             later,
+            service_copies,
         } = state;
         if self.me.is_none() {
             // Not connected: the own status is not known.
@@ -199,6 +200,13 @@ impl Workspace {
             self.rooms.entry(rid.clone()).or_default().room = Some(r);
             self.cached_rooms.insert(rid);
         }
+        // The last readable copies of the bound service rooms: used only for
+        // a room the binding names that reads as unreadable (the refresh
+        // drops the others).
+        self.service_fallback = service_copies
+            .into_iter()
+            .filter(|(rid, _)| !rid.is_empty() && rid.len() <= rocketchat::bound::MAX_ID)
+            .collect();
         // Flagged threads are pinned before the threads are restored.
         self.refresh_service_data();
         // The settings may have come with the cache: stars are restored

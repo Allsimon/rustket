@@ -220,8 +220,9 @@ Verified against the dev server (Rocket.Chat 8.9.1) with curl and the live tests
     stops being built, the rest of it is skipped, and it is counted as `refused`, never as
     `dropped`: a refused message resets nothing. A single record past it is `Error::Refused`.
   - While a streamed answer is parsed, the parser holds at most a few bytes more than 512 MiB
-    of one string or key: the rest is dropped at a character boundary, and the element that
-    holds it is refused as if it were whole. (Text that is not UTF-8 has no such boundary: it
+    minus 256 of one string or key (a longer string puts its element past 512 MiB on its own):
+    the rest is dropped at a character boundary, and the element that holds it is refused as if
+    it were whole. (Text that is not UTF-8 has no such boundary: it
     is cut at any byte. Where it is read (a kept string, any key) the answer fails as invalid
     JSON, as it did before; in a value the reader skips it is skipped unchecked, in place as
     streamed.) A streamed answer nested deeper than 127 containers fails as invalid JSON, as
@@ -236,8 +237,16 @@ Verified against the dev server (Rocket.Chat 8.9.1) with curl and the live tests
     (refused and dropped elements cost nothing), and past the bound the read stops with
     `Error::BodyTooLarge`, in place, streamed and in a `method.call` frame alike. A page of 50
     legitimate 48-quote messages is charged about 314 MB.
+  - An answer that is one record as a whole (`/me`, `rooms.adminRooms.getRoom`,
+    `video-conference.info`) is read the same way, the whole top-level value as its one element:
+    `Error::Refused` past the element cap (512 MiB of weight, which a body of many small values,
+    e.g. a custom field of `[0,0,…]`, reaches at about 2 million values, a few MiB; a refused
+    `/me` fails the initial load), and kept past 64 MiB of body when its weight fits (streamed
+    past 8 MiB, no whole-body limit). A login answer is read in place to 8 MiB (`authToken` and
+    `userId` whole, `me` as an element; `Error::BodyTooLarge` past it); a real one is about 2 KB.
   - Every other JSON body is read to 64 MiB, a `method.call` body to 256 MiB (its DDP frame is
-    parsed once); past it, or when the decoded length is known to be larger, `Error::BodyTooLarge`.
+    parsed once, on a blocking thread past 8 MiB); past it, or when the decoded length is known
+    to be larger, `Error::BodyTooLarge`.
     Neither error carries anything the server sent. A 2xx `method.call` frame that is not a JSON
     object is an invalid-JSON error without content. An error answer keeps `error`,
     `errorType`, `message` and `reason` to 512 characters and `details` only under 64 KiB.
@@ -281,7 +290,39 @@ Verified against the dev server (Rocket.Chat 8.9.1) with curl and the live tests
   makes an editor field read-only and keeps the cut text from being sent back. A service room
   whose marker was dropped reads `Unreadable`; only a room the account bound is then taken for
   its service room (hidden, its reads fail with `Error::ServiceDataUnreadable` instead of
-  creating a second room), never a room by its shape alone.
+  creating a second room), never a room by its shape alone. Its data is then the room's last
+  readable fields (`Workspace::service_copies`, kept in the cache's `meta` row `service_copies`,
+  at most 1 MiB, read with `bound::read_stored` and `ServiceFields::parse`): shown, never a
+  seed of a write; a copy goes when the binding drops its room, its marker names someone else
+  or the server no longer lists the room. A push given up on such a room resumes once the
+  workspace reads the room again.
+  Recovery (desktop, `workspace::service_sync::take_recovery`): while the account's own bound
+  service room reads `Unreadable` on a live, connected workspace and no push is in flight, the
+  desktop plans one recovery per session and room (state in the server's `Shared`, keyed by
+  the server's generation, the session and the user, and ended by a sign-out; a reconnect
+  keeps it, a new session, another account or a restart starts over; a transient failure is
+  tried again, four attempts in all). No push of the session starts while it runs, and all of
+  it runs under the server's push lock (`recover_locked`); a sign-out ends its state but not
+  its task, so a push or recovery of the next session waits for it at that lock. A retry time
+  sets one wake-up while it is ahead; once it has passed, the first update that finds the
+  recovery possible starts it.
+  `RestClient::read_service_fields_for_recovery` reads `subscriptions.getOne` through the record
+  transport with its own bound: the `customFields` object at most `RECOVERY_FIELDS_MAX` (4 MiB)
+  by `bound::raw_json_size` and depth 16, ids at most `MAX_ID` (a longer one refuses the
+  record); past it the read fails with `ServiceDataUnreadable` and nothing is written. The
+  room must be the one the binding names, a private group the user owns that is no
+  discussion or team, with a marker naming the user in a known format (`ServiceFields::
+  has_known_format`); a key is rewritten only when every copy holds it in a format this build
+  knows (`SyncBlob::FORMAT`). `service_sync::compact` writes what the next ordinary write would
+  write with nothing pending (`Part::next` over the read room and the extra rooms read from
+  the server, never a copy kept from earlier reads), and only the keys that get smaller: in
+  practice the removals past their time to live (30 days for flags, Later and reminders, 90
+  for mention groups), which every device already treats as gone. `groups.setCustomFields`
+  replaces the whole `customFields` object (checked on 8.9.1), so the write sends every key
+  read, unknown ones included. The server then sends the room and the subscription changed,
+  with the new fields (seen on 8.9.1: `rooms-changed` and `subscriptions-changed`, both
+  readable), and the workspace reads the room again. A room still past 4 MiB costs one read
+  per session and no write.
 - **Stored rows** (`bound::read_stored`): the cache reads a row of a gated kind with the record
   transport's builder before `bound::from_cache`; a stored row whose raw weight passes
   `bound::MAX_STORED_WEIGHT` (128 MiB) while it is read is skipped without being held, like a

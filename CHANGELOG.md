@@ -36,12 +36,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still loads every room that mentions you, each within its own limit.
 - A server answer whose records would take more than 1 GiB of memory is
   refused as too large (a history page is then asked for in smaller pages).
+- Your own profile, a room opened in administration, a call's details and
+  the team suggestions are read within the same memory limit per record as
+  messages and rooms: one past it is refused as too large instead of being
+  read whole. A sign-in answer over 8 MiB is refused as too large (a real
+  one is about 2 KB).
+- Very large answers of server methods (the history and search of older
+  servers) are read without holding up other requests.
 - Flags that were removed in the last 30 days now count toward the space of
   synced data, and a new flag is refused (with a message) when that space is
   full; removed flags free it after 30 days. Removing a flag always works.
 
 ### Fixed
 
+- When Rustket's sync room grows past what Rustket reads, flags, Later,
+  reminders and mention groups stay visible after a restart (as they were
+  last read; changes still cannot be stored until it can be read again).
+- Changes to flags, Later, reminders or mention groups that could not be
+  stored because the sync room could not be read are sent as soon as it can
+  be read again, without a new change or a restart.
+- A sync room grown past that size, mostly by removed flags (a removal is
+  kept for 30 days so that your other devices learn of it), is repaired once
+  per session: Rustket reads it with a larger limit (up to 4 MiB) and writes
+  back what any change would write, which drops the removals older than 30
+  days (90 for mention groups) and entries it cannot read, and keeps
+  everything else it holds (also data of newer Rustket versions). The sync
+  room then reads again and waiting changes go out.
 - A very large message, room or profile that an earlier version stored in
   the offline cache is read within a fixed memory limit at start; one
   larger still is left out of what is shown offline until the server sends
