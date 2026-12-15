@@ -38,6 +38,23 @@ pub struct Seen {
     pub notices: Vec<AccountNotice>,
 }
 
+/// Where the account was when a wait gave up: the message of the timeout says
+/// it (a snapshot carries no secret).
+fn last_state(seen: &Seen) -> String {
+    seen.states.last().map_or_else(
+        || "no state was published".to_owned(),
+        |s| {
+            format!(
+                "the last of {} states: {:?}, {:?}, {:?}",
+                seen.states.len(),
+                s.phase,
+                s.connection,
+                s.sync
+            )
+        },
+    )
+}
+
 /// Records every callback. `gate` makes the first `on_room_list` wait for the
 /// test; `fail` makes every callback return an error after recording.
 #[derive(Default)]
@@ -78,7 +95,7 @@ impl Recorder {
             }
             let left = deadline
                 .checked_duration_since(Instant::now())
-                .unwrap_or_else(|| panic!("timed out waiting for {what}"));
+                .unwrap_or_else(|| panic!("timed out waiting for {what}; {}", last_state(&seen)));
             seen = self.changed.wait_timeout(seen, left).unwrap().0;
         }
     }
