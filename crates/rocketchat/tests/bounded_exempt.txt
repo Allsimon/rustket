@@ -280,10 +280,9 @@ crates/rocketchat/src/models/admin/settings.rs: parse_private_settings  1  GAP  
 crates/rocketchat/src/models/misc.rs: History::from  1  TRANSPORT  the serde path of History (tests, a cached copy): every element goes through Message's gate (lenient::counted); the REST reads use record::history_from
 crates/rocketchat/src/models/misc.rs: SyncMessages::from  2  TRANSPORT  the serde path of SyncMessages: every element goes through Message's gate; the REST reads use record::sync_from
 crates/rocketchat/src/models/mod.rs: UpdatedSince::from  2  TRANSPORT  the serde path of UpdatedSince: every element goes through its type's Deserialize (the gate where it has a profile); the REST reads use the record helpers
+crates/rustket-core/src/create_room.rs: create  1  SELF  teams.create: reads only team.roomId of the team the user just created
 crates/rustket/src/app/components.rs: App::idle_presence  1  SERVER  the DDP method UserPresence:away / :online (Session::call): its answer, a flag or nothing, is dropped; only an error is logged
 crates/rustket/src/omnichannel/glue.rs: AgentSignOut::revoke  1  SERVER  the DDP method logout (Session::call): it answers nothing; only whether it failed is kept
-crates/rustket/src/dialogs/create_room.rs: create  1  SELF  teams.create: reads only team.roomId of the team the user just created
-crates/rustket/src/dialogs/create_room.rs: name_exists  1  SERVER  rooms.nameExists: one boolean
 crates/rustket/src/room/panel/api.rs: room_roles  2  GAP  channels.roles / groups.roles: RoomRole entries read whole (see RoomRole under [types])
 crates/rustket/src/room/panel/api.rs: run_call  1  SERVER  the answer of a room action is discarded (`let _: Value`)
 crates/rustket/src/room/panel/api.rs: invite_users  1  GAP  channels.invite / groups.invite answer a whole room record (member-set name, topic, announcement and its last message) read whole into a Value, then dropped

@@ -671,6 +671,21 @@ pub fn preview_blocked(ws: &Workspace, rid: &str) -> bool {
         && !has_permission(ws, "preview-c-room", None)
 }
 
+/// A previewed room the user may join: a channel, or a discussion of any
+/// type (members of the parent may join it, like in the web client).
+pub fn can_join(ws: &Workspace, rid: &str) -> bool {
+    ws.room(rid)
+        .is_some_and(|e| e.room_type() == RoomType::Channel || e.is_discussion())
+}
+
+/// Joining needs a code: the room requires one and the user may not skip it.
+pub fn needs_join_code(ws: &Workspace, rid: &str) -> bool {
+    ws.room(rid)
+        .and_then(|e| e.room.as_ref())
+        .is_some_and(|r| r.join_code_required == Some(true))
+        && !has_permission(ws, "join-without-join-code", Some(rid))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

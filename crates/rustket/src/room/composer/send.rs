@@ -3,7 +3,7 @@
 use iced::Task;
 use rocketchat::models::{OutgoingMessage, RoomType};
 use rust_i18n::t;
-use rustket_core::permissions;
+pub(super) use rustket_core::permissions::{can_join, needs_join_code};
 use rustket_core::{ServerId, Workspace};
 use rustket_ui::widget::BannerKind;
 
@@ -434,21 +434,6 @@ pub(super) fn commands_unavailable() -> Effect {
         t!("room_composer.command_failed").into_owned(),
         t!("room_composer.commands_unavailable").into_owned(),
     )
-}
-
-/// A previewed room the user may join: a channel, or a discussion of any
-/// type (members of the parent may join it, like in the web client).
-pub(super) fn can_join(ws: &Workspace, rid: &str) -> bool {
-    ws.room(rid)
-        .is_some_and(|e| e.room_type() == RoomType::Channel || e.is_discussion())
-}
-
-/// Joining needs a code: the room requires one and the user may not skip it.
-pub(super) fn needs_join_code(ws: &Workspace, rid: &str) -> bool {
-    ws.room(rid)
-        .and_then(|e| e.room.as_ref())
-        .is_some_and(|r| r.join_code_required == Some(true))
-        && !permissions::has_permission(ws, "join-without-join-code", Some(rid))
 }
 
 pub(super) fn load_commands(ctx: &UpdateCtx<'_>, pending: Option<String>) -> Task<Message> {
