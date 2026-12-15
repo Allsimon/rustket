@@ -1,8 +1,5 @@
 #![allow(clippy::unwrap_used)]
 
-use std::fmt;
-
-use serde::de::{self, DeserializeOwned, Visitor};
 use serde_json::{Value, json};
 
 use super::walk::{
@@ -11,10 +8,7 @@ use super::walk::{
 };
 use super::*;
 use crate::models::md::{Block, Inline};
-use crate::models::{
-    AttachmentField, ChannelRef, DepartmentRef, Dimensions, FileInfo, IdRef, Mention, Message,
-    MessageAttachment, MessageUrl, Reaction, TransferActor, TransferData, UrlHeaders, UserRef,
-};
+use crate::models::{Mention, Message};
 
 /// A test model: today's `Message` with the marks and weight next to it.
 #[derive(Debug, PartialEq)]
@@ -1257,99 +1251,6 @@ fn fixtures_pass_unchanged() {
         }
     }
     assert!(seen > 100, "{seen}");
-}
-
-/// Every serde field of the message family has a rule in its table, and
-/// every rule names a field.
-#[test]
-fn every_field_has_a_rule() {
-    #[derive(Debug)]
-    struct Stop;
-    impl fmt::Display for Stop {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("stop")
-        }
-    }
-    impl std::error::Error for Stop {}
-    impl de::Error for Stop {
-        fn custom<T: fmt::Display>(_: T) -> Self {
-            Stop
-        }
-    }
-    struct Rec<'a>(&'a mut &'static [&'static str]);
-    impl<'de> de::Deserializer<'de> for Rec<'_> {
-        type Error = Stop;
-        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Stop> {
-            Err(Stop)
-        }
-        fn deserialize_struct<V: Visitor<'de>>(
-            self,
-            _: &'static str,
-            fields: &'static [&'static str],
-            _: V,
-        ) -> Result<V::Value, Stop> {
-            *self.0 = fields;
-            Err(Stop)
-        }
-        serde::forward_to_deserialize_any! {
-            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes
-            byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map enum
-            identifier ignored_any
-        }
-    }
-    fn fields<T: DeserializeOwned>() -> &'static [&'static str] {
-        let mut f: &'static [&'static str] = &[];
-        let _ = T::deserialize(Rec(&mut f));
-        f
-    }
-    // The real `Message`: its `Deserialize` is the gate, the derived field
-    // list is that of the inherent `Message::deserialize` (`remote = "Self"`),
-    // which reads neither `bounded` nor `weight`.
-    let message_fields = {
-        let mut f: &'static [&'static str] = &[];
-        let _ = Message::deserialize(Rec(&mut f));
-        f
-    };
-    assert!(!message_fields.contains(&MARKS_KEY) && !message_fields.contains(&"weight"));
-    assert!(fields::<Message>().is_empty());
-    let pairs: &[(&'static [&'static str], &Table)] = &[
-        (message_fields, &MESSAGE_TABLE),
-        (fields::<MessageAttachment>(), &ATTACHMENT),
-        (fields::<FileInfo>(), &FILE_INFO),
-        (fields::<UserRef>(), &AUTHOR),
-        (fields::<UserRef>(), &USER_REF),
-        (fields::<Mention>(), &MENTION),
-        (fields::<ChannelRef>(), &CHANNEL_REF),
-        (fields::<IdRef>(), &ID_REF),
-        (fields::<Reaction>(), &REACTION),
-        (fields::<MessageUrl>(), &MESSAGE_URL),
-        (fields::<UrlHeaders>(), &URL_HEADERS),
-        (fields::<Dimensions>(), &DIMENSIONS),
-        (fields::<AttachmentField>(), &ATTACHMENT_FIELD),
-        (fields::<TransferData>(), &TRANSFER_DATA),
-        (fields::<TransferActor>(), &TRANSFER_ACTOR),
-        (fields::<DepartmentRef>(), &DEPARTMENT_REF),
-        (fields::<crate::e2e::E2eMentions>(), &E2E_MENTIONS),
-    ];
-    for (fields, table) in pairs {
-        assert!(!fields.is_empty(), "{}", table.name);
-        for f in *fields {
-            assert!(table.rule(f).is_some(), "{}: no rule for {f}", table.name);
-        }
-        for k in table.keys() {
-            assert!(fields.contains(&k), "{}: {k} names no field", table.name);
-        }
-    }
-    // The profile reaches every table of the family.
-    let reached = MESSAGE.tables();
-    for (_, t) in pairs {
-        assert!(reached.iter().any(|r| std::ptr::eq(*r, *t)), "{}", t.name);
-    }
-    assert_eq!(MESSAGE.keys().count(), MESSAGE_TABLE.rules.len());
-    assert_eq!(
-        MESSAGE_TABLE.rule_for_field("edited_by").unwrap().key,
-        "editedBy"
-    );
 }
 
 /// Errors carry field names and lengths only.

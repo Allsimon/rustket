@@ -495,7 +495,7 @@ fn cut_error_text(s: &mut String) {
 
 /// Whether an error's `details` is at most [`ERROR_DETAILS_MAX`] of JSON (or absent).
 fn details_fit(d: Option<&Value>) -> bool {
-    d.is_none_or(|d| crate::bound::raw_json_size(d, ERROR_DETAILS_MAX, 128).is_some())
+    d.is_none_or(|d| crate::bound::json_size(d, ERROR_DETAILS_MAX, 128).is_some())
 }
 
 #[cfg(test)]

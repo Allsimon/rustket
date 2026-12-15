@@ -652,14 +652,14 @@ const STATUS_TEXT_BYTES: usize = 512;
 /// Whether `v` is at most `limit` bytes of JSON and [`bound::MAX_VALUE_DEPTH`]
 /// deep, weighed without a copy.
 fn fits(v: &Value, limit: usize) -> bool {
-    bound::raw_json_size(v, limit, bound::MAX_VALUE_DEPTH).is_some()
+    bound::json_size(v, limit, bound::MAX_VALUE_DEPTH).is_some()
 }
 
 /// [`fits`] for the argument list of a data message.
 fn args_fit(args: &[Value], limit: usize) -> bool {
     let mut left = limit.saturating_sub(2);
     for a in args {
-        match bound::raw_json_size(a, left, bound::MAX_VALUE_DEPTH - 1) {
+        match bound::json_size(a, left, bound::MAX_VALUE_DEPTH - 1) {
             Some(n) => left = left.saturating_sub(n + 1),
             None => return false,
         }

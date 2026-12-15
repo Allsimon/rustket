@@ -284,6 +284,13 @@ spectacle -b -n -a -o <scratchpad>/shot.png
 - Serde models must be tolerant: unknown fields ignored, almost everything optional
   or `#[serde(default)]`; Rocket.Chat payloads vary between versions and between REST
   (ISO date strings) and DDP (`{"$date": ms}`) — use `rocketchat::RcDate`.
+- A type that reads server data, a REST function and a whole-body read are checked by the
+  guard (`crates/rocketchat/tests/bounded_fields.rs`, `bounded_inflate.rs`, `stack.rs`): a
+  new `Deserialize` type is gated, a part of a gated type, or listed in
+  `crates/rocketchat/tests/bounded_exempt.txt` with a class and a reason (out of scope is
+  only what an administrator sets; in doubt `GAP`, counted by `KNOWN_GAPS`); a new rule
+  gets its inflation cases from the tables; a profile's ceiling that moves is pinned again
+  in `CEILINGS`, with the reason in the commit. The failing test says what to do.
 - Tests: unit tests next to code; JSON fixtures captured from the real dev server go
   to `crates/<crate>/tests/fixtures/`; live tests in `crates/rocketchat/tests/live.rs`
   skip themselves when `RUSTKET_TEST_SERVER` is unset.

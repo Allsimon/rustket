@@ -401,8 +401,13 @@ pub enum Short {
     /// Kept whole up to this weight, apart from the budget (it leaves the
     /// remaining weight to the later parts); past it removed with the rule's
     /// mark. For a value whose JSON bound does not bound its weight and whose
-    /// fate the budget must not decide. A record's weight is at most its
-    /// budget plus the caps of its capped parts.
+    /// fate the budget must not decide. The budget governs only the parts
+    /// the walk may shorten: a record can pass it by the bases of its Head,
+    /// Tail and attachment lists (each kept, maybe empty, when less than its
+    /// base is left), by every `Keep` part at whatever order (kept whatever
+    /// budget is left: a nested record, the light `md`, the fields of orders
+    /// 1 and 2) and by its capped parts at their caps. The most a record of
+    /// each profile keeps is pinned in `CEILINGS` (`tests/bounded_inflate.rs`).
     Capped(u64),
     /// A list keeps the head that fits, anything else is removed; with the mark.
     Fit(Option<Flag>),
@@ -780,8 +785,12 @@ pub fn value_weight(v: &Value) -> u64 {
 pub(crate) use walk::{key_weight as raw_key_weight, node_weight as raw_node_weight};
 
 /// Approximate JSON size of `v` when it is at most `limit` bytes and at most
-/// `max_depth` deep (the size the tables bound a raw value by).
-pub(crate) fn raw_json_size(v: &Value, limit: usize, max_depth: usize) -> Option<usize> {
+/// `max_depth` deep (the size the tables bound a raw value by): strings and
+/// keys by the bytes held, not their escaped JSON text. Public for
+/// the guard's inflation test (`tests/bounded_inflate.rs`), which measures a
+/// value as the gate does.
+#[doc(hidden)]
+pub fn json_size(v: &Value, limit: usize, max_depth: usize) -> Option<usize> {
     walk::json_size(v, limit, max_depth)
 }
 

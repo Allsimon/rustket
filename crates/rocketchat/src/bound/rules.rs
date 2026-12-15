@@ -1907,7 +1907,10 @@ const USER_RULES: &[Rule] = &[
     .order(6, Short::Keep),
 ];
 
-/// A user: 128 KiB of weight, its own `settings` apart.
+/// A user: a budget of 128 KiB, its own `settings` apart. Its fields at
+/// orders 1 and 2 are kept whole and can weigh more than the budget; the
+/// most a walked user keeps besides `settings` is pinned in `CEILINGS`
+/// (`tests/bounded_inflate.rs`).
 pub static USER: Profile = Profile {
     name: "USER",
     table: &USER_TABLE,
@@ -3438,7 +3441,10 @@ pub static MODERATION_REPORT_TABLE: Table = Table {
     ],
 };
 
-/// A report: 128 KiB of weight besides its message.
+/// A report: a budget of 128 KiB besides its message, which its own gate
+/// bounds; its fields at orders 1 and 2 can weigh more than the budget. The
+/// most a walked report keeps with its message is pinned in `CEILINGS`
+/// (`tests/bounded_inflate.rs`).
 pub static MODERATION_REPORT: Profile = Profile {
     name: "MODERATION_REPORT",
     table: &MODERATION_REPORT_TABLE,

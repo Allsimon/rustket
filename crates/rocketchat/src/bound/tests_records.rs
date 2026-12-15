@@ -4,27 +4,13 @@
 
 use std::fmt;
 
-use serde::de::{self, DeserializeOwned, Visitor};
+use serde::de::{self, DeserializeOwned};
 use serde_json::{Value, json};
 
 use super::walk::{MAX_ATTACHMENTS, MAX_ATTACHMENTS_PER_LEVEL, PREVIEW_SOURCE_CHARS};
 use super::*;
 use crate::e2e::DecryptedMessage;
-use crate::models::admin::{
-    AdminRoom, AdminUser, AdminUserRoom, ModerationReport, ReportRoom, ReportUser, ReportedMessage,
-    ReportedMessagesRow, UserInRole, UserReportsRow,
-};
-use crate::models::{
-    Contact, ContactChannel, ContactVisitor, Email, Enabled, FileInfo, Inquiry, JoinableCall,
-    MemberSubscription, Mention, Message, MessageAttachment, OldRoomKey, ReadReceipt, ResponseBy,
-    Room, RoomParent, RoomSummary, SelectedAgent, Subscription, TeamAutocompleteItem, TeamMember,
-    TeamMemberUser, User, UserRef, UserServices, UserSettings, UserSummary, VideoConfCapabilities,
-    VideoConfMessages, VideoConfUser, VideoConference, VisitorRef, WaitingUser,
-};
-use crate::models::{
-    LastChat, LivechatAgent, OmnichannelSource, Team, Visitor as LivechatVisitor, VisitorEmail,
-    VisitorPhone,
-};
+use crate::models::{Inquiry, Message, Room, Subscription, User};
 
 /// A model as the gate will hand it its walked value.
 trait Model: Sized + PartialEq + fmt::Debug {
@@ -1066,21 +1052,6 @@ fn profiles_lists_every_profile() {
     assert_eq!(listed_set, defined_set);
 }
 
-/// No raw value at the top of a profile is kept whatever its weight
-/// (`Short::Keep`): the budget decides it, or its own weight cap does. The
-/// one raw value kept apart from the budget is `preferences` inside USER
-/// `settings` (design §3.3.1), which is not at the top.
-#[test]
-fn no_raw_value_is_kept_at_any_weight() {
-    for p in profiles() {
-        for r in p.table.rules.iter().filter(|r| !r.omit) {
-            if matches!(r.class, Class::Value | Class::Exempt) {
-                assert!(r.short != Short::Keep, "{}.{}", p.name, r.key);
-            }
-        }
-    }
-}
-
 /// An entry of an identifier list weighs only its string bytes: an object
 /// entry's table holds only strict string fields.
 #[test]
@@ -1422,368 +1393,6 @@ fn fixtures_pass_unchanged() {
     );
 }
 
-#[derive(Debug)]
-struct Stop;
-impl fmt::Display for Stop {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("stop")
-    }
-}
-impl std::error::Error for Stop {}
-impl de::Error for Stop {
-    fn custom<T: fmt::Display>(_: T) -> Self {
-        Stop
-    }
-}
-struct Rec<'a>(&'a mut &'static [&'static str]);
-impl<'de> de::Deserializer<'de> for Rec<'_> {
-    type Error = Stop;
-    fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Stop> {
-        Err(Stop)
-    }
-    fn deserialize_struct<V: Visitor<'de>>(
-        self,
-        _: &'static str,
-        fields: &'static [&'static str],
-        _: V,
-    ) -> Result<V::Value, Stop> {
-        *self.0 = fields;
-        Err(Stop)
-    }
-    serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes
-        byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map enum
-        identifier ignored_any
-    }
-}
-
-/// The field list a derived `deserialize` gives `Rec`.
-fn fields_by(read: impl FnOnce(Rec<'_>)) -> &'static [&'static str] {
-    let mut f: &'static [&'static str] = &[];
-    read(Rec(&mut f));
-    f
-}
-
-fn fields<T: DeserializeOwned>() -> &'static [&'static str] {
-    fields_by(|r| {
-        let _ = T::deserialize(r);
-    })
-}
-
-/// Every serde field of the models of these profiles, the display variants
-/// included, has a rule, and every rule names a field.
-#[test]
-fn every_field_has_a_rule() {
-    // The derived field lists of the gated models (their `Deserialize` is
-    // the gate; `remote = "Self"` keeps the derived code inherent).
-    let message_fields = fields_by(|r| {
-        let _ = Message::deserialize(r);
-    });
-    let room_fields = fields_by(|r| {
-        let _ = Room::deserialize(r);
-    });
-    let sub_fields = fields_by(|r| {
-        let _ = Subscription::deserialize(r);
-    });
-    let user_fields = fields_by(|r| {
-        let _ = User::deserialize(r);
-    });
-    let inquiry_fields = fields_by(|r| {
-        let _ = Inquiry::deserialize(r);
-    });
-    // Through the trait the gate reads a `Value`: no field list.
-    assert!(fields::<Room>().is_empty() && fields::<Inquiry>().is_empty());
-    let pairs: &[(&'static [&'static str], &Table)] = &[
-        (room_fields, &ROOM_TABLE),
-        (fields::<WaitingUser>(), &WAITING_USER),
-        (fields::<ResponseBy>(), &RESPONSE_BY),
-        (fields::<UserRef>(), &USER_REF),
-        (sub_fields, &SUBSCRIPTION_TABLE),
-        (fields::<UserRef>(), &AUTHOR),
-        (fields::<OldRoomKey>(), &OLD_ROOM_KEY),
-        (fields::<VisitorRef>(), &VISITOR_REF),
-        (user_fields, &USER_TABLE),
-        (inquiry_fields, &INQUIRY_TABLE),
-        (fields::<SelectedAgent>(), &SELECTED_AGENT),
-        (fields::<Email>(), &EMAIL),
-        (fields::<UserSettings>(), &USER_SETTINGS),
-        (fields::<UserServices>(), &USER_SERVICES),
-        (fields::<Enabled>(), &ENABLED),
-        (message_fields, &LAST_MESSAGE_TABLE),
-        (message_fields, &OUTBOX_TABLE),
-        (fields::<Mention>(), &LIGHT_MENTION),
-        (fields::<FileInfo>(), &LIGHT_FILE),
-        (fields::<MessageAttachment>(), &LIGHT_ATTACHMENT),
-    ];
-    for (fields, table) in pairs {
-        assert!(!fields.is_empty(), "{}", table.name);
-        for f in *fields {
-            assert!(table.rule(f).is_some(), "{}: no rule for {f}", table.name);
-        }
-        for k in table.keys() {
-            assert!(fields.contains(&k), "{}: {k} names no field", table.name);
-        }
-    }
-    // `DecryptedMessage` reads its plaintext by hand (`e2e/payload.rs`).
-    assert_eq!(
-        PLAINTEXT.keys().collect::<Vec<_>>(),
-        ["msg", "text", "attachments", "files", "file"]
-    );
-    // Each profile reaches its tables.
-    for (p, t) in [
-        (&ROOM, &LAST_MESSAGE_TABLE),
-        (&ROOM, &RESPONSE_BY),
-        (&ROOM, &LIGHT_ATTACHMENT),
-        (&SUBSCRIPTION, &OLD_ROOM_KEY),
-        (&SUBSCRIPTION, &VISITOR_REF),
-        (&USER, &ENABLED),
-        (&INQUIRY, &VISITOR_REF),
-        (&INQUIRY, &SELECTED_AGENT),
-        (&INQUIRY, &LAST_MESSAGE_TABLE),
-        (&PLAINTEXT, &ATTACHMENT),
-        (&USER_SUMMARY, &MEMBER_SUBSCRIPTION),
-        (&ADMIN_USER, &ADMIN_USER_ROOM),
-        (&ADMIN_USER, &EMAIL),
-        (&TEAM_MEMBER, &TEAM_MEMBER_USER),
-        (&TEAM_MEMBER, &USER_REF),
-        (&VIDEO_CONFERENCE, &VIDEO_CONF_USER_ENTRY),
-        (&VIDEO_CONFERENCE, &VIDEO_CONF_MESSAGES),
-        (&VIDEO_CONFERENCE, &VIDEO_CONF_CAPABILITIES),
-        (&VIDEO_CONFERENCE, &USER_REF),
-        (&READ_RECEIPT, &USER_REF),
-        (&JOINABLE_CALL, &USER_REF),
-        (&VISITOR, &VISITOR_EMAIL),
-        (&VISITOR, &VISITOR_PHONE),
-        (&VISITOR, &LAST_CHAT),
-        (&CONTACT, &CONTACT_CHANNEL_TABLE),
-        (&CONTACT, &CONTACT_VISITOR),
-        (&CONTACT, &OMNICHANNEL_SOURCE),
-        (&CONTACT, &VISITOR_EMAIL),
-        (&CONTACT, &VISITOR_PHONE),
-        (&CONTACT, &LAST_CHAT),
-        (&CONTACT_CHANNEL, &OMNICHANNEL_SOURCE),
-        (&LIVECHAT_AGENT, &EMAIL),
-        (&TEAM, &USER_REF),
-        (&RAW_USER_WITHOUT_KEY, &RAW_E2E),
-        (&REPORT_USER, &EMAIL),
-        (&REPORTED_MESSAGES_ROW, &REPORT_ROOM),
-        (&USER_REPORTS_ROW, &REPORT_USER_ENTRY),
-        (&USER_REPORTS_ROW, &EMAIL),
-        (&REPORTED_MESSAGE, &REPORT_ROOM),
-        (&REPORTED_MESSAGE, &MESSAGE_TABLE),
-        (&MODERATION_REPORT, &REPORT_USER_ENTRY),
-        (&MODERATION_REPORT, &REPORT_ROOM),
-        (&MODERATION_REPORT, &MESSAGE_TABLE),
-        (&FILE_ITEM, &USER_REF),
-    ] {
-        assert!(
-            p.tables().iter().any(|r| std::ptr::eq(*r, t)),
-            "{} {}",
-            p.name,
-            t.name
-        );
-    }
-    // The display variants, each through its own table (commit 6b).
-    let variants: &[(&'static [&'static str], &Table)] = &[
-        (
-            fields_by(|r| {
-                let _ = UserSummary::deserialize(r);
-            }),
-            &USER_SUMMARY_TABLE,
-        ),
-        (fields::<MemberSubscription>(), &MEMBER_SUBSCRIPTION),
-        (
-            fields_by(|r| {
-                let _ = VideoConfUser::deserialize(r);
-            }),
-            &VIDEO_CONF_USER_TABLE,
-        ),
-        (
-            fields_by(|r| {
-                let _ = AdminUser::deserialize(r);
-            }),
-            &ADMIN_USER_TABLE,
-        ),
-        (fields::<AdminUserRoom>(), &ADMIN_USER_ROOM),
-        (
-            fields_by(|r| {
-                let _ = AdminRoom::deserialize(r);
-            }),
-            &ADMIN_ROOM_TABLE,
-        ),
-        (
-            fields_by(|r| {
-                let _ = TeamMember::deserialize(r);
-            }),
-            &TEAM_MEMBER_TABLE,
-        ),
-        (fields::<TeamMemberUser>(), &TEAM_MEMBER_USER),
-        (
-            fields_by(|r| {
-                let _ = RoomSummary::deserialize(r);
-            }),
-            &ROOM_SUMMARY_TABLE,
-        ),
-        (
-            fields_by(|r| {
-                let _ = RoomParent::deserialize(r);
-            }),
-            &ROOM_PARENT_TABLE,
-        ),
-        (
-            fields_by(|r| {
-                let _ = TeamAutocompleteItem::deserialize(r);
-            }),
-            &TEAM_AUTOCOMPLETE_TABLE,
-        ),
-        (
-            fields_by(|r| {
-                let _ = UserInRole::deserialize(r);
-            }),
-            &USER_IN_ROLE_TABLE,
-        ),
-        // The member-written records (commit 6d). `JoinableCall.participants`
-        // is a list of `Value`: only its top table is checked.
-        (
-            fields_by(|r| {
-                let _ = VideoConference::deserialize(r);
-            }),
-            &VIDEO_CONFERENCE_TABLE,
-        ),
-        (
-            fields_by(|r| {
-                let _ = VideoConfUser::deserialize(r);
-            }),
-            &VIDEO_CONF_USER_ENTRY,
-        ),
-        (fields::<VideoConfMessages>(), &VIDEO_CONF_MESSAGES),
-        (fields::<VideoConfCapabilities>(), &VIDEO_CONF_CAPABILITIES),
-        (
-            fields_by(|r| {
-                let _ = ReadReceipt::deserialize(r);
-            }),
-            &READ_RECEIPT_TABLE,
-        ),
-        (
-            fields_by(|r| {
-                let _ = JoinableCall::deserialize(r);
-            }),
-            &JOINABLE_CALL_TABLE,
-        ),
-        (
-            fields_by(|r| {
-                let _ = LivechatVisitor::deserialize(r);
-            }),
-            &VISITOR_TABLE,
-        ),
-        (fields::<VisitorEmail>(), &VISITOR_EMAIL),
-        (fields::<VisitorPhone>(), &VISITOR_PHONE),
-        (fields::<LastChat>(), &LAST_CHAT),
-        (
-            fields_by(|r| {
-                let _ = Contact::deserialize(r);
-            }),
-            &CONTACT_TABLE,
-        ),
-        (
-            fields_by(|r| {
-                let _ = ContactChannel::deserialize(r);
-            }),
-            &CONTACT_CHANNEL_TABLE,
-        ),
-        (fields::<ContactVisitor>(), &CONTACT_VISITOR),
-        (fields::<OmnichannelSource>(), &OMNICHANNEL_SOURCE),
-        (
-            fields_by(|r| {
-                let _ = LivechatAgent::deserialize(r);
-            }),
-            &LIVECHAT_AGENT_TABLE,
-        ),
-        (
-            fields_by(|r| {
-                let _ = Team::deserialize(r);
-            }),
-            &TEAM_TABLE,
-        ),
-        (
-            fields::<crate::rest::RawUserWithoutKey>(),
-            &RAW_USER_WITHOUT_KEY_TABLE,
-        ),
-        (fields::<crate::rest::RawE2e>(), &RAW_E2E),
-        // The directory's rows (commit 6b-3).
-        (
-            fields_by(|r| {
-                let _ = crate::models::DirectoryEntry::deserialize(r);
-            }),
-            &DIRECTORY_ENTRY_TABLE,
-        ),
-        // A room's uploaded files (commit 9d).
-        (
-            fields_by(|r| {
-                let _ = crate::models::FileItem::deserialize(r);
-            }),
-            &FILE_ITEM_TABLE,
-        ),
-        (fields::<ReportRoom>(), &REPORT_ROOM),
-        (
-            fields_by(|r| {
-                let _ = ReportUser::deserialize(r);
-            }),
-            &REPORT_USER_TABLE,
-        ),
-        (
-            fields_by(|r| {
-                let _ = ReportUser::deserialize(r);
-            }),
-            &REPORT_USER_ENTRY,
-        ),
-        (
-            fields_by(|r| {
-                let _ = ReportedMessagesRow::deserialize(r);
-            }),
-            &REPORTED_MESSAGES_ROW_TABLE,
-        ),
-        (
-            fields_by(|r| {
-                let _ = UserReportsRow::deserialize(r);
-            }),
-            &USER_REPORTS_ROW_TABLE,
-        ),
-        (
-            fields_by(|r| {
-                let _ = ReportedMessage::deserialize(r);
-            }),
-            &REPORTED_MESSAGE_TABLE,
-        ),
-        (
-            fields_by(|r| {
-                let _ = ModerationReport::deserialize(r);
-            }),
-            &MODERATION_REPORT_TABLE,
-        ),
-    ];
-    for (fields, table) in variants {
-        assert!(!fields.is_empty(), "{}", table.name);
-        for f in *fields {
-            assert!(table.rule(f).is_some(), "{}: no rule for {f}", table.name);
-        }
-        for k in table.keys() {
-            assert!(fields.contains(&k), "{}: {k} names no field", table.name);
-        }
-    }
-    // Through the trait the gate reads a `Value`: no field list.
-    assert!(fields::<UserSummary>().is_empty() && fields::<AdminUser>().is_empty());
-    assert!(fields::<TeamMember>().is_empty() && fields::<RoomParent>().is_empty());
-    assert!(fields::<VideoConference>().is_empty() && fields::<ReadReceipt>().is_empty());
-    assert!(fields::<JoinableCall>().is_empty() && fields::<LivechatVisitor>().is_empty());
-    assert!(fields::<Contact>().is_empty() && fields::<ContactChannel>().is_empty());
-    assert!(fields::<LivechatAgent>().is_empty() && fields::<Team>().is_empty());
-    assert!(fields::<ReportUser>().is_empty() && fields::<ReportedMessagesRow>().is_empty());
-    assert!(fields::<UserReportsRow>().is_empty() && fields::<ReportedMessage>().is_empty());
-    assert!(fields::<ModerationReport>().is_empty());
-    assert!(fields::<crate::models::FileItem>().is_empty());
-}
-
 /// Errors and refusals carry field names and lengths only.
 #[test]
 fn errors_carry_no_content() {
@@ -1800,11 +1409,13 @@ fn errors_carry_no_content() {
     assert!(!format!("{e} {e:?}").contains("secretvalue"));
 }
 
-/// A Head or Tail list given less room than its base is kept as `[]`: a
-/// room is over its budget by at most the bases of its Head and Tail rules
-/// (design §3.3.3). 1,000 waiting users of about 1 KB pass the budget, the
-/// topic's length moves what they leave; `muted ["a"]` and `unmuted ["b"]`
-/// then get less than their bases at some lengths.
+/// A Head or Tail list given less room than its base is kept as `[]`, and
+/// so is an attachment list: a record is over its budget by at most the
+/// bases of its Head, Tail and attachment rules (design §3.3.3). A room:
+/// 1,000 waiting users of about 1 KB pass the budget, the topic's length
+/// moves what they leave; `muted ["a"]` and `unmuted ["b"]` then get less
+/// than their bases at some lengths. A message: an `md` that fits leaves
+/// its attachments less than their base at some lengths of `msg`.
 #[test]
 fn a_record_is_over_its_budget_by_at_most_its_list_bases() {
     let bases: u64 = ROOM_TABLE
@@ -1830,6 +1441,51 @@ fn a_record_is_over_its_budget_by_at_most_its_list_bases() {
         most = most.max(weight.saturating_sub(ROOM.budget as u64));
     }
     assert!(most > 0, "never over the budget");
+
+    let bases: u64 = MESSAGE_TABLE
+        .rules
+        .iter()
+        .filter(|r| matches!(r.short, Short::Head | Short::Tail | Short::Attachments))
+        .map(|r| (r.key.len() + VALUE_COST) as u64)
+        .sum();
+    let budget = MESSAGE.budget as u64;
+    let md = |n: usize| {
+        let words: Vec<Value> = (0..n)
+            .map(|_| json!({"type": "PLAIN_TEXT", "value": "x".repeat(100)}))
+            .collect();
+        json!([{"type": "PARAGRAPH", "value": words}])
+    };
+    // Starred ids fill the order-3 share, an `md` most of the rest.
+    let starred: Vec<Value> = (0..8_000)
+        .map(|i| json!({"_id": format!("{i:0>250}")}))
+        .collect();
+    let mut v = json!({"_id": "m", "rid": "r", "msg": "", "starred": starred});
+    let weight = |v: &Value| u64::from(walk_ref::<MessageMarks>(v, &MESSAGE).unwrap().1.weight);
+    let mut n = 4_000;
+    let left = loop {
+        v["md"] = md(n);
+        let left = budget.saturating_sub(weight(&v));
+        if left < 1_000 {
+            n -= 50;
+        } else if left > 1 << 19 {
+            n += 50;
+        } else {
+            break left;
+        }
+    };
+    v["attachments"] = json!([{"text": "t"}]);
+    let mut most = 0u64;
+    for len in (left - 900..left).step_by(7) {
+        v["msg"] = json!("x".repeat(len as usize));
+        let (out, w) = walk_ref::<MessageMarks>(&v, &MESSAGE).unwrap();
+        let weight = u64::from(w.weight);
+        assert!(weight <= budget + bases, "{len}: {weight}");
+        most = most.max(weight.saturating_sub(budget));
+        if weight > budget {
+            assert_eq!(out["attachments"], json!([]));
+        }
+    }
+    assert!(most > 0, "the message never over the budget");
 }
 
 /// A user's `settings.profile` is not read: a profile of 2,700 nulls

@@ -290,7 +290,10 @@ fn reaction_valid(v: &Value) -> bool {
 }
 
 /// Approximate JSON text size of `v`, read until it passes `limit` or `v`
-/// is deeper than `max_depth`; `None` then.
+/// is deeper than `max_depth`; `None` then. A string or a key counts the
+/// bytes it holds, not its JSON text: a character JSON escapes is one byte
+/// here and up to six in text, so a value within `limit` can serialize to
+/// about six times as much (what is held, and weighed, is `limit`).
 pub(super) fn json_size(v: &Value, limit: usize, max_depth: usize) -> Option<usize> {
     json_size_peak(v, limit, max_depth).0
 }
@@ -1176,9 +1179,13 @@ impl Walker {
 
     /// Trims a membership list (tail) or a reference list (head) to `room`;
     /// the weight it keeps. A list is kept, maybe empty, also when `room` is
-    /// less than its base (`key.len() + VALUE_COST`; a total needs its list):
-    /// a record is then over its budget by at most the sum of the bases of
-    /// its Head and Tail rules.
+    /// less than its base (`key.len() + VALUE_COST`; a total needs its list),
+    /// and an attachment list as `[]` the same way (`Short::Attachments`), so
+    /// each such rule can pass the budget by its base (a `null` at such a key
+    /// weighs its base too). What else a record keeps beyond its budget (its
+    /// `Keep` parts at any order, its capped parts) is said at
+    /// `Short::Capped`; the most per profile is pinned in `CEILINGS`
+    /// (`tests/bounded_inflate.rs`).
     fn trim(&mut self, r: &'static Rule, v: &mut Value, room: u64) -> u64 {
         let base = (r.key.len() + VALUE_COST) as u64;
         match (r.class, v) {

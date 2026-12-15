@@ -319,12 +319,9 @@ impl ServiceRecovery {
                 .and_then(Value::as_array)
                 .is_some_and(|r| r.iter().any(|r| r.as_str() == Some("owner")));
         let custom = o.remove("customFields").unwrap_or(Value::Null);
-        let within = crate::bound::raw_json_size(
-            &custom,
-            RECOVERY_FIELDS_MAX,
-            crate::bound::MAX_VALUE_DEPTH,
-        )
-        .is_some();
+        let within =
+            crate::bound::json_size(&custom, RECOVERY_FIELDS_MAX, crate::bound::MAX_VALUE_DEPTH)
+                .is_some();
         Ok(Self {
             rid,
             owner,
