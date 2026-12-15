@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use serde_json::Value;
 use tokio_tungstenite::Connector;
 use tokio_tungstenite::tungstenite::http::HeaderMap;
 use url::Url;
@@ -18,6 +19,12 @@ use crate::error::HookError;
 /// re-sent and queued calls proceed.
 pub type OnConnected =
     Arc<dyn Fn(DdpHandle) -> BoxFuture<'static, Result<(), HookError>> + Send + Sync>;
+
+/// Reads a text frame into its `Value` in place of `serde_json::from_str`
+/// (see [`DdpConfig::frame_reader`]): `Ok(Some(value))` is the frame's value,
+/// `Ok(None)` refuses the frame as too heavy (the reader kept nothing of it),
+/// `Err` is a malformed frame.
+pub type FrameReader = Arc<dyn Fn(&str) -> serde_json::Result<Option<Value>> + Send + Sync>;
 
 /// Methods whose params and results are redacted from logs by default.
 pub const DEFAULT_REDACTED_METHODS: &[&str] = &[
@@ -151,6 +158,18 @@ pub struct DdpConfig {
     pub redacted_methods: Vec<String>,
     /// Hook run after every successful handshake.
     pub on_connected: Option<OnConnected>,
+    /// Reads each text frame; `None` (the default) is
+    /// `serde_json::from_str::<Value>`. The reader must be pure, must not
+    /// panic, and must log nothing of the frame (it may be a redacted
+    /// result); the text of its `Err` is logged, so it must carry no content
+    /// either. For a refused frame (`Ok(None)`) the driver reads only its
+    /// top-level `msg` and `id`, each a string of at most 1 KiB, in a second
+    /// pass that builds nothing else: a refused `result` ends its pending
+    /// call at once with [`CallError::TooLarge`](crate::CallError::TooLarge);
+    /// any other refused frame is dropped with one warn line (its length and
+    /// `msg`), and the connection goes on. A panic of the reader is caught
+    /// (an error line) and the frame is handled as refused.
+    pub frame_reader: Option<FrameReader>,
 }
 
 impl DdpConfig {
@@ -174,6 +193,7 @@ impl DdpConfig {
                 .map(|m| (*m).to_owned())
                 .collect(),
             on_connected: None,
+            frame_reader: None,
         }
     }
 
@@ -223,6 +243,7 @@ impl fmt::Debug for DdpConfig {
             .field("broadcast_capacity", &self.broadcast_capacity)
             .field("redacted_methods", &self.redacted_methods)
             .field("on_connected", &self.on_connected.is_some())
+            .field("frame_reader", &self.frame_reader.is_some())
             .finish()
     }
 }

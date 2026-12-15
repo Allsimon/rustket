@@ -55,7 +55,7 @@ pub use client::{
     Subscription, SubscriptionState,
 };
 pub use config::{
-    BackoffConfig, DEFAULT_REDACTED_METHODS, DdpConfig, HeartbeatConfig, OnConnected,
+    BackoffConfig, DEFAULT_REDACTED_METHODS, DdpConfig, FrameReader, HeartbeatConfig, OnConnected,
 };
 pub use driver::log_safe;
 pub use error::{

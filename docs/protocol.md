@@ -219,6 +219,50 @@ Verified against the dev server (Rocket.Chat 8.9.1) with curl and the live tests
   - One element whose weight (string and key bytes plus 256 per JSON value) passes 512 MiB
     stops being built, the rest of it is skipped, and it is counted as `refused`, never as
     `dropped`: a refused message resets nothing. A single record past it is `Error::Refused`.
+  - Weighed apart (a room, an inquiry, a message, in a list, a single record or a DDP frame):
+    at any depth the value of a `lastMessage` key and of an `md` key; and inside an
+    `attachments` value, the value of every key that is an array or an object, whatever its
+    name. A quote (`createQuoteAttachment`) copies the quoted message's `md`, `attachments` and
+    `translations`, a pin notice (`pinMessage`) its `content` and attachments, and a later server
+    may copy more: naming the keys failed twice. Each is built against what is left of the
+    element's 512 MiB minus a reserve `R`, the element's cap / 32 (16 MiB at 512 MiB; one number
+    per element, the same at every level), and an inner one against what is left of the one
+    around it minus the same `R`: past that, or with no more than `R` left, nothing of it is
+    kept and it reads as `null` (charged as one value; the gates read it as absent). The reserve
+    keeps `R` of room for the rest of the level after a kept value, so a copied part sized to
+    what is left does not by itself leave the record around it a few bytes short. So a message
+    whose `md` passes the cap is kept without it, a message quoting or pinning a heavy message
+    keeps the quote or notice without the heavy copied part, an attachment keeps its caption
+    without a heavy container beside it, and a room is kept without a last message heavy in its
+    own keys. The rule as it is: a record is refused only when its own part (what is not weighed
+    apart, one value per dropped part) passes the cap, or passes `R` after a kept part. What that
+    leaves open: a member who sizes a message and then, after another user quoted or pinned it,
+    grows the own part of the quoting message or of the pin notice past `R` (16 MiB of weight at
+    the 512 MiB cap: about 60,000 small values) makes that one message refused for Rustket (on
+    the stream and in history) while those values stay. The routes the server allows are
+    reactions (one username per emoji per account, and an account that renamed itself reacts
+    again: about 55,000 reactions over about ten renames, or about eleven accounts) and thread
+    followers (one reply that mentions about 61,500 users of a server that has them). Closed: a
+    room (the keys after its `lastMessage` are KB), a copied part of any size on its own, a
+    quote's or notice's strings, link previews (a message with attachments gets none) and
+    dropped parts. Accepted because the route is loud (the sized part is about 10 MB, sent to
+    every client of the room with the message and again with every reaction) and the exact rule
+    needs a second read of the element, which the streamed REST lists do not keep. A lower cap
+    makes it cheaper (256 MiB: one account, about 5,000 reactions with a 900-character username;
+    128 MiB: a 50-character one), so it is weighed again with a phone cap. An element is
+    read exactly as `serde_json` reads it when every value weighed apart ends with `R` to spare
+    at its level (always up to cap × (1 − depth/32), depth counting the levels weighed apart; the
+    56-quote message, 281 MiB, is far inside). A quote's depth in levels weighed apart is 1 plus
+    its `md` tree's depth (inside an attachment every `value` array of an `md` node is such a
+    level), and a quote inside a quote adds its own: 32 levels have nothing left
+    (cap − 32 × `R` = 0), so a gated `md` (at most 32 deep) about 30 deep inside a quote reads its
+    innermost level as `null` at any cap. Never weighed apart: a scalar inside
+    `attachments` (it is charged to the element: an attachment with millions of scalar members
+    refuses it, none of them reads as `null`; the first attachment's `description` is what an
+    edit starts from and what the server writes the edit's text into), the entries of a list, and
+    a message's own keys (`attachments`, `content` (the E2E payload), `translations`, unknown
+    ones): a message heavy there is refused whole. A value that fits is kept and charged to the
+    element as before.
   - While a streamed answer is parsed, the parser holds at most a few bytes more than 512 MiB
     minus 256 of one string or key (a longer string puts its element past 512 MiB on its own):
     the rest is dropped at a character boundary, and the element that holds it is refused as if
@@ -555,11 +599,47 @@ test cannot trigger without changing global server state).
 - Limits: DDP frames are capped at 16 MiB. A frame is parsed once, into a `Value` (`meteor-ddp`
   `ServerMessage::from_value`): each message moves its fields out of it, so the payload
   (`result`, `fields`) is neither copied nor held a second time as serde's buffer of an internally
-  tagged enum. A frame dense in JSON values still costs far more than its size while it is read:
-  measured in release, one of 16 MiB made of one-entry objects (`{"":0}`) takes about 1.6 to
-  1.7 GB (24 MiB: about 2.4 GB) wherever in the frame they sit (a key no message reads is built
-  too; only the server places top-level keys), one of zeros 285 MB. So the limit stays 16 MiB. The largest legitimate
-  message measured (56 quotes) is a 13.7 MB frame and fits (the server's JSON is compact and
+  tagged enum. The session builds that `Value` within a raw weight
+  (`SessionOptions::max_frame_weight`, 512 MiB by default, the record transport's element cap,
+  through `DdpConfig::frame_reader`), with the transport's builder and its rule for values weighed apart;
+  past it nothing of the frame is kept and the rest is only scanned. A refused `result` ends its
+  call at once with `Error::Refused` (`CallError::TooLarge`); any other refused frame is dropped
+  with a warn line (length and `msg` only) and the connection goes on. Measured in release, a
+  16 MiB frame of one-entry objects (`{"":0}`) now takes about 700 MB while it is read (before:
+  1.6 GB), whatever its size past the cap and wherever its values sit, about 1.3 times the cap;
+  one of zeros 83 MB (before: 285 MB). Objects whose one value is another object are the worst
+  measured shape (a one-key map with a one-byte key costs a B-tree leaf of about 640 bytes and a
+  32-byte key against a weight of 257): 16 MiB of eight-deep chains (`{"a":{"a":…{"":0}…}}`)
+  take 1.22–1.28 GB (before: 1.84 GB), the same inside `attachments` (each level weighed apart)
+  and in a key nothing reads, and 16 MiB of 120-deep one-key chains in a `changed` frame take
+  about 1.4 GB (1,410 MB, before: 1,891 MB), about 2.6 times the cap, the worst measured; by
+  that cost per map no shape should pass about 2.6 times the cap. The process keeps that memory
+  after the frame (663 MB after a 16 MiB `{"":0}` frame, 1.41 GB after a deep-chain one) and
+  reuses it for the next: over 50 such frames it does not grow (before this change the same
+  held, at a higher level). A frame is one
+  element: its reserve `R` (see "Size of an answer") is 16 MiB, and it is refused only when its
+  own part passes the cap, or passes `R` after a kept part weighed apart. What a refused frame loses is a member's own
+  message heavy in the scalar members of its attachments or in its own keys outside `md` (REST
+  history refuses it too; one heavy only in its `md` or in a container of its attachments
+  arrives without it, and a message quoting or pinning it arrives without the copied part,
+  however the part is sized, unless its own part is later grown past `R`: tens of thousands of
+  reactions or thread followers, see "Size of an answer"), the member's own typing, user-data and call signals; the changes
+  of a room whose `customFields` were made heavy (anyone with the `edit-room` permission in it:
+  by default its owners, which includes its creator, its moderators and administrators; the
+  server copies them into every member's subscription, so every `rooms-changed` and
+  `subscriptions-changed` of that room is refused for its members, also for people added to it,
+  who then do not see the room appear; they lose its renames, topic and state changes, its
+  unread and mention counts and its alerts until the fields shrink; REST refuses such rooms and
+  subscriptions on a full load too; `customFields` is not weighed apart as a whole nor by its
+  own containers, because the service sync relies on the gate's `custom_fields_dropped` mark and
+  a silently dropped `customFields` could make it write over the server's keys; inside it the
+  by-name rule still applies, so an `md` or `lastMessage` key in it, or a container under an
+  `attachments` key in it, reads as `null` when it does not fit, harmless for the service room,
+  whose fields have no such keys), a bulk
+  delete of more than about 2.1 million entries (a room owner or an administrator; it shows after
+  the next reload), an apps event (an administrator or an app) and results and control frames
+  only a server can make that heavy. The largest legitimate
+  message measured (56 quotes, raw weight 281 MiB) is a 13.7 MB frame and fits (the server's JSON is compact and
   keeps non-ASCII as UTF-8; the 17.08 MB once counted for it had `\u` escapes and spaces). A connection lost to a frame over that limit resets
   the reconnect backoff only when it was ready for 10 minutes
   (`BackoffConfig::oversized_stable_after`), other losses after 30 s (`stable_after`). Any user

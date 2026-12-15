@@ -1529,3 +1529,123 @@ fn probe_p2_mention_bytes() {
         );
     }
 }
+
+/// The heaviest legitimate frame, the 56-quote message in a `changed` frame
+/// of `stream-room-messages`, is kept at the session's default frame cap
+/// (`SessionOptions::max_frame_weight`, [`ELEMENT_HARD_CAP`]); its raw
+/// weight and the margins are printed.
+#[test]
+fn the_56_quote_frame_is_kept_at_the_default_cap() {
+    let msg = quotes(56);
+    let w_msg = value_weight(&msg);
+    assert_eq!(w_msg, 294_599_903);
+    let frame = json!({"msg": "changed", "collection": "stream-room-messages", "id": "id",
+        "fields": {"eventName": "__my_messages__",
+            "args": [msg, {"roomParticipant": true, "roomType": "c"}]}});
+    let text = frame.to_string();
+    let w_frame = value_weight(&frame);
+    drop(frame);
+    let cap = crate::session::SessionOptions::default().max_frame_weight;
+    assert_eq!(cap, ELEMENT_HARD_CAP as u64);
+    let (kept, w) = crate::rest::value_within(&text, cap).unwrap();
+    // Nothing dropped: the value is `serde_json`'s and every part of it was
+    // charged (a part read as `null` would be charged one value instead).
+    let plain: Value = serde_json::from_str(&text).unwrap();
+    assert!(
+        kept == Some(plain),
+        "a part of the 56-quote frame was dropped"
+    );
+    assert_eq!(w, w_frame);
+    assert!(w < cap);
+    let mib = |n: i128| n as f64 / f64::from(1 << 20);
+    let margin = |c: u64| i128::from(c) - i128::from(w);
+    println!(
+        "56-quote frame: {} B, weight {w} ({:.1} MiB; message {w_msg}, envelope {}); \
+         margin to 512 MiB {} ({:.1} MiB), to 256 MiB {} ({:.1} MiB)",
+        text.len(),
+        mib(i128::from(w)),
+        w - w_msg,
+        margin(cap),
+        mib(margin(cap)),
+        margin(256 << 20),
+        mib(margin(256 << 20)),
+    );
+}
+
+/// Every frame and record of the fixtures (the live server's frames and
+/// answers, the phone's fixtures) is read at the frame cap as
+/// `serde_json` reads it; the heaviest one's weight is printed.
+#[test]
+fn fixture_frames_read_at_the_frame_cap_as_the_value_parse() {
+    fn texts(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                texts(&p, out);
+            } else if p.extension().is_some_and(|x| x == "json") {
+                out.push((
+                    p.display().to_string(),
+                    std::fs::read_to_string(&p).unwrap(),
+                ));
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut all = Vec::new();
+    texts(&root.join("tests/fixtures"), &mut all);
+    texts(&root.join("../rustket-ffi/tests/fixtures"), &mut all);
+    assert!(all.len() > 300, "{}", all.len());
+    let (mut max, mut at) = (0, String::new());
+    for (name, text) in &all {
+        let plain: Value = serde_json::from_str(text).unwrap();
+        let (v, w) = crate::rest::value_within(text, ELEMENT_HARD_CAP as u64).unwrap();
+        assert_eq!(v.as_ref(), Some(&plain), "{name}");
+        if w > max {
+            (max, at) = (w, name.clone());
+        }
+    }
+    println!("{} fixtures; heaviest {max} ({at})", all.len());
+}
+
+/// Probe (ignored; release): the time of a frame's parse, the driver's old
+/// `serde_json::from_str::<Value>` against the session's reader
+/// (`value_within` at the default cap), for an ordinary message frame, a
+/// room change and the 56-quote frame; three rounds, the best of each.
+#[test]
+#[ignore]
+fn probe_frame_parse_time() {
+    let fixture = |name: &str| {
+        let p = format!("{}/tests/fixtures/ddp/{name}", env!("CARGO_MANIFEST_DIR"));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        v.to_string()
+    };
+    let quotes = json!({"msg": "changed", "collection": "stream-room-messages", "id": "id",
+        "fields": {"eventName": "__my_messages__",
+            "args": [quotes(56), {"roomParticipant": true, "roomType": "c"}]}})
+    .to_string();
+    let cap = ELEMENT_HARD_CAP as u64;
+    for (name, text, n) in [
+        ("message", fixture("my_messages_new.json"), 20_000),
+        ("room", fixture("rooms_changed_updated.json"), 20_000),
+        ("quotes", quotes, 5),
+    ] {
+        for round in 0..3 {
+            let time = |f: &dyn Fn() -> bool| {
+                let mut best = std::time::Duration::MAX;
+                for _ in 0..n {
+                    let t = std::time::Instant::now();
+                    assert!(f());
+                    best = best.min(t.elapsed());
+                }
+                best
+            };
+            let old = time(&|| serde_json::from_str::<Value>(&text).is_ok());
+            let new = time(&|| crate::rest::value_within(&text, cap).unwrap().0.is_some());
+            println!(
+                "PARSE {name} ({} B) round {round}: from_str {old:?}, value_within {new:?}, ratio {:.3}",
+                text.len(),
+                new.as_secs_f64() / old.as_secs_f64()
+            );
+        }
+    }
+}

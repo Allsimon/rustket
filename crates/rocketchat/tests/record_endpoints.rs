@@ -16,9 +16,9 @@ use rocketchat::models::admin::{
     UserReportsByUser, UsersFilter,
 };
 use rocketchat::models::{
-    Contact, ContactChannel, Inquiry, JoinableCall, LivechatAgent, Message, Paginated, Presence,
-    ReadReceipt, Room, RoomInfoExtended, RoomSummary, SpotlightResult, Subscription, TeamMember,
-    TeamRoomOfUser, UpdatedSince, User, UserSummary, VideoConference, Visitor, lenient,
+    Contact, ContactChannel, History, Inquiry, JoinableCall, LivechatAgent, Message, Paginated,
+    Presence, ReadReceipt, Room, RoomInfoExtended, RoomSummary, SpotlightResult, Subscription,
+    TeamMember, TeamRoomOfUser, UpdatedSince, User, UserSummary, VideoConference, Visitor, lenient,
 };
 use rocketchat::rest::admin::{ModerationFilter, Page as AdminPage};
 use rocketchat::rest::{
@@ -2035,4 +2035,377 @@ async fn login_reads_data_through_slots() {
         .login_raw(json!({}))
         .await;
     assert!(r.is_err());
+}
+
+// ===== the last message, weighed apart =====
+
+/// `body` with the value of every `"lastMessage":null` replaced by `lm`.
+fn with_last_message(body: &str, lm: &str) -> String {
+    body.replace(r#""lastMessage":null"#, &format!(r#""lastMessage":{lm}"#))
+}
+
+/// A room or an inquiry whose `lastMessage` alone passes the element cap is
+/// kept without its last message, every later key read, nothing refused;
+/// one whose own content passes the cap is still refused; a last message
+/// that fits is kept as before.
+#[tokio::test]
+async fn a_last_message_past_the_cap_is_dropped_not_the_room() {
+    let heavy = message("m", HEAVY_PAD);
+    let light = message("m", 0);
+    // `rooms.get`: the heavy last message before more keys of the room.
+    let rooms = format!(
+        r#"{{"update":[{},{},{}],"remove":[],"success":true}}"#,
+        padded("a", r#","t":"c","lastMessage":null,"topic":"after""#, 0),
+        padded("big", r#","t":"c","lastMessage":null"#, HEAVY_PAD),
+        padded("b", r#","t":"p","lastMessage":null"#, 0),
+    );
+    let none: UpdatedSince<Room> = serde_json::from_str(&rooms).unwrap();
+    let body = with_last_message(&rooms, &heavy);
+    let got = serve_small(&body).await.rooms_get(None).await.unwrap();
+    assert_eq!(ids(&got.update, |r| &r.id), ["a", "b"]);
+    assert_eq!((got.refused, got.dropped), (1, 0));
+    assert_eq!(got.update[0], none.update[0]);
+    assert_eq!(got.update[1], none.update[2]);
+    assert_eq!(got.update[0].topic.as_deref(), Some("after"));
+    assert!(got.update.iter().all(|r| r.last_message.is_none()));
+    // A last message that fits: as the `Value` parse gives it.
+    let body = with_last_message(&rooms, &light);
+    let got = serve_small(&body).await.rooms_get(None).await.unwrap();
+    let old: UpdatedSince<Room> = serde_json::from_str(&body).unwrap();
+    assert_eq!(got.update, [old.update[0].clone(), old.update[2].clone()]);
+    assert!(got.update[0].last_message.is_some());
+    assert_eq!(got.refused, 1);
+
+    // A single room and the admin room (a whole-body record).
+    let room = padded("R", r#","t":"c","lastMessage":null,"name":"n""#, 0);
+    let none: Room = serde_json::from_str(&room).unwrap();
+    let body = format!(
+        r#"{{"room":{},"success":true}}"#,
+        with_last_message(&room, &heavy)
+    );
+    assert_eq!(
+        serve_small(&body).await.rooms_info("R").await.unwrap(),
+        none
+    );
+    let admin = fixture("admin/rooms_admin_get_room.json");
+    let old: AdminRoom = serde_json::from_str(&admin).unwrap();
+    let mut v = value(&admin);
+    v["lastMessage"] = value(&heavy);
+    let got = serve_small(&v.to_string())
+        .await
+        .admin_room("GENERAL")
+        .await;
+    assert_eq!(got.unwrap(), old);
+
+    // An inquiry: kept without its last message.
+    let inquiry = padded("I", r#","rid":"R","status":"queued","lastMessage":null"#, 0);
+    let none: Inquiry = serde_json::from_str(&inquiry).unwrap();
+    let body = format!(
+        r#"{{"inquiries":[{}],"count":1,"offset":0,"total":1,"success":true}}"#,
+        with_last_message(&inquiry, &heavy)
+    );
+    let got = serve_small(&body)
+        .await
+        .livechat_inquiries_queued(None, None)
+        .await
+        .unwrap();
+    assert_eq!(got.items, [none]);
+    assert_eq!(got.refused, 0);
+}
+
+/// The core's `rustket_core::actions::edit_source` (out of this crate's
+/// reach), for unencrypted messages.
+fn edit_source(m: &Message) -> &str {
+    m.attachments
+        .as_ref()
+        .and_then(|a| a.first())
+        .and_then(|a| a.description.as_deref())
+        .unwrap_or(&m.msg)
+}
+
+/// A quote as the server builds one (`createQuoteAttachment`).
+fn quote_of(text: &str, md: Value, attachments: Value) -> Value {
+    json!({"text": text, "md": md, "message_link": "https://chat.example/c/r?msg=q",
+        "author_name": "bob", "author_icon": "/avatar/bob", "attachments": attachments,
+        "ts": "2026-01-01T00:00:00.000Z"})
+}
+
+/// A history page: a message whose `md` passes the cap is kept without it;
+/// one quoting such a message, one heavy in its attachment's container or a
+/// quote of it is kept without the quote's copied part; one with a heavy
+/// container beside its caption is kept without that container; one heavy in
+/// its own top-level key is refused; a captioned file message that fits is
+/// as the `Value` parse gives it. Each kept one is what the `Value` parse gives for
+/// it with that part `null`, and its edit starts from the full message's
+/// text.
+#[tokio::test]
+async fn a_history_page_drops_a_heavy_md_or_quoted_part() {
+    let heavy = json!(["p".repeat(HEAVY_PAD)]);
+    let msg = |id: &str, text: &str, key: &str, v: Value| {
+        let mut m = json!({"_id": id, "rid": "R", "msg": text, "ts": {"$date": 5},
+            "u": {"_id": "x", "username": "x"}});
+        m[key] = v;
+        m
+    };
+    let caption = json!([{"type": "file", "title": "f.png", "title_link": "/file-upload/F/f.png",
+        "description": "a caption",
+        "descriptionMd": [{"type": "PARAGRAPH", "value": [{"type": "PLAIN_TEXT", "value": "a caption"}]}],
+        "image_url": "/file-upload/F/f.png", "image_type": "image/png", "image_size": 10}]);
+    // (sent, what the `Value` parse must give for it; `None`: refused).
+    let cases = [
+        (
+            msg("md", "", "md", heavy.clone()),
+            Some(msg("md", "", "md", Value::Null)),
+        ),
+        (
+            msg(
+                "q",
+                "see",
+                "attachments",
+                json!([quote_of("big", heavy.clone(), json!([]))]),
+            ),
+            Some(msg(
+                "q",
+                "see",
+                "attachments",
+                json!([quote_of("big", Value::Null, json!([]))]),
+            )),
+        ),
+        (
+            msg(
+                "qf",
+                "see",
+                "attachments",
+                json!([quote_of(
+                    "file",
+                    json!([]),
+                    json!([{"description": "d", "x": heavy}])
+                )]),
+            ),
+            Some(msg(
+                "qf",
+                "see",
+                "attachments",
+                json!([quote_of(
+                    "file",
+                    json!([]),
+                    json!([{"description": "d", "x": null}])
+                )]),
+            )),
+        ),
+        (
+            msg(
+                "qq",
+                "see",
+                "attachments",
+                json!([quote_of(
+                    "outer",
+                    json!([]),
+                    json!([quote_of("big", heavy.clone(), json!([]))])
+                )]),
+            ),
+            Some(msg(
+                "qq",
+                "see",
+                "attachments",
+                json!([quote_of(
+                    "outer",
+                    json!([]),
+                    json!([quote_of("big", Value::Null, json!([]))])
+                )]),
+            )),
+        ),
+        (msg("own", "", "x", heavy.clone()), None),
+        (
+            msg(
+                "fx",
+                "",
+                "attachments",
+                json!([{"description": "a caption", "x": heavy}]),
+            ),
+            Some(msg(
+                "fx",
+                "",
+                "attachments",
+                json!([{"description": "a caption", "x": null}]),
+            )),
+        ),
+        (
+            msg("file", "", "attachments", caption.clone()),
+            Some(msg("file", "", "attachments", caption)),
+        ),
+    ];
+    let sent: Vec<_> = cases.iter().map(|(s, _)| s.clone()).collect();
+    let want: Vec<_> = cases.iter().filter_map(|(_, w)| w.clone()).collect();
+    let body = json!({"messages": sent, "success": true}).to_string();
+    let got = serve_small(&body)
+        .await
+        .load_history("R", None, 50, None)
+        .await
+        .unwrap();
+    let old: History = serde_json::from_value(json!({"messages": want, "success": true})).unwrap();
+    assert_eq!(got.messages, old.messages);
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                m.retain(|_, v| !v.is_null());
+                m.values_mut().for_each(strip);
+            }
+            Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut absent = json!({"messages": want, "success": true});
+    strip(&mut absent);
+    // The gates read a `null` part as an absent one; only the row's meter
+    // counts the `null` key.
+    let unweighed = |h: History| -> Vec<Message> {
+        let mut m = h.messages;
+        m.iter_mut().for_each(|m| m.weight = 0);
+        m
+    };
+    let absent: History = serde_json::from_value(absent).unwrap();
+    assert_eq!(unweighed(absent), unweighed(old.clone()));
+    assert_eq!(
+        ids(&got.messages, |m| &m.id),
+        ["md", "q", "qf", "qq", "fx", "file"]
+    );
+    assert_eq!((got.raw_len, got.refused, got.dropped), (7, 1, 0));
+    for m in &got.messages {
+        let full = sent.iter().find(|s| s["_id"] == m.id.as_str()).unwrap();
+        let source = full["attachments"][0]["description"]
+            .as_str()
+            .or(full["msg"].as_str());
+        assert_eq!(Some(edit_source(m)), source, "{}", m.id);
+    }
+    assert_eq!(edit_source(&got.messages[4]), "a caption");
+    assert_eq!(edit_source(&got.messages[5]), "a caption");
+    let q = &got.messages[1].attachments.as_ref().unwrap()[0];
+    assert_eq!(
+        (q.text.as_deref(), q.author_name.as_deref()),
+        (Some("big"), Some("bob"))
+    );
+    assert!(q.message_link.is_some() && q.md.is_none());
+}
+
+/// Probe (ignored; release, Linux, under the memory cap): `BW_REST=heavy`:
+/// peak resident memory over a `rooms.get` of 50 rooms, each with a 16 MiB
+/// `lastMessage.md` of one-entry objects (`{"":0}`), streamed by the mock;
+/// `BW_REST=ordinary`: the best time of 20 reads of 500 ordinary rooms;
+/// `BW_REST=history`: of a history page of 100 ordinary messages.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore]
+async fn probe_rooms_with_heavy_last_messages() {
+    fn hwm() -> (u64, u64) {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let kb = |key: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(key))
+                .and_then(|v| v.split_whitespace().next())
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap()
+                * 1024
+        };
+        (kb("VmRSS:"), kb("VmHWM:"))
+    }
+    let room: Value =
+        value(&fixture("ddp/rooms_changed_updated.json"))["fields"]["args"][1].clone();
+    let case = std::env::var("BW_REST").unwrap_or_else(|_| "heavy".into());
+    if case == "history" {
+        // 100 ordinary messages: the captured history page's, repeated.
+        let page = value(&fixture("load_history.json"))["result"]["messages"].clone();
+        let page = page.as_array().unwrap();
+        let messages: Vec<Value> = (0..100)
+            .map(|i| {
+                let mut m = page[i % page.len()].clone();
+                m["_id"] = json!(format!("m{i}"));
+                m
+            })
+            .collect();
+        let body = json!({"messages": messages, "success": true}).to_string();
+        let c = serve(&body).await;
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..20 {
+            let t = std::time::Instant::now();
+            let h = c.load_history("R", None, 100, None).await.unwrap();
+            best = best.min(t.elapsed());
+            assert_eq!(h.messages.len(), 100);
+        }
+        println!("PROBE rest history: {} B, best of 20 {best:?}", body.len());
+        return;
+    }
+    if case == "ordinary" {
+        let rooms: Vec<String> = (0..500)
+            .map(|i| {
+                let mut r = room.clone();
+                r["_id"] = json!(format!("r{i}"));
+                r.to_string()
+            })
+            .collect();
+        let body = format!(
+            r#"{{"update":[{}],"remove":[],"success":true}}"#,
+            rooms.join(",")
+        );
+        let c = serve(&body).await;
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..20 {
+            let t = std::time::Instant::now();
+            let r = c.rooms_get(None).await.unwrap();
+            best = best.min(t.elapsed());
+            assert_eq!(r.update.len(), 500);
+        }
+        println!("PROBE rest ordinary: {} B, best of 20 {best:?}", body.len());
+        return;
+    }
+    const ROOMS: usize = 50;
+    const MIB: usize = 1 << 20;
+    let mut head = room.clone();
+    head["lastMessage"] = json!("@@");
+    let head = head.to_string();
+    let (pre, post) = head.split_once(r#""@@""#).unwrap();
+    let (pre, post) = (pre.to_owned(), post.to_owned());
+    let (port, _) = serve_stream(move |_| {
+        let block: Vec<u8> = r#"{"":0},"#.repeat(MIB / 7).into_bytes();
+        let (pre, post) = (pre.clone(), post.clone());
+        let rooms = (0..ROOMS).flat_map(move |i| {
+            let open = format!(
+                r#"{}{}{{"_id":"L","rid":"R","msg":"","md":["#,
+                if i == 0 { "" } else { "," },
+                pre.replacen(r#""_id":"#, &format!(r#""_id":"r{i}","x":"#), 1)
+            );
+            let blocks = std::iter::repeat_n(block.clone(), 16);
+            let close = format!(r#"{{}}]}}{post}"#);
+            std::iter::once(open.into_bytes())
+                .chain(blocks)
+                .chain(std::iter::once(close.into_bytes()))
+        });
+        let head = std::iter::once(br#"{"success":true,"update":["#.to_vec());
+        let tail = std::iter::once(br#"],"remove":[]}"#.to_vec());
+        let body: Chunks = Box::new(head.chain(rooms).chain(tail));
+        ("200 OK".into(), Vec::new(), body)
+    })
+    .await;
+    let c = client_with(port, bound::ELEMENT_HARD_CAP);
+    std::fs::write("/proc/self/clear_refs", "5").unwrap();
+    let (base, _) = hwm();
+    let t = std::time::Instant::now();
+    let r = c.rooms_get(None).await;
+    let took = t.elapsed();
+    let (now, peak) = hwm();
+    let what = match &r {
+        Ok(r) => format!(
+            "kept {} (with a last message {}), refused {}",
+            r.update.len(),
+            r.update.iter().filter(|r| r.last_message.is_some()).count(),
+            r.refused
+        ),
+        Err(e) => format!("{e:?}"),
+    };
+    println!(
+        "PROBE rest heavy: {ROOMS} rooms of 16 MiB, transient {} B, after {} B, {took:?}, {what}",
+        peak.saturating_sub(base),
+        now.saturating_sub(base)
+    );
 }

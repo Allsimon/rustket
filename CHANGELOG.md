@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A realtime update whose content passes the reading limit (512 MiB of
+  counted weight, at most about 1.4 GB of memory while it is read) is
+  dropped as it is read instead of being read whole (a 16 MiB update of tiny
+  values took up to 1.8 GB), and a request whose answer is that large fails
+  at once. A room whose last message is that large is kept without its last
+  message, in realtime updates and when rooms are loaded; before, such a
+  room was left out of a full load. A message that large only in its
+  formatting data or in a structured part of an attachment is shown without
+  that part (its text and captions kept), and a message quoting or pinning
+  it keeps the quote or notice without the copied part, however that part is
+  sized: a part is kept only when a reserve (1/32 of the limit, 16 MiB) is
+  still left after it. A message, notice or room is not shown only when its
+  own content passes the limit, or passes the reserve after a part that was
+  kept (a message quoting or pinning a message sized for it can still be
+  refused this way if tens of thousands of reactions or thread followers are
+  then added to it); a message that large elsewhere is not shown, as in
+  history.
 - The third-party notices of the packages name the Rust standard library,
   which every build links, with its notice; the MIT and Apache-2.0 texts at
   their end come with the package on every system.

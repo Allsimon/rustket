@@ -24,10 +24,11 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::client::{ConnectionState, DdpHandle, Routing, Shared, SubscriptionState};
-use crate::config::DdpConfig;
+use crate::config::{DdpConfig, FrameReader};
 use crate::error::{CallError, ConnectError, HookError, SubscribeError};
 use crate::message::{
-    ClientMessage, DDP_SUPPORT, DDP_VERSION, DataKind, DataMessage, ServerMessage, Unparsed,
+    ClientMessage, DDP_SUPPORT, DDP_VERSION, DataKind, DataMessage, Envelope, ServerMessage,
+    Unparsed,
 };
 
 type Ws = WebSocketStream<MaybeTlsStream<Tracked<TcpStream>>>;
@@ -794,7 +795,14 @@ impl Driver {
         hook: &mut Option<HookFuture>,
         text: &str,
     ) -> Option<Outcome> {
-        let msg = parse_frame(text)?;
+        let msg = match parse_frame(self.config.frame_reader.as_ref(), text) {
+            Parsed::Message(msg) => msg,
+            Parsed::Refused => {
+                self.refused_frame(text);
+                return None;
+            }
+            Parsed::Ignored => return None,
+        };
         let redact = match &msg {
             ServerMessage::Result { id, .. } => self.redacted_ids.remove(id),
             _ => false,
@@ -896,6 +904,38 @@ impl Driver {
         None
     }
 
+    /// A frame the reader refused: a `result` of a pending call ends that
+    /// call with [`CallError::TooLarge`]; anything else is dropped.
+    fn refused_frame(&mut self, text: &str) {
+        let envelope = Envelope::of(text);
+        let kind = envelope.as_ref().and_then(|e| e.msg.as_deref());
+        warn!(
+            len = text.len(),
+            msg = %LogSafe::new(kind.unwrap_or(""), LOG_FIELD_LIMIT),
+            "ignoring a DDP frame refused by the frame reader"
+        );
+        let Some(Envelope {
+            msg: Some(msg),
+            id: Some(id),
+        }) = envelope
+        else {
+            return;
+        };
+        if msg != "result" {
+            return;
+        }
+        self.redacted_ids.remove(&id);
+        match self.pending.remove(&id) {
+            Some(call) => {
+                let _ = call.reply.send(Err(CallError::TooLarge));
+            }
+            None => debug!(
+                id = %LogSafe::new(&id, LOG_FIELD_LIMIT),
+                "ignoring result for unknown method call"
+            ),
+        }
+    }
+
     fn route(&mut self, data: DataMessage) {
         let data = Arc::new(data);
         let event = data.event_name();
@@ -981,31 +1021,51 @@ fn hook_panicked() -> HookError {
     HookError::retry("on_connected hook panicked")
 }
 
-/// Parses a text frame once, into a `Value` read by
-/// [`ServerMessage::from_value`] (the payload is not held twice), or logs why
-/// the frame is ignored.
-fn parse_frame(text: &str) -> Option<ServerMessage> {
-    let value = match serde_json::from_str::<Value>(text) {
-        Ok(value) => value,
+/// What [`parse_frame`] made of a text frame.
+pub(crate) enum Parsed {
+    Message(ServerMessage),
+    /// The frame reader refused the frame (too heavy): nothing of it is held.
+    Refused,
+    /// Malformed or not a server message (logged).
+    Ignored,
+}
+
+/// Parses a text frame once, by `reader` or else `serde_json`, into a
+/// `Value` read by [`ServerMessage::from_value`] (the payload is not held
+/// twice), or logs why the frame is ignored.
+pub(crate) fn parse_frame(reader: Option<&FrameReader>, text: &str) -> Parsed {
+    let read = match reader {
+        None => serde_json::from_str::<Value>(text).map(Some),
+        Some(read) => match std::panic::catch_unwind(AssertUnwindSafe(|| read(text))) {
+            Ok(read) => read,
+            Err(_) => {
+                error!(len = text.len(), "DDP frame reader panicked");
+                Ok(None)
+            }
+        },
+    };
+    let value = match read {
+        Ok(Some(value)) => value,
+        Ok(None) => return Parsed::Refused,
         // Syntax errors only carry a position, never content.
         Err(syntax) => {
             warn!(error = %syntax, len = text.len(), "ignoring malformed DDP frame");
-            return None;
+            return Parsed::Ignored;
         }
     };
     match ServerMessage::from_value(value) {
-        Ok(message) => Some(message),
+        Ok(message) => Parsed::Message(message),
         // Data errors may quote values (e.g. a result field), so no details.
         Err(Unparsed { msg: None }) => {
             trace!(len = text.len(), "ignoring DDP frame without msg");
-            None
+            Parsed::Ignored
         }
         Err(Unparsed { msg: Some(kind) }) => {
             debug!(
                 msg = %LogSafe::new(&kind, LOG_FIELD_LIMIT),
                 "ignoring unknown or malformed DDP message"
             );
-            None
+            Parsed::Ignored
         }
     }
 }
@@ -1276,7 +1336,9 @@ mod tests {
             .with_max_level(level)
             .with_ansi(false)
             .finish();
-        tracing::subscriber::with_default(sub, || assert!(parse_frame(text).is_none()));
+        tracing::subscriber::with_default(sub, || {
+            assert!(matches!(parse_frame(None, text), Parsed::Ignored));
+        });
         String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
     }
 
