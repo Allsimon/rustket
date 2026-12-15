@@ -118,6 +118,9 @@ pub struct Reply {
     pub gate: Option<Gate>,
     /// Send no `content-length`: the body ends when the connection closes.
     pub unsized_body: bool,
+    /// Send the head and this many bytes of the body, then the rest once
+    /// the gate opens.
+    pub body_gate: Option<(usize, Gate)>,
 }
 
 impl Reply {
@@ -137,6 +140,7 @@ impl Reply {
             hang: false,
             gate: None,
             unsized_body: false,
+            body_gate: None,
         }
     }
 
@@ -150,6 +154,13 @@ impl Reply {
     /// The same reply, sent once `gate` opens.
     pub fn held(mut self, gate: &Gate) -> Self {
         self.gate = Some(gate.clone());
+        self
+    }
+
+    /// The same reply with only its head and the first `sent` bytes of its
+    /// body sent at once, the rest once `gate` opens.
+    pub fn body_held(mut self, sent: usize, gate: &Gate) -> Self {
+        self.body_gate = Some((sent, gate.clone()));
         self
     }
 
@@ -240,6 +251,8 @@ struct State {
     stall: bool,
     /// [`TOKEN`] is accepted (REST and the DDP resume).
     token_ok: bool,
+    /// The user [`TOKEN`] belongs to ([`UID`] unless [`MockRc::set_user`]).
+    uid: String,
     requests: Vec<Request>,
     /// `(connection index, client frame)`; a `{"msg": "closed"}` entry when a
     /// socket ended.
@@ -315,6 +328,7 @@ impl MockRc {
                 no_websocket: false,
                 stall: false,
                 token_ok: true,
+                uid: UID.to_owned(),
                 requests: Vec::new(),
                 frames: Vec::new(),
                 conns: Vec::new(),
@@ -373,7 +387,6 @@ impl MockRc {
         for (method, path, fixture_name) in [
             ("GET", "/api/info", "info.json"),
             ("GET", "/api/v1/settings.oauth", "settings_oauth.json"),
-            ("GET", "/api/v1/me", "me.json"),
             ("GET", "/api/v1/subscriptions.get", "subscriptions_get.json"),
             ("GET", "/api/v1/rooms.get", "rooms_get.json"),
             (
@@ -405,13 +418,17 @@ impl MockRc {
             "/api/v1/users.setPreferences",
             Reply::json(200, json!({"success": true})),
         );
+        // The fixtures of `uid`.
+        let of_user = |shared: &Arc<Shared>, name: &str| {
+            let uid = shared.lock().uid.clone();
+            Reply::raw(200, "application/json", fixture(name).replace(UID, &uid))
+        };
+        let shared = self.shared.clone();
+        self.route_fn("GET", "/api/v1/me", move |_| of_user(&shared, "me.json"));
         let shared = self.shared.clone();
         self.route_fn("POST", "/api/v1/login", move |_| {
-            shared
-                .lock()
-                .logins
-                .pop_front()
-                .unwrap_or_else(|| Reply::fixture(200, "login_success.json"))
+            let queued = shared.lock().logins.pop_front();
+            queued.unwrap_or_else(|| of_user(&shared, "login_success.json"))
         });
         let shared = self.shared.clone();
         self.route_fn("GET", "/api/v1/settings.public", move |r| {
@@ -580,6 +597,14 @@ impl MockRc {
         self.shared.lock().token_ok = on;
     }
 
+    /// The user the next logins sign in, and the only one [`TOKEN`] is
+    /// accepted for (REST and the DDP resume): another user on the same
+    /// server. `login_success.json` and `me.json` carry `uid` instead of
+    /// [`UID`].
+    pub fn set_user(&self, uid: &str) {
+        self.shared.lock().uid = uid.to_owned();
+    }
+
     /// While on, new DDP sockets are accepted and then never read (a peer
     /// whose window is full: closing them hangs).
     pub fn stall(&self, on: bool) {
@@ -722,17 +747,17 @@ async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(server: &Arc<Shared>, mut
     let Some(req) = read_request(&mut s).await else {
         return;
     };
-    let (handler, token_ok) = {
+    let (handler, token_ok, uid) = {
         let st = server.lock();
         let handler = st
             .routes
             .get(&(req.method.clone(), req.path.clone()))
             .cloned();
-        (handler, st.token_ok)
+        (handler, st.token_ok, st.uid.clone())
     };
     let reply = match handler {
         None => Reply::not_found(),
-        Some(_) if needs_credentials(&req.path) && !has_credentials(&req, token_ok) => {
+        Some(_) if needs_credentials(&req.path) && !has_credentials(&req, token_ok, &uid) => {
             Reply::fixture(401, "error_not_logged_in.json")
         }
         Some(h) => h(&req),
@@ -763,8 +788,22 @@ async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(server: &Arc<Shared>, mut
         out.push_str(&format!("{k}: {v}\r\n"));
     }
     out.push_str("\r\n");
-    out.push_str(&reply.body);
-    let _ = s.write_all(out.as_bytes()).await;
+    let mut out = out.into_bytes();
+    let rest = match &reply.body_gate {
+        Some((sent, gate)) => {
+            let sent = (*sent).min(reply.body.len());
+            out.extend_from_slice(&reply.body.as_bytes()[..sent]);
+            if s.write_all(&out).await.is_err() || s.flush().await.is_err() {
+                return;
+            }
+            out.clear();
+            gate.wait().await;
+            &reply.body.as_bytes()[sent..]
+        }
+        None => reply.body.as_bytes(),
+    };
+    out.extend_from_slice(rest);
+    let _ = s.write_all(&out).await;
     let _ = s.shutdown().await;
 }
 
@@ -780,8 +819,8 @@ fn needs_credentials(path: &str) -> bool {
         )
 }
 
-fn has_credentials(req: &Request, token_ok: bool) -> bool {
-    token_ok && req.header("x-user-id") == Some(UID) && req.header("x-auth-token") == Some(TOKEN)
+fn has_credentials(req: &Request, token_ok: bool, uid: &str) -> bool {
+    token_ok && req.header("x-user-id") == Some(uid) && req.header("x-auth-token") == Some(TOKEN)
 }
 
 fn reason_phrase(status: u16) -> &'static str {
@@ -1040,7 +1079,7 @@ fn reply_to(server: &Shared, idx: usize, v: &Value) -> Option<Value> {
             if st.token_ok && v["params"][0]["resume"] == TOKEN {
                 Some(json!({
                     "msg": "result", "id": id,
-                    "result": {"id": UID, "token": TOKEN, "type": "resume"}
+                    "result": {"id": st.uid, "token": TOKEN, "type": "resume"}
                 }))
             } else {
                 let reason = "You've been logged out by the server. Please log in again.";

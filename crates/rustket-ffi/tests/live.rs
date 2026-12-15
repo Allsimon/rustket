@@ -1685,6 +1685,179 @@ fn live_image_message_read_back() {
     assert_eq!(logout(&alice), Ok(()));
 }
 
+/// Proves `Account.download` against the real server: a picture uploaded
+/// over REST (`live_send_file_into_a_room_and_a_thread` sends one through the
+/// facade) downloads by its thumbnail and its original address into the cache
+/// directory, the original byte for byte, each with its type; the same call
+/// again answers from the disk, and signing out leaves no file. Its room is
+/// named `f3-`.
+#[test]
+fn live_download_of_a_picture() {
+    let Some(server) = server() else { return };
+    let alice_rest = Rest::login(&server, "alice");
+    let room = alice_rest.group_named(
+        format!("f3-{}", rocketchat::ids::random_id_len(10).to_lowercase()),
+        &[],
+    );
+    let upload = rocketchat::rest::UploadRequest::new("red box.png", "image/png", PNG.to_vec());
+    let sent = block("upload", alice_rest.0.upload_file(&room.rid, upload)).unwrap();
+    let device = Device::new(&server, "live-download");
+    let (alice, _rec) = device.signed_in("alice");
+    let (_room, obs) = open(&alice, &room.rid);
+    let t = wait_timeline(&obs, "the picture", |t| {
+        t.rows
+            .iter()
+            .any(|r| r.id == sent.id && !r.attachments.is_empty())
+    });
+    let row = t.rows.iter().find(|r| r.id == sent.id).unwrap();
+    let rustket_ffi::AttachmentContent::Image {
+        url,
+        full_url,
+        name,
+        ..
+    } = &row.attachments[0].content
+    else {
+        panic!("{:?}", row.attachments)
+    };
+    let downloads = std::path::Path::new(&device.dirs.cache_dir).join("downloads");
+    let mut paths = Vec::new();
+    for (u, original) in [(url, false), (full_url, true)] {
+        let fetch = || {
+            let (a, u, n) = (alice.clone(), u.clone(), name.clone());
+            call(
+                "download",
+                async move { a.download(u, n, None, None).await },
+            )
+        };
+        let file = fetch().unwrap();
+        assert!(file.path.starts_with(downloads.to_str().unwrap()));
+        assert!(file.path.ends_with("red box.png"), "{file:?}");
+        assert_eq!(file.content_type.as_deref(), Some("image/png"));
+        let bytes = std::fs::read(&file.path).unwrap();
+        assert_eq!(bytes.len() as u64, file.size);
+        assert!(bytes.starts_with(b"\x89PNG"));
+        if original {
+            assert_eq!(bytes, PNG);
+        }
+        assert_eq!(fetch().unwrap(), file);
+        paths.push(file.path);
+    }
+    // A picture this small has no thumbnail of its own: both addresses are
+    // the original's, one file.
+    assert_eq!(paths[0] == paths[1], url == full_url);
+    assert_eq!(logout(&alice), Ok(()));
+    for p in &paths {
+        assert!(!std::path::Path::new(p).exists());
+    }
+}
+
+/// Proves `Room.send_file` against the real server: a small PNG sent into a
+/// private group (named `f3-`) shows as an `Image` attachment whose
+/// original downloads to the same bytes, its row leaves the uploads; a text
+/// file with a description goes into a thread. The header's limit is the
+/// server's `FileUpload_MaxFileSize`; `FileUpload_Enabled_Direct` is only
+/// read (the group is no direct message: `Allowed` whatever it says).
+#[test]
+fn live_send_file_into_a_room_and_a_thread() {
+    let Some(server) = server() else { return };
+    let alice_rest = Rest::login(&server, "alice");
+    let room = alice_rest.group_named(
+        format!("f3-{}", rocketchat::ids::random_id_len(10).to_lowercase()),
+        &[],
+    );
+    let settings = block(
+        "settings.public",
+        alice_rest
+            .0
+            .settings_public_by_ids(&["FileUpload_MaxFileSize", "FileUpload_Enabled_Direct"]),
+    )
+    .unwrap();
+    let value = |id: &str| {
+        settings
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.value.clone())
+    };
+    assert!(value("FileUpload_Enabled_Direct").is_some_and(|v| v.is_boolean()));
+    let max = value("FileUpload_MaxFileSize")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| u64::try_from(v).ok());
+    let device = Device::new(&server, "live-send-file");
+    let (alice, _rec) = device.signed_in("alice");
+    let (alice_room, obs) = open(&alice, &room.rid);
+    let header = alice_room.snapshot().header;
+    assert_eq!(header.upload, rustket_ffi::UploadAvailability::Allowed);
+    assert_eq!(header.upload_max_bytes, max);
+    let files = std::path::PathBuf::from(&device.dirs.data_dir);
+    let png = files.join("host-copy.png");
+    std::fs::write(&png, PNG).unwrap();
+    let send = |room: &std::sync::Arc<rustket_ffi::Room>,
+                path: &std::path::Path,
+                name: &str,
+                mime: Option<&str>,
+                description: Option<&str>| {
+        let file = rustket_ffi::FileToSend {
+            path: path.to_string_lossy().into_owned(),
+            name: name.to_owned(),
+            mime: mime.map(str::to_owned),
+        };
+        let options = rustket_ffi::FileOptions {
+            text: None,
+            description: description.map(str::to_owned),
+        };
+        let r = room.clone();
+        call("send_file", async move { r.send_file(file, options).await })
+    };
+    let id = send(&alice_room, &png, "red box.png", Some("image/png"), None).unwrap();
+    assert!(alice_room.uploads().iter().any(|u| u.id == id));
+    let t = wait_timeline(&obs, "the picture", |t| {
+        t.rows.iter().any(|r| {
+            r.attachments.iter().any(|a| {
+                matches!(&a.content, rustket_ffi::AttachmentContent::Image { name, .. }
+                    if name.as_deref() == Some("red box.png"))
+            })
+        })
+    });
+    wait_room(&obs, "the row gone", |s| {
+        s.uploads.last().filter(|u| u.is_empty()).map(|_| ())
+    });
+    let rows: Vec<_> = t
+        .rows
+        .iter()
+        .filter(|r| !r.attachments.is_empty())
+        .collect();
+    assert_eq!(rows.len(), 1, "the picture shows once");
+    let rustket_ffi::AttachmentContent::Image { full_url, name, .. } =
+        &rows[0].attachments[0].content
+    else {
+        panic!("{:?}", rows[0].attachments)
+    };
+    let (a, u, n) = (alice.clone(), full_url.clone(), name.clone());
+    let file = call(
+        "download",
+        async move { a.download(u, n, None, None).await },
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(&file.path).unwrap(), PNG);
+    assert!(png.exists(), "the facade removed the host's copy");
+
+    let parent = alice_rest.post(&room.rid, "a thread for a file");
+    let (thread, thread_obs) = open_thread_live(&alice, &room.rid, &parent);
+    let notes = files.join("notes.txt");
+    std::fs::write(&notes, "plain notes\n").unwrap();
+    send(&thread, &notes, "notes.txt", None, Some("the notes")).unwrap();
+    wait_timeline(&thread_obs, "the file in the thread", |t| {
+        t.rows.iter().any(|r| {
+            r.id != parent
+                && r.attachments.iter().any(|a| {
+                    matches!(&a.content, rustket_ffi::AttachmentContent::File { name, .. }
+                        if name.as_deref() == Some("notes.txt"))
+                })
+        })
+    });
+    assert_eq!(logout(&alice), Ok(()));
+}
+
 /// A room named `f2-` and a random suffix (the F2 slice's rooms).
 fn f2_room(rest: &Rest, members: &[&str]) -> RoomGuard {
     rest.group_named(

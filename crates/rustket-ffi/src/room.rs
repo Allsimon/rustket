@@ -17,7 +17,9 @@ use crate::dto::room_list::RoomKind;
 use crate::dto::thread_list::ThreadFilter;
 use crate::dto::timeline::{
     RoomClosedReason, RoomHeader, SendAvailability, SendOptions, TimelineSnapshot,
+    UploadAvailability,
 };
+use crate::dto::upload::{FileOptions, FileToSend, UploadRow};
 use crate::notify::{NotifyHandle, ObserverCell, Slot};
 use crate::thread_list::{ListShared, ThreadList, ThreadListObserver};
 use crate::{FfiError, runtime};
@@ -38,9 +40,15 @@ pub trait RoomObserver: Send + Sync {
     /// still complete), nor when the account stops with its `Rustket` or
     /// after a failure (the account's state shows that).
     fn on_closed(&self, reason: RoomClosedReason) -> Result<(), FfiError>;
+    /// The uploads of this room or thread (`Room.send_file`), in the order
+    /// they were sent: the first list once the handle is open (empty when
+    /// there are none), then every change. Coalesced like the timeline: a
+    /// slow observer gets only the newest list.
+    fn on_uploads(&self, uploads: Vec<UploadRow>) -> Result<(), FfiError>;
 }
 
 pub(crate) type TimelineSlot = Slot<TimelineSnapshot, dyn RoomObserver>;
+pub(crate) type UploadsSlot = Slot<Vec<UploadRow>, dyn RoomObserver>;
 
 /// Handle numbers, unique in the process (thread lists take theirs here
 /// too): a handle of an earlier actor of the account is never taken for one
@@ -52,6 +60,8 @@ pub(crate) static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 pub(crate) struct RoomShared {
     pub(crate) observer: Arc<ObserverCell<dyn RoomObserver>>,
     pub(crate) timeline: Arc<TimelineSlot>,
+    /// The uploads of the handle's room or thread (`account::rooms::uploads`).
+    pub(crate) uploads: Arc<UploadsSlot>,
     notify: NotifyHandle,
     /// Closed by the host, or ended by the actor (`on_closed`).
     closed: AtomicBool,
@@ -67,6 +77,9 @@ impl RoomShared {
         Arc::new(Self {
             timeline: Slot::new(notify.clone(), cell.clone(), "on_timeline", |o, t| {
                 o.on_timeline(t)
+            }),
+            uploads: Slot::new(notify.clone(), cell.clone(), "on_uploads", |o, u| {
+                o.on_uploads(u)
             }),
             observer: cell,
             notify,
@@ -176,6 +189,8 @@ impl Room {
                 threads: false,
                 threads_unread: None,
                 unread_threads: Vec::new(),
+                upload: UploadAvailability::Blocked,
+                upload_max_bytes: None,
             },
             rows: Vec::new(),
             has_more_before: false,
@@ -364,6 +379,117 @@ impl Room {
         self.post(RoomCmd::Discard {
             handle: self.handle,
             id: message_id,
+        });
+    }
+
+    /// Sends a file into the room, or into the thread of a thread handle
+    /// (with `options.text` as its message and `options.description` as its
+    /// caption), and returns the upload's id once its row is in the uploads
+    /// (`uploads()`, published before this returns): `Waiting`, then
+    /// `Uploading`, then the row leaves the list when the message is posted
+    /// (it shows in the timeline as the server's message), or it stays
+    /// `Failed` for `retry_upload` or `discard_upload`. The upload belongs
+    /// to the account: it goes on when the handle is closed, and a handle
+    /// opened later on the same room or thread lists it; one that fails
+    /// while no handle of its room or thread is open raises the account's
+    /// `UploadFailed` notice. Two uploads of an account run at once, the
+    /// others wait in order; when its turn comes, an upload is checked again
+    /// as here (the room's refusals, uploads off, the file still a regular
+    /// file) and a refusal fails it with that error, sending nothing. A
+    /// sign-out, `remove_server` and the account's end stop every upload
+    /// and empty the lists; a suspension does not. The uploads of a room the
+    /// account no longer has (left, removed from it, deleted) stop and leave
+    /// the lists.
+    ///
+    /// The facade only reads the file: never changes or deletes it. The host
+    /// may delete its copy once the row has left the list (posted, cancelled
+    /// or discarded), or the account signed out; a retry reads the file
+    /// again from `file.path`.
+    ///
+    /// Refused, with nothing registered: `NotSignedIn`; `UnknownRoom` after
+    /// `detach`; `InvalidArgument` for an empty or relative path, a path or
+    /// name longer than 4 KiB, or a file that is not a regular file the app
+    /// can read (no path in the text); the room's refusals of `send` (`Refused {
+    /// RoomNotWritable }`, `EncryptionRequired`, and on a thread handle `Refused {
+    /// ThreadsOff }` or `{ MessageGone }`); `Refused { UploadsOff }` where
+    /// `RoomHeader.upload` is `Off` or `OffInDirectMessages`; for `text`
+    /// `Refused { CommandNotSent }` (a slash command) and `MessageTooLong`, for
+    /// `description` `MessageTooLong` (both against the server's limit, as
+    /// `send` counts it); `Refused { TooManyUploads }` with 50 uploads
+    /// waiting, running or failed; then, by the file: `Refused { FileEmpty }`,
+    /// `Refused { FileTooLarge }` (over `RoomHeader.upload_max_bytes`),
+    /// `Refused { FileTypeNotAllowed }` (the server's type lists, for
+    /// `file.mime` or, without one, the type of the name's extension).
+    /// `CleartextNotAllowed` for an `http://` server the host does not allow.
+    /// A caller that stops waiting does not stop it.
+    pub async fn send_file(
+        &self,
+        file: FileToSend,
+        options: FileOptions,
+    ) -> Result<String, FfiError> {
+        let handle = self.handle;
+        self.ask(|reply| RoomCmd::SendFile {
+            handle,
+            file,
+            options,
+            reply,
+        })
+        .await
+    }
+
+    /// The uploads of this room or thread, as last published to the
+    /// observer (`on_uploads`); empty before the first.
+    pub fn uploads(&self) -> Vec<UploadRow> {
+        self.shared.uploads.get().unwrap_or_default()
+    }
+
+    /// Stops a waiting or running upload of this room or thread and removes
+    /// it from the list (a failed one is removed too). A file whose message
+    /// the server was already posting may still appear. `InvalidArgument`
+    /// for an id the list does not hold (it may have finished meanwhile).
+    pub async fn cancel_upload(&self, id: String) -> Result<(), FfiError> {
+        let handle = self.handle;
+        self.ask(|reply| RoomCmd::Upload {
+            handle,
+            id,
+            op: crate::account::rooms::UploadOp::Cancel,
+            reply,
+        })
+        .await
+    }
+
+    /// Sends a `Failed` upload again, both steps, reading the file again
+    /// from its path; it waits for its turn behind the others. Nothing for
+    /// one that is waiting or running; `InvalidArgument` for an id the list
+    /// does not hold. The room checks of `send_file` apply first
+    /// (`NotSignedIn`, `Refused { RoomNotWritable }`, `EncryptionRequired`,
+    /// `Refused { UploadsOff }`, `Refused { ThreadsOff }`,
+    /// `CleartextNotAllowed`): the upload then stays `Failed`. A file removed
+    /// or no longer readable fails again with `InvalidArgument`. After a
+    /// failure of the confirm step whose answer was lost (`Network`,
+    /// `Timeout`), the server may have posted the file already: a retry then
+    /// posts it a second time, as the desktop's does (look at the timeline
+    /// before offering one).
+    pub async fn retry_upload(&self, id: String) -> Result<(), FfiError> {
+        let handle = self.handle;
+        self.ask(|reply| RoomCmd::Upload {
+            handle,
+            id,
+            op: crate::account::rooms::UploadOp::Retry,
+            reply,
+        })
+        .await
+    }
+
+    /// Removes a `Failed` upload of this room or thread from the list;
+    /// nothing for any other id.
+    pub fn discard_upload(&self, id: String) {
+        let (reply, _) = oneshot::channel();
+        self.post(RoomCmd::Upload {
+            handle: self.handle,
+            id,
+            op: crate::account::rooms::UploadOp::Discard,
+            reply,
         });
     }
 

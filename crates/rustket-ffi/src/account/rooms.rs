@@ -38,6 +38,7 @@ use super::reading;
 
 mod lists;
 mod threads;
+mod uploads;
 
 use crate::dto::text::{MAX_ID_LEN, cut_at};
 use crate::dto::thread_list::ThreadFilter;
@@ -48,6 +49,7 @@ use crate::thread_list::ListShared;
 use crate::{FfiError, runtime};
 pub(super) use threads::HandleKind;
 use threads::{OpenThread, Opening};
+pub(crate) use uploads::UploadOp;
 
 /// The most `Account.fetch_asset` reads.
 const MAX_ASSET_BYTES: u64 = 8 * 1024 * 1024;
@@ -126,6 +128,21 @@ pub(crate) enum RoomCmd {
         handle: u64,
         id: String,
     },
+    /// `Room.send_file`. No `Debug`: the file and the texts are the user's.
+    SendFile {
+        handle: u64,
+        file: crate::dto::upload::FileToSend,
+        options: crate::dto::upload::FileOptions,
+        reply: Reply<String>,
+    },
+    /// `Room.cancel_upload`, `retry_upload`, `discard_upload` (whose reply
+    /// nobody reads).
+    Upload {
+        handle: u64,
+        id: String,
+        op: UploadOp,
+        reply: Reply<()>,
+    },
     Read {
         handle: u64,
         threads: bool,
@@ -134,6 +151,11 @@ pub(crate) enum RoomCmd {
     /// The account's REST client, for `fetch_asset`.
     Rest {
         reply: Reply<RestClient>,
+    },
+    /// The account's REST client and the downloads' current cut, for
+    /// `download` (`super::download`).
+    Transfer {
+        reply: Reply<super::download::Grant>,
     },
     /// `Room.message_shown`: message `id` was on screen.
     Shown {
@@ -202,6 +224,8 @@ pub(crate) enum RoomDone {
     },
     /// An action on a message came back (`super::actions`).
     Act(super::actions::ActDone),
+    /// Upload work came back (`uploads`).
+    Upload(uploads::UpDone),
     /// Row (e)'s grace period of an open room ended ([`Grace`]).
     GraceOver {
         epoch: u64,
@@ -301,6 +325,8 @@ pub(super) struct RoomsState {
     next_read: u64,
     /// The shared settings read for `prefs_rev`.
     prefs: Option<(u64, Prefs)>,
+    /// The account's uploads, by room and thread (`uploads`).
+    uploads: uploads::Uploads,
     /// The reading rule the open rooms last followed
     /// (`ui.mark_read_on_open`), to act when it changes.
     rule: Option<bool>,
@@ -578,6 +604,18 @@ pub(super) fn handle(actor: &mut Actor, cmd: RoomCmd) {
                 discard(actor, &rid, &id);
             }
         }
+        RoomCmd::SendFile {
+            handle,
+            file,
+            options,
+            reply,
+        } => uploads::send_file(actor, handle, file, options, reply),
+        RoomCmd::Upload {
+            handle,
+            id,
+            op,
+            reply,
+        } => uploads::op(actor, handle, &id, op, reply),
         RoomCmd::Read {
             handle,
             threads,
@@ -614,14 +652,11 @@ pub(super) fn handle(actor: &mut Actor, cmd: RoomCmd) {
             actor.rooms.clock += advance;
         }
         RoomCmd::Rest { reply } => {
-            // An asset is new traffic: refused for a cleartext server the
-            // host does not allow (now), also during a running session.
-            let checked = if actor.is_signed_in() {
-                actor.check_cleartext()
-            } else {
-                Ok(())
-            };
-            let r = checked.and_then(|()| actor.rest.clone().ok_or(FfiError::NotSignedIn));
+            let r = asset_client(actor);
+            answer(actor, reply, r);
+        }
+        RoomCmd::Transfer { reply } => {
+            let r = super::download::grant(actor);
             answer(actor, reply, r);
         }
     }
@@ -676,6 +711,7 @@ pub(super) fn done(actor: &mut Actor, done: RoomDone) {
             }
         }
         RoomDone::Act(done) => super::actions::done(actor, done),
+        RoomDone::Upload(done) => uploads::done(actor, done),
         RoomDone::Resolved {
             epoch,
             handle,
@@ -1014,13 +1050,20 @@ pub(super) fn workspace_replaced(actor: &mut Actor) {
     actor.rooms.handles.clear();
     actor.rooms.lists.clear();
     actor.rooms.failed.clear();
+    uploads::clear(actor);
     // A dropped reply would reach its caller as `AccountStopped`.
     for (_, o) in std::mem::take(&mut actor.rooms.opening) {
         answer(actor, o.reply, Err(FfiError::NotSignedIn));
     }
     for (_, mut room) in rooms {
         for h in room.handles.values() {
+            h.shared.uploads.put_changed(Vec::new());
             end_later(actor, &h.shared, RoomClosedReason::SignedOut);
+        }
+        for t in room.threads.values() {
+            for h in t.handles.values() {
+                h.shared.uploads.put_changed(Vec::new());
+            }
         }
         let (older, reads) = room.take_waiters();
         for w in older {
@@ -1052,6 +1095,7 @@ pub(super) fn after_changes(actor: &mut Actor, changes: &Changes) {
     for rid in gone {
         end_room(actor, &rid, RoomClosedReason::Gone);
     }
+    uploads::rooms_gone(actor);
     threads::openings_gone(actor);
     for rid in open_rids(actor) {
         room_changed(actor, &rid, changes);
@@ -1063,6 +1107,7 @@ pub(super) fn after_changes(actor: &mut Actor, changes: &Changes) {
         prune_failed(actor);
     }
     publish(actor);
+    uploads::publish(actor);
 }
 
 /// The last step of a batch, after the account state and the room list are
@@ -1231,11 +1276,14 @@ fn close_room(actor: &mut Actor, rid: &str) -> Option<OpenRoom> {
 /// The room left the workspace: its handles end with `reason`.
 fn end_room(actor: &mut Actor, rid: &str, reason: RoomClosedReason) {
     if let Some(room) = close_room(actor, rid) {
+        // Its uploads go (`uploads::rooms_gone`): the lists empty first.
         for h in room.handles.values() {
+            h.shared.uploads.put_changed(Vec::new());
             end_later(actor, &h.shared, reason);
         }
         for t in room.threads.values() {
             for h in t.handles.values() {
+                h.shared.uploads.put_changed(Vec::new());
                 end_later(actor, &h.shared, reason);
             }
         }
@@ -2651,6 +2699,18 @@ fn publish(actor: &mut Actor) {
 
 // --- assets -----------------------------------------------------------------
 
+/// The account's REST client for an asset or a download: `NotSignedIn` when
+/// signed out. An asset is new traffic: refused for a cleartext server the
+/// host does not allow (now), also during a running session.
+pub(super) fn asset_client(actor: &Actor) -> Result<RestClient, FfiError> {
+    let checked = if actor.is_signed_in() {
+        actor.check_cleartext()
+    } else {
+        Ok(())
+    };
+    checked.and_then(|()| actor.rest.clone().ok_or(FfiError::NotSignedIn))
+}
+
 /// `raw` without credential parameters, when it is one of this server's
 /// file or image routes. The URL is never echoed: it may carry credentials.
 pub(crate) fn asset_url(server: &ServerUrl, raw: &str) -> Result<String, FfiError> {
@@ -2681,7 +2741,7 @@ pub(crate) fn asset_url(server: &ServerUrl, raw: &str) -> Result<String, FfiErro
 }
 
 /// A download error without the URL (reqwest's texts quote it).
-fn asset_error(e: &rocketchat::Error) -> FfiError {
+pub(super) fn asset_error(e: &rocketchat::Error) -> FfiError {
     let failed = || "the download failed".to_owned();
     match FfiError::from(e) {
         FfiError::Network { .. } => FfiError::Network { reason: failed() },
@@ -2709,7 +2769,7 @@ fn too_large() -> FfiError {
 
 /// A download's `Content-Type` as `Asset.content_type`: bounded as an
 /// attachment's type is, without its parameters (`; charset=…`).
-fn asset_type(raw: &str) -> Option<String> {
+pub(super) fn asset_type(raw: &str) -> Option<String> {
     crate::dto::attachment::clean_mime(cut_at(raw, 1024).split(';').next()?)
 }
 
@@ -2869,6 +2929,9 @@ mod tests {
             Ok(())
         }
         fn on_closed(&self, _: RoomClosedReason) -> Result<(), FfiError> {
+            Ok(())
+        }
+        fn on_uploads(&self, _: Vec<crate::dto::upload::UploadRow>) -> Result<(), FfiError> {
             Ok(())
         }
     }

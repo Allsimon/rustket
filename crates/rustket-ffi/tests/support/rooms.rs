@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use rocketchat::RcDate;
 use rustket_ffi::room::{Room, RoomObserver};
 use rustket_ffi::{
-    Account, Delivery, FfiError, MessageRow, RoomClosedReason, Rustket, TimelineSnapshot,
+    Account, Delivery, FfiError, MessageRow, RoomClosedReason, Rustket, TimelineSnapshot, UploadRow,
 };
 use rustket_ffi::{ThreadFilter, ThreadList, ThreadListObserver, ThreadListSnapshot};
 use serde_json::{Value, json};
@@ -465,6 +465,8 @@ pub fn setup(name: &str) -> Setup {
 pub struct RoomSeen {
     pub timelines: Vec<TimelineSnapshot>,
     pub closed: Vec<RoomClosedReason>,
+    /// Every upload list received (`on_uploads`).
+    pub uploads: Vec<Vec<UploadRow>>,
 }
 
 /// Records every callback. `gate` makes the first `on_timeline` wait for the
@@ -528,6 +530,11 @@ impl RoomRec {
         self.wait(what, |s| s.timelines.last().filter(|t| pred(t)).cloned())
     }
 
+    /// The newest upload list received, once it satisfies `pred`.
+    pub fn wait_uploads(&self, what: &str, pred: impl Fn(&[UploadRow]) -> bool) -> Vec<UploadRow> {
+        self.wait(what, |s| s.uploads.last().filter(|u| pred(u)).cloned())
+    }
+
     pub fn closed(&self) -> Vec<RoomClosedReason> {
         self.seen.lock().unwrap().closed.clone()
     }
@@ -550,6 +557,11 @@ impl RoomObserver for RoomRec {
 
     fn on_closed(&self, reason: RoomClosedReason) -> Result<(), FfiError> {
         self.record(|s| s.closed.push(reason));
+        self.result()
+    }
+
+    fn on_uploads(&self, uploads: Vec<UploadRow>) -> Result<(), FfiError> {
+        self.record(|s| s.uploads.push(uploads));
         self.result()
     }
 }

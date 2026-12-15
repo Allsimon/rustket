@@ -101,6 +101,22 @@ pub enum FfiError {
     /// so a screen puts its own sentence to `refusal`.
     #[error("refused ({refusal:?})")]
     Refused { refusal: Refusal },
+    /// A file could not be written or read on this device (a download into
+    /// the cache directory). No text: the system's would name the path.
+    #[error("storage error ({failure:?})")]
+    Storage { failure: StorageFailure },
+}
+
+/// Why the device's storage failed (`FfiError::Storage`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum StorageFailure {
+    /// No space left, or the user's or app's quota is used up. Sentence:
+    /// "There is not enough space on this device."
+    Full,
+    /// The system refused access (permissions, a read-only file system).
+    Denied,
+    /// Any other failure of the file system.
+    Other,
 }
 
 /// Why an action was refused (`FfiError::Refused`). Later versions add kinds;
@@ -142,6 +158,29 @@ pub enum Refusal {
     /// The reaction is neither one the message carries nor an emoji this
     /// server knows. Nothing was sent.
     UnknownEmoji,
+    /// The file is larger than allowed: for a download, larger than the
+    /// `max_bytes` the host passed (by the server's `Content-Length` before
+    /// anything is read, or by the body once it passes the limit); for an
+    /// upload, larger than the server's `FileUpload_MaxFileSize`
+    /// (`RoomHeader.upload_max_bytes`; the server's `error-file-too-large`).
+    /// Sentence: "This file is too large."
+    FileTooLarge,
+    /// The server takes no files here: uploads are off
+    /// (`FileUpload_Enabled`), or off in direct messages
+    /// (`FileUpload_Enabled_Direct`) and this is one (`RoomHeader.upload`
+    /// says which). Sentence: "Files cannot be sent here."
+    UploadsOff,
+    /// The file is empty. Sentence: "This file is empty."
+    FileEmpty,
+    /// The server does not accept files of this type
+    /// (`FileUpload_MediaTypeWhiteList`, `FileUpload_MediaTypeBlackList`;
+    /// the server's `error-invalid-file-type`). Sentence: "Files of this
+    /// type cannot be sent here."
+    FileTypeNotAllowed,
+    /// The account has 50 uploads that are waiting, running or failed:
+    /// let some finish, or retry or discard the failed ones. Sentence: "Too
+    /// many files are waiting to be sent."
+    TooManyUploads,
     /// Threads are turned off on this server (`Threads_enabled`): checked
     /// by the facade before a thread call (opening a thread, a reply, its
     /// paging). A refusal of a thread call by the server stays
@@ -275,6 +314,10 @@ pub enum ErrorKind {
     Refused {
         refusal: Refusal,
     },
+    /// See `FfiError::Storage`.
+    Storage {
+        failure: StorageFailure,
+    },
 }
 
 /// An [`FfiError`] as a value, for records (snapshots, notices, failed sends):
@@ -332,6 +375,7 @@ impl From<&FfiError> for ErrorInfo {
             F::AccountStopped => (K::AccountStopped, None),
             F::CleartextNotAllowed { reason } => (K::CleartextNotAllowed, Some(reason)),
             F::Refused { refusal } => (K::Refused { refusal: *refusal }, None),
+            F::Storage { failure } => (K::Storage { failure: *failure }, None),
         };
         Self {
             kind,
@@ -501,6 +545,13 @@ fn refusal_of(code: Option<&str>) -> Refusal {
             Refusal::NotAllowed
         }
         "error-message-not-found" | "error-invalid-message" => Refusal::MessageGone,
+        "error-file-upload-disabled" | "error-direct-message-file-upload-not-allowed" => {
+            Refusal::UploadsOff
+        }
+        "error-file-too-large" => Refusal::FileTooLarge,
+        "error-invalid-file-type" => Refusal::FileTypeNotAllowed,
+        // An app installed on the server refused the file.
+        "error-app-prevented" => Refusal::NotAllowed,
         c if c.starts_with("No message found with the id of") => Refusal::MessageGone,
         c if c.starts_with("You can't send messages because the room is readonly")
             || c.starts_with("You can't delete messages because the room is readonly") =>

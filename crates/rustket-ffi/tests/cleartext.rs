@@ -69,6 +69,13 @@ fn fetch(account: &Arc<Account>, url: String) -> Result<rustket_ffi::Asset, FfiE
     call("fetch_asset", async move { a.fetch_asset(url).await })
 }
 
+fn download(account: &Arc<Account>, url: String) -> Result<rustket_ffi::DownloadedFile, FfiError> {
+    let a = account.clone();
+    call("download", async move {
+        a.download(url, None, None, None).await
+    })
+}
+
 fn reload_options(account: &Arc<Account>) -> Result<LoginOptions, FfiError> {
     let a = account.clone();
     block_on_foreign(async move { a.reload_login_options().await })
@@ -233,7 +240,7 @@ fn restored_elsewhere(name: &str) -> (MockRc, Arc<Rustket>, Arc<Account>, Arc<Re
 /// allowed, `reconnect()` connects. Seen to catch: the check removed from
 /// `account::session::start` (the session connected) and the one of
 /// `fetch_asset` (`RoomCmd::Rest`; with the client made anyway, the
-/// download went out).
+/// download went out), which `download` shares (`asset_client`).
 #[test]
 fn restored_account_is_refused_until_allowed() {
     if proxied() {
@@ -242,6 +249,7 @@ fn restored_account_is_refused_until_allowed() {
     let (mock, rk, account, rec) = restored_elsewhere("ct-restored");
     let avatar = format!("{}/avatar/bob", elsewhere(&mock));
     assert!(refused(&fetch(&account, avatar.clone())));
+    assert!(refused(&download(&account, avatar.clone())));
     account.reconnect();
     // Commands are handled in order: the reconnect ran before this answer.
     assert!(refused(&fetch(&account, avatar)));

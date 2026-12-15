@@ -23,6 +23,7 @@
 pub(crate) mod actions;
 pub(crate) mod actor;
 pub(crate) mod browser;
+pub(crate) mod download;
 pub(crate) mod lifecycle;
 pub(crate) mod login;
 mod reading;
@@ -123,6 +124,9 @@ pub(crate) struct AccountShared {
     pub(crate) signouts: Arc<AtomicU64>,
     /// The actor ended after a panic: commands fail with `AccountStopped`.
     stopped: AtomicBool,
+    /// The account's downloads (`download`): their limit, the gate a
+    /// removal of their directory takes, and what stops them.
+    pub(crate) downloads: download::Downloads,
     /// The last actor ended with a browser login pending (its destructor
     /// ended it silently); the supervisor raises `BrowserLoginEnded` for it
     /// after a panic, or a restart that came before the supervisor does.
@@ -156,6 +160,7 @@ impl AccountShared {
             signed_in: AtomicBool::new(false),
             signouts: Arc::default(),
             stopped: AtomicBool::new(false),
+            downloads: download::Downloads::new(),
             browser_dropped: AtomicBool::new(false),
             actor: Mutex::default(),
             #[cfg(test)]

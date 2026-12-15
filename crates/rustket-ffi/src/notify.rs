@@ -161,6 +161,12 @@ impl<O: ?Sized> ObserverCell<O> {
             .is_some()
     }
 
+    /// Removes the observer and hands it to the caller, who drops it with no
+    /// lock held (`account::download` drops it on the callback thread).
+    pub(crate) fn take(&self) -> Option<Arc<O>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
     /// Replaces the observer. The old one is dropped here, after the lock is
     /// released: its deinit or finalizer may call back into the facade.
     pub(crate) fn set(&self, observer: Option<Arc<O>>) {
@@ -232,6 +238,22 @@ where
     pub(crate) fn put(self: &Arc<Self>, value: T) {
         {
             let mut st = self.lock();
+            st.value = Some(value);
+            st.seq += 1;
+        }
+        self.queue();
+    }
+
+    /// [`Self::put`], unless the slot holds `value` already.
+    pub(crate) fn put_changed(self: &Arc<Self>, value: T)
+    where
+        T: PartialEq,
+    {
+        {
+            let mut st = self.lock();
+            if st.value.as_ref() == Some(&value) {
+                return;
+            }
             st.value = Some(value);
             st.seq += 1;
         }
@@ -410,6 +432,22 @@ mod tests {
         release.send(()).unwrap();
         drain(&n);
         assert_eq!(received(&rx), ["value 1", "value 50"]);
+    }
+
+    #[test]
+    fn put_changed_skips_an_equal_value() {
+        let n = Notifier::new().unwrap();
+        let cell = ObserverCell::<dyn Watch>::new();
+        let (rec, rx) = Recorder::new(false);
+        cell.set(Some(rec));
+        let s = slot(&n, &cell);
+        s.put_changed(1);
+        drain(&n);
+        s.put_changed(1);
+        drain(&n);
+        s.put_changed(2);
+        drain(&n);
+        assert_eq!(received(&rx), ["value 1", "value 2"]);
     }
 
     #[test]

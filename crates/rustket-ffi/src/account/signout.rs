@@ -22,7 +22,7 @@ use rustket_core::secrets::SecretBackend;
 use rustket_core::session::SessionHandle;
 
 use super::actor::{Actor, Cmd, Reply};
-use super::{Account, AccountShared, login, restore, session};
+use super::{Account, AccountShared, download, login, restore, session};
 use crate::dto::account::{AccountNotice, AccountPhase, SignedOutReason};
 use crate::error::{ErrorInfo, ErrorKind};
 use crate::{AppShared, FfiError, Rustket, runtime};
@@ -159,6 +159,8 @@ pub(super) fn logged_out(actor: &mut Actor, raw_reason: &str) {
     actor.shared.notice(AccountNotice::SignedOut { reason });
     login::reload_options(actor);
     purge_for(actor, Some(&credentials.user_id));
+    // Nobody waits for it: it runs on by itself.
+    drop(download::signed_out(actor));
 }
 
 /// What the server part of a sign-out does.
@@ -221,6 +223,8 @@ fn logout(actor: &mut Actor, everywhere: bool, reply: Reply<()>, removing: bool)
     actor.publish_state();
     ended.cancel();
     purge_for(actor, uid.as_deref());
+    // The caller's answer waits for it (`download::settled`).
+    let removal = download::signed_out(actor);
 
     let revoke = everywhere || kind == Some(TokenKind::Login);
     let part = match (revoke, handle, credentials) {
@@ -229,11 +233,11 @@ fn logout(actor: &mut Actor, everywhere: bool, reply: Reply<()>, removing: bool)
             Ok(client) => ServerPart::RevokeRest(client),
             Err(e) => {
                 tracing::info!(server = %sid, error = %e, "no client to revoke the token");
-                if removing {
-                    let _ = reply.send(Ok(()));
-                } else {
-                    let _ = reply.send(Err(e));
-                }
+                let result = if removing { Ok(()) } else { Err(e) };
+                tokio::spawn(async move {
+                    download::settled(removal).await;
+                    let _ = reply.send(result);
+                });
                 return;
             }
         },
@@ -248,7 +252,7 @@ fn logout(actor: &mut Actor, everywhere: bool, reply: Reply<()>, removing: bool)
         Some(reply)
     };
     tokio::spawn(async move {
-        let result = server_part(part).await;
+        let (result, ()) = tokio::join!(server_part(part), download::settled(removal));
         if let Err(e) = &result {
             tracing::info!(server = %sid, error = %e, "the server did not confirm the sign-out");
         }
@@ -490,6 +494,7 @@ async fn remove_server(app: &Arc<AppShared>, sid: ServerId) -> Result<(), FfiErr
         c.remove_server(&sid).is_some()
     });
     app.finish_removal(&sid);
+    download::removed(app, &sid, account.as_deref()).await;
     removed?;
     tracing::info!(server = %sid, "server removed");
     request_purge(app, None);
@@ -517,7 +522,10 @@ impl Account {
     /// answered (at most about 10 s): `Ok` when the token was revoked, was
     /// already invalid or there was nothing to revoke, otherwise the error
     /// (`Timeout`, `Network`, `Server`, ...), which only means the server
-    /// did not confirm. In every case except `AccountStopped`, `state()` already
+    /// did not confirm. The account's downloads in flight stop
+    /// (`NotSignedIn`) and its download directory is removed; the call
+    /// also waits (beside the revoke, at most 10 s) until that is done. In
+    /// every case except `AccountStopped`, `state()` already
     /// shows `SignedOut` when it returns, so the host may show the login
     /// screen as soon as the state says so. When the caller stops waiting,
     /// the sign-out still completes. Callers of `reload_login_options`
@@ -533,7 +541,8 @@ impl Rustket {
     /// Removes a configured server: signs its account out as
     /// `Account.logout(false)` does (the revoke runs on in the background
     /// and is not waited for), stops the account and deletes the server
-    /// from the config. `UnknownServer` for an id that is not configured (or
+    /// from the config. Its downloads stop and its download directory is
+    /// removed before this returns. `UnknownServer` for an id that is not configured (or
     /// is being removed); `NotInitialized` before `start`.
     ///
     /// Afterwards `accounts()` no longer lists the server and `account(id)`
