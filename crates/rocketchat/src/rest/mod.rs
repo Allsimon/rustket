@@ -7,6 +7,7 @@ pub mod admin;
 mod apps;
 mod auth;
 mod destination;
+mod directory;
 mod e2e;
 mod files;
 mod livechat;
@@ -23,6 +24,10 @@ pub use auth::LoginRequest;
 pub use auth::{LdapLogin, LoginResult};
 /// Byte buffer type of `UploadSource` (re-exported so callers need no `bytes` dependency).
 pub use bytes::Bytes;
+pub use directory::{
+    DIRECTORY_PAGE_SIZE, DirectoryItem, DirectoryItemKind, DirectoryPage, DirectoryQuery,
+    DirectorySort, DirectoryType,
+};
 pub use e2e::{
     ENCRYPTED_UPLOAD_MIME, EncryptedMediaConfirm, MyKeys, SetKeyIdOutcome, SuggestedKey,
     SuggestedOldKey, UserPublicKeyEntry,

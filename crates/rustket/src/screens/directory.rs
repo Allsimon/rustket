@@ -11,8 +11,9 @@ use std::time::Duration;
 use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Element, Length, Subscription, Task};
 use rocketchat::RcDate;
+#[cfg(test)]
 use rocketchat::models::DirectoryEntry;
-use rocketchat::rest::Query;
+use rocketchat::rest::{DIRECTORY_PAGE_SIZE, DirectoryQuery, Query};
 use rust_i18n::t;
 use rustket_core::room_list::Avatar;
 use rustket_ui::icon::{self, Icon};
@@ -24,35 +25,28 @@ use rustket_ui::widget::{
     AvatarShape, BannerKind, avatar, banner, ellipsis, empty_state, give_way, loading_placeholder,
     secondary_button,
 };
+#[cfg(test)]
 use serde_json::{Value, json};
 
 use crate::component::{Action, Ctx, Effect, ViewCtx};
 use crate::error::Res;
 use open::{Opened, Target};
 
-pub const PAGE_SIZE: u64 = 25;
+pub const PAGE_SIZE: u64 = DIRECTORY_PAGE_SIZE;
 pub const SEARCH_ID: &str = "directory-search";
 const DEBOUNCE: Duration = Duration::from_millis(300);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
-pub enum Tab {
-    #[default]
-    Channels,
-    Users,
-    Teams,
+pub use rocketchat::rest::{
+    DirectoryItem as Entry, DirectoryItemKind as EntryKind, DirectoryPage as Page,
+    DirectorySort as Sort, DirectoryType as Tab,
+};
+
+/// The locale key of a tab or a sort key's label.
+trait I18nKey {
+    fn i18n_key(self) -> &'static str;
 }
 
-impl Tab {
-    pub const ALL: [Tab; 3] = [Tab::Channels, Tab::Users, Tab::Teams];
-
-    fn api_type(self) -> &'static str {
-        match self {
-            Tab::Channels => "channels",
-            Tab::Users => "users",
-            Tab::Teams => "teams",
-        }
-    }
-
+impl I18nKey for Tab {
     fn i18n_key(self) -> &'static str {
         match self {
             Tab::Channels => "directory.channels",
@@ -60,34 +54,9 @@ impl Tab {
             Tab::Teams => "directory.teams",
         }
     }
-
-    /// Sort keys the server accepts for this type.
-    pub fn sorts(self) -> &'static [Sort] {
-        match self {
-            Tab::Users => &[Sort::Name, Sort::Username, Sort::Created],
-            _ => &[Sort::Name, Sort::Members, Sort::Created],
-        }
-    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Sort {
-    Name,
-    Username,
-    Members,
-    Created,
-}
-
-impl Sort {
-    fn field(self) -> &'static str {
-        match self {
-            Sort::Name => "name",
-            Sort::Username => "username",
-            Sort::Members => "usersCount",
-            Sort::Created => "createdAt",
-        }
-    }
-
+impl I18nKey for Sort {
     fn i18n_key(self) -> &'static str {
         match self {
             Sort::Name => "directory.sort_name",
@@ -98,79 +67,26 @@ impl Sort {
     }
 }
 
-/// One directory row (channel, team or user).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Entry {
-    pub id: String,
-    pub kind: EntryKind,
-    pub name: String,
-    pub fname: Option<String>,
-    pub username: Option<String>,
-    pub topic: Option<String>,
-    pub users_count: Option<u64>,
-    pub rooms_count: Option<u64>,
-    pub created: Option<RcDate>,
-    pub avatar_etag: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EntryKind {
-    Channel { private: bool },
-    Team { private: bool },
-    User,
-}
-
-impl Entry {
-    /// The screen's row of a gated `directory` row.
-    pub fn from_row(tab: Tab, r: DirectoryEntry) -> Self {
-        let private = r.t.as_deref() == Some("p");
-        let kind = match tab {
-            Tab::Users => EntryKind::User,
-            Tab::Teams => EntryKind::Team { private },
-            Tab::Channels if r.team_main == Some(true) => EntryKind::Team { private },
-            Tab::Channels => EntryKind::Channel { private },
-        };
-        Self {
-            name: r
-                .name
-                .or_else(|| r.username.clone())
-                .unwrap_or_else(|| r.id.clone()),
-            id: r.id,
-            kind,
-            fname: r.fname,
-            username: r.username,
-            topic: r.topic.filter(|t| !t.is_empty()),
-            users_count: r.users_count,
-            rooms_count: r.rooms_count,
-            created: r.created_at.or(r.ts),
-            avatar_etag: r.avatar_etag,
-        }
-    }
-
-    pub fn title(&self) -> &str {
-        match self.kind {
-            EntryKind::User => self.fname.as_deref().unwrap_or(&self.name),
-            _ => self
-                .fname
-                .as_deref()
-                .filter(|f| !f.is_empty())
-                .unwrap_or(&self.name),
-        }
-    }
-
+/// What a row opens and the picture it shows.
+pub trait EntryExt {
     /// What clicking the row opens: `None` for a user without a username
     /// (a direct message is addressed by username; the display name could
     /// name someone else).
-    pub fn target(&self) -> Option<Target> {
+    fn target(&self) -> Option<Target>;
+    /// A user's picture by username, or by id without one (never by the
+    /// display name, which may be another user's username).
+    fn avatar(&self) -> Avatar;
+}
+
+impl EntryExt for Entry {
+    fn target(&self) -> Option<Target> {
         match self.kind {
             EntryKind::User => self.username.clone().map(Target::User),
             _ => Some(Target::Room(self.id.clone())),
         }
     }
 
-    /// A user's picture by username, or by id without one (never by the
-    /// display name, which may be another user's username).
-    pub fn avatar(&self) -> Avatar {
+    fn avatar(&self) -> Avatar {
         match (self.kind, &self.username) {
             (EntryKind::User, Some(username)) => Avatar::User {
                 username: username.clone(),
@@ -186,14 +102,6 @@ impl Entry {
     }
 }
 
-/// One page of results.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Page {
-    pub rows: Vec<Entry>,
-    pub offset: u64,
-    pub total: u64,
-}
-
 /// The query a page was loaded for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -205,32 +113,24 @@ pub struct Request {
 }
 
 impl Request {
+    fn directory_query(&self) -> DirectoryQuery {
+        DirectoryQuery {
+            kind: self.tab,
+            text: self.text.clone(),
+            sort: self.sort,
+            ascending: self.ascending,
+            offset: self.offset,
+            count: PAGE_SIZE,
+        }
+    }
+
     pub fn query(&self) -> Query {
-        let mut sort = serde_json::Map::new();
-        sort.insert(
-            self.sort.field().to_owned(),
-            json!(if self.ascending { 1 } else { -1 }),
-        );
-        Query::new()
-            .push("type", self.tab.api_type())
-            .opt("text", Some(self.text.trim()).filter(|t| !t.is_empty()))
-            .push("sort", Value::Object(sort))
-            .push("count", PAGE_SIZE)
-            .push("offset", self.offset)
+        self.directory_query().query()
     }
 }
 
 pub async fn fetch(rest: rocketchat::RestClient, req: Request) -> rocketchat::Result<Page> {
-    let p = rest.directory(&req.query()).await?;
-    Ok(Page {
-        rows: p
-            .items
-            .into_iter()
-            .map(|r| Entry::from_row(req.tab, r))
-            .collect(),
-        offset: p.offset,
-        total: p.total,
-    })
+    rest.directory_page(&req.directory_query()).await
 }
 
 #[derive(Debug, Clone)]
