@@ -220,6 +220,7 @@ object AppIcons {
             "l-9.83,9.83 1.41,1.41L19,6.41V10h2V3h-7z",
     )
     val Check = filled("check", "M9,16.17L4.83,12l-1.42,1.41L9,19 21,7l-1.41,-1.41z")
+    val Add = filled("add", "M19,13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z")
 
     // A thread's bell (Material Symbols' notifications, notifications_off, notifications_none).
     val Bell = filled(

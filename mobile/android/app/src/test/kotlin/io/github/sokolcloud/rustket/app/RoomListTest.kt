@@ -1,5 +1,6 @@
 package io.github.sokolcloud.rustket.app
 
+import io.github.sokolcloud.rustket.ffi.Abilities
 import io.github.sokolcloud.rustket.ffi.AccountPhase
 import io.github.sokolcloud.rustket.ffi.AccountSnapshot
 import io.github.sokolcloud.rustket.ffi.BadgeVariant
@@ -278,7 +279,7 @@ class RoomListTest {
         connection: Connection = Connection.Online,
         sync: SyncStatus = SyncStatus.Idle,
         user: String? = "u1",
-    ) = AccountSnapshot(1u, "s1", phase, connection, sync, user?.let { Me(it, null, null, PresenceStatus.ONLINE, null) }, null)
+    ) = AccountSnapshot(1u, "s1", phase, connection, sync, user?.let { Me(it, null, null, PresenceStatus.ONLINE, null) }, null, Abilities(false, false, false, false, false))
 
     @Test
     fun aWaitingLinkKeepsWaitingUntilItsRoomCanBeDecided() = runBlocking<Unit> {

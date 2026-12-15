@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -101,6 +102,10 @@ class AccountEntry internal constructor(
     internal val viewFlow = MutableStateFlow(RoomListView.EMPTY)
     internal val openRowFlow = MutableStateFlow<RoomRow?>(null)
     internal lateinit var filter: FilterSender
+
+    /** The search's people and rooms beyond the list (`Account.find`), while the search has text. */
+    lateinit var find: FindSearch
+        internal set
 
     /** The account's staged copies of files being sent ([StagedFiles]): dropped at sign-out and when the account goes. */
     lateinit var staged: StagedFiles
@@ -206,6 +211,8 @@ class AppCore(
     private val outgoingDir: java.io.File? = null,
     /** A MIME type's file extension (`MimeTypeMap`), for a picked item without a name. */
     private val extensionOf: (String) -> String? = { null },
+    /** The facade's calls that open and make rooms from what was found (tests answer them). */
+    private val startCalls: StartCalls = StartCalls.FFI,
 ) {
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, e ->
@@ -234,6 +241,11 @@ class AppCore(
     /** What the next thread session of [NavState.thread] does first ([openThread]). */
     @Volatile private var threadFocus: Pair<OpenThread, ThreadFocus>? = null
     private val threadListSessionFlow = MutableStateFlow<ThreadListSession?>(null)
+    private val targetSessionFlow = MutableStateFlow<TargetSession?>(null)
+    private val directoryFlow = MutableStateFlow<DirectoryModel?>(null)
+    private val newFlow = MutableStateFlow<NewScreen?>(null)
+    /** The fields the next form of [NavState.create] starts with ([restoreNav]). */
+    @Volatile private var formStart: Pair<OpenNew, FormFields>? = null
     /** What the next thread list session of [NavState.threadList] shows first ([openThreadList], [restoreNav]). */
     @Volatile private var listStart: Pair<OpenThreadList, ThreadQuery>? = null
     private val draftOwners = DraftOwners()
@@ -304,6 +316,15 @@ class AppCore(
      */
     val threadListSession: StateFlow<ThreadListSession?> = threadListSessionFlow.asStateFlow()
 
+    /** The open of the room on the "Opening…" screen ([NavState.opening]); kept across a rotation. */
+    val targetSession: StateFlow<TargetSession?> = targetSessionFlow.asStateFlow()
+
+    /** The directory on screen ([NavState.directory]); kept across a rotation, dropped when it is left. */
+    val directory: StateFlow<DirectoryModel?> = directoryFlow.asStateFlow()
+
+    /** The "new direct message" screen or the new room's form on screen ([NavState.create]); kept across a rotation. */
+    val newScreen: StateFlow<NewScreen?> = newFlow.asStateFlow()
+
     /** How every account's room list is shown (shared); null until the core has started. */
     val prefs: StateFlow<RoomListPrefs?> = prefsFlow.asStateFlow()
 
@@ -323,7 +344,30 @@ class AppCore(
     fun launch() {
         lifecycle.launch()
         scope.launch { roomRequestFlow.collectLatest { it?.let { request -> resolve(request) } } }
-        scope.launch { navFlow.map { it.room }.distinctUntilChanged().collect(::switchRoom) }
+        scope.launch {
+            // The room first: a room opened from a target takes its handle from the target's
+            // session before that session ends.
+            navFlow.map { it.room to it.opening }.distinctUntilChanged().collect { (room, opening) ->
+                switchRoom(room)
+                switchOpening(opening)
+            }
+        }
+        scope.launch { navFlow.map { it.directory }.distinctUntilChanged().collect(::switchDirectory) }
+        scope.launch {
+            // Also the accounts: a form restored after a process death waits for its account.
+            navFlow.map { it.create }
+                .combine(accountsFlow) { c, list -> c?.takeIf { list.any { e -> e.serverId == c.serverId } } }
+                .distinctUntilChanged()
+                .collect(::switchNew)
+        }
+        scope.launch {
+            // The room list comes back to the front (a room opened from its search left): the
+            // search's people and rooms are asked again, since that room may have changed them.
+            navFlow.map(ScreenRules::listInFront).distinctUntilChanged().collect { id ->
+                val entry = id?.let(::entry) ?: return@collect
+                if (entry.searchFlow.value != null) entry.find.again()
+            }
+        }
         scope.launch { navFlow.map { ScreenRules.thread(it) }.distinctUntilChanged().collect(::switchThread) }
         scope.launch { navFlow.map { ScreenRules.threadList(it) }.distinctUntilChanged().collect(::switchThreadList) }
         // A sound stops when its room or thread screen is left for good.
@@ -364,6 +408,10 @@ class AppCore(
                 diagnostics = false,
                 thread = it.thread?.takeIf { t -> t.serverId == serverId },
                 threadList = it.threadList?.takeIf { l -> l.serverId == serverId },
+                // An open under way and the directory belong to the workspace left.
+                opening = it.opening?.takeIf { o -> o.serverId == serverId },
+                directory = it.directory?.takeIf { d -> d == serverId },
+                create = it.create?.takeIf { c -> c.serverId == serverId },
             )
         }
         // A room a link asked for in another workspace is no longer wanted.
@@ -379,6 +427,8 @@ class AppCore(
         val restored = saved.applyTo(it)
         // The list's filter and search text come back with it.
         restored.threadList?.let { list -> listStart = list to (saved.listQuery ?: ThreadQuery()) }
+        // The new room's form comes back with what was typed in it.
+        restored.create?.let { create -> formStart = create to (saved.form ?: FormFields()) }
         restored
     }
 
@@ -392,7 +442,10 @@ class AppCore(
         val entry = entry(serverId) ?: return
         entry.openRowFlow.value = row
         roomRequestFlow.value = null
-        updateNav { it.copy(selected = serverId, room = OpenRoom(serverId, row.rid), accountScreen = null, thread = null, threadList = null) }
+        // An open under way gives way: its answer must not take the screen from this room.
+        updateNav {
+            it.copy(selected = serverId, room = OpenRoom(serverId, row.rid), accountScreen = null, thread = null, threadList = null, opening = null)
+        }
     }
 
     /** Opens the thread [tmid] of [room] by its message [id] (the parent or a reply), over the room's screen. */
@@ -422,6 +475,167 @@ class AppCore(
         return threadListSessionFlow.value?.takeIf { it.key == list }?.state?.value?.query
     }
 
+    // Opening what was found
+
+    /**
+     * Opens [target] of [serverId] (a search's row, the directory, a mention, a link): the
+     * "Opening…" screen with [title] until the facade answers, then the room's screen. Leaves the
+     * room on screen; the search and the directory under it stay as they were.
+     */
+    fun openTarget(serverId: String, target: AppTarget, title: String) {
+        val entry = entry(serverId) ?: return
+        // Never a direct room with oneself from a tap (a mention, the directory, the search).
+        if (target is AppTarget.User && NewRules.isMe(target.username, me(entry))) return
+        dropRoomRequest()
+        val opening = OpenTarget(serverId, target, title, ids.getAndIncrement())
+        updateNav { ScreenRules.opening(it, opening) }
+    }
+
+    /** Retry on the failure of [opening]: the same target opened again (a new screen of its own). */
+    fun retryOpening(opening: OpenTarget) {
+        val again = opening.copy(id = ids.getAndIncrement())
+        updateNav { if (it.opening == opening) it.copy(opening = again) else it }
+    }
+
+    /** The signed-in user's user name of [entry], as the room's session knows it. */
+    private fun me(entry: AccountEntry): String? = entry.timedFlow.value.snapshot.me?.username ?: entry.info.username
+
+    /** The signed-in user's user name of [serverId] (the people picker leaves it out). */
+    fun me(serverId: String): String? = entry(serverId)?.let(::me)
+
+    /** Ends the open of the target left, starts the one of [opening]. */
+    private fun switchOpening(opening: OpenTarget?) {
+        val old = targetSessionFlow.value
+        if (old?.opening == opening) return
+        targetSessionFlow.value = null
+        old?.close()
+        if (opening == null) return
+        val sessionScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
+        val session = TargetSession(
+            opening,
+            sessionScope,
+            open = { target, observer ->
+                val account = entry(opening.serverId)?.account ?: throw FfiException.UnknownServer()
+                startCalls.openTarget(account, target, observer)
+            },
+            log = log,
+        )
+        targetSessionFlow.value = session
+        session.start()
+        sessionScope.launch {
+            val opened = session.state.first { it is TargetState.Opened } as TargetState.Opened
+            // The room's screen takes over (and the handle: switchRoom) while this is still on screen.
+            updateNav {
+                if (it.opening != opening) {
+                    it
+                } else {
+                    it.copy(opening = null, room = OpenRoom(opening.serverId, opened.rid))
+                }
+            }
+            // Left meanwhile: the handle goes (nobody took it).
+            if (targetSessionFlow.value !== session) session.close()
+        }
+    }
+
+    /** Whether the room session of [room] was opened from a target and is still open (it shows without a list row). */
+    fun fromTarget(room: OpenRoom): Boolean =
+        sessionFlow.value?.takeIf { it.key == room }?.let { it.fromTarget && it.phase.value !is RoomPhase.Closed } == true
+
+    /** The navigation to keep in the activity's saved state: a preview on screen is not restored. */
+    fun savedNav(): SavedNav {
+        val nav = navFlow.value
+        val preview = nav.room?.let { room -> sessionFlow.value?.takeIf { it.key == room }?.preview } == true
+        val form = (newFlow.value as? NewScreen.Room)?.takeIf { it.key == nav.create }?.form?.fields()
+        return SavedNav.of(nav, threadListQuery(), preview, form)
+    }
+
+    /** Opens the directory of [serverId] over its room list. */
+    fun openDirectory(serverId: String) {
+        entry(serverId) ?: return
+        dropRoomRequest()
+        updateNav { it.copy(selected = serverId, directory = serverId, accountScreen = null) }
+    }
+
+    /** Ends the directory left, starts one for [serverId]. */
+    private fun switchDirectory(serverId: String?) {
+        directoryFlow.value?.close()
+        directoryFlow.value = null
+        val entry = serverId?.let(::entry) ?: return
+        val modelScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
+        val model = DirectoryModel(modelScope, searchPauseMs, { q -> entry.account.directory(q) }, log)
+        directoryFlow.value = model
+        modelScope.launch { entry.timedFlow.map { it.snapshot.abilities }.distinctUntilChanged().collect(model::abilities) }
+    }
+
+    // Starting a conversation
+
+    /** Opens the "new direct message" screen or the form of a new channel or private group of [serverId]. */
+    fun openNew(serverId: String, kind: NewKind) {
+        entry(serverId) ?: return
+        dropRoomRequest()
+        updateNav { it.copy(selected = serverId, create = OpenNew(serverId, kind), accountScreen = null, directory = null) }
+    }
+
+    /** Ends the screen left, starts the one of [open]. */
+    private fun switchNew(open: OpenNew?) {
+        val old = newFlow.value
+        if (old?.key == open) return
+        newFlow.value = null
+        old?.close()
+        val entry = open?.let { entry(it.serverId) } ?: return
+        val start = formStart?.takeIf { it.first == open }?.second ?: FormFields()
+        formStart = null
+        val modelScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
+        val picker = PeoplePicker(
+            modelScope,
+            searchPauseMs,
+            { text -> entry.account.find(text) },
+            log,
+            NewRules.limit(open.kind),
+            start.members,
+            me = { me(entry) },
+        )
+        if (open.kind == NewKind.DIRECT) {
+            newFlow.value = NewScreen.Direct(open, picker, modelScope)
+            return
+        }
+        val form = NewRoomForm(
+            modelScope,
+            searchPauseMs,
+            isPrivate = open.kind == NewKind.PRIVATE,
+            check = { name ->
+                // A form restored before its account signed in again waits for it: the check
+                // would otherwise only say "not signed in".
+                entry.timedFlow.first { it.snapshot.phase == AccountPhase.SignedIn }
+                startCalls.checkRoomName(entry.account, name)
+            },
+            makeRoom = { room -> startCalls.createRoom(entry.account, room) },
+            log = log,
+            fields = start,
+            members = picker,
+        )
+        newFlow.value = NewScreen.Room(open, form)
+        modelScope.launch {
+            // Created: the form gives way to the new room, opened by its id as any target (its
+            // screen does not wait for the list's row); a failure to open it says why there.
+            val rid = form.state.mapNotNull { it.created }.first()
+            val opening = OpenTarget(open.serverId, AppTarget.Room(rid), form.state.value.name.trim(), ids.getAndIncrement())
+            updateNav { ScreenRules.start(it, open, opening) }
+        }
+    }
+
+    /** Start on the "new direct message" screen: the chosen people's direct room opens in its place. */
+    fun startDirect() {
+        val screen = newFlow.value as? NewScreen.Direct ?: return
+        val chosen = screen.picker.chosen.value
+        val target = NewRules.directTarget(chosen) ?: return
+        entry(screen.key.serverId) ?: return
+        dropRoomRequest()
+        val opening = OpenTarget(screen.key.serverId, target, NewRules.directTitle(chosen), ids.getAndIncrement())
+        // One change leaves the screen and starts the open: a second tap finds the screen gone.
+        updateNav { ScreenRules.start(it, screen.key, opening) }
+    }
+
     // The open room
 
     /** Ends the session of the room left, starts one for [room]. */
@@ -431,9 +645,12 @@ class AppCore(
         sessionFlow.value = null
         old?.close()
         if (room == null) return
+        // A room opened from a target: its handle is already open.
+        val opened = targetSessionFlow.value?.takeIf { it.opening.serverId == room.serverId }?.take(room.rid)
         // The session's own work ends with it; an error in it is reported as the app's are.
         val sessionScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
         val session = RoomSession(
+            opened = opened,
             key = room,
             scope = sessionScope,
             appScope = scope,
@@ -451,7 +668,7 @@ class AppCore(
             deleteCopy = ::deleteCopy,
         )
         sessionFlow.value = session
-        session.start { roomReady(room) }
+        session.start { opened != null || roomReady(room) }
         sessionScope.launch {
             val closed = session.phase.first { it is RoomPhase.Closed } as RoomPhase.Closed
             // The facade ended it (deleted, left, signed out) or it could not be opened.
@@ -492,7 +709,8 @@ class AppCore(
             deleteCopy = ::deleteCopy,
         )
         threadSessionFlow.value = session
-        session.start { roomReady(room) }
+        // A thread of a room opened from a target (a preview is in no list) opens over its room at once.
+        session.start { fromTarget(room) || roomReady(room) }
         sessionScope.launch {
             val closed = session.phase.first { it is RoomPhase.Closed } as RoomPhase.Closed
             // The facade ended it (the thread or its room gone, signed out) or it could not be
@@ -689,6 +907,7 @@ class AppCore(
         if (entry.searchFlow.value == null) return
         entry.searchFlow.value = SearchState(query)
         entry.filter.typed(query.trim())
+        entry.find.typed(query)
     }
 
     /** Closes the search of [entry] and clears its filter at once. */
@@ -701,6 +920,7 @@ class AppCore(
         entry.searchFlow.value = null
         entry.searchFoldedFlow.value = emptySet()
         entry.filter.now("")
+        entry.find.close()
     }
 
     /** Shows [prefs] in every account's list (`set_room_list_prefs`, off the main thread). */
@@ -818,12 +1038,17 @@ class AppCore(
                         accountScreen = null,
                         thread = request.tmid?.let { tmid -> OpenThread(request.serverId, d.rid, tmid, tmid) },
                         threadList = null,
+                        opening = null,
                         addServer = null,
                         diagnostics = false,
                     )
                 }
             }
-            RoomRequestDecision.NotFound -> post(text("mobile.link.room_not_found"))
+            // Not in the list: the facade asks the server (a room not joined opens as a preview).
+            // The link's values are never shown: "Opening…" has no title.
+            RoomRequestDecision.NotFound -> RoomRequestRules.target(request)
+                ?.let { openTarget(request.serverId, it, title = "") }
+                ?: post(text("mobile.link.room_not_found"))
             RoomRequestDecision.Wait -> Unit
         }
     }
@@ -962,6 +1187,7 @@ class AppCore(
         }
         val entry = AccountEntry(info, account, AccountFlows(account), clock())
         entry.filter = FilterSender(scope, searchPauseMs) { account.setRoomFilter(it) }
+        entry.find = FindSearch(scope, searchPauseMs, { text -> account.find(text) }, log)
         entry.jobs += entry.filter.job
         entry.downloads = Downloads(scope, fetcher(account), fileExists)
         entry.staged = StagedFiles(::deleteCopy)
@@ -997,6 +1223,9 @@ class AppCore(
             it.copy(
                 room = it.room?.takeIf { r -> r.serverId != entry.serverId },
                 notices = it.notices?.takeIf { id -> id != entry.serverId },
+                opening = it.opening?.takeIf { o -> o.serverId != entry.serverId },
+                directory = it.directory?.takeIf { id -> id != entry.serverId },
+                create = it.create?.takeIf { c -> c.serverId != entry.serverId },
             )
         }
         dropDrafts(entry.serverId)
@@ -1059,6 +1288,9 @@ class AppCore(
             it.copy(
                 room = it.room?.takeIf { room -> room.serverId != entry.serverId },
                 accountScreen = it.accountScreen?.takeIf { id -> id != entry.serverId },
+                opening = it.opening?.takeIf { o -> o.serverId != entry.serverId },
+                directory = it.directory?.takeIf { id -> id != entry.serverId },
+                create = it.create?.takeIf { c -> c.serverId != entry.serverId },
             )
         }
         avatarEvents.dropAccount(entry.serverId)

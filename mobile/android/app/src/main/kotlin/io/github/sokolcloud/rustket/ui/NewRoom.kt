@@ -1,0 +1,329 @@
+package io.github.sokolcloud.rustket.ui
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.InputChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.sokolcloud.rustket.R
+import io.github.sokolcloud.rustket.app.AppCore
+import io.github.sokolcloud.rustket.app.FormRules
+import io.github.sokolcloud.rustket.app.NameState
+import io.github.sokolcloud.rustket.app.NewKind
+import io.github.sokolcloud.rustket.app.NewRules
+import io.github.sokolcloud.rustket.app.NewScreen
+import io.github.sokolcloud.rustket.app.PeoplePicker
+import io.github.sokolcloud.rustket.app.PickRow
+import io.github.sokolcloud.rustket.app.PickerItem
+import io.github.sokolcloud.rustket.app.PickerLines
+import io.github.sokolcloud.rustket.app.RowRules
+import io.github.sokolcloud.rustket.app.TextLimits
+import io.github.sokolcloud.rustket.ffi.RoomKind
+
+/** The room list's "new" button (drawn only while the abilities allow an entry). */
+@Composable
+internal fun NewButton(onClick: () -> Unit) {
+    FloatingActionButton(onClick = onClick) {
+        Icon(AppIcons.Add, contentDescription = str(R.string.sidebar_create))
+    }
+}
+
+/** The entries of the "new" button: those the abilities allow ([NewRules.entries]). */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun NewSheet(entries: List<NewKind>, onPick: (NewKind) -> Unit, onDismiss: () -> Unit) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(bottom = 16.dp),
+        ) {
+            for (kind in entries) {
+                val icon = when (kind) {
+                    NewKind.DIRECT -> RoomKind.Direct
+                    NewKind.CHANNEL -> RoomKind.Channel
+                    NewKind.PRIVATE -> RoomKind.Private
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(role = Role.Button) { onPick(kind) }
+                        .heightIn(min = 56.dp)
+                        .padding(horizontal = 24.dp, vertical = 8.dp),
+                ) {
+                    Icon(AppIcons.kind(RowRules.kind(icon)), contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.width(16.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(tr(NewRules.title(kind)), style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            tr(NewRules.help(kind)),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** "New direct message": the people picker, then Start, which opens the room in this screen's place. */
+@Composable
+fun NewDirectScreen(core: AppCore, serverId: String, screen: NewScreen.Direct, padding: PaddingValues) {
+    val chosen by screen.picker.chosen.collectAsStateWithLifecycle()
+    ScreenColumn(padding) {
+        Text(
+            tr(NewRules.help(NewKind.DIRECT)),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        PeoplePickerPart(core, serverId, screen.picker, str(R.string.create_room_dm_users), enabled = true)
+        Button(
+            onClick = core::startDirect,
+            enabled = chosen.isNotEmpty(),
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text(str(R.string.mobile_new_start)) }
+    }
+}
+
+/** The form of a new channel or private group. */
+@Composable
+fun NewRoomScreen(core: AppCore, serverId: String, screen: NewScreen.Room, padding: PaddingValues) {
+    val form = screen.form
+    val state by form.state.collectAsStateWithLifecycle()
+    val enabled = !state.busy
+    ScreenColumn(padding) {
+        Text(
+            tr(NewRules.help(screen.key.kind)),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        // The fields' own state, so that typing never waits for a flow; the form keeps them.
+        var name by remember(form) { mutableStateOf(state.name) }
+        val nameLine = FormRules.nameLine(state.nameState)
+        val checking = state.nameState is NameState.Checking
+        val checkingText = str(R.string.mobile_new_checking)
+        OutlinedTextField(
+            value = name,
+            onValueChange = {
+                name = TextLimits.cut(it, FormRules.MAX_NAME)
+                form.name(name)
+            },
+            label = { Text(str(R.string.create_room_name)) },
+            placeholder = { Text(str(R.string.create_room_name_placeholder)) },
+            singleLine = true,
+            enabled = enabled,
+            isError = FormRules.nameBad(state.nameState),
+            supportingText = when {
+                checking -> ({ Text(checkingText) })
+                nameLine != null -> ({ Text(tr(nameLine), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) })
+                else -> null
+            },
+            trailingIcon = if (checking) ({ CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp) }) else null,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        val failed = state.nameState as? NameState.Failed
+        if (failed != null) {
+            TextButton(onClick = form::retryCheck, enabled = failed.canRetry) { Text(str(R.string.login_retry)) }
+        }
+        var topic by remember(form) { mutableStateOf(state.topic) }
+        OutlinedTextField(
+            value = topic,
+            onValueChange = {
+                topic = TextLimits.cut(it, FormRules.MAX_TOPIC)
+                form.topic(topic)
+            },
+            label = { Text(str(R.string.create_room_topic)) },
+            placeholder = { Text(str(R.string.create_room_topic_placeholder)) },
+            enabled = enabled,
+            maxLines = 4,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        PeoplePickerPart(core, serverId, form.members, str(R.string.create_room_members), enabled)
+        SwitchWithHelp(
+            str(R.string.create_room_read_only),
+            str(R.string.create_room_read_only_help),
+            state.readOnly,
+            enabled = enabled && !state.broadcast,
+            onChange = form::readOnly,
+        )
+        SwitchWithHelp(
+            str(R.string.create_room_broadcast),
+            str(R.string.create_room_broadcast_help),
+            state.broadcast,
+            enabled = enabled,
+            onChange = form::broadcast,
+        )
+        state.error?.let { ErrorLine(tr(it)) }
+        val busyLabel = str(R.string.mobile_new_creating)
+        Button(
+            onClick = form::create,
+            enabled = FormRules.canCreate(state),
+            modifier = Modifier.fillMaxWidth().semantics { if (state.busy) stateDescription = busyLabel },
+        ) {
+            if (state.busy) {
+                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(str(R.string.create_room_create))
+        }
+    }
+}
+
+@Composable
+private fun SwitchWithHelp(label: String, help: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onChange)
+            .heightIn(min = 48.dp)
+            .padding(vertical = 4.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(label, style = MaterialTheme.typography.bodyLarge)
+            Text(help, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Spacer(Modifier.width(16.dp))
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
+    }
+}
+
+/**
+ * The people picker: the chosen people as chips (each with its remove button), a search field
+ * over people, and the people found for the text on screen ([PickerLines]).
+ */
+@Composable
+private fun ColumnScope.PeoplePickerPart(core: AppCore, serverId: String, picker: PeoplePicker, title: String, enabled: Boolean) {
+    val chosen by picker.chosen.collectAsStateWithLifecycle()
+    val find by picker.search.state.collectAsStateWithLifecycle()
+    Text(title, style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 4.dp))
+    if (chosen.isNotEmpty()) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            for (person in chosen) {
+                val remove = str(R.string.mobile_new_remove, person.title)
+                InputChip(
+                    selected = true,
+                    onClick = { picker.remove(person.username) },
+                    enabled = enabled,
+                    label = { Text(person.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    trailingIcon = { Icon(AppIcons.Close, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = remove },
+                )
+            }
+        }
+    }
+    val full = chosen.size >= picker.max
+    if (full) {
+        Text(
+            str(R.string.mobile_new_full),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        )
+    }
+    var typed by remember(picker) { mutableStateOf(picker.typed.value) }
+    OutlinedTextField(
+        value = typed,
+        onValueChange = {
+            typed = TextLimits.cut(it, NewRules.MAX_PICKER_TEXT)
+            picker.type(typed)
+        },
+        label = { Text(str(R.string.create_room_members_placeholder)) },
+        singleLine = true,
+        enabled = enabled,
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        modifier = Modifier.fillMaxWidth(),
+    )
+    val lines = remember(find, typed, chosen) { PickerLines.of(find, typed, chosen, picker.me()) }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        for (line in lines) {
+            when (line) {
+                is PickerItem.Person -> PickLine(core, serverId, line.row, enabled = enabled && (line.row.chosen || !full)) {
+                    picker.toggle(line.row.person)
+                }
+                PickerItem.Asking -> FindAsking()
+                is PickerItem.Partial -> FindPartial(line.canRetry, picker::retry)
+                PickerItem.Nothing -> FindNothing()
+            }
+        }
+    }
+}
+
+/** A person the picker offers: a tap chooses them, or takes a chosen one back. */
+@Composable
+private fun PickLine(core: AppCore, serverId: String, row: PickRow, enabled: Boolean, onToggle: () -> Unit) {
+    val presence = row.status?.let { tr(RowRules.presenceText(it)) }
+    val chosenText = str(R.string.mobile_new_chosen)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics(mergeDescendants = true) { if (row.chosen) stateDescription = chosenText }
+            .toggleable(value = row.chosen, enabled = enabled, role = Role.Checkbox) { onToggle() }
+            .heightIn(min = 48.dp)
+            .padding(vertical = 6.dp),
+    ) {
+        Avatar(serverId, row.avatarUrl, row.person.title, RowRules.kind(RoomKind.Direct), 40.dp, core.clock, row.status, presence)
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(row.person.title, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                "@${row.person.username}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (row.chosen) {
+            Icon(AppIcons.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+        }
+    }
+}

@@ -180,7 +180,23 @@ directory, i.e. `sdk.dir` or `ANDROID_HOME` and `ndkVersion`, unless it is alrea
   sentence, a tap on a quote), `MessageActionsTest` (the menu from an action list, its wait and
   `MessageGone`, a chip's tap, the quick row and the picker, who reacted, the editing state and each
   outcome of a save, the draft and reply kept aside, the leave question, delete, the link and the
-  clipboard's confirmation).
+  clipboard's confirmation), `FindTest` (the search's sections and lines, which answer belongs
+  to which text, a `Cancelled` answer, a partial answer and its Retry, the text's limit),
+  `TargetsTest` (a target's session: the room id from the handle, the handle taken once or
+  detached, each failure's sentence; the room session over a target's handle, a preview; the
+  screen without a list row; the navigation, a preview not restored; what each mention and link
+  opens), `JoinTest` (the join bar's states, an unreadable preview, a join busy until it answers,
+  a wrong code, the composer only after the header), `DirectoryTest` (tabs by abilities, sorts,
+  a row's target, paging once per reach, a new query dropping old pages and late answers, a
+  failure's Retry, the navigation), `NewRoomTest` (the "new" entries by abilities, what Start
+  opens, the people picker's scope, limit, duplicates and rows, which answer belongs to which
+  text; the form's name check after a pause, an older answer ignored, Create only for `Ok`, the
+  fields sent, each refusal, the unknown outcome without a blind retry, a failed check's Retry,
+  restored fields, the fields' limits; the saved state and the navigation), `StartCoreTest`
+  (`AppCore`'s wiring over the REST stub with `open_target` and `create_room` answered by fakes:
+  the handle an open answered is the room session's, joins through it and is detached once; an
+  answer after the screen was left is closed; a created room opens by its id; Start opens once;
+  a mention's tap and the user's own name; a form restored before its account comes back).
 - `LiveFlowTest` walks the app's path through `AccountFlows` and `RoomFlows` against the dev
   server: alice signs in, a private room made over REST appears, a message is sent and one from
   bob arrives, older pages, read, `use {}`/`detach()`, `onClosed`, suspend and resume, sign-out,
@@ -243,6 +259,117 @@ old one detached at once and its late words dropped. Its next page is asked for 
 the list comes into view. The list stays open under a thread opened from it, keeps its place,
 and comes back with its pill and search text after a process death. Not there yet: a
 notification that opens a thread.
+
+## Finding and starting conversations
+
+The room list's search finds more than the account's own rows. While the field has text, the
+rows of `set_room_filter` stay as they are and two sections follow from `Account.find` (asked
+after the same pause, `app/Find`: `FindSearch`, `SearchLines`, `FindRules`): "People" (those
+whose direct room the list does not show; a row shows the avatar, the name, the user name and
+the presence) and "Other rooms" (the account's hidden and archived rooms, marked so, and rooms
+the user has not joined, marked "Not joined"). A person whose direct room the list shows (also
+one made a moment ago, by its partner's user name) is not listed. The user's own visible rooms
+that the core found but the list's filter did not show (the core matches more loosely, as the
+desktop's switcher) come right after the list's rows, without a mark. Each person and room is
+listed once, whatever the server repeats. A quiet line shows while the server is asked; a new
+text drops the old rows at once and cancels its call, and an answer for an older text is never
+shown; a partial answer (`complete` false, a failure, or `Cancelled`: the facade replaced the
+call with another search's) shows the rows there are and "Could not ask the server" with Retry,
+which takes a tap only after the facade's `retry_after_ms`: nothing is asked again by itself,
+except once when the list comes back to the front with the search's text (a room opened from it
+was left: `ScreenRules.listInFront`, `FindSearch.again`; its rows stay until the answer). A
+text over 256 characters is not asked. The text is never logged.
+
+A found row, a directory row, a tapped `@user` or `#room` mention (`MentionRules`; `@all`,
+`@here` and the user's own name open nothing, and no tap opens a direct room with oneself) and a
+`rocketchat://room` link or notification whose room the list lacks (by its id, or a channel's or
+group's path by name, as the desktop: `RoomRequestRules.target`) open through
+`Account.open_target` (`app/Targets`: `AppTarget`, `TargetSession`). The room screen then starts
+from the target (`NavState.opening`, `Screen.Opening`): "Opening…" with the title of the row or
+mention that was tapped (none for a link: its values are never shown), or the failure's sentence
+with Back (`TargetText`: "This room does not exist or you cannot see it" for `UnknownRoom`, the
+refusals' sentences, "There is no user with this name" for `Refused { Other }` of a user and
+"Could not open the room" of a room, the usual errors), and Retry beside Back where a second try
+may pass (`Network`, `Timeout`, `NotConnected`, and `RateLimited` once its wait is over). The
+handle the facade returns names the room (`Room.rid`); the room's `RoomSession` takes it over
+(`OpenedHandle`) instead of opening the room again, so the screen does not wait for the room
+list and shows a room the list lacks (`RoomScreenRules.state` with `fromTarget`). A handle
+nobody took (the screen left while it opened) is detached; leaving while the call runs cancels
+it. Back from the room returns to the list, its search or the directory as they were. A rotation
+keeps the open; after a process death an open under way and a preview are not restored (the room
+list shows), a room of the account is restored as before (`AppCore.savedNav`).
+
+A preview (a room the user has not joined: the header's `send` is `NotJoined`) shows its
+timeline where the server lets non-members read it, otherwise "Join this room to read its
+messages" (or that only members can read it, without a join offer: `JoinRules.unreadable`). In
+place of the composer a bar says "You are not a member of this room" with Join when
+`header.join` is set, and a code field (a password field, kept only while the screen lives,
+never logged or saved) when `code_required` (`JoinBar`, `JoinAction`): busy while `Room.join`
+runs, a wrong code and other failures as a sentence in the bar. The composer appears on the same
+screen once the header says the user is a member; the app changes nothing before. The message
+menu lists what `message_actions` lists, as in any room.
+
+The directory (`Screen.Directory`, `NavState.directory`; `app/Directory`: `DirectoryModel`,
+`DirectoryRules`; `ui/Find`) is an entry of the workspace menu while
+`abilities.directory_rooms` or `directory_people` is true. Its tabs are the ones the abilities
+allow (Channels, People, then Teams) and stay at the top; under them one list scrolls: a search
+field (asked after a pause, at most 256 characters), the sorts the kind offers in the desktop's
+order and direction (the same sort again turns it round; the chips scroll sideways where they
+do not fit), then the rows, so that a landscape screen shows rows. Pages of 25 are asked at the
+page's `next_offset` when the list on screen reaches its end, once per reach
+(`DirectoryRules.reached`: never on a layout from before the rows came). A new tab, sort or text
+drops the pages loaded and shows its first page from the top; an answer for an older query is
+ignored; a row a further page brings again (offset paging repeats one when the order shifts) is
+dropped, the first kept. A row shows the avatar, the title, the topic (a person's user name) on
+one line, the counts and "joined" (a room only; a person's mark is described as a user); a tap
+opens it through `open_target`. A failure shows its sentence with Retry (after a
+rate limit's wait). Tab, text, sort, pages and place survive a rotation and go when the screen is
+left; the directory is not restored after a process death.
+
+Starting a conversation (`app/NewRoom`: `NewRules`, `PeoplePicker`, `PickerLines`,
+`NewRoomForm`, `FormRules`; `ui/NewRoom`). The room list has a "new" button (a floating button,
+"Create new") while `abilities.create_direct`, `create_channel` or `create_private` is true; it
+opens a sheet with the entries the abilities allow: "New direct message", "New channel", "New
+private group". Each opens a screen over the room list (`NavState.create`, `Screen.New`, its
+model in `AppCore.newScreen`, kept across a rotation). The people picker under both asks
+`Account.find` with the text prefixed by `@` (the guide's people-only scope) after the search's
+pause, through its own `FindSearch` (one spotlight per account: it and the room list's search
+replace each other's waiting call, which ends `Cancelled`: the partial line with Retry). Its
+rows are the answer's people and the direct messages the user already has (a `@` search lists
+those as rooms of kind `Direct`; a direct room's `name` is the partner's user name), each user
+name once, never the user's own, only for the text on screen; each is named by its display name
+(a direct room's title) with the user name beside it. Its field takes 255 characters, so that
+the `@` query stays one the facade takes. A tap chooses a person or takes them back; chips show
+the chosen people, each with a remove button; a person is chosen once, and the picker takes at
+most seven others for a direct message (the facade's default; a server that allows fewer answers
+`InvalidArgument`, "Too many people for one direct message") and 100 members for a room. Start
+opens one person through `open_target(User)` and several through `open_target(Users)`, as any
+target ("Opening…" with the first name and "+N" for the others, then the room in the screen's
+place); the screen gives way to the open in one change, so a second tap opens nothing more
+(`ScreenRules.start`). The form of a channel or private group has the name, checked with
+`check_room_name` after a pause (the answer under the field: free, `Invalid`, `Taken`; an answer
+for an older text is ignored; a failed check says why, with Retry after a rate limit's wait),
+the topic, the members, and "Read-only" and "Broadcast" with the desktop's help sentences
+(broadcast turns read-only on and holds it; switched off it leaves read-only on, as the
+desktop's dialog). The name takes 256 characters and the topic 1,000 (the facade's limits).
+Create takes a tap only for a name checked `Ok` as it stands; it calls `create_room`, shows busy
+(no shorter timeout of the app's: the facade may take ten seconds) until the screen gives way,
+and opens the new room by its id once the facade answered, through `open_target(Room)` with the
+name as the "Opening…" title, which does not wait for the list's row (nothing is shown as
+created before; a failure to open it says why there). `NameTaken` and `NameInvalid` show under
+the name, `NotAllowed` says the user may not create rooms; after `Network`, `Timeout`,
+`RateLimited` or `Server` the form says that the room may have been created and to look for it
+in the room list, and Create stays off until the name is changed and checked again (a room that
+was made answers `Taken`). The form's fields (name, topic, members, switches) survive a rotation
+and a process death (`SavedNav.form`, the activity's state, within the limits above); the busy
+state does not, nor does the direct message's screen (the room list shows). A form restored
+before its account is back gets its model once the account is there, and its name is checked
+once the account is signed in again.
+
+Not there yet: message search, teams and discussions, encrypted rooms, room details (members,
+leave, favourite, notifications), a user's profile card, and a message's `https` permalink in
+the app (it opens in the browser: the facade does not say which link is a permalink of the
+server).
 
 ## Pictures and files
 
@@ -405,9 +532,9 @@ the app strips no EXIF (the server's setting does).
   Rocket.Chat's default letter avatars are read for their colour and letter, `LetterAvatars`, and
   drawn by the app; an empty avatar address draws the placeholder without a download. A
   `rocketchat://room` link opens its room by id, or by the path's room name against the rows'
-  `room_name` (then their shown name), as the desktop does; "not in your list" only once the
-  facade says the list is loaded (`RoomListSnapshot.loaded`, which also tells "loading" from "no
-  rooms"). A folded section's header shows the facade's mark (`RoomSection.folded`).
+  `room_name` (then their shown name), as the desktop does; once the facade says the list is
+  loaded (`RoomListSnapshot.loaded`, which also tells "loading" from "no rooms") a room it lacks
+  is opened through `open_target` (Finding and starting conversations). A folded section's header shows the facade's mark (`RoomSection.folded`).
 - The room (`ui/RoomScreen`, `ui/MessageRow`): one `RoomSession` per room screen in `AppCore`
   (`app/RoomSession`: the `Room` handle opened once the account's list knows the room and
   detached when the screen is left for good, so a rotation keeps it), its timeline turned into

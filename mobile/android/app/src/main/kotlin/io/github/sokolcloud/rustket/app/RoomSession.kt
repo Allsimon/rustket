@@ -107,6 +107,12 @@ interface RoomHandle {
     /** The ids of the handle's uploads as last published (`Room.uploads()`). */
     fun uploadIds(): List<String>
 
+    /** The room's id (`Room.rid`): what a handle opened from a target is. */
+    fun rid(): String
+
+    /** Joins the previewed room (`Room.join`), with the join code when the room asks for one. */
+    suspend fun join(code: String?)
+
     /** Ends the handle: no callback starts afterwards; releases the object. */
     fun detach()
 }
@@ -160,6 +166,10 @@ class FfiRoomHandle(private val room: Room) : RoomHandle {
     override fun discardUpload(id: String) = room.discardUpload(id)
 
     override fun uploadIds(): List<String> = room.uploads().map { it.id }
+
+    override fun rid(): String = room.rid()
+
+    override suspend fun join(code: String?) = room.join(code)
 
     override fun detach() {
         room.detach()
@@ -271,10 +281,16 @@ class RoomSession(
     private val stage: suspend (PickedItem, Long?, () -> Boolean) -> StagedCopy = { _, _, _ -> throw IOException("no staging") },
     /** Deletes a staged copy's directory (off the main thread). */
     private val deleteCopy: (File) -> Unit = {},
+    /**
+     * A handle opened from a target before this session (`open_target`, [TargetSession]): the
+     * session takes it instead of calling [open]; one it never took is detached by [close].
+     */
+    private val opened: OpenedHandle? = null,
 ) {
-    private val flows = RoomFlows()
+    private val flows = opened?.flows ?: RoomFlows()
     private val lock = Any()
     private var handle: RoomHandle? = null
+    private var openedTaken = false
     private var closed = false
     private var wanted = false
     private var applied = false
@@ -320,6 +336,19 @@ class RoomSession(
     init {
         if (focusRow != null) reporter.pause()
     }
+
+    /**
+     * The room was opened from a target ([opened]): it may be a room the account's list does
+     * not have (a preview), so its screen does not wait for the list or leave when the list
+     * lacks it.
+     */
+    val fromTarget: Boolean get() = opened != null
+
+    /** The room is a preview now: the facade's header says the user is not a member. */
+    val preview: Boolean get() = flows.timeline.value?.header?.send == SendAvailability.NOT_JOINED
+
+    /** Joining the room of a preview (the bar in place of the composer). */
+    val joining = JoinAction(scope, { synchronized(lock) { handle.takeUnless { closed } } }, log)
 
     /** A thread's "Also send to channel" box. */
     val alsoSend = AlsoSendBox()
@@ -551,7 +580,13 @@ class RoomSession(
     private suspend fun openHandle() {
         if (synchronized(lock) { closed }) return
         val h = try {
-            open(flows)
+            if (opened != null) {
+                synchronized(lock) {
+                    if (closed || openedTaken) null else opened.handle.also { openedTaken = true }
+                } ?: return
+            } else {
+                open(flows)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: FfiException) {
@@ -1090,7 +1125,10 @@ class RoomSession(
             closed = true
             applied = false
             visibleFlow.value = false
-            handle.also { handle = null }
+            // A handle opened from a target that the session never took goes too.
+            val untaken = opened?.handle?.takeUnless { openedTaken }
+            openedTaken = true
+            handle.also { handle = null } ?: untaken
         }
         actions.close()
         sheet.close()

@@ -30,8 +30,12 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.sokolcloud.rustket.app.BuildLine
+import io.github.sokolcloud.rustket.app.Chosen
 import io.github.sokolcloud.rustket.app.DraftRules
+import io.github.sokolcloud.rustket.app.FormFields
 import io.github.sokolcloud.rustket.app.LinkGate
+import io.github.sokolcloud.rustket.app.NewKind
+import io.github.sokolcloud.rustket.app.OpenNew
 import io.github.sokolcloud.rustket.app.OpenRoom
 import io.github.sokolcloud.rustket.app.OpenThread
 import io.github.sokolcloud.rustket.app.OpenThreadList
@@ -101,7 +105,7 @@ class MainActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         // Ids: the workspace, the room on screen, the account screen.
-        val nav = SavedNav.of(core.nav.value, core.threadListQuery())
+        val nav = core.savedNav()
         outState.putString(KEY_SELECTED, nav.selected)
         outState.putString(KEY_ROOM_SERVER, nav.room?.serverId)
         outState.putString(KEY_ROOM, nav.room?.rid)
@@ -121,6 +125,19 @@ class MainActivity : ComponentActivity() {
         // And what it quotes, so that a restored draft does not lose the quote it answers.
         putQuotes(outState, ROOM, nav.room?.let(core::quotes).orEmpty())
         putEdit(outState, ROOM, nav.room?.let(core::edit))
+        // The form of a new channel or private group, with its fields (the user typed them).
+        nav.create?.let { c ->
+            outState.putString(KEY_NEW_SERVER, c.serverId)
+            outState.putString(KEY_NEW_KIND, c.kind.name)
+            nav.form?.let { f ->
+                outState.putString(KEY_NEW_NAME, f.name)
+                outState.putString(KEY_NEW_TOPIC, f.topic)
+                outState.putStringArray(KEY_NEW_MEMBERS, f.members.map { it.username }.toTypedArray())
+                outState.putStringArray(KEY_NEW_MEMBER_TITLES, f.members.map { it.title }.toTypedArray())
+                outState.putBoolean(KEY_NEW_READ_ONLY, f.readOnly)
+                outState.putBoolean(KEY_NEW_BROADCAST, f.broadcast)
+            }
+        }
         // The same of the thread on screen, which has a composer of its own.
         nav.thread?.let { t ->
             outState.putString(KEY_THREAD_DRAFT, DraftRules.forSavedState(core.threadDraft(t)))
@@ -174,6 +191,27 @@ class MainActivity : ComponentActivity() {
                 filter = ThreadFilter.entries.firstOrNull { it.name == state.getString(KEY_THREAD_LIST_FILTER) } ?: ThreadFilter.ALL,
                 text = state.getString(KEY_THREAD_LIST_TEXT).orEmpty(),
             ),
+            create = readCreate(state),
+            form = readForm(state),
+        )
+    }
+
+    private fun readCreate(state: Bundle): OpenNew? {
+        val server = state.getString(KEY_NEW_SERVER) ?: return null
+        val kind = NewKind.entries.firstOrNull { it.name == state.getString(KEY_NEW_KIND) } ?: return null
+        return OpenNew(server, kind)
+    }
+
+    private fun readForm(state: Bundle): FormFields? {
+        val name = state.getString(KEY_NEW_NAME) ?: return null
+        val users = state.getStringArray(KEY_NEW_MEMBERS).orEmpty()
+        val titles = state.getStringArray(KEY_NEW_MEMBER_TITLES).orEmpty()
+        return FormFields(
+            name = name,
+            topic = state.getString(KEY_NEW_TOPIC).orEmpty(),
+            members = users.zip(titles).map { (u, t) -> Chosen(u, t) },
+            readOnly = state.getBoolean(KEY_NEW_READ_ONLY),
+            broadcast = state.getBoolean(KEY_NEW_BROADCAST),
         )
     }
 
@@ -289,6 +327,14 @@ private const val KEY_THREAD_LIST_FILTER = "nav.thread_list.filter"
 private const val KEY_THREAD_LIST_TEXT = "nav.thread_list.text"
 private const val KEY_DRAFT = "nav.room.draft"
 private const val KEY_THREAD_DRAFT = "nav.thread.draft"
+private const val KEY_NEW_SERVER = "nav.new.server"
+private const val KEY_NEW_KIND = "nav.new.kind"
+private const val KEY_NEW_NAME = "nav.new.name"
+private const val KEY_NEW_TOPIC = "nav.new.topic"
+private const val KEY_NEW_MEMBERS = "nav.new.members"
+private const val KEY_NEW_MEMBER_TITLES = "nav.new.member_titles"
+private const val KEY_NEW_READ_ONLY = "nav.new.read_only"
+private const val KEY_NEW_BROADCAST = "nav.new.broadcast"
 
 // Prefixes of a composer's keys: the room's ("nav.room.quote_ids", …) and the thread's.
 private const val ROOM = "nav.room."

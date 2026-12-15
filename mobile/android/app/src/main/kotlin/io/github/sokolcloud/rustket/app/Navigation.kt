@@ -60,6 +60,19 @@ data class NavState(
      * (or thread) shows.
      */
     val media: OpenMedia? = null,
+    /**
+     * A room being opened from a target (a search's row, the directory, a mention, a link), over
+     * the room list of its account; it gives way to [room] once the facade answered. Not saved.
+     */
+    val opening: OpenTarget? = null,
+    /** The directory of this server, over its room list. Not saved. */
+    val directory: String? = null,
+    /**
+     * The "new direct message" screen or the form of a new channel or private group, over the
+     * room list of its account. The form is saved with its fields; the direct message's screen
+     * is not.
+     */
+    val create: OpenNew? = null,
 )
 
 /**
@@ -74,17 +87,31 @@ data class SavedNav(
     val thread: OpenThread? = null,
     val threadList: OpenThreadList? = null,
     val listQuery: ThreadQuery? = null,
+    /** The form of a new channel or private group ([NavState.create]), never the direct message's screen. */
+    val create: OpenNew? = null,
+    /** That form's fields. */
+    val form: FormFields? = null,
 ) {
     companion object {
-        /** [query]: what the open thread list shows (its session's), null without a list. */
-        fun of(nav: NavState, query: ThreadQuery? = null) = SavedNav(
-            nav.selected,
-            nav.room,
-            nav.accountScreen,
-            nav.thread,
-            nav.threadList,
-            query?.takeIf { nav.threadList != null },
-        )
+        /**
+         * [query]: what the open thread list shows (its session's), null without a list.
+         * [preview]: the room on screen is one the user has not joined; it is not restored (its
+         * handle is all the app knows of it), the room list shows instead.
+         */
+        fun of(nav: NavState, query: ThreadQuery? = null, preview: Boolean = false, form: FormFields? = null): SavedNav {
+            val room = nav.room?.takeIf { !preview }
+            val create = nav.create?.takeIf { it.kind != NewKind.DIRECT }
+            return SavedNav(
+                nav.selected,
+                room,
+                nav.accountScreen,
+                nav.thread?.takeIf { room != null },
+                nav.threadList?.takeIf { room != null },
+                query?.takeIf { room != null && nav.threadList != null },
+                create,
+                form?.takeIf { create != null },
+            )
+        }
     }
 
     /**
@@ -98,6 +125,7 @@ data class SavedNav(
             accountScreen = accountScreen?.takeIf { it == selected },
             thread = thread,
             threadList = threadList,
+            create = create?.takeIf { it.serverId == selected && it.kind != NewKind.DIRECT },
         ),
     )
 }
@@ -121,6 +149,15 @@ sealed interface Screen {
 
     /** A room opened from the list (signed in or suspended). */
     data class Room(val serverId: String, val rid: String) : Screen
+
+    /** A room being opened from a target: "Opening…", or why it could not be opened. */
+    data class Opening(val serverId: String, val opening: OpenTarget) : Screen
+
+    /** The server's directory of channels, people and teams. */
+    data class Directory(val serverId: String) : Screen
+
+    /** A new direct message, or the form of a new channel or private group. */
+    data class New(val serverId: String, val kind: NewKind) : Screen
 
     /** The room's thread list over its room ([OpenThreadList]). */
     data class ThreadList(val serverId: String, val rid: String) : Screen {
@@ -159,6 +196,34 @@ object ScreenRules {
         if (n.threadList != null && n.threadList.room != n.room) n = n.copy(threadList = null)
         if (n.media != null && !mediaOver(n, n.media)) n = n.copy(media = null)
         return if (n.notices == null || n.notices == n.accountScreen) n else n.copy(notices = null)
+    }
+
+    /** [nav] with [opening] on screen over its account's room list. */
+    fun opening(nav: NavState, opening: OpenTarget): NavState = nav.copy(
+        selected = opening.serverId,
+        opening = opening,
+        room = null,
+        thread = null,
+        threadList = null,
+        accountScreen = null,
+        addServer = null,
+        diagnostics = false,
+    )
+
+    /**
+     * Start (or a created room) on the screen [from]: in one change the screen gives way to
+     * [opening]; unchanged when [from] is no longer on the navigation (a second tap, or the
+     * screen left meanwhile), so that one screen starts one open.
+     */
+    fun start(nav: NavState, from: OpenNew, opening: OpenTarget): NavState =
+        if (nav.create != from) nav else opening(nav, opening).copy(create = null)
+
+    /** The workspace whose room list [nav] puts in front (nothing over it), or null. */
+    fun listInFront(nav: NavState): String? {
+        val id = nav.selected ?: return null
+        val covered = nav.addServer != null || nav.diagnostics || nav.accountScreen == id || nav.room?.serverId == id ||
+            nav.opening?.serverId == id || nav.directory == id || nav.create?.serverId == id
+        return id.takeUnless { covered }
     }
 
     /**
@@ -243,6 +308,9 @@ object ScreenRules {
                     ?.let { Screen.Thread(id, it.rid, it.id, it.tmid) }
                     ?: nav.threadList?.takeIf { it.room == nav.room }?.let { Screen.ThreadList(id, it.rid) }
                     ?: Screen.Room(id, nav.room.rid)
+                nav.opening?.serverId == id -> Screen.Opening(id, nav.opening)
+                nav.directory == id -> Screen.Directory(id)
+                nav.create?.serverId == id -> Screen.New(id, nav.create.kind)
                 else -> Screen.Home(id)
             }
             is AccountPhase.Failed -> Screen.Failed(id, phase.error)
@@ -258,6 +326,9 @@ object ScreenRules {
         Screen.Diagnostics -> nav.copy(diagnostics = false)
         is Screen.AddServer -> if (screen.cancellable) nav.copy(addServer = null) else null
         is Screen.Room -> nav.copy(room = null, thread = null, threadList = null)
+        is Screen.Opening -> nav.copy(opening = null)
+        is Screen.Directory -> nav.copy(directory = null)
+        is Screen.New -> nav.copy(create = null)
         // Back to the thread list it was opened from, or to the room, as it was.
         is Screen.Thread -> nav.copy(thread = null)
         is Screen.ThreadList -> nav.copy(threadList = null, thread = null)

@@ -32,6 +32,8 @@ data class RichRun(
     /** The address to open on a tap: only one of [LinkRules.opens]. */
     val link: String? = null,
     val mention: MentionLook? = null,
+    /** What a tap on the mention opens ([MentionRules]); null for `@all`, `@here`, the user's own name and plain text. */
+    val target: AppTarget? = null,
     val emoji: Boolean = false,
     /** A timestamp: [text] is only a stand-in, the screen formats this in the device's zone and locale. */
     val timestampMs: Long? = null,
@@ -163,6 +165,7 @@ object RichRules {
                     MentionKind.ROOM -> MentionLook.ROOM
                 }
             },
+            target = s.mention?.let { MentionRules.target(it, me) },
             emoji = s.emoji != null,
             timestampMs = s.timestampMs.takeIf { formatTime == null },
         )

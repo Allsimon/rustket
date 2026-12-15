@@ -1,0 +1,329 @@
+package io.github.sokolcloud.rustket.app
+
+import io.github.sokolcloud.rustket.ffi.ErrorKind
+import io.github.sokolcloud.rustket.ffi.FfiException
+import io.github.sokolcloud.rustket.ffi.FindResults
+import io.github.sokolcloud.rustket.ffi.FoundPerson
+import io.github.sokolcloud.rustket.ffi.FoundRoom
+import io.github.sokolcloud.rustket.ffi.LocalizedText
+import io.github.sokolcloud.rustket.ffi.PresenceStatus
+import io.github.sokolcloud.rustket.ffi.RoomKind
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+/** One row of the search's "People" and "Other rooms" sections. */
+sealed interface FoundLine {
+    /** The list's key: one per person or room. */
+    val key: String
+
+    /** What a tap opens. */
+    val target: AppTarget
+
+    /** The title shown (and the "Opening…" screen's). */
+    val title: String
+
+    /** A person without a direct room in the list: [name] is the full name when the server gives one. */
+    data class Person(
+        val username: String,
+        val name: String?,
+        val avatarUrl: String,
+        val status: PresenceStatus?,
+    ) : FoundLine {
+        override val key: String get() = "p:$username"
+        override val target: AppTarget get() = AppTarget.User(username)
+        override val title: String get() = name?.takeIf { it.isNotBlank() } ?: username
+    }
+
+    /** A room that is not among the list's rows: hidden, archived, or not joined. */
+    data class Room(
+        val rid: String,
+        val kind: RoomKind,
+        override val title: String,
+        val avatarUrl: String,
+        val joined: Boolean,
+        val hidden: Boolean,
+        val archived: Boolean,
+    ) : FoundLine {
+        override val key: String get() = "r:$rid"
+        override val target: AppTarget get() = AppTarget.Room(rid)
+    }
+}
+
+/**
+ * What the search adds to the list's own rows: [mine], the user's own visible rooms the list's
+ * filter did not show (the core matches more loosely, as the desktop's switcher), listed with
+ * the user's rooms; then the sections "People" and "Other rooms" (hidden, archived, not joined).
+ */
+data class FindSections(
+    val people: List<FoundLine.Person>,
+    val rooms: List<FoundLine.Room>,
+    val mine: List<FoundLine.Room> = emptyList(),
+) {
+    val empty: Boolean get() = people.isEmpty() && rooms.isEmpty() && mine.isEmpty()
+
+    companion object {
+        val EMPTY = FindSections(emptyList(), emptyList())
+    }
+}
+
+/** Texts cut to what a field takes. */
+object TextLimits {
+    /** [text] cut to at most [max] characters (code points), never inside a surrogate pair. */
+    fun cut(text: String, max: Int): String =
+        if (text.length <= max || text.codePointCount(0, text.length) <= max) text else text.substring(0, text.offsetByCodePoints(0, max))
+}
+
+object FindRules {
+    /** The facade's longest search text, in characters; a longer one is not asked. */
+    const val MAX_TEXT = 256
+
+    /**
+     * The sections of [results] under the list's rows ([listed]: the room ids the list shows;
+     * [partner]: whether the list shows a direct room with a user name), in the facade's order,
+     * each person and room once (the server may repeat a row): people without a direct room the
+     * list shows, rooms the list does not show, the user's own visible ones apart ([FindSections.mine]).
+     */
+    fun sections(results: FindResults?, partner: (String) -> Boolean = { false }, listed: (String) -> Boolean): FindSections {
+        if (results == null) return FindSections.EMPTY
+        val people = results.people
+            .filter { p -> p.directRid?.let(listed) != true && !partner(p.user.username) }
+            .distinctBy { it.user.username }
+            .map(::person)
+        val (mine, rooms) = results.rooms
+            .filter { r -> !listed(r.rid) }
+            .distinctBy { it.rid }
+            .map(::room)
+            .partition { it.joined && !it.hidden && !it.archived }
+        return FindSections(people, rooms, mine)
+    }
+
+    fun person(p: FoundPerson) = FoundLine.Person(p.user.username, p.user.name, p.user.avatarUrl, p.user.status)
+
+    fun room(r: FoundRoom) = FoundLine.Room(r.rid, r.kind, r.title, r.avatarUrl, r.joined, r.hidden, r.archived)
+
+    /** A found room's mark: archived, hidden, or not joined (none for a room of the user's own, [FindSections.mine]). */
+    fun mark(room: FoundLine.Room): LocalizedText? = when {
+        room.archived -> text("quick_switcher.archived")
+        room.hidden -> text("quick_switcher.hidden")
+        !room.joined -> text("quick_switcher.not_joined")
+        else -> null
+    }
+
+    /** Whether [text] (trimmed) is one the facade takes. */
+    fun askable(text: String): Boolean = text.isNotEmpty() && text.codePointCount(0, text.length) <= MAX_TEXT
+}
+
+/**
+ * What the search's sections show for [text] (the trimmed text they belong to; empty: nothing):
+ * [results] the last answer for exactly this text, [asking] while one is on its way, [partial]
+ * when the server's part is missing (a partial answer or a failure) with a Retry that takes a tap
+ * once [canRetry].
+ */
+data class FindState(
+    val text: String = "",
+    val results: FindResults? = null,
+    val asking: Boolean = false,
+    val partial: Boolean = false,
+    val canRetry: Boolean = false,
+) {
+    companion object {
+        val NONE = FindState()
+    }
+}
+
+/**
+ * The room list search's people and rooms (`Account.find`), asked after the same pause as the
+ * list's filter ([pauseMs]). A new text drops the rows of the old one at once and cancels its
+ * call; only the answer of the latest request for the text on screen is shown. A partial answer
+ * (also a `Cancelled` one: the facade replaced the call with another search's) shows its rows and
+ * offers Retry, after the facade's wait when it gave one; nothing is asked again by itself except
+ * once by [again]. The text is never logged.
+ */
+class FindSearch(
+    private val scope: CoroutineScope,
+    private val pauseMs: Long,
+    private val find: suspend (String) -> FindResults,
+    private val log: (String) -> Unit,
+) {
+    private val lock = Any()
+    private var seq = 0L
+    private var job: Job? = null
+    private var waitJob: Job? = null
+    private val stateFlow = MutableStateFlow(FindState.NONE)
+
+    val state: StateFlow<FindState> = stateFlow.asStateFlow()
+
+    /** The field holds [typed]; asked once typing pauses. */
+    fun typed(typed: String) = synchronized(lock) {
+        val text = typed.trim()
+        if (text == stateFlow.value.text) return
+        ask(text, pause = true)
+    }
+
+    /**
+     * The search came back to the front with its text (a room opened from it was left): the
+     * text is asked again after the pause, as a typed one, one request; the rows stay until
+     * the answer. Nothing for a text the facade does not take.
+     */
+    fun again() = synchronized(lock) {
+        val s = stateFlow.value
+        if (!FindRules.askable(s.text)) return
+        ask(s.text, pause = true, keep = s.results)
+    }
+
+    /** Asks again for the text on screen, now (the Retry of a partial answer). */
+    fun retry() = synchronized(lock) {
+        val s = stateFlow.value
+        if (!s.partial || !s.canRetry || s.asking) return
+        ask(s.text, pause = false, keep = s.results)
+    }
+
+    /** The search closed: nothing more is shown or asked. */
+    fun close() = synchronized(lock) {
+        seq++
+        job?.cancel()
+        waitJob?.cancel()
+        stateFlow.value = FindState.NONE
+    }
+
+    /** Under [lock]. */
+    private fun ask(text: String, pause: Boolean, keep: FindResults? = null) {
+        val mine = ++seq
+        job?.cancel()
+        waitJob?.cancel()
+        if (!FindRules.askable(text)) {
+            stateFlow.value = FindState(text)
+            return
+        }
+        stateFlow.value = FindState(text, results = keep, asking = true)
+        job = scope.launch {
+            if (pause) delay(pauseMs)
+            val answer = try {
+                Result.success(find(text))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: FfiException) {
+                Result.failure(e)
+            }
+            synchronized(lock) {
+                if (mine != seq) return@launch
+                answer.fold(
+                    onSuccess = { r ->
+                        stateFlow.value = FindState(text, r, asking = false, partial = !r.complete, canRetry = r.retryAfterMs == null)
+                        if (!r.complete) r.retryAfterMs?.let { waitRetry(mine, it.toLong()) }
+                    },
+                    onFailure = { e ->
+                        val info = ErrorText.info(e as FfiException)
+                        if (info.kind == ErrorKind.Cancelled) {
+                            // Replaced by a newer call of the account's (another search): the
+                            // server's part is missing for this text, which Retry asks again.
+                            stateFlow.update { it.copy(asking = false, partial = true, canRetry = true) }
+                            return@fold
+                        }
+                        log("find failed: ${e.javaClass.simpleName}")
+                        val wait = (info.kind as? ErrorKind.RateLimited)?.retryAfterMs
+                        stateFlow.update { it.copy(asking = false, partial = true, canRetry = wait == null) }
+                        wait?.let { waitRetry(mine, it.toLong()) }
+                    },
+                )
+            }
+        }
+    }
+
+    /** Under [lock]: Retry takes a tap once the facade's wait is over (it asks nothing by itself). */
+    private fun waitRetry(mine: Long, ms: Long) {
+        waitJob = scope.launch {
+            delay(ms)
+            synchronized(lock) { if (mine == seq) stateFlow.update { it.copy(canRetry = true) } }
+        }
+    }
+}
+
+/** One line of the room list while the search field has text. */
+sealed interface SearchItem {
+    val key: String
+
+    /** A line of the account's own list for this filter. */
+    data class Own(val item: RoomItem) : SearchItem {
+        override val key: String get() = item.key
+    }
+
+    /** The own list is being computed for this filter. */
+    data object Waiting : SearchItem {
+        override val key: String get() = "find:waiting"
+    }
+
+    /** A section's title ("People", "Other rooms"). */
+    data class Title(val text: LocalizedText, override val key: String) : SearchItem
+
+    data class Found(val line: FoundLine) : SearchItem {
+        override val key: String get() = "f:" + line.key
+    }
+
+    /** The server is being asked (a quiet progress line). */
+    data object Asking : SearchItem {
+        override val key: String get() = "find:asking"
+    }
+
+    /** The server's part is missing: "Could not ask the server" with Retry ([canRetry]: it takes a tap). */
+    data class Partial(val canRetry: Boolean) : SearchItem {
+        override val key: String get() = "find:partial"
+    }
+
+    /** Nothing at all for this text. */
+    data object Nothing : SearchItem {
+        override val key: String get() = "find:nothing"
+    }
+}
+
+object SearchLines {
+    /**
+     * The lines for [filter] (the field's text): the own list's ([content], as [ListRules.content]
+     * judged it), then the found people and rooms of [find] only while it is for this very text
+     * (trimmed), never a previous text's. [listed]: whether the list shows a room id (the found
+     * rows leave those out); [partner]: whether it shows a direct room with a user name (that
+     * person is not offered again). The user's own rooms the filter did not show come right
+     * after the own rows.
+     */
+    fun of(
+        content: ListContent,
+        find: FindState,
+        filter: String,
+        partner: (String) -> Boolean = { false },
+        listed: (String) -> Boolean,
+    ): List<SearchItem> {
+        val text = filter.trim()
+        val out = ArrayList<SearchItem>()
+        when (content) {
+            is ListContent.Rooms -> content.view.items.mapTo(out) { SearchItem.Own(it) }
+            ListContent.Searching, ListContent.Loading -> out += SearchItem.Waiting
+            ListContent.NothingFound, ListContent.NoRooms -> Unit
+        }
+        val mine = find.text == text
+        val sections = if (mine) FindRules.sections(find.results, partner, listed) else FindSections.EMPTY
+        sections.mine.mapTo(out) { SearchItem.Found(it) }
+        if (sections.people.isNotEmpty()) {
+            out += SearchItem.Title(text("room_composer.ac.people"), "find:people")
+            sections.people.mapTo(out) { SearchItem.Found(it) }
+        }
+        if (sections.rooms.isNotEmpty()) {
+            out += SearchItem.Title(text("mobile.find.other_rooms"), "find:rooms")
+            sections.rooms.mapTo(out) { SearchItem.Found(it) }
+        }
+        // A text not answered yet (or not asked yet: the pause) shows the quiet line too.
+        val asking = if (mine) find.asking else FindRules.askable(text)
+        when {
+            asking -> out += SearchItem.Asking
+            mine && find.partial -> out += SearchItem.Partial(find.canRetry)
+        }
+        if (out.isEmpty()) out += SearchItem.Nothing
+        return out
+    }
+}

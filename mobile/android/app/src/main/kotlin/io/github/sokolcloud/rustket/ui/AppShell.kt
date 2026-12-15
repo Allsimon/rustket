@@ -58,6 +58,9 @@ import io.github.sokolcloud.rustket.app.AccountEntry
 import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.OpenRoom
 import io.github.sokolcloud.rustket.app.RoomPhase
+import io.github.sokolcloud.rustket.app.DirectoryRules
+import io.github.sokolcloud.rustket.app.NewRules
+import io.github.sokolcloud.rustket.app.NewScreen
 import io.github.sokolcloud.rustket.app.RoomScreenRules
 import io.github.sokolcloud.rustket.app.RoomScreenState
 import io.github.sokolcloud.rustket.app.SearchState
@@ -100,7 +103,14 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
         var removing by rememberSaveable { mutableStateOf<String?>(null) }
         var prefsOpen by rememberSaveable { mutableStateOf(false) }
         // The sheet belongs to the list: leaving it (a link opening a room) closes it.
-        LaunchedEffect(screen is Screen.Home) { if (screen !is Screen.Home) prefsOpen = false }
+        // The "new" sheet too.
+        var newOpen by rememberSaveable { mutableStateOf(false) }
+        LaunchedEffect(screen is Screen.Home) {
+            if (screen !is Screen.Home) {
+                prefsOpen = false
+                newOpen = false
+            }
+        }
         val snackbar = remember { SnackbarHostState() }
         Messages(core, snackbar)
         val search = entry?.let { e -> key(e) { e.search.collectAsStateWithLifecycle().value } }
@@ -125,6 +135,7 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
                         // "add server" or a room.
                         val removable = entry?.takeIf {
                             screen !is Screen.AddServer && screen !is Screen.Room && screen !is Screen.Thread &&
+                                screen !is Screen.Opening && screen !is Screen.Directory && screen !is Screen.New &&
                                 screen !is Screen.ThreadList && screen !is Screen.Viewer && screen !is Screen.Video
                         }
                         WorkspaceMenu(core, title, accounts, entry, removable, onRemove = { removing = it.serverId })
@@ -146,7 +157,7 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
                     )
                     screen is Screen.Room && roomState != null -> TopAppBar(
                         navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.backFrom(screen) } },
-                        title = { RoomTitle(core, screen.serverId, roomState) },
+                        title = { RoomTitle(core, screen.serverId, screen.rid, roomState) },
                         actions = { ThreadsAction(core, screen) },
                     )
                     screen is Screen.Thread && roomState != null -> TopAppBar(
@@ -157,6 +168,32 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
                     screen is Screen.ThreadList && roomState != null -> TopAppBar(
                         navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.backFrom(screen) } },
                         title = { ThreadListTitle(roomState) },
+                    )
+                    screen is Screen.Opening -> TopAppBar(
+                        navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
+                        title = { Text(screen.opening.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    )
+                    screen is Screen.Directory -> TopAppBar(
+                        navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
+                        title = {
+                            Text(
+                                str(R.string.directory_title),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.semantics { heading() },
+                            )
+                        },
+                    )
+                    screen is Screen.New -> TopAppBar(
+                        navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
+                        title = {
+                            Text(
+                                tr(NewRules.title(screen.kind)),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.semantics { heading() },
+                            )
+                        },
                     )
                     screen is Screen.Account -> TopAppBar(
                         navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
@@ -176,6 +213,14 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
                     else -> TopAppBar(title = switcher)
                 }
             },
+            // The "new" button: on the list (not its search) while the abilities allow an entry.
+            floatingActionButton = {
+                if (screen is Screen.Home && entry != null && search == null && timed != null &&
+                    NewRules.offered(timed.snapshot.abilities)
+                ) {
+                    NewButton { newOpen = true }
+                }
+            },
             // Above the keyboard, where a sentence can be read.
             snackbarHost = { SnackbarHost(snackbar, modifier = Modifier.imePadding()) },
         ) { padding ->
@@ -188,6 +233,17 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
         val shownPrefs = prefs
         if (prefsOpen && shownPrefs != null && screen is Screen.Home) {
             PrefsSheet(shownPrefs, onChange = core::setPrefs, onDismiss = { prefsOpen = false })
+        }
+        val newEntries = timed?.snapshot?.abilities?.let(NewRules::entries).orEmpty()
+        if (newOpen && screen is Screen.Home && entry != null && newEntries.isNotEmpty()) {
+            NewSheet(
+                newEntries,
+                onPick = { kind ->
+                    newOpen = false
+                    core.openNew(entry.serverId, kind)
+                },
+                onDismiss = { newOpen = false },
+            )
         }
 
         // A confirmation shows over the account's screens, from its state (never from a notice
@@ -218,8 +274,11 @@ private fun roomState(core: AppCore, entry: AccountEntry, rid: String): RoomScre
     val view by entry.view.collectAsStateWithLifecycle()
     val openRow by entry.openRow.collectAsStateWithLifecycle()
     val session by core.session.collectAsStateWithLifecycle()
-    val phase = session?.takeIf { it.key == OpenRoom(entry.serverId, rid) }?.phase?.collectAsStateWithLifecycle()?.value
-    RoomScreenRules.state(rid, view, openRow, held = phase == RoomPhase.Open)
+    val s = session?.takeIf { it.key == OpenRoom(entry.serverId, rid) }
+    val phase = s?.phase?.collectAsStateWithLifecycle()?.value
+    // A room opened from a target shows without a row of the list (a preview) until the facade closes it.
+    val fromTarget = s?.fromTarget == true && phase !is RoomPhase.Closed
+    RoomScreenRules.state(rid, view, openRow, held = phase == RoomPhase.Open, fromTarget = fromTarget)
 }
 
 @Composable
@@ -294,6 +353,9 @@ private fun Body(
         is Screen.Login -> screen.serverId
         is Screen.Home -> screen.serverId
         is Screen.Room -> screen.serverId
+        is Screen.Opening -> screen.serverId
+        is Screen.Directory -> screen.serverId
+        is Screen.New -> screen.serverId
         is Screen.Thread -> screen.serverId
         is Screen.ThreadList -> screen.serverId
         is Screen.Account -> screen.serverId
@@ -342,6 +404,10 @@ private fun Screens(
         is Screen.Login -> if (entry != null && timed != null) LoginScreen(core, entry, timed.snapshot, padding)
         is Screen.Home -> if (entry != null && timed != null) RoomListScreen(core, entry, timed, listState, padding)
         is Screen.Room -> if (roomState != null && entry != null) RoomScreen(core, entry, screen, roomState, covered, padding)
+        // Keyed: another open is a screen of its own.
+        is Screen.Opening -> key(screen.opening.id) { OpeningScreen(core, screen, padding) }
+        is Screen.Directory -> if (entry != null) DirectoryScreen(core, entry, padding)
+        is Screen.New -> NewScreenBody(core, screen, padding)
         // Keyed: another thread is a screen of its own.
         is Screen.Thread -> if (roomState != null && entry != null) {
             key(screen.key) { ThreadScreen(core, entry, screen, roomState, covered, padding) }
@@ -414,6 +480,17 @@ private fun WorkspaceItems(
             )
         }
         if (accounts.isNotEmpty()) HorizontalDivider()
+        // The directory, where the user's roles allow a part of it (the facade's abilities).
+        val abilities = selected?.let { e -> key(e) { e.timed.collectAsStateWithLifecycle().value.snapshot.abilities } }
+        if (selected != null && abilities != null && DirectoryRules.offered(abilities)) {
+            DropdownMenuItem(
+                text = { Text(str(R.string.directory_title)) },
+                onClick = {
+                    onClose()
+                    core.openDirectory(selected.serverId)
+                },
+            )
+        }
         DropdownMenuItem(
             text = { Text(str(R.string.rail_add_server)) },
             onClick = {
@@ -459,5 +536,16 @@ private fun Messages(core: AppCore, snackbar: SnackbarHostState) {
         )
         core.consumeMessage(first.id)
         if (result == SnackbarResult.ActionPerformed && action != null) core.act(action)
+    }
+}
+
+/** The new direct message's screen or the new room's form, once its model is there. */
+@Composable
+private fun NewScreenBody(core: AppCore, screen: Screen.New, padding: PaddingValues) {
+    val model by core.newScreen.collectAsStateWithLifecycle()
+    when (val m = model?.takeIf { it.key.serverId == screen.serverId && it.key.kind == screen.kind }) {
+        is NewScreen.Direct -> NewDirectScreen(core, screen.serverId, m, padding)
+        is NewScreen.Room -> NewRoomScreen(core, screen.serverId, m, padding)
+        null -> Unit
     }
 }
