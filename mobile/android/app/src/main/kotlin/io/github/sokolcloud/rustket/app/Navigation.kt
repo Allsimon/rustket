@@ -33,6 +33,22 @@ data class OpenThreadList(val serverId: String, val rid: String) {
     val room: OpenRoom get() = OpenRoom(serverId, rid)
 }
 
+/**
+ * The search of room [rid]'s messages of account [serverId], over the room's screen. [front]: the
+ * search is on screen; false while a hit of the room is shown in the room under it (Back from the
+ * room brings the search back as it was).
+ */
+data class OpenSearch(val serverId: String, val rid: String, val front: Boolean = true) {
+    val room: OpenRoom get() = OpenRoom(serverId, rid)
+}
+
+/**
+ * A room under the one on screen ([NavState.below]): what it showed when a room was opened from
+ * inside it (a mention, a link), so that Back returns there: the room, and the thread or the
+ * thread list that was over it.
+ */
+data class RoomLayer(val room: OpenRoom, val thread: OpenThread? = null, val threadList: OpenThreadList? = null)
+
 /** What the user chose to look at; the screen itself follows from this and the core's state. */
 data class NavState(
     val selected: String? = null,
@@ -73,6 +89,18 @@ data class NavState(
      * is not.
      */
     val create: OpenNew? = null,
+    /**
+     * The rooms under [room] (or under [opening] while a room opened from inside one opens), the
+     * oldest first, all of [room]'s account: Back returns to the last ([ScreenRules.back]). With
+     * [room] at most [ScreenRules.MAX_ROOMS] rooms, each once. Empty for a room opened from the
+     * list, its search, the directory or "new".
+     */
+    val below: List<RoomLayer> = emptyList(),
+    /**
+     * The search of [room]'s messages (only while [room] is its room: [ScreenRules.normal]); a
+     * thread opened from one of its hits goes over it. Saved with its text, never its hits.
+     */
+    val search: OpenSearch? = null,
 )
 
 /**
@@ -91,25 +119,47 @@ data class SavedNav(
     val create: OpenNew? = null,
     /** That form's fields. */
     val form: FormFields? = null,
+    /** The rooms under [room] ([NavState.below]), the oldest first, by id only. */
+    val below: List<OpenRoom> = emptyList(),
+    /** The search over [room] ([NavState.search]) and the text in its field; never a hit. */
+    val search: OpenSearch? = null,
+    val searchText: String? = null,
 ) {
     companion object {
         /**
          * [query]: what the open thread list shows (its session's), null without a list.
          * [preview]: the room on screen is one the user has not joined; it is not restored (its
-         * handle is all the app knows of it), the room list shows instead.
+         * handle is all the app knows of it): the room under it shows instead, or the room list.
+         * [previews]: the rooms under it that are previews, left out the same way. An open under
+         * way is not restored either: the room under it shows. [searchText]: what the field of
+         * the search over the room holds.
          */
-        fun of(nav: NavState, query: ThreadQuery? = null, preview: Boolean = false, form: FormFields? = null): SavedNav {
-            val room = nav.room?.takeIf { !preview }
+        fun of(
+            nav: NavState,
+            query: ThreadQuery? = null,
+            preview: Boolean = false,
+            form: FormFields? = null,
+            previews: Set<OpenRoom> = emptySet(),
+            searchText: String? = null,
+        ): SavedNav {
+            val top = nav.room?.takeIf { !preview }
+            val under = nav.below.map { it.room }.filter { it !in previews }
+            val room = top ?: under.lastOrNull()
+            val below = if (top != null) under else under.dropLast(1)
             val create = nav.create?.takeIf { it.kind != NewKind.DIRECT }
+            val search = nav.search?.takeIf { top != null && it.room == top }
             return SavedNav(
                 nav.selected,
                 room,
                 nav.accountScreen,
-                nav.thread?.takeIf { room != null },
-                nav.threadList?.takeIf { room != null },
-                query?.takeIf { room != null && nav.threadList != null },
+                nav.thread?.takeIf { top != null },
+                nav.threadList?.takeIf { top != null },
+                query?.takeIf { top != null && nav.threadList != null },
                 create,
                 form?.takeIf { create != null },
+                below,
+                search,
+                searchText?.takeIf { search != null },
             )
         }
     }
@@ -118,16 +168,21 @@ data class SavedNav(
      * [nav] with this restored; a room or account screen only for the restored workspace, a
      * thread and a thread list only over their room.
      */
-    fun applyTo(nav: NavState): NavState = ScreenRules.normal(
-        nav.copy(
-            selected = selected,
-            room = room?.takeIf { it.serverId == selected },
-            accountScreen = accountScreen?.takeIf { it == selected },
-            thread = thread,
-            threadList = threadList,
-            create = create?.takeIf { it.serverId == selected && it.kind != NewKind.DIRECT },
-        ),
-    )
+    fun applyTo(nav: NavState): NavState {
+        val room = room?.takeIf { it.serverId == selected }
+        return ScreenRules.normal(
+            nav.copy(
+                selected = selected,
+                room = room,
+                accountScreen = accountScreen?.takeIf { it == selected },
+                thread = thread,
+                threadList = threadList,
+                create = create?.takeIf { it.serverId == selected && it.kind != NewKind.DIRECT },
+                below = if (room == null) emptyList() else ScreenRules.bounded(below.filter { it.serverId == selected && it != room }.distinct().map(::RoomLayer)),
+                search = search?.takeIf { it.room == room },
+            ),
+        )
+    }
 }
 
 sealed interface Screen {
@@ -164,7 +219,12 @@ sealed interface Screen {
         val key: OpenThreadList get() = OpenThreadList(serverId, rid)
     }
 
-    /** A thread over its room ([OpenThread]), or over the room's thread list. */
+    /** The search of a room's messages over its room ([OpenSearch]). */
+    data class Search(val serverId: String, val rid: String) : Screen {
+        val room: OpenRoom get() = OpenRoom(serverId, rid)
+    }
+
+    /** A thread over its room ([OpenThread]), or over the room's thread list or search. */
     data class Thread(val serverId: String, val rid: String, val id: String, val tmid: String = id) : Screen {
         val key: OpenThread get() = OpenThread(serverId, rid, id, tmid)
     }
@@ -194,12 +254,44 @@ object ScreenRules {
     fun normal(nav: NavState): NavState {
         var n = if (nav.thread == null || nav.thread.room == nav.room) nav else nav.copy(thread = null)
         if (n.threadList != null && n.threadList.room != n.room) n = n.copy(threadList = null)
+        if (n.search != null && n.search.room != n.room) n = n.copy(search = null)
         if (n.media != null && !mediaOver(n, n.media)) n = n.copy(media = null)
+        n = normalBelow(n)
         return if (n.notices == null || n.notices == n.accountScreen) n else n.copy(notices = null)
     }
 
-    /** [nav] with [opening] on screen over its account's room list. */
-    fun opening(nav: NavState, opening: OpenTarget): NavState = nav.copy(
+    /** The rooms under the room (or the open) on screen: only of its account, never it, each once, bounded; none under the list. */
+    private fun normalBelow(nav: NavState): NavState {
+        if (nav.below.isEmpty()) return nav
+        val serverId = nav.room?.serverId ?: nav.opening?.serverId ?: return nav.copy(below = emptyList())
+        val seen = HashSet<OpenRoom>()
+        nav.room?.let { seen += it }
+        // The newest layer of a room wins (the oldest are dropped first).
+        val kept = nav.below.asReversed().filter { it.room.serverId == serverId && seen.add(it.room) }.asReversed()
+        val below = bounded(kept)
+        return if (below == nav.below) nav else nav.copy(below = below)
+    }
+
+    /** At most this many rooms on the stack, the one on screen included ([NavState.below]). */
+    const val MAX_ROOMS = 8
+
+    /** [below] without its oldest rooms beyond [MAX_ROOMS] with the one on screen. */
+    fun bounded(below: List<RoomLayer>): List<RoomLayer> = if (below.size < MAX_ROOMS) below else below.takeLast(MAX_ROOMS - 1)
+
+    /** [nav]'s room on screen as it is (with its thread or thread list) put under the next one. */
+    private fun pushed(nav: NavState): List<RoomLayer> {
+        val room = nav.room ?: return nav.below
+        val layer = RoomLayer(room, nav.thread?.takeIf { it.room == room }, nav.threadList?.takeIf { it.room == room })
+        return bounded(nav.below.filter { it.room != room } + layer)
+    }
+
+    /**
+     * [nav] with [opening] on screen over its account's room list; [over]: opened from inside the
+     * room on screen (a mention, a link), which goes under it so that Back returns there (only a
+     * room of the same account; otherwise, and for a room opened from the list, its search, the
+     * directory or "new", what was over the list is replaced).
+     */
+    fun opening(nav: NavState, opening: OpenTarget, over: Boolean = false): NavState = nav.copy(
         selected = opening.serverId,
         opening = opening,
         room = null,
@@ -208,7 +300,68 @@ object ScreenRules {
         accountScreen = null,
         addServer = null,
         diagnostics = false,
+        below = if (over && nav.room?.serverId == opening.serverId) pushed(nav) else emptyList(),
     )
+
+    /**
+     * [opening] opened room [rid]: its screen takes the place of "Opening…" (a room already under
+     * it comes to the front from there: it is not opened twice); unchanged when [opening] is no
+     * longer on screen.
+     */
+    fun opened(nav: NavState, opening: OpenTarget, rid: String): NavState {
+        if (nav.opening != opening) return nav
+        val room = OpenRoom(opening.serverId, rid)
+        return nav.copy(opening = null, room = room, thread = null, threadList = null, below = nav.below.filter { it.room != room })
+    }
+
+    /**
+     * Whether [room] is on the stack ([NavState.room] or under it), so that opening it from inside
+     * a room brings it to the front ([front]) instead of opening it again.
+     */
+    fun stacked(nav: NavState, room: OpenRoom): Boolean = nav.room == room || nav.below.any { it.room == room }
+
+    /**
+     * [nav] with [room] of the stack in front: the room on screen goes under it as it is; [room]
+     * shows alone (no thread over it). Unchanged for the room on screen or one not on the stack.
+     */
+    fun front(nav: NavState, room: OpenRoom): NavState {
+        if (nav.room == room || nav.below.none { it.room == room }) return nav
+        return nav.copy(
+            room = room,
+            thread = null,
+            threadList = null,
+            media = null,
+            opening = null,
+            below = pushed(nav).filter { it.room != room },
+        )
+    }
+
+    /** [nav] with the room under the one on screen back on screen as it was; null when there is none. */
+    fun pop(nav: NavState): NavState? {
+        val layer = nav.below.lastOrNull() ?: return null
+        return nav.copy(
+            room = layer.room,
+            thread = layer.thread,
+            threadList = layer.threadList,
+            media = null,
+            opening = null,
+            below = nav.below.dropLast(1),
+        )
+    }
+
+    /**
+     * [nav] without [room], which the facade closed (deleted, left) or which could not be opened:
+     * on screen, the room under it comes back (or the list); under it, it leaves the stack.
+     */
+    fun dropRoom(nav: NavState, room: OpenRoom): NavState =
+        if (nav.room == room) {
+            pop(nav) ?: nav.copy(room = null)
+        } else {
+            nav.copy(below = nav.below.filter { it.room != room })
+        }
+
+    /** Every room [nav] holds open: the one on screen and the ones under it. */
+    fun stackRooms(nav: NavState): Set<OpenRoom> = nav.below.mapTo(HashSet()) { it.room }.also { set -> nav.room?.let { set += it } }
 
     /**
      * Start (or a created room) on the screen [from]: in one change the screen gives way to
@@ -234,7 +387,7 @@ object ScreenRules {
         nav.room == media.room &&
             nav.accountScreen == null &&
             nav.thread == media.thread &&
-            (media.thread != null || nav.threadList == null)
+            (media.thread != null || nav.threadList == null && nav.search?.front != true)
 
     /** [nav] with [media] over its room or thread, while that is on screen. */
     fun openMedia(nav: NavState, media: OpenMedia): NavState =
@@ -256,6 +409,37 @@ object ScreenRules {
         } else {
             nav.copy(thread = thread, threadList = if (fromList) nav.threadList?.takeIf { it.room == thread.room } else null)
         }
+
+    /**
+     * [nav] with [room] (and its thread [tmid]) on screen for a notification, a notice's "open" or
+     * a `rocketchat://` link: what was over the list is replaced, a search over it (also the same
+     * room's) closes, so that the room shows.
+     */
+    fun requested(nav: NavState, room: OpenRoom, tmid: String?): NavState = nav.copy(
+        selected = room.serverId,
+        room = room,
+        accountScreen = null,
+        thread = tmid?.let { OpenThread(room.serverId, room.rid, it, it) },
+        threadList = null,
+        opening = null,
+        addServer = null,
+        diagnostics = false,
+        below = emptyList(),
+        search = null,
+    )
+
+    /**
+     * [nav] with the search of [room]'s messages on screen over it, while that room is on screen:
+     * the search already there (behind a hit shown in the room) as it was, else a new one.
+     */
+    fun openSearch(nav: NavState, room: OpenRoom): NavState {
+        if (nav.room != room) return nav
+        val search = nav.search?.takeIf { it.room == room } ?: OpenSearch(room.serverId, room.rid)
+        return nav.copy(search = search.copy(front = true), thread = null, threadList = null)
+    }
+
+    /** [nav] with the room's own timeline in front of its search (a hit of the room shown there); Back brings the search back. */
+    fun searchBehind(nav: NavState): NavState = nav.search?.let { nav.copy(search = it.copy(front = false)) } ?: nav
 
     /** [nav] with the thread list [list] over its room, while that room is on screen. */
     fun openThreadList(nav: NavState, list: OpenThreadList): NavState =
@@ -307,6 +491,7 @@ object ScreenRules {
                 nav.room?.serverId == id -> nav.thread?.takeIf { it.room == nav.room }
                     ?.let { Screen.Thread(id, it.rid, it.id, it.tmid) }
                     ?: nav.threadList?.takeIf { it.room == nav.room }?.let { Screen.ThreadList(id, it.rid) }
+                    ?: nav.search?.takeIf { it.front && it.room == nav.room }?.let { Screen.Search(id, it.rid) }
                     ?: Screen.Room(id, nav.room.rid)
                 nav.opening?.serverId == id -> Screen.Opening(id, nav.opening)
                 nav.directory == id -> Screen.Directory(id)
@@ -325,11 +510,18 @@ object ScreenRules {
     fun back(nav: NavState, screen: Screen): NavState? = when (screen) {
         Screen.Diagnostics -> nav.copy(diagnostics = false)
         is Screen.AddServer -> if (screen.cancellable) nav.copy(addServer = null) else null
-        is Screen.Room -> nav.copy(room = null, thread = null, threadList = null)
-        is Screen.Opening -> nav.copy(opening = null)
+        // Back to the search a hit of it was shown from, to the room it was opened from (a
+        // mention, a link), else to the list.
+        is Screen.Room -> when {
+            nav.search != null && !nav.search.front -> nav.copy(search = nav.search.copy(front = true))
+            else -> pop(nav) ?: nav.copy(room = null, thread = null, threadList = null)
+        }
+        // The search closes: its room as it was.
+        is Screen.Search -> nav.copy(search = null)
+        is Screen.Opening -> pop(nav) ?: nav.copy(opening = null)
         is Screen.Directory -> nav.copy(directory = null)
         is Screen.New -> nav.copy(create = null)
-        // Back to the thread list it was opened from, or to the room, as it was.
+        // Back to the thread list or the search it was opened from, or to the room, as it was.
         is Screen.Thread -> nav.copy(thread = null)
         is Screen.ThreadList -> nav.copy(threadList = null, thread = null)
         is Screen.Account -> nav.copy(accountScreen = null, notices = null)

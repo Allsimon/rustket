@@ -119,6 +119,8 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
             screen is Screen.Room -> roomState(core, entry, screen.rid)
             screen is Screen.Thread -> roomState(core, entry, screen.rid)
             screen is Screen.ThreadList -> roomState(core, entry, screen.rid)
+            // The search's bar names its room.
+            screen is Screen.Search -> roomState(core, entry, screen.rid)
             else -> null
         }
 
@@ -136,7 +138,8 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
                         val removable = entry?.takeIf {
                             screen !is Screen.AddServer && screen !is Screen.Room && screen !is Screen.Thread &&
                                 screen !is Screen.Opening && screen !is Screen.Directory && screen !is Screen.New &&
-                                screen !is Screen.ThreadList && screen !is Screen.Viewer && screen !is Screen.Video
+                                screen !is Screen.ThreadList && screen !is Screen.Viewer && screen !is Screen.Video &&
+                                screen !is Screen.Search
                         }
                         WorkspaceMenu(core, title, accounts, entry, removable, onRemove = { removing = it.serverId })
                     } else {
@@ -158,7 +161,10 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
                     screen is Screen.Room && roomState != null -> TopAppBar(
                         navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.backFrom(screen) } },
                         title = { RoomTitle(core, screen.serverId, screen.rid, roomState) },
-                        actions = { ThreadsAction(core, screen) },
+                        actions = {
+                            SearchMessagesAction(core, screen)
+                            ThreadsAction(core, screen)
+                        },
                     )
                     screen is Screen.Thread && roomState != null -> TopAppBar(
                         navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.backFrom(screen) } },
@@ -169,6 +175,7 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
                         navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.backFrom(screen) } },
                         title = { ThreadListTitle(roomState) },
                     )
+                    screen is Screen.Search -> MessageSearchBar(core, screen, roomState)
                     screen is Screen.Opening -> TopAppBar(
                         navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
                         title = { Text(screen.opening.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -358,6 +365,7 @@ private fun Body(
         is Screen.New -> screen.serverId
         is Screen.Thread -> screen.serverId
         is Screen.ThreadList -> screen.serverId
+        is Screen.Search -> screen.serverId
         is Screen.Account -> screen.serverId
         is Screen.Notices -> screen.serverId
         is Screen.Viewer -> screen.media.serverId
@@ -413,6 +421,7 @@ private fun Screens(
             key(screen.key) { ThreadScreen(core, entry, screen, roomState, covered, padding) }
         }
         is Screen.ThreadList -> if (roomState != null && entry != null) ThreadListScreen(core, entry, screen, roomState, padding)
+        is Screen.Search -> if (entry != null) MessageSearchScreen(core, entry, screen, padding)
         is Screen.Account -> if (entry != null && timed != null) {
             AccountScreen(core, entry, timed, onRemove = { onRemove(entry.serverId) }, scroll = accountScroll, padding = padding)
         }

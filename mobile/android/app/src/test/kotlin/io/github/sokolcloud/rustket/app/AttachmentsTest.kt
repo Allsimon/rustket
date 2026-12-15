@@ -294,13 +294,12 @@ class AttachmentsTest {
     }
 
     @Test
-    fun aQuoteGoesSomewhereOnlyWhenItsMessageIsARowOfTheView() {
-        // What the room screen gives a quote ([io.github.sokolcloud.rustket.ui.AttachmentContext.canGoTo]).
-        val view = TimelineView.of(timeline(message("a", 1)), ZoneId.of("UTC"))
-        val loaded = AttachmentRules.tree(listOf(AttachmentFixtures.quote(id = "a"))) { AttachmentRules.shown(it, null, TextBudget(100)) }
-        val older = AttachmentRules.tree(listOf(AttachmentFixtures.quote(id = "far"))) { AttachmentRules.shown(it, null, TextBudget(100)) }
-        assertEquals("a", QuoteRules.target((loaded.single().shown as Shown.Quote).messageId, view))
-        assertNull(QuoteRules.target((older.single().shown as Shown.Quote).messageId, view))
+    fun aQuoteKeepsTheIdItsTapShowsAndNoneWhenItNamesNoMessage() {
+        // A tap shows the quoted message where it lives (AppCore.showMessage), whether loaded or not.
+        val named = AttachmentRules.tree(listOf(AttachmentFixtures.quote(id = "far"))) { AttachmentRules.shown(it, null, TextBudget(100)) }
+        val none = AttachmentRules.tree(listOf(AttachmentFixtures.quote(id = ""))) { AttachmentRules.shown(it, null, TextBudget(100)) }
+        assertEquals("far", (named.single().shown as Shown.Quote).messageId)
+        assertNull((none.single().shown as Shown.Quote).messageId)
     }
 
     @Test

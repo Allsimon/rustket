@@ -10,21 +10,26 @@ import io.github.sokolcloud.rustket.ffi.Connection
 import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.LoginService
+import io.github.sokolcloud.rustket.ffi.MessagePlace
 import io.github.sokolcloud.rustket.ffi.RoomListPrefs
 import io.github.sokolcloud.rustket.ffi.RoomRow
 import io.github.sokolcloud.rustket.ffi.Rustket
+import io.github.sokolcloud.rustket.ffi.SearchHit
 import io.github.sokolcloud.rustket.ffi.ServerCandidate
 import io.github.sokolcloud.rustket.ffi.SyncStatus
 import io.github.sokolcloud.rustket.ffi.TransferListener
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -180,6 +185,9 @@ interface AvatarEvents {
 sealed interface UserAction {
     /** Opens room [rid] of account [serverId], or its thread [tmid] over it. */
     data class OpenRoom(val serverId: String, val rid: String, val tmid: String?) : UserAction
+
+    /** Shows message [messageId] of [room] again (in its thread [threadId]; at [tsMs] when known): a failed reveal's Retry. */
+    data class Show(val room: io.github.sokolcloud.rustket.app.OpenRoom, val threadId: String?, val messageId: String, val tsMs: Long?) : UserAction
 }
 
 /** Something to tell the user once (a snackbar), with an [action] it offers ([label] names it). */
@@ -199,6 +207,8 @@ class AppCore(
     private val avatarEvents: AvatarEvents = AvatarEvents.NONE,
     /** The pause in typing after which a search is sent. */
     private val searchPauseMs: Long = SEARCH_PAUSE_MS,
+    /** The pause in typing after which a room's message search is asked (the desktop's search panel's). */
+    private val messageSearchPauseMs: Long = MessageSearchRules.PAUSE_MS,
     /** `BuildConfig.VERSION_NAME` and `GIT_REVISION`, for the account screen's [BuildLine]. */
     val versionName: String = "",
     val revision: String = "",
@@ -235,6 +245,22 @@ class AppCore(
     private val readRuleFlow = MutableStateFlow<Boolean?>(null)
     private val readRuleWrites = Channel<Boolean>(Channel.CONFLATED)
     private val sessionFlow = MutableStateFlow<RoomSession?>(null)
+    /**
+     * The sessions of the rooms under the one on screen ([NavState.below]): kept open and hidden,
+     * so that Back returns to a room as it was (its place, a preview's handle); each ends when its
+     * room leaves the stack. Under its own lock.
+     */
+    private val keptSessions = HashMap<OpenRoom, RoomSession>()
+    /**
+     * The accounts whose rooms' "signed out" was said since a room of theirs last opened anew: a
+     * sign-out closes every room of the stack, and each comes on screen in turn. Under its own lock.
+     */
+    private val signedOutSaid = HashSet<String>()
+    /** The chain showing a message ([showMessage]); a newer one replaces it. */
+    private var showJob: Job? = null
+    private val showLock = Any()
+    /** The room the last open from a target opened (its target, the room id), for [ShowSteps.open]. */
+    @Volatile private var lastOpened: Pair<OpenTarget, String>? = null
     private val threadSessionFlow = MutableStateFlow<RoomSession?>(null)
     private val composers = HashMap<OpenRoom, Composer>()
     private val threadComposers = HashMap<OpenThread, Composer>()
@@ -243,6 +269,9 @@ class AppCore(
     private val threadListSessionFlow = MutableStateFlow<ThreadListSession?>(null)
     private val targetSessionFlow = MutableStateFlow<TargetSession?>(null)
     private val directoryFlow = MutableStateFlow<DirectoryModel?>(null)
+    private val messageSearchFlow = MutableStateFlow<MessageSearch?>(null)
+    /** The text the next search of [NavState.search] starts with ([restoreNav]). */
+    @Volatile private var searchStart: Pair<OpenRoom, String>? = null
     private val newFlow = MutableStateFlow<NewScreen?>(null)
     /** The fields the next form of [NavState.create] starts with ([restoreNav]). */
     @Volatile private var formStart: Pair<OpenNew, FormFields>? = null
@@ -322,6 +351,12 @@ class AppCore(
     /** The directory on screen ([NavState.directory]); kept across a rotation, dropped when it is left. */
     val directory: StateFlow<DirectoryModel?> = directoryFlow.asStateFlow()
 
+    /**
+     * The search of the room on screen ([NavState.search]); kept across a rotation and while a
+     * hit is shown in the room or its thread, dropped when the search is closed.
+     */
+    val messageSearch: StateFlow<MessageSearch?> = messageSearchFlow.asStateFlow()
+
     /** The "new direct message" screen or the new room's form on screen ([NavState.create]); kept across a rotation. */
     val newScreen: StateFlow<NewScreen?> = newFlow.asStateFlow()
 
@@ -347,12 +382,19 @@ class AppCore(
         scope.launch {
             // The room first: a room opened from a target takes its handle from the target's
             // session before that session ends.
-            navFlow.map { it.room to it.opening }.distinctUntilChanged().collect { (room, opening) ->
-                switchRoom(room)
+            navFlow.map { Triple(it.room, it.opening, ScreenRules.stackRooms(it)) }.distinctUntilChanged().collect { (room, opening, stack) ->
+                switchRoom(room, stack)
                 switchOpening(opening)
             }
         }
         scope.launch { navFlow.map { it.directory }.distinctUntilChanged().collect(::switchDirectory) }
+        scope.launch { navFlow.map { it.search?.room }.distinctUntilChanged().collect(::switchMessageSearch) }
+        scope.launch {
+            // A search restored behind its room asks its text once it comes to the front.
+            navFlow.map { n -> n.search?.takeIf { it.front }?.room }.distinctUntilChanged().collect { room ->
+                messageSearchFlow.value?.takeIf { room != null && it.key == room }?.toFront()
+            }
+        }
         scope.launch {
             // Also the accounts: a form restored after a process death waits for its account.
             navFlow.map { it.create }
@@ -429,6 +471,8 @@ class AppCore(
         restored.threadList?.let { list -> listStart = list to (saved.listQuery ?: ThreadQuery()) }
         // The new room's form comes back with what was typed in it.
         restored.create?.let { create -> formStart = create to (saved.form ?: FormFields()) }
+        // The search comes back with its text only: its hits are asked again.
+        restored.search?.let { search -> searchStart = search.room to saved.searchText.orEmpty() }
         restored
     }
 
@@ -444,7 +488,17 @@ class AppCore(
         roomRequestFlow.value = null
         // An open under way gives way: its answer must not take the screen from this room.
         updateNav {
-            it.copy(selected = serverId, room = OpenRoom(serverId, row.rid), accountScreen = null, thread = null, threadList = null, opening = null)
+            it.copy(
+                selected = serverId,
+                room = OpenRoom(serverId, row.rid),
+                accountScreen = null,
+                thread = null,
+                threadList = null,
+                opening = null,
+                // What was over the list is replaced (a search of the same room too).
+                below = emptyList(),
+                search = null,
+            )
         }
     }
 
@@ -479,16 +533,122 @@ class AppCore(
 
     /**
      * Opens [target] of [serverId] (a search's row, the directory, a mention, a link): the
-     * "Opening…" screen with [title] until the facade answers, then the room's screen. Leaves the
-     * room on screen; the search and the directory under it stay as they were.
+     * "Opening…" screen with [title] until the facade answers, then the room's screen. [over]:
+     * opened from inside the room on screen (a mention, a link), which stays under it (Back
+     * returns there; a room already on the stack comes to the front instead). Otherwise it leaves
+     * the room on screen; the search and the directory under it stay as they were.
      */
-    fun openTarget(serverId: String, target: AppTarget, title: String) {
-        val entry = entry(serverId) ?: return
+    fun openTarget(serverId: String, target: AppTarget, title: String, over: Boolean = false) {
+        startOpen(serverId, target, title, over)
+    }
+
+    /** [openTarget]; the open started, or null when none did (a room of the stack came to the front, or nothing opens). */
+    private fun startOpen(serverId: String, target: AppTarget, title: String, over: Boolean): OpenTarget? {
+        val entry = entry(serverId) ?: return null
         // Never a direct room with oneself from a tap (a mention, the directory, the search).
-        if (target is AppTarget.User && NewRules.isMe(target.username, me(entry))) return
+        if (target is AppTarget.User && NewRules.isMe(target.username, me(entry))) return null
         dropRoomRequest()
+        if (over && target is AppTarget.Room) {
+            val room = OpenRoom(serverId, target.rid)
+            if (ScreenRules.stacked(navFlow.value, room)) {
+                updateNav { ScreenRules.front(it, room) }
+                return null
+            }
+        }
         val opening = OpenTarget(serverId, target, title, ids.getAndIncrement())
-        updateNav { ScreenRules.opening(it, opening) }
+        updateNav { ScreenRules.opening(it, opening, over) }
+        return opening
+    }
+
+    // Showing a message where it lives
+
+    private val showSteps = object : ShowSteps {
+        override fun onScreen(): OpenRoom? = navFlow.value.room
+
+        override suspend fun open(serverId: String, target: AppTarget): OpenRoom? {
+            if (target is AppTarget.Room) {
+                val room = OpenRoom(serverId, target.rid)
+                if (ScreenRules.stacked(navFlow.value, room)) {
+                    updateNav { ScreenRules.front(it, room) }
+                    return room.takeIf { navFlow.value.room == it }
+                }
+            }
+            startOpen(serverId, target, title = "", over = true) ?: return null
+            // Until this target's open leaves the screen (its Retry opens the same target again).
+            val nav = navFlow.first { n -> n.opening?.let { it.serverId == serverId && it.target == target } != true }
+            val rid = lastOpened?.takeIf { (o, _) -> o.serverId == serverId && o.target == target }?.second ?: return null
+            return OpenRoom(serverId, rid).takeIf { nav.room == it }
+        }
+
+        override suspend fun locate(room: OpenRoom, messageId: String): MessagePlace =
+            whileOn(room) { sessionFlow.first { it?.key == room }!!.locate(messageId) }
+                ?: throw CancellationException("the room left the screen")
+
+        override suspend fun reveal(room: OpenRoom, threadId: String?, messageId: String, tsMs: Long?) {
+            whileOn(room) {
+                if (threadId == null) {
+                    // The room's own timeline: a thread or the thread list over it gives way, and the
+                    // search goes behind it (Back from the room brings it back).
+                    updateNav { if (it.room == room) ScreenRules.searchBehind(it.copy(thread = null, threadList = null)) else it }
+                    sessionFlow.first { it?.key == room }!!.show(messageId, tsMs)
+                } else {
+                    val open = ScreenRules.thread(navFlow.value)
+                    // A thread of the room on screen opens over it: Back returns to the room.
+                    if (open == null || open.room != room || open.tmid != threadId) openThread(room, threadId, ThreadFocus.None, threadId)
+                    threadSessionFlow.first { it?.key == room && it.thread?.tmid == threadId }!!.show(messageId, tsMs)
+                }
+            }
+        }
+
+        override fun post(text: LocalizedText) = this@AppCore.post(text)
+    }
+
+    private val showChain = ShowChain(showSteps, log)
+
+    /**
+     * Shows message [messageId] where it lives ([ShowChain]): in the room of [where] (opened over
+     * the room on screen when it is another), in its thread when it is a reply. [place]: its
+     * thread and time when known (a search hit's); null asks `Room.locate`. [quote]: a quote's
+     * message (its own sentence when not found). A newer call replaces a chain still running;
+     * leaving the room ends it.
+     */
+    fun showMessage(where: ShowRoom, messageId: String, place: MessagePlace? = null, quote: Boolean = false): Job {
+        val job = scope.launch(start = CoroutineStart.LAZY) { showChain.run(where, messageId, place, quote) }
+        synchronized(showLock) {
+            showJob?.cancel()
+            showJob = job
+        }
+        job.start()
+        return job
+    }
+
+    private val linkTaps = LinkTaps(
+        scope,
+        target = { serverId, url -> entry(serverId)?.account?.linkTarget(url) },
+        show = { serverId, found -> showMessage(ShowRoom.Target(serverId, found.target.app()), found.messageId).join() },
+        log = log,
+    )
+
+    /**
+     * A tap on link [url] in a message of [serverId] ([LinkTaps]): a link to a message of the
+     * server shows it in the app; [browser] opens any other (called on a background thread).
+     */
+    fun tapLink(serverId: String, url: String, browser: () -> Unit) {
+        linkTaps.tap(serverId, url, browser)
+    }
+
+    /** [block], cancelled when [room] is no longer the room on screen; null then. */
+    private suspend fun <T : Any> whileOn(room: OpenRoom, block: suspend () -> T): T? {
+        var result: T? = null
+        coroutineScope {
+            val work = launch { result = block() }
+            val watch = launch {
+                navFlow.first { it.room != room }
+                work.cancel()
+            }
+            work.invokeOnCompletion { watch.cancel() }
+        }
+        return result
     }
 
     /** Retry on the failure of [opening]: the same target opened again (a new screen of its own). */
@@ -524,14 +684,10 @@ class AppCore(
         session.start()
         sessionScope.launch {
             val opened = session.state.first { it is TargetState.Opened } as TargetState.Opened
-            // The room's screen takes over (and the handle: switchRoom) while this is still on screen.
-            updateNav {
-                if (it.opening != opening) {
-                    it
-                } else {
-                    it.copy(opening = null, room = OpenRoom(opening.serverId, opened.rid))
-                }
-            }
+            // The room's screen takes over (and the handle: switchRoom) while this is still on
+            // screen; a room of the stack comes to the front (its own session, this handle goes).
+            lastOpened = opening to opened.rid
+            updateNav { ScreenRules.opened(it, opening, opened.rid) }
             // Left meanwhile: the handle goes (nobody took it).
             if (targetSessionFlow.value !== session) session.close()
         }
@@ -545,8 +701,50 @@ class AppCore(
     fun savedNav(): SavedNav {
         val nav = navFlow.value
         val preview = nav.room?.let { room -> sessionFlow.value?.takeIf { it.key == room }?.preview } == true
+        val previews = synchronized(keptSessions) { keptSessions.filterValues { it.preview }.keys.toSet() }
         val form = (newFlow.value as? NewScreen.Room)?.takeIf { it.key == nav.create }?.form?.fields()
-        return SavedNav.of(nav, threadListQuery(), preview, form)
+        val searchText = messageSearchFlow.value?.takeIf { it.key == nav.search?.room }?.state?.value?.text
+        return SavedNav.of(nav, threadListQuery(), preview, form, previews, searchText)
+    }
+
+    // Searching a room's messages
+
+    /** Opens the search of [room]'s messages over its screen (the one behind a shown hit as it was). */
+    fun openMessageSearch(room: OpenRoom) = updateNav { ScreenRules.openSearch(it, room) }
+
+    /**
+     * Shows search [hit] of [room] where it lives ([showMessage] with its thread and time, no
+     * `locate`): a hit of the room in the room, the search behind it; a thread's reply in its
+     * thread over the search. Back returns to the search as it was.
+     */
+    fun openSearchHit(room: OpenRoom, hit: SearchHit): Job =
+        showMessage(ShowRoom.Id(room), hit.messageId, MessagePlace(hit.threadId, hit.tsMs))
+
+    /** Ends the search left, starts the one of [room]. */
+    private fun switchMessageSearch(room: OpenRoom?) {
+        val old = messageSearchFlow.value
+        if (old?.key == room) return
+        messageSearchFlow.value = null
+        old?.close()
+        if (room == null) return
+        val start = searchStart?.takeIf { it.first == room }?.second.orEmpty()
+        searchStart = null
+        val modelScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
+        val front = { navFlow.value.search?.takeIf { it.room == room }?.front != false }
+        val model = MessageSearch(
+            room,
+            modelScope,
+            messageSearchPauseMs,
+            // The room's own session holds the handle the search is asked of.
+            load = { text, offset -> sessionFlow.first { it?.key == room }!!.search(text, offset) },
+            log = log,
+            start = start,
+            // A restored search behind its room asks only once it comes to the front.
+            front = front(),
+        )
+        messageSearchFlow.value = model
+        // In front meanwhile (before the collector of the front could find the model).
+        if (front()) model.toFront()
     }
 
     /** Opens the directory of [serverId] over its room list. */
@@ -638,13 +836,40 @@ class AppCore(
 
     // The open room
 
-    /** Ends the session of the room left, starts one for [room]. */
-    private fun switchRoom(room: OpenRoom?) {
+    /** Whether the closing of a room of [serverId] with [why] is to be said: a sign-out's once. */
+    private fun firstSaid(serverId: String, why: LocalizedText): Boolean =
+        why != text("mobile.room.closed_signed_out") || synchronized(signedOutSaid) { signedOutSaid.add(serverId) }
+
+    /**
+     * Ends the session of the room left, or keeps it while its room stays on the stack ([stack]:
+     * the room on screen and the ones under it); starts one for [room], or takes its kept one.
+     * The kept sessions of rooms that left the stack end (a preview's handle is detached).
+     */
+    private fun switchRoom(room: OpenRoom?, stack: Set<OpenRoom>) {
+        val gone = synchronized(keptSessions) {
+            keptSessions.keys.filter { it !in stack }.mapNotNull { keptSessions.remove(it) }
+        }
+        gone.forEach { it.close() }
         val old = sessionFlow.value
         if (old?.key == room) return
         sessionFlow.value = null
-        old?.close()
+        if (old != null) {
+            val keep = old.key in stack && old.phase.value !is RoomPhase.Closed
+            if (keep) {
+                // Under another room: what it started stops (Back shows it as it was left).
+                old.hidden()
+                synchronized(keptSessions) { keptSessions[old.key] = old }
+            } else {
+                old.close()
+            }
+        }
         if (room == null) return
+        // Back in front: the room's latest row of the list, if it has one.
+        entry(room.serverId)?.let { e -> e.viewFlow.value.row(room.rid)?.let { e.openRowFlow.value = it } }
+        synchronized(keptSessions) { keptSessions.remove(room) }?.let {
+            sessionFlow.value = it
+            return
+        }
         // A room opened from a target: its handle is already open.
         val opened = targetSessionFlow.value?.takeIf { it.opening.serverId == room.serverId }?.take(room.rid)
         // The session's own work ends with it; an error in it is reported as the app's are.
@@ -657,6 +882,7 @@ class AppCore(
             open = { observer -> FfiRoomHandle(roomAccount(room).openRoom(room.rid, observer)) },
             zone = ZoneId::systemDefault,
             post = ::post,
+            postAction = { t, action, label -> post(t, action, label) },
             log = log,
             composer = composer(room),
             me = { entry(room.serverId)?.let { it.timedFlow.value.snapshot.me?.username ?: it.info.username } },
@@ -667,15 +893,18 @@ class AppCore(
             stage = ::stage,
             deleteCopy = ::deleteCopy,
         )
+        // A room opened anew: its account's "signed out" may be said again.
+        synchronized(signedOutSaid) { signedOutSaid.remove(room.serverId) }
         sessionFlow.value = session
         session.start { opened != null || roomReady(room) }
         sessionScope.launch {
             val closed = session.phase.first { it is RoomPhase.Closed } as RoomPhase.Closed
-            // The facade ended it (deleted, left, signed out) or it could not be opened.
-            if (navFlow.value.room == room) {
-                post(closed.why)
-                updateNav { it.copy(room = it.room?.takeIf { r -> r != room }) }
-            }
+            // The facade ended it (deleted, left, signed out) or it could not be opened: on
+            // screen it says why and the room under it comes back; under it, it leaves the stack.
+            // A sign-out closes every room of the stack: it is said once.
+            val nav = navFlow.value
+            if (nav.room == room && firstSaid(room.serverId, closed.why)) post(closed.why)
+            if (ScreenRules.stacked(nav, room)) updateNav { ScreenRules.dropRoom(it, room) }
         }
     }
 
@@ -698,6 +927,7 @@ class AppCore(
             open = { observer -> FfiRoomHandle(roomAccount(room).openThread(room.rid, thread.id, observer)) },
             zone = ZoneId::systemDefault,
             post = ::post,
+            postAction = { t, action, label -> post(t, action, label) },
             log = log,
             composer = threadComposer(thread),
             me = { entry(room.serverId)?.let { it.timedFlow.value.snapshot.me?.username ?: it.info.username } },
@@ -1031,18 +1261,7 @@ class AppCore(
         when (val d = decision.first) {
             is RoomRequestDecision.Open -> {
                 entry.openRowFlow.value = decision.second.row(d.rid)
-                updateNav {
-                    it.copy(
-                        selected = request.serverId,
-                        room = OpenRoom(request.serverId, d.rid),
-                        accountScreen = null,
-                        thread = request.tmid?.let { tmid -> OpenThread(request.serverId, d.rid, tmid, tmid) },
-                        threadList = null,
-                        opening = null,
-                        addServer = null,
-                        diagnostics = false,
-                    )
-                }
+                updateNav { ScreenRules.requested(it, OpenRoom(request.serverId, d.rid), request.tmid) }
             }
             // Not in the list: the facade asks the server (a room not joined opens as a preview).
             // The link's values are never shown: "Opening…" has no title.
@@ -1089,6 +1308,8 @@ class AppCore(
                 closeSearch(entry)
                 roomRequestFlow.value = RoomRequest(action.serverId, action.rid, null, action.tmid)
             }
+            // The same reveal again, by the chain (the room, or its thread, opened again if left).
+            is UserAction.Show -> showMessage(ShowRoom.Id(action.room), action.messageId, action.tsMs?.let { MessagePlace(action.threadId, it) })
         }
     }
 
@@ -1222,6 +1443,7 @@ class AppCore(
         updateNav {
             it.copy(
                 room = it.room?.takeIf { r -> r.serverId != entry.serverId },
+                below = it.below.filter { l -> l.room.serverId != entry.serverId },
                 notices = it.notices?.takeIf { id -> id != entry.serverId },
                 opening = it.opening?.takeIf { o -> o.serverId != entry.serverId },
                 directory = it.directory?.takeIf { id -> id != entry.serverId },
@@ -1287,6 +1509,7 @@ class AppCore(
         updateNav {
             it.copy(
                 room = it.room?.takeIf { room -> room.serverId != entry.serverId },
+                below = it.below.filter { l -> l.room.serverId != entry.serverId },
                 accountScreen = it.accountScreen?.takeIf { id -> id != entry.serverId },
                 opening = it.opening?.takeIf { o -> o.serverId != entry.serverId },
                 directory = it.directory?.takeIf { id -> id != entry.serverId },

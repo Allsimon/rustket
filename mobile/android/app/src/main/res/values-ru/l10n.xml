@@ -91,6 +91,7 @@
     <string name="directory_teams">Команды</string>
     <string name="directory_title">Каталог</string>
     <string name="directory_users">Пользователи</string>
+    <string name="e2e_search_hint">Зашифрованное содержимое недоступно для поиска</string>
     <string name="errors_certificate">Сертификат %1$s не является доверенным.</string>
     <string name="errors_login_blocked">Слишком много неудачных попыток. Попробуйте позже.</string>
     <string name="errors_network">Сервер недоступен.</string>
@@ -265,6 +266,7 @@
     <string name="mobile_room_closed_gone">Комната недоступна: её удалили или вас в ней больше нет.</string>
     <string name="mobile_room_closed_signed_out">Комната закрыта: выполнен выход из аккаунта.</string>
     <string name="mobile_room_image_failed">Изображение не загрузилось. Нажмите, чтобы повторить.</string>
+    <string name="mobile_room_load_older">Загрузить более ранние сообщения</string>
     <string name="mobile_room_more_reactions">+%1$s</string>
     <string name="mobile_room_no_app_for_link">Нет приложения, чтобы открыть эту ссылку.</string>
     <string name="mobile_room_open_failed">Не удалось открыть комнату: %1$s</string>
@@ -286,6 +288,14 @@
     <string name="mobile_room_mark_thread">Есть непрочитанные сообщения в тредах</string>
     <string name="mobile_room_mark_unread">Есть непрочитанные сообщения</string>
     <string name="mobile_rooms_view_title">Вид списка комнат</string>
+    <plurals name="mobile_search_files">
+        <item quantity="one">%1$d файл</item>
+        <item quantity="few">%1$d файла</item>
+        <item quantity="many">%1$d файлов</item>
+        <item quantity="other">%1$d файлов</item>
+    </plurals>
+    <string name="mobile_search_invalid">Не удалось выполнить этот поиск. Проверьте шаблон.</string>
+    <string name="mobile_search_not_allowed">Вы не можете искать сообщения в этой комнате.</string>
     <string name="mobile_send_files_only_first">Не более %1$s файлов за раз: остальные не взяты.</string>
     <string name="mobile_send_files_preparing">Подготовка…</string>
     <string name="mobile_send_files_read_failed">Не удалось прочитать файл.</string>
@@ -295,6 +305,9 @@
     <string name="mobile_settings_read_rule_on_open">При открытии</string>
     <string name="mobile_settings_read_rule_on_seen">Когда я увижу первое непрочитанное сообщение (как в Rocket.Chat)</string>
     <string name="mobile_settings_read_rule_scope">Для всех рабочих пространств на этом устройстве</string>
+    <string name="mobile_show_gone">Сообщение было удалено.</string>
+    <string name="mobile_show_not_found">Сообщение не найдено: оно удалено или недоступно вам.</string>
+    <string name="mobile_show_quote_not_found">Это сообщение находится в другом разговоре или было удалено.</string>
     <string name="mobile_sync_idle">Данные актуальны</string>
     <string name="mobile_text">%1$s</string>
     <string name="mobile_thread_closed_gone">Этого треда больше нет.</string>
@@ -376,6 +389,7 @@
     <string name="room_composer_upload_empty">Файл пустой.</string>
     <string name="room_composer_upload_message_hint">Необязательное сообщение к файлу</string>
     <string name="room_composer_upload_too_large">Файл слишком большой (не более %1$s).</string>
+    <string name="room_header_search">Поиск сообщений</string>
     <string name="room_header_threads">Треды</string>
     <string name="room_panel_all">Все</string>
     <string name="room_panel_encrypted">Зашифрована</string>
@@ -387,10 +401,13 @@
     </plurals>
     <string name="room_panel_following">Отслеживаемые</string>
     <string name="room_panel_last_reply">последний %1$s</string>
+    <string name="room_panel_no_results">Сообщения не найдены</string>
     <string name="room_panel_no_threads">Тредов нет</string>
     <string name="room_panel_replies">Ответов: %1$s</string>
     <string name="room_panel_retry">Повторить</string>
     <string name="room_panel_role_user">Пользователь</string>
+    <string name="room_panel_search_hint">Введите текст для поиска сообщений в комнате</string>
+    <string name="room_panel_search_placeholder">Поиск в этой комнате</string>
     <string name="room_panel_search_threads">Поиск тредов</string>
     <string name="room_panel_size_b">Б</string>
     <string name="room_panel_size_gb">ГБ</string>
@@ -517,6 +534,7 @@
     <string name="room_timeline_in_thread">Ответ в треде</string>
     <string name="room_timeline_in_thread_of">Ответ в треде: %1$s</string>
     <string name="room_timeline_jump_first_unread">К первому непрочитанному</string>
+    <string name="room_timeline_jump_not_loaded">Не удалось найти сообщение в истории</string>
     <string name="room_timeline_jump_to_latest">К последним</string>
     <string name="room_timeline_last_reply">Последний ответ: %1$s</string>
     <string name="room_timeline_link_copied">Ссылка скопирована</string>

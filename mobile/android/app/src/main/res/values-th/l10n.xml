@@ -91,6 +91,7 @@
     <string name="directory_teams">ทีม</string>
     <string name="directory_title">ไดเรกทอรี</string>
     <string name="directory_users">ผู้ใช้</string>
+    <string name="e2e_search_hint">ไม่สามารถค้นหาเนื้อหาที่เข้ารหัสได้</string>
     <string name="errors_certificate">ใบรับรองของ %1$s ไม่น่าเชื่อถือ</string>
     <string name="errors_login_blocked">พยายามเข้าสู่ระบบไม่สำเร็จหลายครั้งเกินไป โปรดลองอีกครั้งภายหลัง</string>
     <string name="errors_network">ติดต่อเซิร์ฟเวอร์ไม่ได้</string>
@@ -253,6 +254,7 @@
     <string name="mobile_room_closed_gone">ห้องนี้ใช้งานไม่ได้แล้ว: ถูกลบ หรือคุณไม่ได้เป็นสมาชิกแล้ว</string>
     <string name="mobile_room_closed_signed_out">ห้องถูกปิดเพราะคุณออกจากระบบแล้ว</string>
     <string name="mobile_room_image_failed">โหลดรูปภาพไม่สำเร็จ แตะเพื่อลองอีกครั้ง</string>
+    <string name="mobile_room_load_older">โหลดข้อความก่อนหน้า</string>
     <string name="mobile_room_more_reactions">+%1$s</string>
     <string name="mobile_room_no_app_for_link">ไม่มีแอปที่เปิดลิงก์นี้ได้</string>
     <string name="mobile_room_open_failed">เปิดห้องไม่สำเร็จ: %1$s</string>
@@ -274,6 +276,11 @@
     <string name="mobile_room_mark_thread">มีข้อความที่ยังไม่ได้อ่านในเธรด</string>
     <string name="mobile_room_mark_unread">มีข้อความที่ยังไม่ได้อ่าน</string>
     <string name="mobile_rooms_view_title">มุมมองรายการห้อง</string>
+    <plurals name="mobile_search_files">
+        <item quantity="other">%1$d ไฟล์</item>
+    </plurals>
+    <string name="mobile_search_invalid">ไม่สามารถค้นหานี้ได้ โปรดตรวจสอบรูปแบบ</string>
+    <string name="mobile_search_not_allowed">คุณไม่สามารถค้นหาข้อความในห้องนี้ได้</string>
     <string name="mobile_send_files_only_first">ได้สูงสุด %1$s ไฟล์ต่อครั้ง: ไฟล์อื่นไม่ได้ถูกเลือก</string>
     <string name="mobile_send_files_preparing">กำลังเตรียม…</string>
     <string name="mobile_send_files_read_failed">อ่านไฟล์นี้ไม่ได้</string>
@@ -283,6 +290,9 @@
     <string name="mobile_settings_read_rule_on_open">เมื่อเปิด</string>
     <string name="mobile_settings_read_rule_on_seen">เมื่อเห็นข้อความแรกที่ยังไม่ได้อ่าน (เหมือน Rocket.Chat)</string>
     <string name="mobile_settings_read_rule_scope">สำหรับทุกเวิร์กสเปซบนอุปกรณ์นี้</string>
+    <string name="mobile_show_gone">ข้อความถูกลบแล้ว</string>
+    <string name="mobile_show_not_found">ไม่พบข้อความ: ข้อความถูกลบหรือคุณไม่มีสิทธิ์ดู</string>
+    <string name="mobile_show_quote_not_found">ข้อความนี้อยู่ในการสนทนาอื่นหรือถูกลบแล้ว</string>
     <string name="mobile_sync_idle">เป็นข้อมูลล่าสุดแล้ว</string>
     <string name="mobile_text">%1$s</string>
     <string name="mobile_thread_closed_gone">เธรดนี้ไม่มีอยู่แล้ว</string>
@@ -361,6 +371,7 @@
     <string name="room_composer_upload_empty">ไฟล์ว่างเปล่า</string>
     <string name="room_composer_upload_message_hint">ข้อความพร้อมไฟล์ (ไม่บังคับ)</string>
     <string name="room_composer_upload_too_large">ไฟล์ใหญ่เกินไป (ไม่เกิน %1$s)</string>
+    <string name="room_header_search">ค้นหาข้อความ</string>
     <string name="room_header_threads">เธรด</string>
     <string name="room_panel_all">ทั้งหมด</string>
     <string name="room_panel_encrypted">เข้ารหัสแล้ว</string>
@@ -369,10 +380,13 @@
     </plurals>
     <string name="room_panel_following">กำลังติดตาม</string>
     <string name="room_panel_last_reply">ล่าสุด %1$s</string>
+    <string name="room_panel_no_results">ไม่พบข้อความ</string>
     <string name="room_panel_no_threads">ไม่มีเธรด</string>
     <string name="room_panel_replies">การตอบกลับ: %1$s</string>
     <string name="room_panel_retry">ลองอีกครั้ง</string>
     <string name="room_panel_role_user">ผู้ใช้</string>
+    <string name="room_panel_search_hint">พิมพ์เพื่อค้นหาข้อความในห้องนี้</string>
+    <string name="room_panel_search_placeholder">ค้นหาในห้องนี้</string>
     <string name="room_panel_search_threads">ค้นหาเธรด</string>
     <string name="room_panel_size_b">B</string>
     <string name="room_panel_size_gb">GB</string>
@@ -493,6 +507,7 @@
     <string name="room_timeline_in_thread">ตอบกลับในเธรด</string>
     <string name="room_timeline_in_thread_of">ตอบกลับในเธรด: %1$s</string>
     <string name="room_timeline_jump_first_unread">ไปที่ข้อความแรกที่ยังไม่ได้อ่าน</string>
+    <string name="room_timeline_jump_not_loaded">ไม่พบข้อความในประวัติ</string>
     <string name="room_timeline_jump_to_latest">ไปที่ล่าสุด</string>
     <string name="room_timeline_last_reply">ตอบกลับล่าสุด %1$s</string>
     <string name="room_timeline_link_copied">คัดลอกลิงก์แล้ว</string>
