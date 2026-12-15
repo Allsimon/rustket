@@ -15,6 +15,7 @@ import io.github.sokolcloud.rustket.ffi.RoomRow
 import io.github.sokolcloud.rustket.ffi.Rustket
 import io.github.sokolcloud.rustket.ffi.ServerCandidate
 import io.github.sokolcloud.rustket.ffi.SyncStatus
+import io.github.sokolcloud.rustket.ffi.TransferListener
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -100,6 +101,14 @@ class AccountEntry internal constructor(
     internal val viewFlow = MutableStateFlow(RoomListView.EMPTY)
     internal val openRowFlow = MutableStateFlow<RoomRow?>(null)
     internal lateinit var filter: FilterSender
+
+    /** The account's staged copies of files being sent ([StagedFiles]): dropped at sign-out and when the account goes. */
+    lateinit var staged: StagedFiles
+        internal set
+
+    /** The account's file downloads ([Downloads]): dropped at sign-out and when the account goes. */
+    lateinit var downloads: Downloads
+        internal set
     internal val jobs = mutableListOf<Job>()
 
     /** Whether the last login this app started here was a browser login (for its timeout). */
@@ -162,8 +171,14 @@ interface AvatarEvents {
     }
 }
 
-/** Something to tell the user once (a snackbar). */
-data class UserMessage(val id: Long, val text: LocalizedText)
+/** What a message's action button does. */
+sealed interface UserAction {
+    /** Opens room [rid] of account [serverId], or its thread [tmid] over it. */
+    data class OpenRoom(val serverId: String, val rid: String, val tmid: String?) : UserAction
+}
+
+/** Something to tell the user once (a snackbar), with an [action] it offers ([label] names it). */
+data class UserMessage(val id: Long, val text: LocalizedText, val action: UserAction? = null, val label: LocalizedText? = null)
 
 /**
  * The app's one core object, owned by the Application: the `Rustket`, its start and the
@@ -182,6 +197,15 @@ class AppCore(
     /** `BuildConfig.VERSION_NAME` and `GIT_REVISION`, for the account screen's [BuildLine]. */
     val versionName: String = "",
     val revision: String = "",
+    /** The platform's player for one sound, and the audio focus; without them there is no [audio]. */
+    newSound: (() -> SoundEngine)? = null,
+    audioFocus: AudioFocus? = null,
+    /** Whether a downloaded file is still on the disk. */
+    private val fileExists: (String) -> Boolean = { java.io.File(it).isFile },
+    /** Where picked files are copied before they are sent (`<cacheDir>/rustket/outgoing`); null: no sending (tests). */
+    private val outgoingDir: java.io.File? = null,
+    /** A MIME type's file extension (`MimeTypeMap`), for a picked item without a name. */
+    private val extensionOf: (String) -> String? = { null },
 ) {
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, e ->
@@ -213,6 +237,15 @@ class AppCore(
     /** What the next thread list session of [NavState.threadList] shows first ([openThreadList], [restoreNav]). */
     @Volatile private var listStart: Pair<OpenThreadList, ThreadQuery>? = null
     private val draftOwners = DraftOwners()
+
+    /** The app's one sound at a time; null without a platform player (tests). */
+    val audio: AudioController? = if (newSound != null && audioFocus != null) {
+        AudioController(scope, newSound, audioFocus) { track ->
+            entry(track.serverId)?.downloads?.await(track.url, track.name) ?: throw DownloadFailed(null)
+        }
+    } else {
+        null
+    }
     private val ids = AtomicLong(1)
 
     /** Links handed to [handleLink] (for the instrumented tests). */
@@ -223,6 +256,7 @@ class AppCore(
             override suspend fun start() {
                 rustket.start()
                 refreshAccounts()
+                sweepOutgoing()
                 prefsFlow.value = rustket.roomListPrefs()
                 readRuleFlow.value = rustket.markReadOnOpen()
             }
@@ -292,6 +326,8 @@ class AppCore(
         scope.launch { navFlow.map { it.room }.distinctUntilChanged().collect(::switchRoom) }
         scope.launch { navFlow.map { ScreenRules.thread(it) }.distinctUntilChanged().collect(::switchThread) }
         scope.launch { navFlow.map { ScreenRules.threadList(it) }.distinctUntilChanged().collect(::switchThreadList) }
+        // A sound stops when its room or thread screen is left for good.
+        audio?.let { a -> scope.launch { navFlow.collect { nav -> a.stopWhere { !it.place.kept(nav) } } } }
         scope.launch {
             // One writer, in order; a burst of changes writes the last.
             for (prefs in prefsWrites) rustket.setRoomListPrefs(prefs)
@@ -410,6 +446,9 @@ class AppCore(
             onOpenThread = { id, tmid, focus -> openThread(room, id, focus, tmid) },
             clock = clock,
             online = online(room.serverId),
+            staged = staged(room.serverId),
+            stage = ::stage,
+            deleteCopy = ::deleteCopy,
         )
         sessionFlow.value = session
         session.start { roomReady(room) }
@@ -448,6 +487,9 @@ class AppCore(
             focus = focus,
             clock = clock,
             online = online(room.serverId),
+            staged = staged(room.serverId),
+            stage = ::stage,
+            deleteCopy = ::deleteCopy,
         )
         threadSessionFlow.value = session
         session.start { roomReady(room) }
@@ -680,6 +722,78 @@ class AppCore(
         return Fetched(asset.bytes, asset.contentType)
     }
 
+    /** The staged copies of account [serverId] (a removed account's: kept by nobody). */
+    private fun staged(serverId: String): StagedFiles = entry(serverId)?.staged ?: StagedFiles(::deleteCopy)
+
+    /** Copies a picked item into the outgoing directory, within [maxBytes] ([Staging.stage]); called on an I/O thread. */
+    private suspend fun stage(item: PickedItem, maxBytes: Long?, active: () -> Boolean): StagedCopy {
+        val root = outgoingDir ?: throw java.io.IOException("no outgoing directory")
+        // On the sheet's I/O thread already, without a switch back: a copy that finished is
+        // never discarded by a cancellation on the way back (the sheet deletes it then).
+        return Staging.stage(root, item, maxBytes, extensionOf, active)
+    }
+
+    /** A new file for the camera's picture, in a staging directory of its own; null without one. */
+    fun cameraFile(): StagedCopy? {
+        val root = outgoingDir ?: return null
+        return try {
+            val dir = Staging.newDir(root)
+            val name = "IMG_" + java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.ROOT).format(java.util.Date()) + ".jpg"
+            StagedCopy(Staging.fileIn(dir, name), name, "image/jpeg", 0)
+        } catch (e: java.io.IOException) {
+            log("camera file: ${e.javaClass.simpleName}")
+            null
+        }
+    }
+
+    /** Deletes a staged copy's directory off the main thread; only a directory right under the outgoing directory. */
+    fun deleteCopy(dir: java.io.File) {
+        val root = outgoingDir ?: return
+        if (dir.absoluteFile.parentFile != root.absoluteFile) return
+        scope.launch(Dispatchers.IO) { dir.deleteRecursively() }
+    }
+
+    /** At start: the copies an earlier process left (no upload lists them, older than a day) go. */
+    private fun sweepOutgoing() {
+        val root = outgoingDir ?: return
+        val keep = accountsFlow.value.flatMapTo(HashSet()) { it.staged.dirs() }
+        scope.launch(Dispatchers.IO) {
+            val removed = Staging.sweep(root, keep, System.currentTimeMillis())
+            if (removed > 0) log("outgoing: $removed old copies removed")
+        }
+    }
+
+    /** The downloads of account [serverId]; null when it is not configured. */
+    fun downloads(serverId: String): Downloads? = entry(serverId)?.downloads
+
+    /** `Account.download` with its progress handed on (the facade calls it on its callback thread). */
+    private fun fetcher(account: Account) = Fetcher { url, name, maxBytes, progress ->
+        val listener = object : TransferListener {
+            override fun onProgress(done: ULong, total: ULong?) = progress(done.toSafeLong(), total?.toSafeLong())
+        }
+        val file = account.download(url, name, maxBytes?.toULong(), listener)
+        LocalFile(file.path, file.contentType, file.size.toSafeLong())
+    }
+
+    private fun ULong.toSafeLong(): Long = if (this > Long.MAX_VALUE.toULong()) Long.MAX_VALUE else toLong()
+
+    /**
+     * Runs [block] on the app's scope (I/O work of the screens that must outlive a rotation: a
+     * copy to a file the user picked). [block]'s errors are its own to say.
+     */
+    fun background(block: suspend () -> Unit) {
+        scope.launch(Dispatchers.IO) { block() }
+    }
+
+    /**
+     * The file a "Save to phone" waits to copy while the system's picker is open; kept here so
+     * that a rotation meanwhile does not lose it (a process death does).
+     */
+    val pendingSave = java.util.concurrent.atomic.AtomicReference<FileRef?>(null)
+
+    /** Opens [media] over its room or thread, while that is on screen. */
+    fun openMedia(media: OpenMedia) = updateNav { ScreenRules.openMedia(it, media) }
+
     /** The account of an image is gone (removed). */
     class AccountGone : Exception()
 
@@ -702,7 +816,7 @@ class AppCore(
                         selected = request.serverId,
                         room = OpenRoom(request.serverId, d.rid),
                         accountScreen = null,
-                        thread = null,
+                        thread = request.tmid?.let { tmid -> OpenThread(request.serverId, d.rid, tmid, tmid) },
                         threadList = null,
                         addServer = null,
                         diagnostics = false,
@@ -739,7 +853,19 @@ class AppCore(
         updateNav { it.copy(diagnostics = show && debug) }
     }
 
-    fun post(text: LocalizedText) = messagesFlow.update { it + UserMessage(ids.getAndIncrement(), text) }
+    fun post(text: LocalizedText, action: UserAction? = null, label: LocalizedText? = null) =
+        messagesFlow.update { it + UserMessage(ids.getAndIncrement(), text, action, label) }
+
+    /** The action button of a message was tapped. */
+    fun act(action: UserAction) {
+        when (action) {
+            is UserAction.OpenRoom -> {
+                val entry = entry(action.serverId) ?: return
+                closeSearch(entry)
+                roomRequestFlow.value = RoomRequest(action.serverId, action.rid, null, action.tmid)
+            }
+        }
+    }
 
     fun consumeMessage(id: Long) = messagesFlow.update { list -> list.filterNot { it.id == id } }
 
@@ -837,6 +963,8 @@ class AppCore(
         val entry = AccountEntry(info, account, AccountFlows(account), clock())
         entry.filter = FilterSender(scope, searchPauseMs) { account.setRoomFilter(it) }
         entry.jobs += entry.filter.job
+        entry.downloads = Downloads(scope, fetcher(account), fileExists)
+        entry.staged = StagedFiles(::deleteCopy)
         // The search starts closed: a filter the facade kept (a search open when the process
         // ended) is cleared.
         entry.filter.now("")
@@ -862,6 +990,9 @@ class AppCore(
 
     private fun closeEntry(entry: AccountEntry) {
         entry.jobs.forEach { it.cancel() }
+        entry.downloads.drop()
+        entry.staged.dropAll()
+        audio?.stopWhere { it.serverId == entry.serverId }
         updateNav {
             it.copy(
                 room = it.room?.takeIf { r -> r.serverId != entry.serverId },
@@ -931,6 +1062,11 @@ class AppCore(
             )
         }
         avatarEvents.dropAccount(entry.serverId)
+        // The facade removed the account's files: nothing downloaded stays, no sound plays on.
+        entry.downloads.drop()
+        audio?.stopWhere { it.serverId == entry.serverId }
+        // The facade dropped the account's uploads: their copies go.
+        entry.staged.dropAll()
     }
 
     private fun onNotice(entry: AccountEntry, notice: AccountNotice) {
@@ -948,6 +1084,12 @@ class AppCore(
                 ErrorText.loginFailed(label(entry), notice.error, entry.lastLoginInBrowser)?.let(::post)
             is AccountNotice.TokenNotSaved -> post(text("app.token_not_saved"))
             is AccountNotice.SecretsNotDeleted -> post(text("app.secrets_not_deleted"))
+            // Its row waits, failed, in the uploads of the room (or thread) opened next.
+            is AccountNotice.UploadFailed -> post(
+                text("mobile.notice.upload_failed"),
+                UserAction.OpenRoom(entry.serverId, notice.rid, notice.tmid),
+                text("mobile.notice.show"),
+            )
         }
     }
 

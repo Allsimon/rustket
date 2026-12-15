@@ -15,6 +15,8 @@ import io.github.sokolcloud.rustket.ffi.SendAvailability
 import io.github.sokolcloud.rustket.ffi.ThreadFilter
 import io.github.sokolcloud.rustket.ffi.ThreadListObserver
 import io.github.sokolcloud.rustket.ffi.TimelineSnapshot
+import io.github.sokolcloud.rustket.ffi.UploadRow
+import io.github.sokolcloud.rustket.ffi.UploadState
 import io.github.sokolcloud.rustket.ffi.WhoReacted
 import io.github.sokolcloud.rustket.waitUntil
 import java.time.ZoneId
@@ -111,6 +113,45 @@ class FakeRoom : RoomHandle {
         coreDraft = text
         drafts += text
     }
+
+    /** What `send_file` answers (may throw); every call is recorded as "file:<name>|<text>". */
+    var fileAnswer: suspend (String, String?) -> String = { name, _ -> "up-$name" }
+    var uploadAnswer: suspend (String) -> Unit = {}
+
+    override suspend fun sendFile(path: String, name: String, mime: String?, text: String?): String {
+        calls += "file:$name|$text"
+        check()
+        // As the facade: the row is published before the id is answered.
+        return fileAnswer(name, text).also { id -> uploads = uploads + UploadRow(id, name, 0u, 0u, UploadState.Waiting) }
+    }
+
+    override suspend fun cancelUpload(id: String) {
+        calls += "cancel upload:$id"
+        check()
+        uploadAnswer(id)
+    }
+
+    override suspend fun retryUpload(id: String) {
+        calls += "retry upload:$id"
+        check()
+        uploadAnswer(id)
+    }
+
+    override fun discardUpload(id: String) {
+        calls += "discard upload:$id"
+    }
+
+    /** The uploads as last published ([publishUploads]), as `Room.uploads()` answers. */
+    @Volatile
+    var uploads: List<UploadRow> = emptyList()
+
+    /** Publishes [list] as the facade does: `uploads()` answers it, then the observer gets it. */
+    fun publishUploads(list: List<UploadRow>) {
+        uploads = list
+        observer!!.onUploads(list)
+    }
+
+    override fun uploadIds(): List<String> = uploads.map { it.id }
 
     override fun detach() {
         calls += "detach"
@@ -222,6 +263,18 @@ class RoomSessionTest {
 
     private fun opened(): RoomSession = session().also { s ->
         runBlocking { s.phase.await("open") { it == RoomPhase.Open } }
+    }
+
+    @Test
+    fun theUploadsOfTheHandleAreAFlowBesideTheTimeline() {
+        val s = opened()
+        assertNull(s.uploads.value)
+        val row = UploadRow("u1", "a.png", 10u, 0u, UploadState.Waiting)
+        room.observer!!.onUploads(listOf(row))
+        assertEquals(listOf(row), s.uploads.value)
+        // A handle that closes gets an empty list first.
+        room.observer!!.onUploads(emptyList())
+        assertEquals(emptyList<UploadRow>(), s.uploads.value)
     }
 
     @Test

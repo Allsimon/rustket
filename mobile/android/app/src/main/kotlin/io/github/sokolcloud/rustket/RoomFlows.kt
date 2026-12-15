@@ -3,6 +3,7 @@ package io.github.sokolcloud.rustket
 import io.github.sokolcloud.rustket.ffi.RoomClosedReason
 import io.github.sokolcloud.rustket.ffi.RoomObserver
 import io.github.sokolcloud.rustket.ffi.TimelineSnapshot
+import io.github.sokolcloud.rustket.ffi.UploadRow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,6 +32,7 @@ class RoomFlows : RoomObserver {
     // forward.
     private val timelineFlow = MutableStateFlow<TimelineSnapshot?>(null)
     private val closedFlow = MutableStateFlow<RoomClosedReason?>(null)
+    private val uploadsFlow = MutableStateFlow<List<UploadRow>?>(null)
 
     /** The latest timeline; null until the first one arrived (right after `openRoom`). */
     val timeline: StateFlow<TimelineSnapshot?> = timelineFlow.asStateFlow()
@@ -43,8 +45,19 @@ class RoomFlows : RoomObserver {
      */
     val closedReason: StateFlow<RoomClosedReason?> = closedFlow.asStateFlow()
 
+    /**
+     * The uploads of this handle (`RoomObserver.onUploads`), in the order they were sent; null
+     * until the first list, which every handle gets once open (possibly empty). A handle that
+     * closes gets an empty list before `onClosed`.
+     */
+    val uploads: StateFlow<List<UploadRow>?> = uploadsFlow.asStateFlow()
+
     override fun onTimeline(timeline: TimelineSnapshot) {
         timelineFlow.value = timeline
+    }
+
+    override fun onUploads(uploads: List<UploadRow>) {
+        uploadsFlow.value = uploads
     }
 
     override fun onClosed(reason: RoomClosedReason) {

@@ -51,18 +51,23 @@ sealed interface Shown {
     /**
      * An uploaded picture: its thumbnail [url] in a place of [box], its file [name] and [size]
      * above it (the desktop's title line), the [caption] above that (the desktop puts an
-     * upload's description above the media).
+     * upload's description above the media). [fullUrl]: the original, for the viewer.
      */
     data class Picture(
         val url: String,
         val box: ImageBox,
+        val fullUrl: String?,
         val name: String?,
         val size: Long?,
         val caption: List<RichBlock>?,
     ) : Shown
 
-    /** Any other file: a card with its kind's mark, name (null: "File"), size and extension. */
+    /**
+     * Any other file: a card with its kind's mark, name (null: "File"), size and extension;
+     * [url] is what a tap downloads (null: none).
+     */
     data class FileCard(
+        val url: String?,
         val name: String?,
         val kind: FileKind,
         val size: Long?,
@@ -127,11 +132,19 @@ object AttachmentRules {
         return when (a) {
             is AttachmentContent.Image ->
                 if (a.url.isBlank()) {
-                    Shown.FileCard(name(a.name), FileKind.OTHER, size(a.size), extension(a.name), rich(a.caption))
+                    Shown.FileCard(address(a.fullUrl), name(a.name), FileKind.OTHER, size(a.size), extension(a.name), rich(a.caption))
                 } else {
-                    Shown.Picture(a.url, ImageBox.of(a.width?.toLong(), a.height?.toLong()), name(a.name), size(a.size), rich(a.caption))
+                    Shown.Picture(
+                        a.url,
+                        ImageBox.of(a.width?.toLong(), a.height?.toLong()),
+                        address(a.fullUrl) ?: a.url,
+                        name(a.name),
+                        size(a.size),
+                        rich(a.caption),
+                    )
                 }
             is AttachmentContent.File -> Shown.FileCard(
+                address(a.url),
                 name(a.name),
                 when (a.media) {
                     FileMedia.AUDIO -> FileKind.AUDIO
@@ -164,6 +177,9 @@ object AttachmentRules {
     }
 
     private fun name(n: String?): String? = n?.takeIf { it.isNotBlank() }
+
+    /** A file's address as the facade gives it (this server's, bounded); null when there is none. */
+    private fun address(url: String?): String? = url?.takeIf { it.isNotBlank() }
 
     /** A size the screen can count with; none above [Long.MAX_VALUE] (a hostile `u64`). */
     fun size(bytes: ULong?): Long? = bytes?.takeIf { it <= Long.MAX_VALUE.toULong() }?.toLong()

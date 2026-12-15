@@ -100,6 +100,16 @@
     <string name="mobile_add_server_version_unknown">เซิร์ฟเวอร์ไม่ได้แจ้งเวอร์ชัน</string>
     <string name="mobile_app_start_failed">ไม่สามารถเริ่มแอปได้: %1$s</string>
     <string name="mobile_app_starting">กำลังเริ่มต้น…</string>
+    <string name="mobile_attach_button">แนบไฟล์</string>
+    <string name="mobile_attach_camera">กล้อง</string>
+    <string name="mobile_attach_files">ไฟล์</string>
+    <string name="mobile_attach_no_app">ไม่มีแอปในโทรศัพท์นี้ที่ทำสิ่งนี้ได้</string>
+    <string name="mobile_attach_photos">รูปภาพและวิดีโอ</string>
+    <string name="mobile_audio_pause">หยุดชั่วคราว</string>
+    <string name="mobile_audio_paused">หยุดชั่วคราว</string>
+    <string name="mobile_audio_playing">กำลังเล่น</string>
+    <string name="mobile_audio_position">ตำแหน่งการเล่น</string>
+    <string name="mobile_audio_time">%2$s จาก %1$s</string>
     <string name="mobile_composer_cancel_edit">ยกเลิกการแก้ไข</string>
     <string name="mobile_composer_encrypted">ห้องนี้เข้ารหัสแบบต้นทางถึงปลายทาง: แอปยังส่งข้อความที่เข้ารหัสไม่ได้</string>
     <string name="mobile_composer_keep_editing">แก้ไขต่อ</string>
@@ -139,6 +149,15 @@
     <string name="mobile_error_two_factor_attempts">ใส่รหัสผิดหลายครั้งเกินไป รหัสที่ส่งไปก่อนหน้านี้ใช้ไม่ได้แล้ว โปรดส่งรหัสใหม่แล้วกรอกรหัสนั้น</string>
     <string name="mobile_error_unauthorized_other">เซิร์ฟเวอร์ปฏิเสธการลงชื่อเข้าใช้</string>
     <string name="mobile_error_unknown_server">เวิร์กสเปซนี้ไม่อยู่ในแอปแล้ว</string>
+    <string name="mobile_files_cancel_download">ยกเลิกการดาวน์โหลด</string>
+    <string name="mobile_files_downloading">กำลังดาวน์โหลด %1$s</string>
+    <string name="mobile_files_gone">ไฟล์ที่ดาวน์โหลดไม่อยู่ในโทรศัพท์นี้แล้ว</string>
+    <string name="mobile_files_menu">การดำเนินการกับไฟล์</string>
+    <string name="mobile_files_no_app">ไม่มีแอปในโทรศัพท์นี้ที่เปิดไฟล์นี้ได้</string>
+    <string name="mobile_files_open_with">เปิดด้วย</string>
+    <string name="mobile_files_save">บันทึกลงโทรศัพท์</string>
+    <string name="mobile_files_save_failed">บันทึกไฟล์ไม่ได้</string>
+    <string name="mobile_files_share">แชร์</string>
     <string name="mobile_home_signed_in_as">ลงชื่อเข้าใช้เป็น %1$s</string>
     <string name="mobile_link_auth_error">เบราว์เซอร์แจ้งข้อผิดพลาดในการลงชื่อเข้าใช้: “%1$s”</string>
     <string name="mobile_link_browser_login_failed">ไม่สามารถลงชื่อเข้าใช้จากเบราว์เซอร์ให้เสร็จได้: %1$s โปรดเริ่มใหม่</string>
@@ -157,15 +176,20 @@
     <string name="mobile_menu_workspaces">เวิร์กสเปซ</string>
     <string name="mobile_notice_browser_login_timeout">การลงชื่อเข้าใช้ %1$s ผ่านเบราว์เซอร์ไม่เสร็จทันเวลา โปรดเริ่มใหม่</string>
     <string name="mobile_notice_login_failed">ลงชื่อเข้าใช้ %2$s ไม่สำเร็จ: %1$s</string>
+    <string name="mobile_notice_show">แสดง</string>
+    <string name="mobile_notice_upload_failed">ไม่ได้ส่งไฟล์</string>
     <string name="mobile_preview_named">%1$s: %2$s</string>
     <string name="mobile_refusal_command_not_sent">ยังเรียกใช้คำสั่งจากแอปนี้ไม่ได้</string>
     <string name="mobile_refusal_encrypted">ใช้ไม่ได้กับข้อความที่เข้ารหัส</string>
+    <string name="mobile_refusal_file_too_large">ไฟล์นี้ใหญ่เกินไป</string>
+    <string name="mobile_refusal_file_type_not_allowed">ไม่สามารถส่งไฟล์ประเภทนี้ที่นี่ได้</string>
     <string name="mobile_refusal_message_gone">ข้อความนี้ไม่มีอยู่แล้ว</string>
     <string name="mobile_refusal_message_locked">ข้อความนี้เปลี่ยนแปลงไม่ได้แล้ว</string>
     <string name="mobile_refusal_not_sent">ข้อความนี้ยังไม่ได้ส่ง</string>
     <string name="mobile_refusal_other">เซิร์ฟเวอร์ปฏิเสธการดำเนินการนี้</string>
     <string name="mobile_refusal_room_not_writable">คุณเขียนข้อความในห้องนี้ไม่ได้</string>
     <string name="mobile_refusal_threads_off">เธรดถูกปิดใช้งานบนเซิร์ฟเวอร์นี้</string>
+    <string name="mobile_refusal_too_many_uploads">มีไฟล์รอส่งมากเกินไป</string>
     <string name="mobile_refusal_unknown_emoji">อีโมจินี้ไม่มีในเซิร์ฟเวอร์นี้</string>
     <string name="mobile_room_add_this_reaction">แสดงความรู้สึกนี้</string>
     <string name="mobile_room_closed_gone">ห้องนี้ใช้งานไม่ได้แล้ว: ถูกลบ หรือคุณไม่ได้เป็นสมาชิกแล้ว</string>
@@ -192,6 +216,11 @@
     <string name="mobile_room_mark_thread">มีข้อความที่ยังไม่ได้อ่านในเธรด</string>
     <string name="mobile_room_mark_unread">มีข้อความที่ยังไม่ได้อ่าน</string>
     <string name="mobile_rooms_view_title">มุมมองรายการห้อง</string>
+    <string name="mobile_send_files_only_first">ได้สูงสุด %1$s ไฟล์ต่อครั้ง: ไฟล์อื่นไม่ได้ถูกเลือก</string>
+    <string name="mobile_send_files_preparing">กำลังเตรียม…</string>
+    <string name="mobile_send_files_read_failed">อ่านไฟล์นี้ไม่ได้</string>
+    <string name="mobile_send_files_remove">นำ %1$s ออก</string>
+    <string name="mobile_send_files_title">ส่งไฟล์</string>
     <string name="mobile_settings_read_rule">ทำเครื่องหมายห้องว่าอ่านแล้ว</string>
     <string name="mobile_settings_read_rule_on_open">เมื่อเปิด</string>
     <string name="mobile_settings_read_rule_on_seen">เมื่อเห็นข้อความแรกที่ยังไม่ได้อ่าน (เหมือน Rocket.Chat)</string>
@@ -201,6 +230,14 @@
     <string name="mobile_thread_closed_gone">เธรดนี้ไม่มีอยู่แล้ว</string>
     <string name="mobile_thread_follow_bell">การติดตามเธรด</string>
     <string name="mobile_thread_list_failed">ไม่สามารถโหลดเธรดได้</string>
+    <string name="mobile_uploads_cancel">ยกเลิกการส่ง %1$s</string>
+    <string name="mobile_uploads_progress">กำลังส่ง: %1$s%%</string>
+    <string name="mobile_uploads_title">ไฟล์ที่กำลังส่ง</string>
+    <string name="mobile_uploads_waiting">รอส่ง</string>
+    <string name="mobile_video_unplayable">ไม่สามารถเล่นวิดีโอนี้ที่นี่ได้ ให้เปิดด้วยแอปอื่น</string>
+    <string name="mobile_viewer_not_a_picture">ไม่สามารถแสดงไฟล์นี้ที่นี่ได้</string>
+    <string name="mobile_viewer_toggle_bar">แสดงหรือซ่อนแถบควบคุม</string>
+    <string name="mobile_viewer_zoom">ซูมเข้าหรือออก</string>
     <string name="preview_attachment">ไฟล์แนบ</string>
     <string name="preview_audio">เสียง</string>
     <string name="preview_author">%1$s: %2$s</string>
@@ -256,6 +293,10 @@
     <plurals name="room_composer_too_long">
         <item quantity="other">ข้อความมีได้ไม่เกิน %1$d ตัวอักษร</item>
     </plurals>
+    <string name="room_composer_upload_disabled">การอัปโหลดไฟล์ถูกปิดใช้งานที่นี่</string>
+    <string name="room_composer_upload_empty">ไฟล์ว่างเปล่า</string>
+    <string name="room_composer_upload_message_hint">ข้อความพร้อมไฟล์ (ไม่บังคับ)</string>
+    <string name="room_composer_upload_too_large">ไฟล์ใหญ่เกินไป (ไม่เกิน %1$s)</string>
     <string name="room_header_threads">เธรด</string>
     <string name="room_panel_all">ทั้งหมด</string>
     <string name="room_panel_encrypted">เข้ารหัสแล้ว</string>
@@ -286,11 +327,16 @@
     <plurals name="room_render_attachments_hidden">
         <item quantity="other">ไม่ได้แสดงไฟล์แนบอีก %1$d รายการ</item>
     </plurals>
+    <string name="room_render_download">ดาวน์โหลด</string>
+    <string name="room_render_download_failed">ดาวน์โหลดไม่สำเร็จ: %1$s</string>
+    <string name="room_render_downloading">กำลังดาวน์โหลด %1$s จาก %2$s</string>
     <string name="room_render_edited">(แก้ไขแล้ว)</string>
     <string name="room_render_file">ไฟล์</string>
     <string name="room_render_file_removed">ไฟล์ถูกลบแล้ว</string>
     <string name="room_render_jump_to_message">ไปที่ข้อความ</string>
+    <string name="room_render_open_file">เปิดไฟล์</string>
     <string name="room_render_part_hidden">บางส่วนของข้อความนี้ใหญ่เกินกว่าจะแสดงได้</string>
+    <string name="room_render_play">เล่น</string>
     <string name="room_render_role_leader">ผู้นำ</string>
     <string name="room_render_role_moderator">ผู้ดูแล</string>
     <string name="room_render_role_owner">เจ้าของ</string>
@@ -373,6 +419,10 @@
     <string name="room_timeline_delete_failed">ลบข้อความไม่ได้</string>
     <string name="room_timeline_delete_title">ลบข้อความหรือไม่</string>
     <string name="room_timeline_discard">ทิ้ง</string>
+    <string name="room_timeline_dl_error_disk">เขียนไฟล์ไม่ได้</string>
+    <string name="room_timeline_dl_error_disk_full">พื้นที่ดิสก์ไม่เพียงพอ</string>
+    <string name="room_timeline_dl_error_network">ข้อผิดพลาดของเครือข่าย</string>
+    <string name="room_timeline_dl_error_permission">ไม่มีสิทธิ์เขียนไฟล์</string>
     <string name="room_timeline_empty_title">ยังไม่มีข้อความ</string>
     <string name="room_timeline_history_failed">โหลดข้อความก่อนหน้าไม่ได้</string>
     <string name="room_timeline_in_thread">ตอบกลับในเธรด</string>
@@ -387,6 +437,8 @@
     <string name="room_timeline_more">เพิ่มเติม</string>
     <string name="room_timeline_new_messages">ข้อความใหม่: %1$s</string>
     <string name="room_timeline_not_sent">ส่งข้อความไม่สำเร็จ</string>
+    <string name="room_timeline_open_failed">เปิดไฟล์ไม่ได้</string>
+    <string name="room_timeline_open_in_viewer">เปิดในโปรแกรมดูรูปภาพ</string>
     <string name="room_timeline_rc_thread_dot_all">กล่าวถึงทั้งหมด</string>
     <string name="room_timeline_rc_thread_dot_mention">กล่าวถึงคุณ</string>
     <string name="room_timeline_rc_thread_dot_unread">ไม่ได้อ่าน</string>
@@ -402,6 +454,7 @@
     <plurals name="room_timeline_unread_count">
         <item quantity="other">%1$d ข้อความที่ยังไม่ได้อ่าน</item>
     </plurals>
+    <string name="room_timeline_unsupported_media">ไม่สามารถเล่นไฟล์ประเภทนี้ที่นี่ได้ โปรดบันทึกไฟล์แทน</string>
     <string name="room_timeline_yesterday">เมื่อวาน</string>
     <string name="search_clear">ล้าง</string>
     <string name="settings_group_by_type">จัดกลุ่มตามประเภท</string>

@@ -52,6 +52,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -84,6 +85,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sokolcloud.rustket.R
 import io.github.sokolcloud.rustket.app.AccountEntry
 import io.github.sokolcloud.rustket.app.AppCore
+import io.github.sokolcloud.rustket.app.AttachRules
 import io.github.sokolcloud.rustket.app.Composer
 import io.github.sokolcloud.rustket.app.ErrorText
 import io.github.sokolcloud.rustket.app.ThreadRules
@@ -110,13 +112,16 @@ import io.github.sokolcloud.rustket.app.UnreadBar
 import io.github.sokolcloud.rustket.app.VisibleRows
 import io.github.sokolcloud.rustket.ffi.PresenceStatus
 import io.github.sokolcloud.rustket.ffi.RoomRow
-import io.github.sokolcloud.rustket.ffi.SendAvailability
+import io.github.sokolcloud.rustket.ffi.RoomHeader
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 private val TOP_KEY = TimelineItem.Top(TopState.More).key
+
+/** The uploads strip's most height; it scrolls beyond. */
+private const val UPLOADS_MAX_DP = 160
 
 /** The room screen: its messages, the unread bar, the typing line and the composer. */
 @Composable
@@ -222,6 +227,9 @@ private fun Room(
     val timed by entry.timed.collectAsStateWithLifecycle()
     val me = timed.snapshot.me?.username ?: entry.info.username
     val snapshot = view.snapshot
+    // The pickers belong to the screen, so that an answer after a rotation finds them.
+    val attach = rememberAttach(core, session)
+    var attachOpen by rememberSaveable { mutableStateOf(false) }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -245,9 +253,11 @@ private fun Room(
         }
         Typing(snapshot?.typing?.let { tr(it) })
         if (snapshot != null) {
-            ComposerArea(session.composer, session, snapshot.header.send)
+            ComposerArea(session.composer, session, snapshot.header, onAttach = { attachOpen = true })
         }
     }
+    if (attachOpen) AttachSheet(attach) { attachOpen = false }
+    SendFilesSheet(session)
     val composer = session.composer
     val formats = rememberRoomFormats()
     val onQuote = remember(composer, core) {
@@ -568,7 +578,12 @@ private fun TopLine(item: TimelineItem.Top, messages: Int, onRetry: () -> Unit) 
  * the room or a refused send never loses it.
  */
 @Composable
-private fun ComposerArea(composer: Composer, session: RoomSession, send: SendAvailability) {
+private fun ComposerArea(composer: Composer, session: RoomSession, header: RoomHeader, onAttach: () -> Unit) {
+    val send = header.send
+    val density = LocalDensity.current
+    val windowDp = with(density) { LocalWindowInfo.current.containerSize.height.toDp() }.value.toInt()
+    // Above the composer and its bars, in a bounded place; also where the user may not write now.
+    UploadsStrip(session, header, QuoteBars.maxHeightDp(windowDp).coerceAtMost(UPLOADS_MAX_DP))
     val blocked = SendText.blocked(send)
     if (blocked != null) {
         Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
@@ -597,8 +612,6 @@ private fun ComposerArea(composer: Composer, session: RoomSession, send: SendAva
     LaunchedEffect(editing?.id) { if (editing != null) focus.requestFocus() }
     // "Reply in thread" opened this thread: the field takes the focus once.
     LaunchedEffect(session) { if (session.takeComposerFocus()) focus.requestFocus() }
-    val density = LocalDensity.current
-    val windowDp = with(density) { LocalWindowInfo.current.containerSize.height.toDp() }.value.toInt()
     // A low window with the keyboard up: the box goes into the field's row, so that it never
     // takes the field's place.
     val alsoSend = session.thread != null && editing == null
@@ -629,6 +642,9 @@ private fun ComposerArea(composer: Composer, session: RoomSession, send: SendAva
         }
         Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.padding(start = 8.dp, end = 4.dp, bottom = 4.dp)) {
             if (alsoInline) AlsoSendToggle(session)
+            if (AttachRules.shown(header.upload, send, editing = editing != null)) {
+                Box(Modifier.padding(bottom = 4.dp)) { AttachButton(onAttach) }
+            }
             TextField(
                 value = value,
                 onValueChange = {

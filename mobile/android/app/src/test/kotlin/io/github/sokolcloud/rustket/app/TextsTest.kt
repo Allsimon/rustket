@@ -12,6 +12,7 @@ import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.Me
 import io.github.sokolcloud.rustket.ffi.PresenceStatus
 import io.github.sokolcloud.rustket.ffi.SignedOutReason
+import io.github.sokolcloud.rustket.ffi.StorageFailure
 import io.github.sokolcloud.rustket.ffi.SyncStatus
 import io.github.sokolcloud.rustket.ffi.TextValue
 import io.github.sokolcloud.rustket.ffi.TwoFactorMethod
@@ -37,7 +38,8 @@ class TextsTest {
         ErrorKind.NoLoginInProgress, ErrorKind.NotSignedIn, ErrorKind.NotConnected, ErrorKind.UnknownServer,
         ErrorKind.UnknownRoom, ErrorKind.ServerExists("s1"), ErrorKind.EncryptionRequired,
         ErrorKind.MessageTooLong(5000u), ErrorKind.Cancelled, ErrorKind.AccountStopped,
-        ErrorKind.CleartextNotAllowed,
+        ErrorKind.CleartextNotAllowed, ErrorKind.Storage(StorageFailure.FULL), ErrorKind.Storage(StorageFailure.DENIED),
+        ErrorKind.Storage(StorageFailure.OTHER),
     )
 
     @Test
@@ -107,6 +109,7 @@ class TextsTest {
             FfiException.NotSignedIn(), FfiException.NotConnected(), FfiException.UnknownServer(),
             FfiException.UnknownRoom(), FfiException.ServerExists("s"), FfiException.EncryptionRequired(),
             FfiException.MessageTooLong(10u), FfiException.Cancelled(), FfiException.AccountStopped(),
+            FfiException.Storage(StorageFailure.FULL),
         )
         val kinds = thrown.map { ErrorText.info(it).kind }
         assertEquals(thrown.size, kinds.map { it.javaClass }.toSet().size)
@@ -116,6 +119,14 @@ class TextsTest {
         for (e in thrown) assertResolvable(ErrorText.of(e))
         assertFalse(ErrorText.worthTelling(ErrorText.info(FfiException.Cancelled())))
         assertTrue(ErrorText.worthTelling(ErrorText.info(FfiException.Network("r"))))
+    }
+
+    @Test
+    fun eachStorageFailureHasItsOwnSentence() {
+        val keys = StorageFailure.entries.map { key(ErrorKind.Storage(it)) }
+        assertEquals(StorageFailure.entries.size, keys.toSet().size)
+        assertEquals("room_timeline.dl_error_disk_full", key(ErrorKind.Storage(StorageFailure.FULL)))
+        assertEquals(ErrorKind.Storage(StorageFailure.DENIED), ErrorText.info(FfiException.Storage(StorageFailure.DENIED)).kind)
     }
 
     @Test

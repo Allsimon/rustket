@@ -80,7 +80,11 @@ class AttachmentsTest {
         assertEquals(123_456L, picture.size)
         assertEquals("look", runsText(picture.caption))
         assertEquals(ImageBox(280, 210), picture.box)
-        assertEquals(Shown.FileCard("song.mp3", FileKind.AUDIO, 4_000_000L, "MP3", null), nodes[1].shown)
+        assertEquals(AttachmentFixtures.SERVER + "/file-upload/1/cat.png", picture.fullUrl)
+        assertEquals(
+            Shown.FileCard(AttachmentFixtures.SERVER + "/file-upload/2/x", "song.mp3", FileKind.AUDIO, 4_000_000L, "MP3", null),
+            nodes[1].shown,
+        )
         assertEquals(FileKind.VIDEO, (nodes[2].shown as Shown.FileCard).kind)
         assertEquals("PDF", (nodes[3].shown as Shown.FileCard).extension)
         val quote = nodes[4].shown as Shown.Quote
@@ -110,11 +114,12 @@ class AttachmentsTest {
         assertNull(picture.name)
         assertNull(picture.size)
         assertEquals(ImageBox(ImageBox.DEFAULT_W, ImageBox.DEFAULT_H), picture.box)
-        assertEquals(Shown.FileCard(null, FileKind.OTHER, null, null, null), nodes[1].shown)
+        assertEquals(Shown.FileCard(AttachmentFixtures.SERVER + "/file-upload/2/x", null, FileKind.OTHER, null, null, null), nodes[1].shown)
         assertEquals(Shown.Quote(null, AttachmentFixtures.SERVER + "/avatar/bob", null, null, null), nodes[2].shown)
         // The empty card is left out; the preview keeps its link.
         assertEquals(Shown.LinkPreview("https://example.org/a", null, null, null), nodes[3].shown)
-        assertTrue(nodes[4].shown is Shown.FileCard)
+        // Its original is still a file to download.
+        assertEquals(AttachmentFixtures.SERVER + "/file-upload/1/cat.png", (nodes[4].shown as Shown.FileCard).url)
         assertEquals(5, nodes.size)
     }
 

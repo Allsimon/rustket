@@ -100,6 +100,16 @@
     <string name="mobile_add_server_version_unknown">The server does not report its version.</string>
     <string name="mobile_app_start_failed">The app could not start: %1$s</string>
     <string name="mobile_app_starting">Starting…</string>
+    <string name="mobile_attach_button">Attach files</string>
+    <string name="mobile_attach_camera">Camera</string>
+    <string name="mobile_attach_files">Files</string>
+    <string name="mobile_attach_no_app">No app on this phone can do this.</string>
+    <string name="mobile_attach_photos">Photos and videos</string>
+    <string name="mobile_audio_pause">Pause</string>
+    <string name="mobile_audio_paused">Paused</string>
+    <string name="mobile_audio_playing">Playing</string>
+    <string name="mobile_audio_position">Playback position</string>
+    <string name="mobile_audio_time">%2$s of %1$s</string>
     <string name="mobile_composer_cancel_edit">Cancel editing</string>
     <string name="mobile_composer_encrypted">This room is end-to-end encrypted: this app cannot send encrypted messages yet.</string>
     <string name="mobile_composer_keep_editing">Keep editing</string>
@@ -143,6 +153,15 @@
     <string name="mobile_error_two_factor_attempts">Too many wrong codes: the code sent earlier no longer works. Send a new code and enter it.</string>
     <string name="mobile_error_unauthorized_other">The server refused the sign-in.</string>
     <string name="mobile_error_unknown_server">This workspace is no longer in the app.</string>
+    <string name="mobile_files_cancel_download">Cancel download</string>
+    <string name="mobile_files_downloading">Downloading %1$s</string>
+    <string name="mobile_files_gone">The downloaded file is no longer on this phone.</string>
+    <string name="mobile_files_menu">File actions</string>
+    <string name="mobile_files_no_app">No app on this phone opens this file</string>
+    <string name="mobile_files_open_with">Open with</string>
+    <string name="mobile_files_save">Save to phone</string>
+    <string name="mobile_files_save_failed">The file could not be saved.</string>
+    <string name="mobile_files_share">Share</string>
     <string name="mobile_home_signed_in_as">Signed in as %1$s</string>
     <string name="mobile_link_auth_error">The browser reported a sign-in error: “%1$s”</string>
     <string name="mobile_link_browser_login_failed">The sign-in from the browser could not be completed: %1$s Start it again.</string>
@@ -161,15 +180,20 @@
     <string name="mobile_menu_workspaces">Workspaces</string>
     <string name="mobile_notice_browser_login_timeout">The sign-in to %1$s in the browser was not finished in time. Start it again.</string>
     <string name="mobile_notice_login_failed">Sign-in to %2$s failed: %1$s</string>
+    <string name="mobile_notice_show">Show</string>
+    <string name="mobile_notice_upload_failed">A file was not sent.</string>
     <string name="mobile_preview_named">%1$s: %2$s</string>
     <string name="mobile_refusal_command_not_sent">Commands cannot be run from this app yet.</string>
     <string name="mobile_refusal_encrypted">Not available for encrypted messages.</string>
+    <string name="mobile_refusal_file_too_large">This file is too large.</string>
+    <string name="mobile_refusal_file_type_not_allowed">Files of this type cannot be sent here.</string>
     <string name="mobile_refusal_message_gone">This message no longer exists.</string>
     <string name="mobile_refusal_message_locked">This message can no longer be changed.</string>
     <string name="mobile_refusal_not_sent">This message has not been sent.</string>
     <string name="mobile_refusal_other">The server refused this.</string>
     <string name="mobile_refusal_room_not_writable">You cannot write in this room.</string>
     <string name="mobile_refusal_threads_off">Threads are turned off on this server.</string>
+    <string name="mobile_refusal_too_many_uploads">Too many files are waiting to be sent.</string>
     <string name="mobile_refusal_unknown_emoji">This emoji is not available on this server.</string>
     <string name="mobile_room_add_this_reaction">Add this reaction</string>
     <string name="mobile_room_closed_gone">The room is no longer available: it was deleted, or you are no longer a member.</string>
@@ -196,6 +220,11 @@
     <string name="mobile_room_mark_thread">Unread messages in threads</string>
     <string name="mobile_room_mark_unread">Unread messages</string>
     <string name="mobile_rooms_view_title">Room list display</string>
+    <string name="mobile_send_files_only_first">At most %1$s files at a time: the others were not taken.</string>
+    <string name="mobile_send_files_preparing">Preparing…</string>
+    <string name="mobile_send_files_read_failed">This file could not be read.</string>
+    <string name="mobile_send_files_remove">Remove %1$s</string>
+    <string name="mobile_send_files_title">Send files</string>
     <string name="mobile_settings_read_rule">Mark rooms as read</string>
     <string name="mobile_settings_read_rule_on_open">When I open them</string>
     <string name="mobile_settings_read_rule_on_seen">When I have seen the first unread message (like Rocket.Chat)</string>
@@ -205,6 +234,14 @@
     <string name="mobile_thread_closed_gone">This thread no longer exists.</string>
     <string name="mobile_thread_follow_bell">Thread following</string>
     <string name="mobile_thread_list_failed">Couldn\'t load threads</string>
+    <string name="mobile_uploads_cancel">Cancel sending %1$s</string>
+    <string name="mobile_uploads_progress">Sending: %1$s%%</string>
+    <string name="mobile_uploads_title">Files being sent</string>
+    <string name="mobile_uploads_waiting">Waiting to be sent</string>
+    <string name="mobile_video_unplayable">This video can\'t be played here; open it with another app.</string>
+    <string name="mobile_viewer_not_a_picture">This file cannot be shown here.</string>
+    <string name="mobile_viewer_toggle_bar">Show or hide the controls</string>
+    <string name="mobile_viewer_zoom">Zoom in or out</string>
     <string name="preview_attachment">Attachment</string>
     <string name="preview_audio">Audio</string>
     <string name="preview_author">%1$s: %2$s</string>
@@ -261,6 +298,10 @@
         <item quantity="one">Messages may have at most %1$d character.</item>
         <item quantity="other">Messages may have at most %1$d characters.</item>
     </plurals>
+    <string name="room_composer_upload_disabled">File uploads are disabled here.</string>
+    <string name="room_composer_upload_empty">The file is empty.</string>
+    <string name="room_composer_upload_message_hint">Optional message with the file</string>
+    <string name="room_composer_upload_too_large">The file is too large (at most %1$s).</string>
     <string name="room_header_threads">Threads</string>
     <string name="room_panel_all">All</string>
     <string name="room_panel_encrypted">Encrypted</string>
@@ -294,11 +335,16 @@
         <item quantity="one">%1$d more attachment is not shown.</item>
         <item quantity="other">%1$d more attachments are not shown.</item>
     </plurals>
+    <string name="room_render_download">Download</string>
+    <string name="room_render_download_failed">Download failed: %1$s</string>
+    <string name="room_render_downloading">Downloading %1$s of %2$s</string>
     <string name="room_render_edited">(edited)</string>
     <string name="room_render_file">File</string>
     <string name="room_render_file_removed">File removed</string>
     <string name="room_render_jump_to_message">Jump to message</string>
+    <string name="room_render_open_file">Open file</string>
     <string name="room_render_part_hidden">Part of this message is too large to show.</string>
+    <string name="room_render_play">Play</string>
     <string name="room_render_role_leader">leader</string>
     <string name="room_render_role_moderator">moderator</string>
     <string name="room_render_role_owner">owner</string>
@@ -381,6 +427,10 @@
     <string name="room_timeline_delete_failed">Couldn\'t delete the message</string>
     <string name="room_timeline_delete_title">Delete message?</string>
     <string name="room_timeline_discard">Discard</string>
+    <string name="room_timeline_dl_error_disk">Couldn\'t write the file</string>
+    <string name="room_timeline_dl_error_disk_full">Not enough disk space</string>
+    <string name="room_timeline_dl_error_network">Network error</string>
+    <string name="room_timeline_dl_error_permission">No permission to write the file</string>
     <string name="room_timeline_empty_title">No messages yet</string>
     <string name="room_timeline_history_failed">Couldn\'t load older messages.</string>
     <string name="room_timeline_in_thread">Replied in a thread</string>
@@ -395,6 +445,8 @@
     <string name="room_timeline_more">More</string>
     <string name="room_timeline_new_messages">New messages: %1$s</string>
     <string name="room_timeline_not_sent">Message not sent</string>
+    <string name="room_timeline_open_failed">Couldn\'t open the file</string>
+    <string name="room_timeline_open_in_viewer">Open in image viewer</string>
     <string name="room_timeline_rc_thread_dot_all">Mention All</string>
     <string name="room_timeline_rc_thread_dot_mention">Mentions you</string>
     <string name="room_timeline_rc_thread_dot_unread">Unread</string>
@@ -412,6 +464,7 @@
         <item quantity="one">%1$d unread message</item>
         <item quantity="other">%1$d unread messages</item>
     </plurals>
+    <string name="room_timeline_unsupported_media">This file type can\'t be played here; save it instead</string>
     <string name="room_timeline_yesterday">Yesterday</string>
     <string name="search_clear">Clear</string>
     <string name="settings_group_by_type">Group by type</string>

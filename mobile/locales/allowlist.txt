@@ -264,3 +264,21 @@ room_render.text_cut
 room_render.attachments_hidden
 room_render.part_hidden
 room_timeline.copied_beginning
+# Pictures and files: downloading, opening, playing (Account.download), the refusals of sending.
+room_render.downloading
+room_render.download_failed
+room_render.play
+room_render.open_file
+room_render.download
+room_timeline.dl_error_network
+room_timeline.dl_error_permission
+room_timeline.dl_error_disk_full
+room_timeline.dl_error_disk
+room_timeline.unsupported_media
+room_timeline.open_failed
+room_composer.upload.disabled
+room_composer.upload.empty
+# Sending files: the limit's sentence and the message field of the "Send files" sheet.
+room_composer.upload.too_large
+room_composer.upload.message_hint
+room_timeline.open_in_viewer

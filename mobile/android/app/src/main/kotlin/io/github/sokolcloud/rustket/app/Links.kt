@@ -45,8 +45,8 @@ object LinkGate {
     }
 }
 
-/** A room a link asked for; [AppCore] opens it once its account's list has it. */
-data class RoomRequest(val serverId: String, val rid: String?, val path: String?)
+/** A room a link asked for; [AppCore] opens it once its account's list has it ([tmid]: and its thread over it, a notice's action). */
+data class RoomRequest(val serverId: String, val rid: String?, val path: String?, val tmid: String? = null)
 
 /** What the app does with one `LinkOutcome` (or the error `handle_url` threw). */
 data class LinkRoute(

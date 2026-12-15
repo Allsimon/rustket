@@ -47,7 +47,18 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sokolcloud.rustket.R
+import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.AttachmentNode
+import io.github.sokolcloud.rustket.app.CardTap
+import io.github.sokolcloud.rustket.app.DownloadState
+import io.github.sokolcloud.rustket.app.FileAction
+import io.github.sokolcloud.rustket.app.FileRef
+import io.github.sokolcloud.rustket.app.MediaKind
+import io.github.sokolcloud.rustket.app.MediaPlace
+import io.github.sokolcloud.rustket.app.OpenMedia
+import io.github.sokolcloud.rustket.app.PictureShown
+import io.github.sokolcloud.rustket.app.PictureTap
+import io.github.sokolcloud.rustket.app.TapRules
 import io.github.sokolcloud.rustket.app.FileKind
 import io.github.sokolcloud.rustket.app.FileSizes
 import io.github.sokolcloud.rustket.app.KindIcon
@@ -72,12 +83,19 @@ class AttachmentContext(
     val clock: () -> Long,
     /** The row's long-press (its menu), so that a tappable part does not swallow it; null: none. */
     val onLongPress: (() -> Unit)? = null,
+    /** What [onLongPress] is read out as (the row's menu). */
+    val longPressLabel: String? = null,
+    /** Where pictures open full screen, files download and sounds play; null: they take no tap. */
+    val media: MediaContext? = null,
 )
+
+/** The app and the room or thread screen a row is drawn on, for its pictures, files and sounds. */
+class MediaContext(val core: AppCore, val place: MediaPlace)
 
 /** A tap on a part of an attachment that keeps the row's long-press. */
 @OptIn(ExperimentalFoundationApi::class)
 private fun Modifier.tap(cx: AttachmentContext, label: String? = null, onClick: () -> Unit): Modifier =
-    combinedClickable(onClickLabel = label, role = Role.Button, onLongClick = cx.onLongPress, onClick = onClick)
+    combinedClickable(onClickLabel = label, role = Role.Button, onLongClickLabel = cx.longPressLabel, onLongClick = cx.onLongPress, onClick = onClick)
 
 /** A message's attachments in the facade's order, nested ones inside their quote or card. */
 @Composable
@@ -130,7 +148,8 @@ private fun sizeText(bytes: Long): String {
  * An uploaded picture as the desktop shows it: its caption, its name and size, then the
  * picture in a place of the size its record claims, kept whatever arrives (loading, the picture,
  * a failure that a tap tries again, or the file's card for an SVG or a file that is no image),
- * so that the rows around it never move. A tap on the picture itself does nothing yet.
+ * so that the rows around it never move. A tap on the picture (or while it loads) opens the
+ * viewer ([TapRules.picture]).
  */
 @Composable
 private fun PictureView(p: Shown.Picture, cx: AttachmentContext) {
@@ -157,6 +176,22 @@ private fun PictureView(p: Shown.Picture, cx: AttachmentContext) {
         val box = p.box
         val state = rememberPicture(cx.serverId, p.url, box.longerDp.dp)
         val description = p.name ?: str(R.string.preview_image)
+        val shown = when (val v = state.value) {
+            PictureState.Loading -> PictureShown.LOADING
+            PictureState.Failed -> PictureShown.FAILED
+            is PictureState.Loaded -> if (v.picture is Picture.Bitmap) PictureShown.BITMAP else PictureShown.FILE
+        }
+        val media = cx.media
+        val viewerLabel = str(R.string.room_timeline_open_in_viewer)
+        val open = if (media != null && TapRules.picture(shown, p.fullUrl != null) == PictureTap.VIEWER) {
+            Modifier.tap(cx, viewerLabel) {
+                media.core.openMedia(
+                    OpenMedia(media.place.room, media.place.thread, MediaKind.PICTURE, p.fullUrl ?: p.url, p.name, p.url, box),
+                )
+            }
+        } else {
+            Modifier
+        }
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
@@ -164,7 +199,8 @@ private fun PictureView(p: Shown.Picture, cx: AttachmentContext) {
                 .fillMaxWidth()
                 .aspectRatio(box.widthDp.toFloat() / box.heightDp)
                 .clip(RoundedCornerShape(8.dp))
-                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                .then(open),
         ) {
             when (val s = state.value) {
                 is PictureState.Loaded -> when (val picture = s.picture) {
@@ -174,8 +210,13 @@ private fun PictureView(p: Shown.Picture, cx: AttachmentContext) {
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize(),
                     )
-                    // An SVG or no image at all: shown as the file it is.
-                    is Picture.Letter, Picture.NotRaster -> FileInBox(p, description)
+                    // An SVG or no image at all: shown as the file it is, with a file card's
+                    // tap and menu ([PictureTap.FILE]); never decoded by the app.
+                    is Picture.Letter, Picture.NotRaster -> if (media != null && TapRules.picture(shown, p.fullUrl != null) == PictureTap.FILE) {
+                        PictureAsFile(p, description, cx, media)
+                    } else {
+                        FileInBox(p, description)
+                    }
                 }
                 PictureState.Failed -> Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -204,8 +245,40 @@ private fun PictureView(p: Shown.Picture, cx: AttachmentContext) {
     }
 }
 
+/**
+ * A picture shown as a file in its place, acting as a file card: a tap downloads it and opens it
+ * with another app (a tap while it downloads cancels), the three-dot button has Save to phone,
+ * Share and "Open with" ([FileMenu]).
+ */
 @Composable
-private fun FileInBox(p: Shown.Picture, description: String) {
+private fun PictureAsFile(p: Shown.Picture, description: String, cx: AttachmentContext, media: MediaContext) {
+    val ref = remember(cx.serverId, p.fullUrl, p.url, p.name) { FileRef(cx.serverId, p.fullUrl ?: p.url, p.name) }
+    val actor = rememberFileActor(media.core, ref)
+    val state = actor.state.value
+    val tap = TapRules.card(FileKind.OTHER, ref.url, state, rememberFileThere(state))
+    val label = if (tap == CardTap.CANCEL) str(R.string.mobile_files_cancel_download) else str(R.string.room_render_open_file)
+    Box(
+        Modifier.fillMaxSize().tap(cx, label) {
+            when (tap) {
+                CardTap.CANCEL -> media.core.downloads(ref.serverId)?.cancel(ref.url)
+                CardTap.NONE -> Unit
+                else -> actor.act(FileAction.OPEN)
+            }
+        },
+    ) {
+        if (state is DownloadState.Running) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                DownloadRing(state, downloadingText(state), Modifier.size(32.dp))
+            }
+        } else {
+            FileInBox(p, description, error = (state as? DownloadState.Failed)?.let { tr(it.error) })
+        }
+        Box(Modifier.align(Alignment.TopEnd)) { FileMenuButton(actor) }
+    }
+}
+
+@Composable
+private fun FileInBox(p: Shown.Picture, description: String, error: String? = null) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
@@ -213,40 +286,77 @@ private fun FileInBox(p: Shown.Picture, description: String) {
     ) {
         Icon(AppIcons.File, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(24.dp))
         p.name?.let { Text(it, style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+        error?.let {
+            Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
     }
 }
 
-/** A file: its kind's mark, name, size and extension, and its caption above (as the desktop). Not tappable yet. */
+/**
+ * A file: its kind's mark, name, size and extension, and its caption above (as the desktop).
+ * With a place to act in ([AttachmentContext.media]) and an address: a tap downloads it (a ring
+ * with the progress; a tap on it cancels) and opens it, a video on its screen, a sound in the
+ * card's player ([FileCards]); its menu (a long press, the three-dot button) saves, shares and
+ * opens it with another app.
+ */
 @Composable
 private fun FileCardView(f: Shown.FileCard, cx: AttachmentContext) {
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Caption(f.caption, cx)
-        Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = RoundedCornerShape(8.dp), modifier = Modifier.widthIn(max = 320.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-                val (icon, kind) = when (f.kind) {
-                    FileKind.AUDIO -> AppIcons.Audio to R.string.preview_audio
-                    FileKind.VIDEO -> AppIcons.Video to R.string.preview_video
-                    FileKind.OTHER -> AppIcons.File to R.string.preview_file
-                }
-                Icon(icon, contentDescription = str(kind), tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(28.dp))
-                Spacer(Modifier.width(10.dp))
-                Column {
-                    Text(
-                        f.name ?: str(R.string.room_render_file),
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    val meta = listOfNotNull(f.size?.let { sizeText(it) }, f.extension).joinToString(" · ")
-                    if (meta.isNotEmpty()) {
-                        Text(meta, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                    }
+        val media = cx.media
+        val url = f.url
+        if (media == null || url == null) {
+            Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = RoundedCornerShape(8.dp), modifier = Modifier.widthIn(max = 320.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                    KindMark(f.kind)
+                    Spacer(Modifier.width(10.dp))
+                    FileLines(f, null)
                 }
             }
+        } else {
+            FileCard(f, FileRef(cx.serverId, url, f.name), media, cx.onLongPress, cx.longPressLabel)
         }
     }
 }
+
+/** The mark of a file's kind. */
+@Composable
+internal fun KindMark(kind: FileKind) {
+    val (icon, label) = when (kind) {
+        FileKind.AUDIO -> AppIcons.Audio to R.string.preview_audio
+        FileKind.VIDEO -> AppIcons.Play to R.string.preview_video
+        FileKind.OTHER -> AppIcons.File to R.string.preview_file
+    }
+    Icon(icon, contentDescription = str(label), tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(28.dp))
+}
+
+/** The card's name and the line under it: the size and extension, or [below] in their place. */
+@Composable
+internal fun FileLines(f: Shown.FileCard, below: String?, error: Boolean = false, maxLines: Int = 3) {
+    Column {
+        Text(
+            f.name ?: str(R.string.room_render_file),
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        val meta = below ?: listOfNotNull(f.size?.let { sizeText(it) }, f.extension).joinToString(" · ")
+        if (meta.isNotEmpty()) {
+            Text(
+                meta,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = maxLines,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/** A size in the user's units, for the file cards. */
+@Composable
+internal fun fileSize(bytes: Long): String = sizeText(bytes)
 
 /** A bar on the side, as the desktop sets a quote, a card and a link preview apart. */
 @Composable

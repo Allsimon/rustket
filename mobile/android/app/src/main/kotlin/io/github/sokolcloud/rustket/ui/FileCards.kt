@@ -1,0 +1,301 @@
+package io.github.sokolcloud.rustket.ui
+
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.sokolcloud.rustket.R
+import io.github.sokolcloud.rustket.app.AudioPhase
+import io.github.sokolcloud.rustket.app.AudioTimes
+import io.github.sokolcloud.rustket.app.CardTap
+import io.github.sokolcloud.rustket.app.DownloadState
+import io.github.sokolcloud.rustket.app.FileAction
+import io.github.sokolcloud.rustket.app.FileKind
+import io.github.sokolcloud.rustket.app.FileMenu
+import io.github.sokolcloud.rustket.app.FileRef
+import io.github.sokolcloud.rustket.app.MediaKind
+import io.github.sokolcloud.rustket.app.OpenMedia
+import io.github.sokolcloud.rustket.app.Shown
+import io.github.sokolcloud.rustket.app.TapRules
+import io.github.sokolcloud.rustket.app.Track
+import io.github.sokolcloud.rustket.app.text
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+
+/** The line a download in progress shows: "Downloading 1.2 MB of 4 MB", or without the total. */
+@Composable
+internal fun downloadingText(s: DownloadState.Running): String {
+    val done = fileSize(s.done)
+    val total = s.total?.let { fileSize(it) }
+    return if (total != null) {
+        tr(text("room_render.downloading", "received" to done, "total" to total))
+    } else {
+        tr(text("mobile.files.downloading", "received" to done))
+    }
+}
+
+/** A determinate ring while the total is known, else a turning one; read out as [label]. */
+@Composable
+internal fun DownloadRing(s: DownloadState.Running, label: String, modifier: Modifier = Modifier) {
+    val m = modifier.semantics { stateDescription = label }
+    val fraction = s.fraction
+    if (fraction != null) CircularProgressIndicator(progress = { fraction }, modifier = m) else CircularProgressIndicator(modifier = m)
+}
+
+/**
+ * A file card that downloads, opens and plays ([FileCardView]). A long press is the message's
+ * ([onLongPress], its menu: reply, react, delete), as anywhere else on the row; the file's own
+ * menu (Save to phone, Share, Open with) is on the three-dot button.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun FileCard(
+    f: Shown.FileCard,
+    ref: FileRef,
+    media: MediaContext,
+    onLongPress: (() -> Unit)? = null,
+    longPressLabel: String? = null,
+) {
+    val core = media.core
+    val actor = rememberFileActor(core, ref, play = if (f.kind == FileKind.VIDEO) {
+        { core.openMedia(OpenMedia(media.place.room, media.place.thread, MediaKind.VIDEO, ref.url, ref.name)) }
+    } else {
+        null
+    })
+    val state = actor.state.value
+    val fileThere = rememberFileThere(state)
+    val track = remember(ref, media.place) { Track(ref.serverId, ref.url, ref.name, media.place) }
+    val audio = core.audio
+    val sound = if (f.kind == FileKind.AUDIO && audio != null) {
+        audio.state.collectAsStateWithLifecycle().value?.takeIf { it.track == track }
+    } else {
+        null
+    }
+    val tap = TapRules.card(f.kind, ref.url, state, fileThere)
+    val onTap: () -> Unit = {
+        when (tap) {
+            CardTap.NONE -> Unit
+            CardTap.CANCEL -> core.downloads(ref.serverId)?.cancel(ref.url)
+            CardTap.DOWNLOAD, CardTap.OPEN_FILE -> if (f.kind == FileKind.VIDEO) actor.play() else actor.act(FileAction.OPEN)
+            CardTap.OPEN_VIDEO -> actor.play()
+            CardTap.AUDIO -> if (state is DownloadState.Running) {
+                core.downloads(ref.serverId)?.cancel(ref.url)
+            } else {
+                audio?.toggle(track)
+            }
+        }
+    }
+    val tapLabel = when (tap) {
+        CardTap.CANCEL -> str(R.string.mobile_files_cancel_download)
+        CardTap.AUDIO -> if (sound?.phase == AudioPhase.Playing) str(R.string.mobile_audio_pause) else str(R.string.room_render_play)
+        CardTap.OPEN_VIDEO -> str(R.string.room_render_play)
+        CardTap.DOWNLOAD -> if (f.kind == FileKind.VIDEO) str(R.string.room_render_play) else str(R.string.room_render_open_file)
+        else -> str(R.string.room_render_open_file)
+    }
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(8.dp),
+        modifier = Modifier
+            .widthIn(max = 360.dp)
+            .combinedClickable(
+                onClickLabel = tapLabel,
+                role = Role.Button,
+                onLongClickLabel = longPressLabel,
+                onLongClick = onLongPress,
+                onClick = onTap,
+            ),
+    ) {
+        val failure = (state as? DownloadState.Failed)?.error ?: (sound?.phase as? AudioPhase.Failed)?.error
+        // A sound's card keeps one size in every state: one line under its name, its failure in
+        // the seek row's place.
+        val player = f.kind == FileKind.AUDIO && audio != null
+        Column(Modifier.padding(start = 10.dp, top = 4.dp, bottom = 4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                    when {
+                        state is DownloadState.Running -> DownloadRing(state, downloadingText(state), Modifier.size(32.dp))
+                        f.kind == FileKind.AUDIO -> PlayButton(sound?.phase, onTap)
+                        else -> KindMark(f.kind)
+                    }
+                }
+                Spacer(Modifier.width(6.dp))
+                Box(Modifier.weight(1f)) {
+                    val below = when {
+                        state is DownloadState.Running -> downloadingText(state)
+                        failure != null && !player -> tr(failure)
+                        else -> null
+                    }
+                    FileLines(f, below, error = failure != null && !player, maxLines = if (player) 1 else 3)
+                }
+                FileMenuButton(actor)
+            }
+            // The seek row's place is there from the start (disabled until the sound is ready),
+            // so that nothing moves under the finger when a sound starts.
+            if (player) {
+                val ready = sound != null && (sound.phase == AudioPhase.Playing || sound.phase == AudioPhase.Paused)
+                if (failure != null) {
+                    Box(Modifier.heightIn(min = 48.dp).padding(end = 10.dp), contentAlignment = Alignment.CenterStart) {
+                        Text(
+                            tr(failure),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                } else {
+                    Seek(track, ready, ready && sound?.phase == AudioPhase.Playing, sound?.durationMs.takeIf { ready }, media)
+                }
+            }
+        }
+    }
+}
+
+/** Whether [state]'s downloaded file is still on the disk, looked at off the main thread (false until known). */
+@Composable
+internal fun rememberFileThere(state: DownloadState): Boolean {
+    val there by produceState(false, state) {
+        value = state is DownloadState.Done && withContext(Dispatchers.IO) { File(state.file.path).isFile }
+    }
+    return there
+}
+
+/** The three-dot button and the file's menu ([FileMenu.actions]: Save to phone, Share, Open with), each downloading first when needed. */
+@Composable
+internal fun FileMenuButton(actor: FileActor, tint: Color = Color.Unspecified) {
+    var menu by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { menu = true }) {
+            Icon(AppIcons.More, contentDescription = str(R.string.mobile_files_menu), tint = if (tint == Color.Unspecified) LocalContentColor.current else tint)
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            for (action in FileMenu.actions) {
+                val (label, icon) = when (action) {
+                    FileAction.SAVE -> R.string.mobile_files_save to AppIcons.Save
+                    FileAction.SHARE -> R.string.mobile_files_share to AppIcons.Share
+                    FileAction.OPEN_WITH -> R.string.mobile_files_open_with to AppIcons.OpenWith
+                    FileAction.OPEN -> R.string.room_render_open_file to AppIcons.File
+                }
+                MenuItem(label, icon) {
+                    menu = false
+                    actor.act(action)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MenuItem(label: Int, icon: androidx.compose.ui.graphics.vector.ImageVector, onClick: () -> Unit) {
+    DropdownMenuItem(text = { Text(str(label)) }, leadingIcon = { Icon(icon, contentDescription = null) }, onClick = onClick)
+}
+
+/** The sound's play or pause button, with its state read out. */
+@Composable
+private fun PlayButton(phase: AudioPhase?, onClick: () -> Unit) {
+    val playing = phase == AudioPhase.Playing
+    val loading = phase == AudioPhase.Downloading || phase == AudioPhase.Preparing
+    val stateText = if (playing) str(R.string.mobile_audio_playing) else str(R.string.mobile_audio_paused)
+    IconButton(onClick = onClick, modifier = Modifier.semantics { stateDescription = stateText }) {
+        if (loading) {
+            CircularProgressIndicator(modifier = Modifier.size(24.dp))
+        } else {
+            Icon(
+                if (playing) AppIcons.Pause else AppIcons.Play,
+                contentDescription = if (playing) str(R.string.mobile_audio_pause) else str(R.string.room_render_play),
+                tint = MaterialTheme.colorScheme.primary,
+            )
+        }
+    }
+}
+
+/**
+ * The seek bar with the position and the length; the position is read from the player while it
+ * plays. Drawn (disabled, at 0) before the sound is [ready], so that the card never changes
+ * height; at least 48 dp high, the bar's touch target.
+ */
+@Composable
+private fun Seek(track: Track, ready: Boolean, playing: Boolean, durationMs: Long?, media: MediaContext) {
+    val audio = media.core.audio ?: return
+    val length = durationMs ?: 0L
+    var position by remember(track) { mutableLongStateOf(0L) }
+    var dragging by remember(track) { mutableStateOf(false) }
+    val slider = remember(track, length) { SliderState(0f, 0, 0f..length.toFloat().coerceAtLeast(1f)) }
+    LaunchedEffect(track, ready, playing) {
+        position = if (ready) audio.position(track) else 0L
+        while (playing) {
+            delay(250)
+            if (!dragging) position = audio.position(track)
+        }
+    }
+    SideEffect { if (!dragging) slider.value = position.toFloat().coerceIn(0f, length.toFloat().coerceAtLeast(0f)) }
+    val shown = if (dragging) slider.value.toLong() else position
+    val times = if (length > 0) {
+        tr(text("mobile.audio.time", "position" to AudioTimes.format(shown), "length" to AudioTimes.format(length)))
+    } else {
+        AudioTimes.format(shown)
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(end = 10.dp)) {
+        val label = str(R.string.mobile_audio_position)
+        Slider(
+            state = slider,
+            enabled = ready && length > 0,
+            onValueChange = {
+                dragging = true
+                slider.value = it
+            },
+            onValueChangeFinished = {
+                val to = slider.value.toLong()
+                audio.seek(track, to)
+                position = to
+                dragging = false
+            },
+            modifier = Modifier.weight(1f).heightIn(min = 48.dp).semantics {
+                contentDescription = label
+                stateDescription = times
+            },
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(times, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+    }
+}

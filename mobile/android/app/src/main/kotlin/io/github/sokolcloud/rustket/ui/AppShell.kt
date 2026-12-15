@@ -27,6 +27,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -72,7 +73,13 @@ import io.github.sokolcloud.rustket.app.TimedSnapshot
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AppShell(core: AppCore, diagnostics: @Composable () -> Unit) {
-    ProvideTexts {
+    ProvideTexts { FileActionsHost(core) { Shell(core, diagnostics) } }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
+    run {
         val start by core.lifecycle.state.collectAsStateWithLifecycle()
         val nav by core.nav.collectAsStateWithLifecycle()
         val accounts by core.accounts.collectAsStateWithLifecycle()
@@ -87,7 +94,7 @@ fun AppShell(core: AppCore, diagnostics: @Composable () -> Unit) {
 
         if (screen == Screen.Diagnostics) {
             diagnostics()
-            return@ProvideTexts
+            return@run
         }
 
         var removing by rememberSaveable { mutableStateOf<String?>(null) }
@@ -116,13 +123,18 @@ fun AppShell(core: AppCore, diagnostics: @Composable () -> Unit) {
                     if (start == StartState.Started && (accounts.isNotEmpty() || core.debug)) {
                         // Removing applies to the account on screen, not one hidden behind
                         // "add server" or a room.
-                        val removable = entry?.takeIf { screen !is Screen.AddServer && screen !is Screen.Room && screen !is Screen.Thread && screen !is Screen.ThreadList }
+                        val removable = entry?.takeIf {
+                            screen !is Screen.AddServer && screen !is Screen.Room && screen !is Screen.Thread &&
+                                screen !is Screen.ThreadList && screen !is Screen.Viewer && screen !is Screen.Video
+                        }
                         WorkspaceMenu(core, title, accounts, entry, removable, onRemove = { removing = it.serverId })
                     } else {
                         Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
                 when {
+                    // The viewer and the player draw their own bar over the picture.
+                    screen is Screen.Viewer || screen is Screen.Video -> Unit
                     screen is Screen.Home && entry != null && search != null -> SearchBar(core, entry, search)
                     screen is Screen.Home && entry != null -> TopAppBar(
                         title = switcher,
@@ -286,6 +298,8 @@ private fun Body(
         is Screen.ThreadList -> screen.serverId
         is Screen.Account -> screen.serverId
         is Screen.Notices -> screen.serverId
+        is Screen.Viewer -> screen.media.serverId
+        is Screen.Video -> screen.media.serverId
         is Screen.Failed -> screen.serverId
         Screen.Starting, is Screen.StartFailed, is Screen.AddServer, Screen.Diagnostics -> null
     }
@@ -337,6 +351,8 @@ private fun Screens(
             AccountScreen(core, entry, timed, onRemove = { onRemove(entry.serverId) }, scroll = accountScroll, padding = padding)
         }
         is Screen.Notices -> NoticesScreen(padding)
+        is Screen.Viewer -> key(screen.media) { ViewerScreen(core, screen, padding) }
+        is Screen.Video -> key(screen.media) { VideoScreen(core, screen, padding) }
         Screen.Diagnostics -> Unit
     }
 }
@@ -434,7 +450,14 @@ private fun Messages(core: AppCore, snackbar: SnackbarHostState) {
     val resolver = LocalTexts.current
     LaunchedEffect(first?.id) {
         if (first == null) return@LaunchedEffect
-        snackbar.showSnackbar(resolver.resolve(first.text), withDismissAction = true, duration = SnackbarDuration.Long)
+        val action = first.action
+        val result = snackbar.showSnackbar(
+            resolver.resolve(first.text),
+            actionLabel = if (action != null) first.label?.let { resolver.resolve(it) } else null,
+            withDismissAction = true,
+            duration = SnackbarDuration.Long,
+        )
         core.consumeMessage(first.id)
+        if (result == SnackbarResult.ActionPerformed && action != null) core.act(action)
     }
 }

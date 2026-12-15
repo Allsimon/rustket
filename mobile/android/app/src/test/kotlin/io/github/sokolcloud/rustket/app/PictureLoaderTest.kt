@@ -407,6 +407,25 @@ class PictureLoaderTest {
     }
 
     @Test
+    fun aDecodeThatRunsOutOfMemoryNeverEndsTheProcess() = runBlocking<Unit> {
+        // A message's picture: shown as the file it is.
+        assertEquals("file", PictureDecoding.image(Fetched(ByteArray(0), "image/png"), "file") { throw OutOfMemoryError("pixels") })
+        // Any other decode: a lasting failure, and the loader goes on.
+        val l = PictureLoader(
+            scope = scope,
+            fetch = { _, url -> Fetched(url.toByteArray(), "image/png") },
+            decode = { f, _ -> if (String(f.bytes) == "huge") throw OutOfMemoryError("pixels") else String(f.bytes) },
+            sizeOf = { 1 },
+            classify = PictureErrors::classify,
+            maxBytes = 1_000,
+            clock = clock::get,
+        )
+        val failed = l.load(PictureLoader.Key("s1", "huge", 120)) as PictureLoader.Result.Failed
+        assertTrue(failed.lasting)
+        assertEquals(PictureLoader.Result.Loaded("small"), l.load(PictureLoader.Key("s1", "small", 120)))
+    }
+
+    @Test
     fun trimmingDropsTheLeastRecentlyUsedFirst() = runBlocking<Unit> {
         val l = loader()
         for (u in listOf("/a", "/b", "/c")) l.load(key(u))

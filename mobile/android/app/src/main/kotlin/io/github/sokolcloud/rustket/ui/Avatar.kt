@@ -79,7 +79,11 @@ sealed interface Picture {
             val route = PictureRoutes.of(fetched.contentType)
             if (key.kind == PictureKind.AVATAR) {
                 if (route != PictureRoute.RASTER) return LetterAvatars.parse(fetched.bytes)?.let(::Letter)
-                return LetterAvatars.parse(fetched.bytes)?.let(::Letter) ?: decodeAvatar(fetched.bytes, key.sizePx)?.let(::Bitmap)
+                return LetterAvatars.parse(fetched.bytes)?.let(::Letter) ?: try {
+                    decodeAvatar(fetched.bytes, key.sizePx)?.let(::Bitmap)
+                } catch (_: OutOfMemoryError) {
+                    null
+                }
             }
             return PictureDecoding.image(fetched, NotRaster) {
                 decodeFit(it.bytes, key.sizePx, opaque = it.contentType == "image/jpeg")?.let(::Bitmap)

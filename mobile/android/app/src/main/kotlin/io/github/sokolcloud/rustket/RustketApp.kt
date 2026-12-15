@@ -8,6 +8,7 @@ import android.net.Network
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
+import android.webkit.MimeTypeMap
 import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.AvatarEvents
 import io.github.sokolcloud.rustket.app.ForegroundTracker
@@ -79,6 +80,11 @@ class RustketApp : Application() {
             },
             versionName = BuildConfig.VERSION_NAME,
             revision = BuildConfig.GIT_REVISION,
+            newSound = ::PlatformSound,
+            audioFocus = PlatformAudioFocus(this),
+            // The copies of files being sent; the file provider serves the camera's from here too.
+            outgoingDir = File(File(cacheDir, CACHE_DIR), OUTGOING_DIR),
+            extensionOf = { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) },
         )
         core.launch()
         trackForeground()
@@ -97,7 +103,11 @@ class RustketApp : Application() {
     /** `suspend()` when the last activity stops, `resume()` when one starts again (not on rotation). */
     private fun trackForeground() {
         val tracker = ForegroundTracker(
-            onBackground = core.lifecycle::background,
+            // No background playback: the sound stops with the app's screens.
+            onBackground = {
+                core.audio?.stop()
+                core.lifecycle.background()
+            },
             onForeground = core.lifecycle::foreground,
         )
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
@@ -142,18 +152,30 @@ class RustketApp : Application() {
         fun dir(parent: File, name: String): String {
             val dir = File(parent, name)
             if (!dir.isDirectory && !dir.mkdirs()) {
-                Log.w(TAG, "cannot create $dir")
+                Log.w(TAG, "cannot create the directory $name")
             }
             return dir.absolutePath
+        }
+        // The cache lived in no_backup/cache before the files slice and held nothing.
+        File(noBackupFilesDir, "cache").takeIf { it.exists() }?.let { old ->
+            if (!old.deleteRecursively()) Log.w(TAG, "old cache directory not removed")
         }
         return HostDirs(
             configDir = dir(filesDir, "config"),
             dataDir = dir(filesDir, "data"),
-            cacheDir = dir(noBackupFilesDir, "cache"),
+            // In the system's cache: it may clear it, Settings counts it as cache, and the
+            // file provider serves the downloads from it (res/xml/file_paths.xml).
+            cacheDir = dir(cacheDir, CACHE_DIR),
         )
     }
 
     private companion object {
         const val TAG = "RustketApp"
+
+        /** The core's cache directory under the app's cache (`<cacheDir>/rustket`). */
+        const val CACHE_DIR = "rustket"
+
+        /** The app's copies of picked files being sent (`<cacheDir>/rustket/outgoing`, res/xml/file_paths.xml). */
+        const val OUTGOING_DIR = "outgoing"
     }
 }

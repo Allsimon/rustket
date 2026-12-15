@@ -100,6 +100,16 @@
     <string name="mobile_add_server_version_unknown">服务器未报告其版本。</string>
     <string name="mobile_app_start_failed">应用无法启动：%1$s</string>
     <string name="mobile_app_starting">正在启动…</string>
+    <string name="mobile_attach_button">添加附件</string>
+    <string name="mobile_attach_camera">相机</string>
+    <string name="mobile_attach_files">文件</string>
+    <string name="mobile_attach_no_app">此手机上没有可以执行此操作的应用。</string>
+    <string name="mobile_attach_photos">照片和视频</string>
+    <string name="mobile_audio_pause">暂停</string>
+    <string name="mobile_audio_paused">已暂停</string>
+    <string name="mobile_audio_playing">正在播放</string>
+    <string name="mobile_audio_position">播放位置</string>
+    <string name="mobile_audio_time">%2$s / %1$s</string>
     <string name="mobile_composer_cancel_edit">取消编辑</string>
     <string name="mobile_composer_encrypted">此聊天室已启用端到端加密：本应用暂时无法发送加密消息。</string>
     <string name="mobile_composer_keep_editing">继续编辑</string>
@@ -139,6 +149,15 @@
     <string name="mobile_error_two_factor_attempts">错误验证码次数过多：之前发送的验证码已失效。请发送新验证码并输入。</string>
     <string name="mobile_error_unauthorized_other">服务器拒绝了登录。</string>
     <string name="mobile_error_unknown_server">此工作区已不在应用中。</string>
+    <string name="mobile_files_cancel_download">取消下载</string>
+    <string name="mobile_files_downloading">正在下载：%1$s</string>
+    <string name="mobile_files_gone">下载的文件已不在此手机上。</string>
+    <string name="mobile_files_menu">文件操作</string>
+    <string name="mobile_files_no_app">此手机上没有可以打开此文件的应用</string>
+    <string name="mobile_files_open_with">打开方式</string>
+    <string name="mobile_files_save">保存到手机</string>
+    <string name="mobile_files_save_failed">无法保存文件。</string>
+    <string name="mobile_files_share">分享</string>
     <string name="mobile_home_signed_in_as">已登录为 %1$s</string>
     <string name="mobile_link_auth_error">浏览器报告登录错误：“%1$s”</string>
     <string name="mobile_link_browser_login_failed">无法完成来自浏览器的登录：%1$s请重新开始。</string>
@@ -157,15 +176,20 @@
     <string name="mobile_menu_workspaces">工作区</string>
     <string name="mobile_notice_browser_login_timeout">在浏览器中登录 %1$s 未及时完成，请重新开始。</string>
     <string name="mobile_notice_login_failed">登录 %2$s 失败：%1$s</string>
+    <string name="mobile_notice_show">查看</string>
+    <string name="mobile_notice_upload_failed">有文件未发送。</string>
     <string name="mobile_preview_named">%1$s: %2$s</string>
     <string name="mobile_refusal_command_not_sent">暂时无法在本应用中执行命令。</string>
     <string name="mobile_refusal_encrypted">不适用于加密消息。</string>
+    <string name="mobile_refusal_file_too_large">此文件太大。</string>
+    <string name="mobile_refusal_file_type_not_allowed">此处不能发送此类型的文件。</string>
     <string name="mobile_refusal_message_gone">此消息已不存在。</string>
     <string name="mobile_refusal_message_locked">此消息已无法更改。</string>
     <string name="mobile_refusal_not_sent">此消息尚未发送。</string>
     <string name="mobile_refusal_other">服务器拒绝了此操作。</string>
     <string name="mobile_refusal_room_not_writable">你无法在此聊天室发送消息。</string>
     <string name="mobile_refusal_threads_off">此服务器已关闭讨论串。</string>
+    <string name="mobile_refusal_too_many_uploads">等待发送的文件太多。</string>
     <string name="mobile_refusal_unknown_emoji">此服务器上没有这个表情符号。</string>
     <string name="mobile_room_add_this_reaction">添加此回应</string>
     <string name="mobile_room_closed_gone">该聊天室已不可用：它已被删除，或你已不再是成员。</string>
@@ -192,6 +216,11 @@
     <string name="mobile_room_mark_thread">讨论串中有未读消息</string>
     <string name="mobile_room_mark_unread">有未读消息</string>
     <string name="mobile_rooms_view_title">聊天室列表显示方式</string>
+    <string name="mobile_send_files_only_first">一次最多 %1$s 个文件：其余文件未被选取。</string>
+    <string name="mobile_send_files_preparing">正在准备…</string>
+    <string name="mobile_send_files_read_failed">无法读取此文件。</string>
+    <string name="mobile_send_files_remove">移除 %1$s</string>
+    <string name="mobile_send_files_title">发送文件</string>
     <string name="mobile_settings_read_rule">将聊天室标记为已读</string>
     <string name="mobile_settings_read_rule_on_open">打开时</string>
     <string name="mobile_settings_read_rule_on_seen">看到第一条未读消息时（与 Rocket.Chat 相同）</string>
@@ -201,6 +230,14 @@
     <string name="mobile_thread_closed_gone">此讨论串已不存在。</string>
     <string name="mobile_thread_follow_bell">讨论串关注</string>
     <string name="mobile_thread_list_failed">无法加载讨论串</string>
+    <string name="mobile_uploads_cancel">取消发送 %1$s</string>
+    <string name="mobile_uploads_progress">正在发送：%1$s%%</string>
+    <string name="mobile_uploads_title">正在发送的文件</string>
+    <string name="mobile_uploads_waiting">等待发送</string>
+    <string name="mobile_video_unplayable">此处无法播放此视频，请用其他应用打开。</string>
+    <string name="mobile_viewer_not_a_picture">此处无法显示此文件。</string>
+    <string name="mobile_viewer_toggle_bar">显示或隐藏控件</string>
+    <string name="mobile_viewer_zoom">放大或缩小</string>
     <string name="preview_attachment">附件</string>
     <string name="preview_audio">音频</string>
     <string name="preview_author">%1$s：%2$s</string>
@@ -256,6 +293,10 @@
     <plurals name="room_composer_too_long">
         <item quantity="other">消息最多可包含 %1$d 个字符。</item>
     </plurals>
+    <string name="room_composer_upload_disabled">此处已禁用文件上传。</string>
+    <string name="room_composer_upload_empty">文件为空。</string>
+    <string name="room_composer_upload_message_hint">随文件发送的消息（可选）</string>
+    <string name="room_composer_upload_too_large">文件过大（最大 %1$s）。</string>
     <string name="room_header_threads">讨论串</string>
     <string name="room_panel_all">全部</string>
     <string name="room_panel_encrypted">已加密</string>
@@ -286,11 +327,16 @@
     <plurals name="room_render_attachments_hidden">
         <item quantity="other">还有 %1$d 个附件未显示。</item>
     </plurals>
+    <string name="room_render_download">下载</string>
+    <string name="room_render_download_failed">下载失败：%1$s</string>
+    <string name="room_render_downloading">正在下载：%1$s / %2$s</string>
     <string name="room_render_edited">（已编辑）</string>
     <string name="room_render_file">文件</string>
     <string name="room_render_file_removed">文件已删除</string>
     <string name="room_render_jump_to_message">跳转到消息</string>
+    <string name="room_render_open_file">打开文件</string>
     <string name="room_render_part_hidden">此消息的部分内容过大，无法显示。</string>
+    <string name="room_render_play">播放</string>
     <string name="room_render_role_leader">负责人</string>
     <string name="room_render_role_moderator">版主</string>
     <string name="room_render_role_owner">所有者</string>
@@ -373,6 +419,10 @@
     <string name="room_timeline_delete_failed">无法删除消息</string>
     <string name="room_timeline_delete_title">删除消息？</string>
     <string name="room_timeline_discard">丢弃</string>
+    <string name="room_timeline_dl_error_disk">无法写入文件</string>
+    <string name="room_timeline_dl_error_disk_full">磁盘空间不足</string>
+    <string name="room_timeline_dl_error_network">网络错误</string>
+    <string name="room_timeline_dl_error_permission">没有写入文件的权限</string>
     <string name="room_timeline_empty_title">暂无消息</string>
     <string name="room_timeline_history_failed">无法加载更早的消息。</string>
     <string name="room_timeline_in_thread">已在讨论串中回复</string>
@@ -387,6 +437,8 @@
     <string name="room_timeline_more">更多</string>
     <string name="room_timeline_new_messages">新消息：%1$s</string>
     <string name="room_timeline_not_sent">消息未发送</string>
+    <string name="room_timeline_open_failed">无法打开文件</string>
+    <string name="room_timeline_open_in_viewer">在图片查看器中打开</string>
     <string name="room_timeline_rc_thread_dot_all">提及所有</string>
     <string name="room_timeline_rc_thread_dot_mention">提及你</string>
     <string name="room_timeline_rc_thread_dot_unread">未读</string>
@@ -402,6 +454,7 @@
     <plurals name="room_timeline_unread_count">
         <item quantity="other">%1$d 条未读消息</item>
     </plurals>
+    <string name="room_timeline_unsupported_media">此处无法播放该类型的文件，请保存后查看</string>
     <string name="room_timeline_yesterday">昨天</string>
     <string name="search_clear">清除</string>
     <string name="settings_group_by_type">按类型分组</string>

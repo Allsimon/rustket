@@ -36,6 +36,19 @@
             android:name="io.github.sokolcloud.rustket.revision"
             android:value="${rustketRevision}" />
 
+        <!-- Downloaded files (and files being sent) leave the app only as content:// addresses
+             of this provider, with a read grant for the one receiver; never a file:// address,
+             never a write grant. Its paths: res/xml/file_paths.xml. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
