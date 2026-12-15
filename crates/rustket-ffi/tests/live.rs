@@ -2710,3 +2710,197 @@ fn live_open_create_join() {
     assert_eq!(logout(&alice), Ok(()));
     assert_eq!(logout(&bob), Ok(()));
 }
+
+// --- searching a room (f7) ---------------------------------------------------
+
+/// `Room.search` until `found` holds on its page (the server's index may lag
+/// behind a post), waiting out a rate limit; at most a minute.
+fn search_until(
+    room: &std::sync::Arc<rustket_ffi::Room>,
+    text: &str,
+    found: impl Fn(&rustket_ffi::SearchPage) -> bool,
+) -> rustket_ffi::SearchPage {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let (r, t) = (room.clone(), text.to_owned());
+        let pause = match call("search", async move { r.search(t, 0).await }) {
+            Ok(page) if found(&page) => return page,
+            Ok(_) => Duration::from_millis(500),
+            Err(FfiError::RateLimited { retry_after_ms }) => {
+                Duration::from_millis(retry_after_ms.unwrap_or(1000).min(10_000))
+            }
+            Err(e) => panic!("search: {e}"),
+        };
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out searching for the message"
+        );
+        std::thread::sleep(pause);
+    }
+}
+
+/// Proves `Room.search` against the real `chat.search`: a word alice posted
+/// in a room of her own is found as a hit of hers, and a thread reply's hit
+/// names its thread.
+#[test]
+fn live_search_finds_a_posted_message() {
+    let Some(server) = server() else { return };
+    let alice_rest = Rest::login(&server, "alice");
+    let suffix = rocketchat::ids::random_id_len(10).to_lowercase();
+    let room = alice_rest.group_named(format!("f7-{suffix}"), &[]);
+    let word = format!("needle{suffix}");
+    let parent = alice_rest.post(&room.rid, &format!("f7 **{word}** here"));
+    let m = rocketchat::models::OutgoingMessage {
+        tmid: Some(parent.clone()),
+        ..rocketchat::models::OutgoingMessage::new(&room.rid, format!("f7 reply {word}"))
+    };
+    let reply = block("chat.sendMessage", alice_rest.0.send_message(&m))
+        .unwrap_or_else(|e| panic!("chat.sendMessage: {e}"))
+        .id;
+    let device = Device::new(&server, "live-search");
+    let (alice, rec) = device.signed_in("alice");
+    wait_list(&rec, "the room in the list", |l| {
+        row_of(l, &room.rid).is_some()
+    });
+    let (r, _obs) = open(&alice, &room.rid);
+    let page = search_until(&r, &word, |p| p.hits.len() == 2);
+    let hit = |id: &str| page.hits.iter().find(|h| h.message_id == id).unwrap();
+    assert_eq!(hit(&parent).text, format!("f7 {word} here"));
+    assert_eq!(hit(&parent).thread_id, None);
+    assert!(hit(&parent).author.is_me);
+    assert_eq!(hit(&reply).thread_id.as_deref(), Some(parent.as_str()));
+    assert_eq!(page.next_offset, None);
+    let (r2, w) = (r.clone(), "   ".to_owned());
+    let blank = call("search", async move { r2.search(w, 0).await }).unwrap();
+    assert!(blank.hits.is_empty());
+    r.detach();
+    assert_eq!(logout(&alice), Ok(()));
+}
+
+/// Proves `Account.link_target` and `Room.locate` against the real server:
+/// the link `Room.message_link` makes (on `Site_Url`) and the same path on
+/// the server's address name alice's room and message; `locate` answers the
+/// message's time, a reply's thread, and `MessageGone` for a message of a
+/// group alice is not in (the server's `error-not-allowed`) and for an id
+/// the server does not know (its bare failure).
+#[test]
+fn live_link_target_and_locate() {
+    let Some(server) = server() else { return };
+    let alice_rest = Rest::login(&server, "alice");
+    let suffix = rocketchat::ids::random_id_len(10).to_lowercase();
+    let room = alice_rest.group_named(format!("f7-{suffix}"), &[]);
+    let parent = alice_rest.post(&room.rid, "f7 linked message");
+    let m = rocketchat::models::OutgoingMessage {
+        tmid: Some(parent.clone()),
+        ..rocketchat::models::OutgoingMessage::new(&room.rid, "f7 linked reply".to_owned())
+    };
+    let reply = block("chat.sendMessage", alice_rest.0.send_message(&m))
+        .unwrap_or_else(|e| panic!("chat.sendMessage: {e}"))
+        .id;
+    let ts_of = |id: &str| {
+        block("chat.getMessage", alice_rest.0.get_message(id))
+            .unwrap_or_else(|e| panic!("chat.getMessage: {e}"))
+            .ts
+            .map(|d| d.timestamp_millis())
+            .unwrap()
+    };
+    let admin = Rest::login(&server, "admin");
+    let hidden_room = admin.group_named(format!("f7-{suffix}-h"), &[]);
+    let hidden = admin.post(&hidden_room.rid, "f7 not for alice");
+    let device = Device::new(&server, "live-links");
+    let (alice, rec) = device.signed_in("alice");
+    wait_list(&rec, "the room in the list", |l| {
+        row_of(l, &room.rid).is_some()
+    });
+    let (r, obs) = open(&alice, &room.rid);
+    wait_timeline(&obs, "the message as a row", |t| {
+        t.rows.iter().any(|row| row.id == parent)
+    });
+    let (r2, i) = (r.clone(), parent.clone());
+    let link = call("message_link", async move { r2.message_link(i).await }).unwrap();
+    let on_address = format!(
+        "{}/group/{}?msg={parent}",
+        server.trim_end_matches('/'),
+        room.name
+    );
+    for url in [link.clone(), on_address] {
+        let (a, u) = (alice.clone(), url.clone());
+        let target = call("link_target", async move { a.link_target(u).await });
+        let Some(rustket_ffi::LinkTarget {
+            target: rustket_ffi::RoomTarget::Room { rid },
+            message_id,
+        }) = target
+        else {
+            panic!("no room for {url}");
+        };
+        assert_eq!(
+            (rid.as_str(), message_id.as_str()),
+            (room.rid.as_str(), parent.as_str())
+        );
+    }
+    let locate = |id: &str| {
+        let (r, id) = (r.clone(), id.to_owned());
+        call("locate", async move { r.locate(id).await })
+    };
+    assert_eq!(
+        locate(&parent),
+        Ok(rustket_ffi::MessagePlace {
+            thread_id: None,
+            ts_ms: ts_of(&parent)
+        })
+    );
+    assert_eq!(
+        locate(&reply),
+        Ok(rustket_ffi::MessagePlace {
+            thread_id: Some(parent.clone()),
+            ts_ms: ts_of(&reply)
+        })
+    );
+    let gone = Err(FfiError::Refused {
+        refusal: rustket_ffi::Refusal::MessageGone,
+    });
+    assert_eq!(locate(&hidden), gone);
+    assert_eq!(locate(&format!("f7nosuch{suffix}")), gone);
+    r.detach();
+    assert_eq!(logout(&alice), Ok(()));
+}
+
+/// Proves `Room.reveal` against the real history: in a room of its own with
+/// 120 messages, the first one is shown from a fresh handle by paging back
+/// (three pages), with and without its time. The messages are posted by
+/// `admin`, whom the server's rate limit lets through (120 posts take a few
+/// seconds); alice reveals.
+#[test]
+fn live_reveal_pages_back_to_the_first_message() {
+    let Some(server) = server() else { return };
+    let admin = Rest::login(&server, "admin");
+    let suffix = rocketchat::ids::random_id_len(10).to_lowercase();
+    let room = admin.group_named(format!("f7-{suffix}"), &["alice"]);
+    let first = admin.post(&room.rid, "f7 message 0");
+    for i in 1..120 {
+        admin.post(&room.rid, &format!("f7 message {i}"));
+    }
+    let ts = block("chat.getMessage", admin.0.get_message(&first))
+        .unwrap_or_else(|e| panic!("chat.getMessage: {e}"))
+        .ts
+        .map(|d| d.timestamp_millis());
+    assert!(ts.is_some());
+    let device = Device::new(&server, "live-reveal");
+    let (alice, rec) = device.signed_in("alice");
+    wait_list(&rec, "the room in the list", |l| {
+        row_of(l, &room.rid).is_some()
+    });
+    let reveal = |r: &std::sync::Arc<rustket_ffi::Room>, ts: Option<i64>| {
+        let (r, id) = (r.clone(), first.clone());
+        call("reveal", async move { r.reveal(id, ts).await })
+    };
+    for ts in [ts, None] {
+        let (r, _obs) = open(&alice, &room.rid);
+        assert_eq!(reveal(&r, ts), Ok(rustket_ffi::Reveal::Shown));
+        let t = r.snapshot();
+        assert!(t.rows.iter().any(|row| row.id == first));
+        assert!(t.rows.len() >= 120);
+        r.detach();
+    }
+    assert_eq!(logout(&alice), Ok(()));
+}

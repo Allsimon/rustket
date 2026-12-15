@@ -82,7 +82,7 @@ pub(crate) enum Ended<T> {
     /// The caller stopped waiting; the request was dropped.
     Left,
     /// A sign-out, a suspension (`find` only) or the account's end stopped
-    /// it ([`FindState::signed_out`], [`FindState::suspended`]).
+    /// it (`FindState::signed_out`, `FindState::suspended`).
     Stopped,
 }
 
@@ -128,6 +128,14 @@ impl Default for FindState {
             signed_out: watch::channel(0).0,
             suspended: watch::channel(0).0,
         }
+    }
+}
+
+impl FindState {
+    /// Changes at the next sign-out, and ends with the actor: a read that
+    /// must stop then (`Room.search`) waits on it.
+    pub(super) fn signed_out(&self) -> watch::Receiver<u64> {
+        self.signed_out.subscribe()
     }
 }
 

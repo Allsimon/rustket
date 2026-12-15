@@ -20,7 +20,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::ServerId;
+use crate::{ServerId, Workspace};
 use rocketchat::auth::{AuthDeepLink, DeepLink};
 use rocketchat::{Credentials, ServerUrl};
 
@@ -343,6 +343,28 @@ pub fn permalink_path(link: &str, bases: &[String]) -> Option<String> {
         return None;
     }
     message_id_from_path(path).map(|_| path.to_owned())
+}
+
+/// The bases of [`permalink_path`] for the server at `url`: its address and
+/// its `Site_Url` setting.
+pub fn permalink_bases(url: &ServerUrl, ws: &Workspace) -> Vec<String> {
+    let mut bases = vec![url.join("")];
+    if let Some(site) = ws.settings().str("Site_Url") {
+        bases.push(site.trim().to_owned());
+    }
+    bases
+}
+
+/// The room of a link's room segment (percent-decoded): a room id, or a
+/// room name / display name.
+pub fn find_room(ws: &Workspace, name: &str) -> Option<String> {
+    if ws.room(name).is_some() {
+        return Some(name.to_owned());
+    }
+    ws.rooms()
+        .values()
+        .find(|e| e.name() == name || e.fname() == Some(name))
+        .map(|e| e.rid().to_owned())
 }
 
 #[cfg(test)]

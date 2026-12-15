@@ -1847,6 +1847,161 @@ read's error; a suspension answers it at once, a sign-out `NotSignedIn`.
   the server's error code, `FfiError::of_action`); their log lines name the
   error's kind and the room id only.
 
+#### Searching a room and showing a message
+
+Searching the messages of one room (`crates/rustket-ffi/src/account/rooms/search.rs`,
+records in `dto/search.rs`) and showing a given message in a room or a
+thread (`account/rooms/reveal.rs`). Searching all rooms at once (the
+desktop's paced search view) is not in the facade yet.
+
+- `Room.search(text, offset) -> SearchPage { hits, next_offset }`: one page
+  of the server's `chat.search` of the handle's room, as the desktop's
+  search panel asks it: the text trimmed and passed as typed (the server
+  reads its own syntax: words, `/regex/`, `from:user`, `mention:user`,
+  `has:star`, `is:pinned`, `before:`/`after:`/`on:` dates, `order:asc` and
+  more), 25 hits a page from `offset`, in the server's order (newest first
+  unless the text asks otherwise). `next_offset` is set when the server
+  filled the page (there may be more: ask the next page with it; the
+  server sends no total) and `None` at the end; it counts the messages the
+  server sent, also those left out, so never page by the number of hits.
+  A blank text answers an empty page with no request.
+- A hit (`SearchHit`) is a small record, not a timeline row:
+  `message_id`, `thread_id` (the thread of a reply, `None` for a message of
+  the room's own timeline), `ts_ms`, `author` (as the timeline names the
+  sender, with its avatar address and `is_me`), `text` (the message's text
+  as plain text on one line, markup not rendered, at most 1,000
+  characters with `…` when cut; empty for a file alone and for an encrypted
+  message), `files` (the count of attached files) and `edited`. System
+  messages, messages the timeline does not show (a type the server's or the
+  room's settings hide, `command` messages), messages of another room and
+  ids or thread ids longer than 255 bytes are left out, and a page holds at
+  most 25 hits whatever the server sent. The hits are built against the
+  account's rooms when the answer arrives (the real-names preference of
+  that moment).
+- It is a read: it changes nothing. Cancelling the call (Kotlin) stops the
+  request; a sign-out stops it and answers `NotSignedIn` at once, the
+  account's end `AccountStopped`. Refused with no request:
+  `InvalidArgument` for a text longer than 256 characters (before anything
+  reads it) and on a thread's handle (the search is the room's: search on
+  the room's handle and show a reply's hit in its thread);
+  `Refused { Encrypted }` in an encrypted room (the server holds only
+  ciphertext; the desktop shows a hint there instead); `UnknownRoom` after
+  `detach`; `NotSignedIn`; `NotConnected` without a client;
+  `CleartextNotAllowed`. A preview may search where the server lets it.
+  The server's answers: `Refused { NotAllowed }` where it does not let the
+  user read the room (its bare failure, or a permission code); a pattern
+  its database cannot run (`error-while-finding-messages`, or on other
+  versions the database's sentence, which may quote the pattern) is
+  `InvalidArgument` with the facade's own words, never the server's;
+  `RateLimited` passes with its wait; the rest as for the other actions
+  (`FfiError::of_action`). The server answers a pattern JavaScript cannot
+  parse with an empty page, not an error.
+- `chat.search` has the server's default REST rate limit, about 10 calls a
+  minute per user: search when the typing paused (the desktop waits for a
+  short pause), not at every key stroke, and page only when the user
+  scrolls to the end of the hits.
+- The search text and the hits' texts reach no log line and no error text;
+  the command that carries them has no `Debug`, and `SearchHit`'s `Debug`
+  shows the length of its text, not the text.
+- `Room.reveal(message_id, ts_ms) -> Reveal` shows a message on the handle
+  it is called on: a search hit, a quoted message, a link to a message, the
+  first unread once `first_unread_id` names it. It follows the desktop's jump to a message
+  (`room/timeline.rs`, `jump_to` and `continue_seek`) and answers `Shown`
+  once the message is a row of the timeline this handle published before
+  the answer (on a thread handle the thread's own id stands for its
+  parent, `ThreadInfo.parent`): the host scrolls to the row and marks it
+  for a moment (the desktop highlights it for a few seconds). A message
+  already loaded answers at once. Otherwise the seek waits for the first
+  page when it is still on its way (what the timeline holds before it, a
+  live message, may go with the page), then loads older pages, the ones
+  `load_older` loads (one in flight per room or thread, shared with a
+  `load_older` the host makes meanwhile, which answers `false` while the
+  seek's page loads), until the message is loaded. It answers `NotLoaded`
+  when the oldest loaded message is older than `ts_ms` without it (deleted,
+  or a thread reply that only its thread holds), when the start of the
+  room or thread was reached, or after 20 pages it asked for itself; for
+  a message that is loaded but not shown (a hidden system message) too.
+  As the desktop's `continue_seek`, only the pages the seek asks for count
+  toward the 20: a page that follows by itself because the one before
+  showed nothing (hidden thread replies), a `load_older` of the host and a
+  reload's first page are waited for and do not count. A second bound
+  keeps the wait finite: every request started for the room or thread
+  while the seek runs, whoever started it, counts toward 100, after which
+  the seek answers `NotLoaded`. On a thread handle, a reveal of the parent
+  while its fetch is in flight waits for the fetch (`Shown` when it lands,
+  `NotLoaded` when it fails). Without `ts_ms` (a link carries none) it pages to the start or to the
+  limit (the desktop does not page without a time). `Gone` when the
+  timeline holds the message as removed (the server keeps removed
+  messages, `MessageBody::Removed`); a message deleted without a trace is
+  `NotLoaded`.
+- How a seek ends, each answered once and nothing left behind: a failed
+  page ends it with that page's error (also the timeline's
+  `history_error`; a later `reveal` or `load_older` retries); a newer
+  `reveal` on the same handle answers the running one `Cancelled`;
+  `detach`, and the end of the room or thread (closed, left, deleted),
+  answer `UnknownRoom` at the end of that batch (the page in flight still
+  lands for the other handles); a sign-out answers `NotSignedIn`; the
+  account's end `AccountStopped`; a suspension lets the page in flight
+  land and be judged, then answers `NotConnected` instead of asking
+  another (no new traffic for a seek while the app is in the background);
+  `NotConnected` too without a client. A full reload of the timeline
+  meanwhile (a reconnect after a long suspension, a reset) keeps the seek:
+  it waits for the new first page and goes on, its counts kept. A
+  caller that stops waiting (a Kotlin cancellation) lets the page in
+  flight finish and asks no further page. Refused before anything:
+  `InvalidArgument` for an empty id or one over 255 bytes; `UnknownRoom`
+  after `detach`. The id reaches no log line and no error text; the
+  command has no `Debug`. A thread handle with threads turned off answers
+  the threads' refusal when it needs a page.
+- A link to a message (`account/rooms/links.rs`): on a tap on an `https`
+  link the host asks `Account.link_target(url) -> Option<LinkTarget
+  { target, message_id }>` first. It answers from the account's workspace
+  alone, with the core's permalink rule the desktop uses
+  (`rustket_core::deeplink::permalink_bases`, `permalink_path`,
+  `find_room`; the desktop's `open_room_url`): a link on the server's
+  address or its `Site_Url` whose path is `channel/`, `group/` or
+  `direct/` and a room, with a `msg` parameter (at most 64 bytes). The
+  target is `RoomTarget::Room` when the account has the room (by id, name
+  or display name, whatever the path's kind, as the desktop finds it),
+  otherwise `RoomTarget::Name` for a `channel` or `group` path (it opens as
+  a preview through `open_target` where the server lets the user see it).
+  `None`, and the link goes to the browser as before: another host or
+  scheme, another path, no `msg`, a `direct` path of a room the account
+  does not have, a link over 8 KiB (not parsed), signed out, or before the
+  account's first load (the desktop queues such a link until the load; the
+  facade answers nothing). It sends nothing and changes nothing, and it is
+  never a path that signs a user in (`rocketchat://` links stay with
+  `Rustket.handle_url` and the core's `deeplink::decide`).
+- With an answer the host opens the target (`open_target`), asks
+  `Room.locate(message_id) -> MessagePlace { thread_id, ts_ms }` on the
+  room's handle, opens the thread when `thread_id` is set
+  (`open_thread(rid, thread_id)`) and calls `reveal(message_id, ts_ms)`
+  there, else `reveal` on the room's handle. `locate` answers from the
+  room's loaded timeline when it holds the message, as the desktop's
+  `RoomView::focus_message` looks there first; otherwise it is one
+  request, `chat.getMessage`, the call the desktop makes for a linked
+  message that is not loaded, under the caller's `runtime::run`: a read
+  that changes nothing, which a Kotlin cancellation stops. Its rule is the desktop's `show_message`: a reply with `tmid` is
+  shown in its thread, also a reply that was sent to the room as well
+  (`tshow`; the desktop opens the thread for it too); anything else in
+  the room's timeline. The same answer on a thread's handle as on its
+  room's. An empty `tmid`, or the message's own id, is no thread (as in a
+  search hit). `Refused { MessageGone }` for a message of another room, a
+  missing one (the server's bare failure), a removed one (`rm`), one the
+  user may not read (`error-not-allowed`, or any refusal of access), one
+  without a time, an answer about another message than the one asked
+  and a thread id over 255 bytes; never with the server's text. A record
+  the protocol crate refuses as too large (a `tmid` over 255 bytes from
+  the server) is `Server` with the facade's fixed text, as for any record
+  too large to load. `chat.getMessage` has the default rate limit (about 10 calls a
+  minute): `RateLimited` passes with its wait. Refused before anything:
+  `InvalidArgument` for an empty id or one over 255 bytes; `UnknownRoom`
+  after `detach`; `NotSignedIn`; `NotConnected` without a client;
+  `CleartextNotAllowed`. A quote's tap uses the same two
+  steps when its thread is not known; a search hit already carries
+  `thread_id` and `ts_ms` and needs no `locate`. The link and the id reach
+  no error text; `LinkTarget` has no `Debug`.
+
 #### Refusals
 
 `FfiError::Refused { refusal }` (inside records `ErrorKind::Refused`): the
@@ -1864,9 +2019,9 @@ that would hide one. `Refusal`, with the sentence each wants:
 | `MessageLocked` | the edit time limit passed (`error-message-editing-blocked`); a delete past it is answered as `NotAllowed` (the server does not tell them apart) | "This message can no longer be changed." |
 | `RoomNotWritable` | the room does not take the user's messages: refused by the facade from the room's state (also when the user is not a member), or by the server (read-only, archived, muted, blocked; the server answers a send of a non-member with `error-not-allowed`, which is `NotAllowed`) | the header's `send` reason, else "You cannot write in this room." |
 | `CommandNotSent` | the text is a slash command (`send`, `retry_send`, `edit`) | "Commands cannot be sent from this app yet." (keep the text) |
-| `MessageGone` | the message is not a row of this room (deleted meanwhile, never loaded, an id of another room), or the server no longer has it (`error-message-not-found`, `error-invalid-message`, "No message found") | "This message no longer exists." (refresh the menu) |
+| `MessageGone` | the message is not a row of this room (deleted meanwhile, never loaded, an id of another room), or the server no longer has it (`error-message-not-found`, `error-invalid-message`, "No message found"); `Room.locate`: a message of another room or one the user may not read (`error-not-allowed`) | "This message no longer exists." (refresh the menu) |
 | `NotSent` | the message is not on the server yet: `Sending`, `Failed`, or `ephemeral` | "This message has not been sent." (offer retry or discard for a failed one) |
-| `Encrypted` | the message is end-to-end encrypted and this version does not edit it or give its link | "Not available for encrypted messages." |
+| `Encrypted` | the message is end-to-end encrypted and this version does not edit it or give its link; `Room.search` in an encrypted room (the server cannot search it) | "Not available for encrypted messages." (for a search: "Messages of encrypted rooms cannot be searched.") |
 | `ThreadsOff` | threads are turned off on the server (`Threads_enabled`): `open_thread`, a reply, a thread page, `follow_thread`, `thread_list` | "Threads are turned off on this server." |
 | `UnknownEmoji` | `react` with a reaction that is neither a key of the message nor an emoji of the server | "This emoji is not available on this server." |
 | `FileTooLarge` | `download`: the file is larger than the `max_bytes` the host passed; `send_file`: larger than `FileUpload_MaxFileSize` (`error-file-too-large`) | "This file is too large." |
@@ -2420,6 +2575,80 @@ The writes:
     entry by `Abilities.create_direct`; the Join button and code prompt by
     `RoomHeader.join`; sentences for the three new refusals.
 
+#### Changes for hosts in the search slice
+
+1. New call `Room.search(text, offset) -> SearchPage` (Kotlin
+   `room.search(text, offset.toUInt())`, Swift `search(text:offset:)`),
+   async, on a room's handle (Searching a room and showing a message,
+   above).
+2. New records `SearchPage { hits, next_offset }` and `SearchHit
+   { message_id, thread_id, ts_ms, author, text, files, edited }`.
+3. Page by `next_offset` (start at 0, stop when it is `None`), never by
+   the number of hits. A blank text needs no call: it answers an empty page.
+4. Debounce the typing: the server allows about 10 searches a minute; on
+   `RateLimited` say so and offer the search again after `retry_after_ms`.
+   `InvalidArgument` from the server's side means the pattern (a
+   `/regex/`) could not be run: say so, keep the text. A cancelled search
+   (the user typed on) is simply dropped by cancelling its coroutine.
+5. A hit with `thread_id` is a thread's reply: show it by opening that
+   thread (`Account.open_thread(rid, thread_id)`) and calling
+   `reveal(message_id, ts_ms)` on that handle; a hit without it is shown
+   with `reveal` on the room's handle.
+6. The Android app must add: a search field in the room (from the room's
+   top bar), the hits as a list (author, time, the one-line text, a file
+   mark, an edited mark), paging at the end of the list, a sentence for
+   `Refused { Encrypted }` and for `Refused { NotAllowed }`, and opening a
+   hit as item 5 says.
+7. New call `Room.reveal(message_id, ts_ms) -> Reveal` (Kotlin
+   `room.reveal(id, tsMs)`, Swift `reveal(messageId:tsMs:)`), async, on a
+   room's or a thread's handle, and the new enum `Reveal { Shown,
+   NotLoaded, Gone }` (Searching a room and showing a message, above). On
+   `Shown` scroll to the row of `message_id` in the snapshot the handle
+   already has and highlight it for a few seconds; the call may take
+   several pages, so show that it is loading (the timeline's
+   `loading_before`) and let the user cancel it by leaving.
+8. A quoted message and a link to a message (a server permalink with
+   `?msg=`) can use `reveal` in place of the host's own paging with
+   `load_older`: a quote's id and time, a link's id alone (`ts_ms`
+   `None`). "Jump to the first unread" needs it only for the scroll:
+   `first_unread_id` is always a loaded row (`Shown` at once); while the
+   reading state is `OlderMessages` the facade names no message to seek,
+   so the host pages with `load_older` until `first_unread_id` is set, as
+   before.
+9. `NotLoaded` means the message could not be brought into view: more
+   than 20 pages back that the seek asked for (about 1,000 shown messages;
+   pages that showed nothing do not count, as on the desktop) or more than
+   100 history requests in all while it ran, not where its time says
+   (deleted, or a reply only its thread shows), or a message the timeline
+   does not show. Say so ("The message is not loaded", the desktop's
+   `room_timeline.jump_not_loaded`); `Gone` ("The message was deleted").
+   A host that wants to go further back can call `load_older` and
+   `reveal` again (each call starts new counts). `Cancelled`: a newer
+   `reveal` on the handle replaced this one; ignore it. `NotConnected`
+   after a suspension: the app went to the background mid-seek; say
+   nothing, the call may be made again when the app is in front. A page's
+   error ends the seek with that error, which the timeline also shows as
+   `history_error`: say it as for `load_older`; a new call retries.
+10. New call `Account.link_target(url) -> LinkTarget?` (Kotlin
+    `account.linkTarget(url)`, Swift `linkTarget(url:)`), async, and the
+    record `LinkTarget { target: RoomTarget, message_id }`; new call
+    `Room.locate(message_id) -> MessagePlace` (Kotlin `room.locate(id)`,
+    Swift `locate(messageId:)`), async, and the record `MessagePlace
+    { thread_id, ts_ms }` (Searching a room and showing a message, above).
+11. On a tap on a link in a message, ask `link_target` first. With an
+    answer: open its `target` with `open_target`, call `locate(message_id)`
+    on the room's handle, then open the thread when `thread_id` is set and
+    call `reveal(message_id, ts_ms)` on that handle, else `reveal` on the
+    room's handle. Without an answer the link goes to the browser as
+    before. Never decide by yourself which link is a permalink: that is the
+    core's rule. `Refused { MessageGone }` from `locate`: say the message
+    was not found ("deleted or not visible to you"); `NotLoaded` from
+    `reveal` as in item 9.
+12. A quote's tap uses the same two steps (`locate`, then `reveal` on the
+    right handle) when the quote does not say whether it is a thread reply;
+    a search hit already carries `thread_id` and `ts_ms` (item 5) and needs
+    no `locate`.
+
 #### Signing out and removing a server
 
 - `logout(everywhere)`: allowed while `SignedIn`, `Suspended`, `Restoring`
@@ -2874,7 +3103,7 @@ request log, pushed stream events, killed sockets, a frozen reader):
 | `host_fields.rs` | What the first Android screens had to guess: the list's `loaded` (a held load, a server without rooms, a reconnect, a sign-out), folded marks under both schemes (a room that hides its unread state), `room_name` (a channel and a direct message shown by their full names), `AccountInfo.server_version` (probe, the first load, session, sign-out), the reading state and `first_unread_id` (each row, a mark, a new message, a state changed after a mark, a room unread by its threads, rule A also hidden), drafts, `AvatarChanged.discussions` (also by a subscription's `prid`), the debug lines of automatic marks, no address in a network or history error |
 | `threads.rs` | Threads (F4 part 1): opening by a parent, by a reply (the parent fetched after the answer) and by an unknown id (fetched before it), the refusals in their order (a 300-byte id or `tmid`, Rocket.Chat's bare 400, another room, `error-not-allowed`, a proxy's 403, a rate limit, a failed own message, an unknown room, threads off), the checks again after the fetch (threads turned off, the room removed, a sign-out), a cancelled open, the room kept open under a thread and after its last room handle, pages and their retry, parent fetch errors that keep the thread and the answers that end it, `load_older` retrying the parent, a live reply in the thread and the room row's summary, replies with and without `also_to_room` (and a quote of the parent), a failed reply retried from either handle and discarded, a deleted reply and a removed parent, L13b (an own parent kept when the delete's read-back fails), room ends and sign-outs ending threads, two handles on one thread, `mark_read` (one `chat.readThread` at a time), the read rule (each of rows (a) to (e), the state armed on a listing and re-armed on an `lr` move, accounted for only by a read sent after it: an ordinary reply costs one question and one mark, an unread thread opened costs only its first page (also with the parent's `tlm` ahead), a first page asked before the listing does not count, a reply with or before its listing and after a resume, a reply held back by the preview parser and overtaken by a later one, the own reply or live, the replies a question fills in below the report waiting for their report (each of two; not the user's own, one above the report, any with nothing reported; not settled by a hidden handle; dropped when deleted, when the thread is unlisted, at a suspension and at a new viewing), a first page below a live report not waited for, a `load_older` page no read, an answer before a re-arm, a pending reply's report, a parent's `tlm` ahead asked about once (also after the guard), the question: its spacing (a whole grace period, also after a failed one and after one its timer sent), at once when explained, one at a time, none while a mark is in flight, its grace period kept across re-arms, ended by its own timer, none while hidden or catching up, its answer kept to its thread, a failed one retried only at an occasion, the guard until the subscription changes, the retries of a failed mark, viewings that start over when shown again, at a reconnect and a suspension, reports of hidden handles, no room mark from a thread), the dev server's payloads (`tests/fixtures/f4/`), no reply text or name in logs (the rule's lines included) or errors |
 | `thread_list.rs` | Following and the thread list (F4 part 2): `follow_thread` from a room, a thread and a list handle (one request, no read-back, the new state in every copy when it returns, also with the server's re-broadcast first; a reply's id; a removed parent, refused on a room or thread handle and followed from a list row whether the room holds its copy or not; an unlisted or over-long id, a rate limit; an open thread whose parent the room's page lacks shows the new state), a parent with its followers cut (`Unknown`: follow and unfollow), `Follow`/`Unfollow` in the message actions by state, the list's filters, search text, pages, end and its 500-row cap (a message of another room, a hidden type and a 300-byte id in an answer left out; a page that crosses 500 cut; a thread bumped between two pages listed once; a page that adds no row answered `true` with `has_more`; `load_more` with threads off refused before a request), rows kept live by parent changes, the subscription's marks and the real-names setting with no insertion, a listed thread opened with no request before the answer, the search text, a parent's text and its author's name never in a log line or an error (over 1,000 characters `InvalidArgument`), lists ended by detach, the room's end, a sign-out and a held page, the dev server's payloads (`tests/fixtures/f4b/`) |
-| `cleartext.rs` | `http://` refused except loopback unless allowed: the probe, configured and restored accounts, the switch turned off during a session (the client dropped by a suspension or a refused start, a sign-out's revoke), a download's redirect |
+| `cleartext.rs` | `http://` refused except loopback unless allowed: the probe, configured and restored accounts, the switch turned off during a session (the client dropped by a suspension or a refused start, a sign-out's revoke; `Room.search` and `Room.locate` sending nothing), a download's redirect |
 | `lifecycle.rs` | Suspend, resume with a delta, re-watching, late results, network changes |
 | `log_helper.rs` | The tests' log helper: a reading after the sink dropped lines fails and says so (a binary of its own: it drops lines on purpose) |
 | `stuck_writer.rs` | Suspend and resume with a close that hangs behind a DDP writer blocked on a full socket (8 MiB frames: a binary of its own, so that they do not slow the others) |
@@ -2882,6 +3111,9 @@ request log, pushed stream events, killed sockets, a frozen reader):
 | `files.rs` | `Account.download`: the path's layout and modes (Unix), the account's credentials and not the address's, an answer from the disk (no request, the same type, the file marked as used), hostile names (separators, `..`, a bidi override, 300 Cyrillic letters cut with the extension, an empty name, over 4 KiB refused), foreign addresses (no request, no address in the error), signed out, `max_bytes` by `Content-Length`, by the body and on the disk, progress (`(0, total)` first, the final count last, before the answer), a refusing listener (`Cancelled`), a Kotlin cancellation and a body cut short (no part file), an unwritable directory (`Storage { Denied }`, Unix), four at once (the fifth asks once one ended; a sixth cancelled while it waits never asks), a sign-out during a transfer (`NotSignedIn`, no file left), the account stopping (`AccountStopped`), `remove_server`, the start's sweep |
 | `uploads.rs` | `Room.send_file`: every refusal with nothing registered (no request, no row; no path or name in an error), uploads off and off in a direct message (the header agrees), a file's row listed before the answer and showing the whole file sent while the server holds its answer, then gone, `msg` and `description` in the confirm body and no `tmid` or `tshow`, the message shown once (also when the stream brings it), a thread's file with `tmid` and only in the thread's list, failures of step 1 and step 2 (the row stays, a retry sends both steps, discard), the server's refusal codes as kinds, a file removed before a retry (`InvalidArgument`, no request; the host's file untouched), two at once (the others wait, start once one ends), cancel while waiting and while running (no request, nothing posted), a handle opened later lists the upload, `UploadFailed` once with no handle open, a sign-out stops the uploads (nothing posted after it, an empty list after the next sign-in), at most 50 unfinished, nothing of the file in a log line |
 | `find.rs` | The find slice's reads: `find` (an empty text with no request, the own rooms merged with the server's rows in the switcher's order, hidden and archived rooms marked, a person whose direct room is hidden, a failed, refused or rate-limited server part keeping the own rooms, one request at a time with a newer call replacing the waiting one, a Kotlin cancellation freeing the search, two accounts searching on their own), `directory` (each kind against the dev server's payloads in `tests/fixtures/f7/`, the ability gate with no request, joined rows, the service room left out, rows over the bounds), `check_room_name` (each answer, `rooms.nameExists` only for a valid name), `abilities` following the permissions stream, the refusals before a request (long texts, sorts a kind does not offer, signed out, cleartext refused while the session runs), no search text in a log line; the writes: `open_target` of a known room and by name with no request, an unjoined room as a preview (its header's `join` with a code, not listed, its history, forgotten once detached), a hidden room shown again (`rooms.open`), a person's hidden direct room shown again and a new one made after `users.info` (`im.create` once), the refusals (an unknown room and name, an over-long id with no request, empty targets, a user nobody has with no `im.create`, the server refusing `im.create`, `create-d` missing with no request), a Kotlin cancellation leaving no handle (a preview not kept, a direct room made kept), `create_room` of both kinds as the server gets them (a group never encrypted) and in the room list and openable at the answer, its refusals (the local name rule and the bounds with no request, `NameTaken` and `NameInvalid` from the dev server's answers without their text, `create-c` missing), `join` (a missing code with no request, a wrong one, the right one trimmed, the header turned at the answer, no code in a log line, a channel with no code, after `detach`), a sign-out answering a creation and an open in flight `NotSignedIn`; and: the directory's `next_offset` counted from the rows the server sent (the service room in the middle of a page, the last page, an empty one) and `NotConnected` before the first load, a hostile search answer capped at 50 and 50, a sign-out and a suspension answering a running and a waiting `find` at once, a failed subscription read never taken for "not joined" (an unjoined room, a hidden room with no `rooms.open`, a person's new direct room), a creation and a join waiting for the subscription the stream brings (and a join asked meanwhile answered with it), ending with the read's error, a suspension and a sign-out during the wait, `join` and `create_room` read in the reply's continuation, two joins with different codes, a room that cannot be joined (no offer, no request), a preview the server does not let the user read, a thread's header with no join, a name never opening a direct room, the `Users` rules (own name, repeats, the limit by default and by the server's setting, the exact user name, a rate-limited lookup), the bounds of a code, a member and a user name, the writes' cleartext check |
+| `links.rs` | `Account.link_target` and `Room.locate` (the search slice): permalinks on the server's address and on `Site_Url` of a room the account has (by name, by id, a `direct` path of a known room) and of a channel or group it does not have (by name, percent-decoded), with no request; `None` for a `direct` path of an unknown room, a foreign host, a host that only starts like the server's, no or an empty `msg`, another path kind, a `rocketchat://` link, an empty text and a link over 8 KiB (8 KiB read), before the first sign-in and after a sign-out; `locate` of a room's message (time, no thread, the request's `msgId`), of a thread reply on the room's and on the thread's handle, of the thread's parent, of a reply also sent to the room (its thread); an empty `tmid` and the message's own id as no thread; a group name over 255 bytes answering `None` (255 read); `MessageGone` for another room's message, a missing one, a removed one, an answer about another message and one the server refuses (without its text), `RateLimited` with its wait; ids empty or over 255 bytes refused with no request, `UnknownRoom` after `detach`, a signed-out account; a Kotlin cancellation of a held request and the next call answered; no link or id in a log line or an error |
+| `reveal.rs` | `Room.reveal` (the search slice), each history page held behind the mock's gate: a loaded message shown at once with no request; the first of 120 messages found on the third page, the pages asked one at a time and the row in the snapshot at the answer; `ts_ms` reached without the message (at once, and after one page); no more history without `ts_ms`; the cap (2,000 messages: 20 pages, then nothing more asked); pages that show nothing (3,000 thread replies) waited for without counting toward the 20, and a message behind 40 such pages shown; the bound of 100 requests in all on a room and on a thread (hidden replies); the thread's own cap of 20 pages, a failed thread page ending the seek; a loaded message the timeline does not show `NotLoaded`; a time equal to the oldest loaded message's reached with no page; a thread's parent whose fetch is in flight waited for (`Shown`; `NotLoaded` when it fails); a failed page ending it with its error and a retry; a newer reveal answering the running one `Cancelled` (and no further page); a `load_older` during a seek (answered `false`, one request a page); `detach` of one of two handles, a sign-out and a suspension during a seek; a Kotlin cancellation asking no further page; a reveal before the first page waiting for it (a live message older than the page's window not taken for loaded), a removed message `Gone`; a thread handle (the parent by the thread's id, a reply two pages back) and a reply that is no row of the room; ids empty or over 255 bytes refused without echo, and `UnknownRoom` after `detach` |
+| `search.rs` | `Room.search` (the search slice): a page of the dev server's answer (`tests/fixtures/f7b/chat_search.json`) as hits (the request's text trimmed, its room, offset and count; a thread reply's `thread_id`; markup not rendered; the author as the timeline names it), the second page by `next_offset` and the end, a blank text with no request, a text over 256 characters refused before any request (256 pass), a hostile answer (10,000 hits, a megabyte of text, an id and a thread id over 255 bytes, a hit of another room, system and `command` messages, an empty `tmid`: 25 hits, none of these but the last as no thread, one line of at most 1,000 characters), the count of files and the edited mark, `next_offset` counting the hits left out, an encrypted message's hit without text, the refusals with no request (an encrypted room, a thread's handle, after `detach`), the server's refusals (its bare failure and a 403 as `NotAllowed`, a bad pattern in both forms as `InvalidArgument` without its text, a rate limit with its wait), a Kotlin cancellation of a request that never answers (the client closes it), a sign-out answering a search in flight at once, a held page answered when it arrives, no search text or hit text in a log line, an error or a page's `Debug` |
 | `mock_rc_session.rs` | The mock against a real `rocketchat` session |
 | `log_sink.rs` | `set_log_sink` under the real global dispatcher |
 
@@ -2916,7 +3148,14 @@ checked and a user's abilities, in a room named `f7-…`, a public channel
 bob makes through the facade that alice finds, previews, joins and posts
 into, a private group alice makes with bob (and its name then taken), and
 alice's direct room with bob opened by user name (rooms named `f7-…`,
-deleted afterwards; the direct room between the two dev users stays),
+deleted afterwards; the direct room between the two dev users stays), a
+word alice posted (and a thread reply with it) found by `Room.search` in a
+private group named `f7-…`, the first of 120 messages (posted by `admin`,
+whom the server's rate limit lets through) shown by `Room.reveal` from a
+fresh handle of alice's, with and without its time, in a private group
+named `f7-…`, the link `Room.message_link` makes for a message alice posted
+recognised by `Account.link_target` and placed by `Room.locate` (its time,
+no thread) in a private group named `f7-…`,
 the probe, and an OAuth browser login through Keycloak
 (`RUSTKET_TEST_KEYCLOAK`; that test skips itself when the server has no
 `keycloak` service or Keycloak does not answer, also with
@@ -3722,8 +3961,9 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
 
 - Find slice: the Android and iOS apps use none of it yet. Not in this
   version: making teams and discussions (`teams.create`,
-  `rooms.createDiscussion`), encrypted rooms, and message search (in a
-  room, then across rooms: the next slice). A preview is dropped by a full
+  `rooms.createDiscussion`) and encrypted rooms. Message search in a
+  room came with the search slice (below); across rooms it is not there
+  yet. A preview is dropped by a full
   load unless the room's stream touched it after the load started (the
   core's `workspace/load.rs`, inferred from the code; the desktop does the
   same): an open preview then ends with `on_closed(Gone)`, for example
@@ -3744,6 +3984,31 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
   (`E2E_Enabled_Default_DirectRooms`), a direct message `open_target`
   makes is encrypted: `im.create` takes no flag, and this version cannot
   read it yet (next to "encrypted rooms" above).
+
+- Search slice: the Android and iOS apps use none of it yet. Not in this
+  version: searching all rooms at once (the desktop's paced search view,
+  over `rocketchatSearch.search` and `chat.search` per room), and searching
+  an encrypted room (the desktop searches only what the server holds and
+  says so; the facade refuses it). A search is not limited to one at a
+  time per account as `find` is: a host that searches at every key stroke
+  meets the server's limit of about 10 a minute (`RateLimited`). Hits are
+  built when the page arrives and do not follow later edits or deletions
+  of their messages; showing one that was deleted meanwhile answers
+  `NotLoaded` (or `Gone` where the server keeps removed messages).
+  `Room.reveal` shows a message at most 20 pages back that the seek asked
+  for (about 1,000 shown messages), as the desktop counts them (pages that
+  showed nothing do not count); where the desktop waits for such pages
+  without a bound, the facade stops after 100 history requests in all. An
+  older message cannot be shown, and the facade
+  cannot load history around a message (the server's `loadSurroundingMessages`
+  is not used, by the desktop neither). Without `ts_ms` it pages to that
+  limit where the desktop does not page at all. A suspension ends a seek
+  (`NotConnected`) where a plain `load_older` would go on.
+  `Account.link_target` answers nothing before the account's first load
+  (the desktop keeps such a link until the load and then opens it); a
+  host that wants that waits for the load and asks again. A `direct`
+  permalink of a room the account does not have goes to the browser, as on
+  the desktop.
 
 - Threads (F4): the iOS app uses none of it yet. A thread list shows no thread
   started after it was opened and keeps the order of its pages (Rocket.Chat

@@ -292,7 +292,7 @@ fn gone() -> FfiError {
     }
 }
 
-fn threads_off() -> FfiError {
+pub(super) fn threads_off() -> FfiError {
     FfiError::Refused {
         refusal: Refusal::ThreadsOff,
     }
@@ -809,6 +809,16 @@ pub(super) fn changed(actor: &mut Actor, rid: &str) {
 
 // --- the parent -------------------------------------------------------------
 
+/// A fetch of the parent of open thread `tmid` of `rid` is in flight.
+pub(super) fn parent_fetching(actor: &Actor, rid: &str, tmid: &str) -> bool {
+    actor
+        .rooms
+        .rooms
+        .get(rid)
+        .and_then(|r| r.threads.get(tmid))
+        .is_some_and(|t| matches!(t.parent, ParentState::Fetching(_)))
+}
+
 /// Fetches the parent of open thread `tmid` unless a fetch is in flight, a
 /// rate limit's wait is not over or there is no client. Returns whether a
 /// fetch is in flight afterwards.
@@ -926,7 +936,7 @@ pub(super) fn parent_done(
 
 /// Requests the next older page of thread `tmid` (newest first, offset from
 /// the newest reply).
-fn start_page(actor: &mut Actor, rid: &str, tmid: &str) -> PageStart {
+pub(super) fn start_page(actor: &mut Actor, rid: &str, tmid: &str) -> PageStart {
     let Some(rest) = actor.rest.clone() else {
         return PageStart::NoRest;
     };
@@ -947,6 +957,7 @@ fn start_page(actor: &mut Actor, rid: &str, tmid: &str) -> PageStart {
             }
         }
     }
+    super::reveal::count(actor, rid, Some(tmid));
     let (tx, epoch) = (actor.done_tx.clone(), actor.epoch);
     let (rid, tmid) = (rid.to_owned(), tmid.to_owned());
     tokio::spawn(async move {
@@ -1085,6 +1096,7 @@ pub(super) fn page_done(
         for w in waiters {
             answer(actor, w, Err(e.clone()));
         }
+        super::reveal::fail(actor, rid, Some(tmid), &e);
         // `error-invalid-message`: the parent may be gone, or the refusal
         // passing; only its fetch tells.
         if e == gone() {

@@ -67,6 +67,7 @@ pub use dto::room_list::{
     BadgeVariant, FoldedMark, Indicator, PreviewKind, RoomKind, RoomListPrefs, RoomListSnapshot,
     RoomPreview, RoomRow, RoomSection, RoomSort, SectionKind,
 };
+pub use dto::search::{LinkTarget, MessagePlace, Reveal, SearchHit, SearchPage};
 pub use dto::text::{LocalizedText, TextArg, TextLabel, TextValue};
 pub use dto::thread_list::{ThreadFilter, ThreadListRow, ThreadListSnapshot};
 pub use dto::timeline::{
