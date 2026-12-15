@@ -16,6 +16,7 @@ use iced::{Alignment, Element, Length, Task};
 use rocketchat::RestClient;
 use rocketchat::rest::{Bytes, ProgressFn, UploadRequest, UploadSource};
 use rust_i18n::t;
+use rustket_core::files::mime_for;
 use rustket_core::settings::Settings;
 use rustket_ui::theme::{SPACE_1, SPACE_2, SPACE_3, TEXT_CAPTION, TEXT_SMALL};
 use rustket_ui::widget::{
@@ -724,24 +725,22 @@ pub fn clipboard_contents() -> Task<Message> {
     )
 }
 
-/// Why a file cannot be uploaded according to the server settings (Rocket.Chat's
-/// `fileUploadIsValidContentType`, `FileUpload_MaxFileSize`).
+/// Why a file cannot be uploaded according to the server settings (the
+/// core's `upload_block`), as the sentence the dialog shows.
 pub fn validate(settings: &Settings, mime: &str, size: u64) -> Option<String> {
-    if !settings.file_upload_enabled() {
-        return Some(t!("room_composer.upload.disabled").into_owned());
-    }
-    if size == 0 {
-        return Some(t!("room_composer.upload.empty").into_owned());
-    }
-    if let Some(max) = settings.file_upload_max_size()
-        && size > max
-    {
-        return Some(t!("room_composer.upload.too_large", max = human_size(max)).into_owned());
-    }
-    if !settings.is_upload_type_allowed(mime) {
-        return Some(t!("room_composer.upload.type_not_allowed", mime = mime).into_owned());
-    }
-    None
+    use rustket_core::files::UploadBlock;
+    Some(
+        match rustket_core::files::upload_block(settings, mime, size)? {
+            UploadBlock::Disabled => t!("room_composer.upload.disabled").into_owned(),
+            UploadBlock::Empty => t!("room_composer.upload.empty").into_owned(),
+            UploadBlock::TooLarge { max } => {
+                t!("room_composer.upload.too_large", max = human_size(max)).into_owned()
+            }
+            UploadBlock::TypeNotAllowed => {
+                t!("room_composer.upload.type_not_allowed", mime = mime).into_owned()
+            }
+        },
+    )
 }
 
 fn load_path(path: &Path, settings: &Settings) -> Option<PendingFile> {
@@ -870,57 +869,6 @@ fn file_stream(file: tokio::fs::File) -> BoxStream<'static, std::io::Result<Byte
         }
     })
     .boxed()
-}
-
-/// MIME type from the file extension (`application/octet-stream` otherwise).
-pub fn mime_for(name: &str) -> &'static str {
-    let ext = name
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" | "jfif" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "bmp" => "image/bmp",
-        "svg" => "image/svg+xml",
-        "ico" => "image/x-icon",
-        "tif" | "tiff" => "image/tiff",
-        "heic" => "image/heic",
-        "avif" => "image/avif",
-        "mp4" | "m4v" => "video/mp4",
-        "webm" => "video/webm",
-        "mov" => "video/quicktime",
-        "mkv" => "video/x-matroska",
-        "avi" => "video/x-msvideo",
-        "mp3" => "audio/mpeg",
-        "ogg" | "oga" | "opus" => "audio/ogg",
-        "wav" => "audio/wav",
-        "m4a" => "audio/mp4",
-        "flac" => "audio/flac",
-        "pdf" => "application/pdf",
-        "txt" | "log" => "text/plain",
-        "md" => "text/markdown",
-        "csv" => "text/csv",
-        "html" | "htm" => "text/html",
-        "json" => "application/json",
-        "xml" => "application/xml",
-        "zip" => "application/zip",
-        "gz" | "tgz" => "application/gzip",
-        "tar" => "application/x-tar",
-        "7z" => "application/x-7z-compressed",
-        "rar" => "application/vnd.rar",
-        "doc" => "application/msword",
-        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "xls" => "application/vnd.ms-excel",
-        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "ppt" => "application/vnd.ms-powerpoint",
-        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        "odt" => "application/vnd.oasis.opendocument.text",
-        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
-        _ => "application/octet-stream",
-    }
 }
 
 /// `1.5 MB` style sizes (binary units, as Rocket.Chat shows them; unit names
