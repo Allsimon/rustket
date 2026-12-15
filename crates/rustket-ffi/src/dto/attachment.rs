@@ -419,7 +419,7 @@ pub(crate) fn attachment_weight(a: &Attachment) -> usize {
 /// `raw` (relative or absolute) as this server's file or image address
 /// without credentials; `None` for any other address, and for one longer
 /// than [`MAX_URL_LEN`].
-fn own_asset(url: &ServerUrl, raw: &str) -> Option<String> {
+pub(crate) fn own_asset(url: &ServerUrl, raw: &str) -> Option<String> {
     if raw.len() > MAX_URL_LEN {
         return None;
     }

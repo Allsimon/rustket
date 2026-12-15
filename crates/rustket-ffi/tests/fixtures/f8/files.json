@@ -1,0 +1,33 @@
+{
+ "files": [
+  {
+   "_id": "6b217536c303b7948fab781d",
+   "name": "note.txt",
+   "size": 11,
+   "type": "text/plain",
+   "rid": "6b217536c303b7948fab7814",
+   "userId": "Er3h8XYKahaopbSA7",
+   "content": null,
+   "store": "GridFS:Uploads",
+   "_updatedAt": "2026-12-15T17:13:26.672Z",
+   "complete": true,
+   "etag": "siCExtLq6daLiEtYS",
+   "path": "/file-upload/6b217536c303b7948fab781d/note.txt",
+   "progress": 1,
+   "uploadedAt": "2026-12-15T17:13:26.610Z",
+   "uploading": false,
+   "url": "http://localhost:3000/ufs/GridFS:Uploads/6b217536c303b7948fab781d/note.txt",
+   "typeGroup": "text",
+   "description": "",
+   "user": {
+    "_id": "Er3h8XYKahaopbSA7",
+    "username": "alice",
+    "name": "Alice"
+   }
+  }
+ ],
+ "count": 1,
+ "offset": 0,
+ "total": 1,
+ "success": true
+}

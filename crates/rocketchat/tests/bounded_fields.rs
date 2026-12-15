@@ -167,13 +167,14 @@ use rocketchat::bound::{
     RAW_USER_WITHOUT_KEY_TABLE, REACTION, READ_RECEIPT, READ_RECEIPT_TABLE, REPORT_ROOM,
     REPORT_USER, REPORT_USER_ENTRY, REPORT_USER_TABLE, REPORTED_MESSAGE, REPORTED_MESSAGE_TABLE,
     REPORTED_MESSAGES_ROW, REPORTED_MESSAGES_ROW_TABLE, RESPONSE_BY, ROOM, ROOM_PARENT_TABLE,
-    ROOM_SUMMARY_TABLE, ROOM_TABLE, SELECTED_AGENT, SUBSCRIPTION, SUBSCRIPTION_TABLE, TEAM,
-    TEAM_AUTOCOMPLETE_TABLE, TEAM_MEMBER, TEAM_MEMBER_TABLE, TEAM_MEMBER_USER, TEAM_TABLE,
-    TRANSFER_ACTOR, TRANSFER_DATA, URL_HEADERS, USER, USER_IN_ROLE_TABLE, USER_REF,
-    USER_REPORTS_ROW, USER_REPORTS_ROW_TABLE, USER_SERVICES, USER_SETTINGS, USER_SUMMARY,
-    USER_SUMMARY_TABLE, USER_TABLE, VIDEO_CONF_CAPABILITIES, VIDEO_CONF_MESSAGES,
-    VIDEO_CONF_USER_ENTRY, VIDEO_CONF_USER_TABLE, VIDEO_CONFERENCE, VIDEO_CONFERENCE_TABLE,
-    VISITOR, VISITOR_EMAIL, VISITOR_PHONE, VISITOR_REF, VISITOR_TABLE, WAITING_USER,
+    ROOM_ROLE, ROOM_ROLE_TABLE, ROOM_SUMMARY_TABLE, ROOM_TABLE, SELECTED_AGENT, SUBSCRIPTION,
+    SUBSCRIPTION_TABLE, TEAM, TEAM_AUTOCOMPLETE_TABLE, TEAM_MEMBER, TEAM_MEMBER_TABLE,
+    TEAM_MEMBER_USER, TEAM_TABLE, TRANSFER_ACTOR, TRANSFER_DATA, URL_HEADERS, USER,
+    USER_IN_ROLE_TABLE, USER_REF, USER_REPORTS_ROW, USER_REPORTS_ROW_TABLE, USER_SERVICES,
+    USER_SETTINGS, USER_SUMMARY, USER_SUMMARY_TABLE, USER_TABLE, VIDEO_CONF_CAPABILITIES,
+    VIDEO_CONF_MESSAGES, VIDEO_CONF_USER_ENTRY, VIDEO_CONF_USER_TABLE, VIDEO_CONFERENCE,
+    VIDEO_CONFERENCE_TABLE, VISITOR, VISITOR_EMAIL, VISITOR_PHONE, VISITOR_REF, VISITOR_TABLE,
+    WAITING_USER,
 };
 use rocketchat::e2e::E2eMentions;
 use rocketchat::models::admin::{
@@ -184,7 +185,7 @@ use rocketchat::models::{
     AttachmentField, ChannelRef, Contact, ContactChannel, ContactVisitor, DepartmentRef,
     Dimensions, DirectoryEntry, Email, Enabled, FileInfo, FileItem, IdRef, Inquiry, JoinableCall,
     LastChat, LivechatAgent, MemberSubscription, Mention, Message, MessageAttachment, MessageUrl,
-    OldRoomKey, OmnichannelSource, Reaction, ReadReceipt, ResponseBy, Room, RoomParent,
+    OldRoomKey, OmnichannelSource, Reaction, ReadReceipt, ResponseBy, Room, RoomParent, RoomRole,
     RoomSummary, SelectedAgent, Subscription, Team, TeamAutocompleteItem, TeamMember,
     TeamMemberUser, TransferActor, TransferData, UrlHeaders, User, UserRef, UserServices,
     UserSettings, UserSummary, VideoConfCapabilities, VideoConfMessages, VideoConfUser,
@@ -327,6 +328,7 @@ fn registry() -> Vec<Entry> {
         VideoConfMessages => VIDEO_CONF_MESSAGES;
         VideoConfCapabilities => VIDEO_CONF_CAPABILITIES;
         ReadReceipt => READ_RECEIPT_TABLE;
+        RoomRole => ROOM_ROLE_TABLE;
         JoinableCall => JOINABLE_CALL_TABLE;
         Visitor => VISITOR_TABLE;
         VisitorEmail => VISITOR_EMAIL;
@@ -600,6 +602,7 @@ fn every_reached_table_is_registered() {
         (&VIDEO_CONFERENCE, &VIDEO_CONF_CAPABILITIES),
         (&VIDEO_CONFERENCE, &USER_REF),
         (&READ_RECEIPT, &USER_REF),
+        (&ROOM_ROLE, &USER_REF),
         (&JOINABLE_CALL, &USER_REF),
         (&VISITOR, &VISITOR_EMAIL),
         (&VISITOR, &VISITOR_PHONE),
@@ -2635,7 +2638,7 @@ const SECTIONS: &[(&str, &[&str])] = &[
 /// The number of `GAP` lines in `bounded_exempt.txt`, all sections. Each
 /// belongs to one known gap of [`GAP_GROUPS`], which says who can fill it,
 /// how large and where it reaches.
-const KNOWN_GAPS: usize = 34;
+const KNOWN_GAPS: usize = 32;
 
 /// One known gap: what members (or apps) can fill and the client reads
 /// whole, in words for a reader outside the project.
@@ -2656,15 +2659,6 @@ struct GapGroup {
 /// The known gaps, each once. Every `GAP` line of `bounded_exempt.txt` is in
 /// exactly one group ([`every_gap_is_in_one_group`]).
 const GAP_GROUPS: &[GapGroup] = &[
-    GapGroup {
-        name: "Room roles",
-        who: "any member: their own display name and username",
-        size: "one channels.roles / groups.roles answer, up to 64 MiB (JSON_BODY_MAX)",
-        reach: "the desktop's room panel reads the whole list when a user's info is opened in it, \
-                keeps that one user's role ids (owner, moderator, leader) and drops the rest: \
-                nothing of the names is kept or shown",
-        lines: &["RoomRole", "room_roles"],
-    },
     GapGroup {
         name: "Answers read whole only to be dropped",
         who: "any member: a room's last message (in the answer to an invite) and a message's \

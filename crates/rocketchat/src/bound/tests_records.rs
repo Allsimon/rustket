@@ -991,7 +991,7 @@ fn unread_threads_fit_their_share() {
     assert!(marks.is_empty(), "{marks:?}");
 }
 
-fn profiles() -> [&'static Profile; 33] {
+fn profiles() -> [&'static Profile; 34] {
     [
         &MESSAGE,
         &OUTBOX,
@@ -1012,6 +1012,7 @@ fn profiles() -> [&'static Profile; 33] {
         &USER_IN_ROLE,
         &VIDEO_CONFERENCE,
         &READ_RECEIPT,
+        &ROOM_ROLE,
         &JOINABLE_CALL,
         &VISITOR,
         &CONTACT,

@@ -6,13 +6,9 @@
 //! widgets; shared with the mobile facade.
 
 use chrono::{FixedOffset, Utc};
-use rocketchat::models::{
-    FileItem, Message, Paginated, RoomType, UserRef, UserStatus, UserSummary, lenient,
-};
-use rocketchat::rest::{Query, RoomMembersOptions};
+use rocketchat::models::{FileItem, Message, Paginated, RoomType, UserStatus, UserSummary};
+use rocketchat::rest::RoomMembersOptions;
 use rocketchat::{RestClient, Result};
-use serde::Deserialize;
-use serde_json::Value;
 
 use crate::permissions;
 use crate::workspace::Workspace;
@@ -164,27 +160,16 @@ pub async fn files(
 
 // ---- roles and a user's card -------------------------------------------------
 
-/// A room role holder (`channels.roles` / `groups.roles`).
-#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
-#[serde(default)]
-pub struct RoomRole {
-    pub u: UserRef,
-    pub roles: Vec<String>,
-}
+pub use rocketchat::models::RoomRole;
 
+/// The holders of room roles of `rid` (`channels.roles` / `groups.roles`,
+/// read one record at a time: a holder whose record breaks a bound is left
+/// out of the name lookup); none in a direct message.
 pub async fn room_roles(rest: RestClient, t: RoomType, rid: String) -> Result<Vec<RoomRole>> {
     if t == RoomType::Direct {
         return Ok(Vec::new());
     }
-    let mut v: Value = rest
-        .get(
-            &format!("{}.roles", prefix(t)),
-            &Query::new().push("roomId", &rid),
-        )
-        .await?;
-    Ok(lenient::vec_from_value(
-        v.get_mut("roles").map(Value::take).unwrap_or_default(),
-    ))
+    rest.room_roles(t, &rid).await
 }
 
 /// The room roles of `username` in a `room_roles` answer (none when the
@@ -332,6 +317,48 @@ mod tests {
         assert_eq!((p.raw_len, p.refused, p.dropped), (4, 1, 1));
         assert!(p.has_more());
         server.await.unwrap();
+    }
+
+    /// The room roles are read one holder at a time: a holder past the
+    /// element cap or not an object is left out alone, an over-long user
+    /// name is absent (no user is found by it), the others are kept; a
+    /// private group asks `groups.roles`, a direct message nothing.
+    #[tokio::test]
+    async fn room_roles_read_one_holder_at_a_time() {
+        let holder =
+            |id: &str, name: &str| json!({"u": {"_id": id, "username": name}, "roles": ["owner"]});
+        let mut heavy = holder("heavy", "heavy");
+        heavy["pad"] = json!("p".repeat(20_000));
+        let body = json!({"roles": [holder("u1", "ann"), heavy, json!(5),
+                                    holder("u4", &"n".repeat(300)), holder("u5", "bob")],
+                          "success": true})
+        .to_string();
+        let (rest, server) = serve(vec![body.clone(), body]).await;
+        let list = room_roles(rest.clone(), RoomType::Channel, "R".into())
+            .await
+            .unwrap();
+        let ids: Vec<&str> = list.iter().map(|r| r.u.id.as_str()).collect();
+        assert_eq!(ids, ["u1", "u4", "u5"]);
+        assert_eq!(list[1].u.username, None);
+        assert_eq!(roles_of(list, "bob"), ["owner"]);
+        room_roles(rest.clone(), RoomType::Private, "R".into())
+            .await
+            .unwrap();
+        assert!(
+            room_roles(rest, RoomType::Direct, "R".into())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let lines = server.await.unwrap();
+        assert!(
+            lines[0].starts_with("GET /api/v1/channels.roles?roomId=R "),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].starts_with("GET /api/v1/groups.roles?roomId=R "),
+            "{lines:?}"
+        );
     }
 
     /// The rules the desktop's member row and user card applied inline.

@@ -195,7 +195,6 @@ crates/rustket-core/src/sidebar_layout.rs: SectionId  LOCAL  a sidebar section i
 crates/rustket-core/src/sidebar_layout.rs: SidebarGroup  LOCAL  a user-defined sidebar section in Rustket's config
 crates/rustket-core/src/word_filter.rs: HiddenWords  LOCAL  the user's hidden words in Rustket's config
 crates/rustket/src/room/panel/api.rs: Invite  SERVER  findOrCreateInvite: the invite's id, URL and counts the server makes
-crates/rustket-core/src/room_details.rs: RoomRole  GAP  channels.roles / groups.roles: each holder's `u.name` and `u.username` are member-set and read whole (room_roles)
 crates/rustket/src/screens/account/api.rs: PersonalToken  SELF  users.getPersonalAccessTokens: the user's own tokens
 crates/rustket/src/screens/account/api.rs: TotpSetup  SELF  2fa:enable: the user's own TOTP secret
 crates/rustket/src/screens/account/security.rs: DeviceSession  SELF  sessions/list: the user's own login sessions
@@ -283,7 +282,6 @@ crates/rocketchat/src/models/mod.rs: UpdatedSince::from  2  TRANSPORT  the serde
 crates/rustket-core/src/create_room.rs: create  1  SELF  teams.create: reads only team.roomId of the team the user just created
 crates/rustket/src/app/components.rs: App::idle_presence  1  SERVER  the DDP method UserPresence:away / :online (Session::call): its answer, a flag or nothing, is dropped; only an error is logged
 crates/rustket/src/omnichannel/glue.rs: AgentSignOut::revoke  1  SERVER  the DDP method logout (Session::call): it answers nothing; only whether it failed is kept
-crates/rustket-core/src/room_details.rs: room_roles  2  GAP  channels.roles / groups.roles: RoomRole entries read whole (see RoomRole under [types])
 crates/rustket/src/room/panel/api.rs: run_call  1  SERVER  the answer of a room action is discarded (`let _: Value`)
 crates/rustket/src/room/panel/api.rs: invite_users  1  GAP  channels.invite / groups.invite answer a whole room record (member-set name, topic, announcement and its last message) read whole into a Value, then dropped
 crates/rustket/src/room/panel/api.rs: find_or_create_invite  1  SERVER  findOrCreateInvite: the invite's id, URL, counts and dates the server makes

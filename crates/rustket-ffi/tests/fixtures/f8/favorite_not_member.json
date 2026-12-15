@@ -1,0 +1,1 @@
+{"success":false,"error":"You must be part of a room to favorite it [error-invalid-subscription]","errorType":"error-invalid-subscription","details":{"method":"toggleFavorite"}}

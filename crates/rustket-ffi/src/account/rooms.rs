@@ -36,9 +36,11 @@ use super::Account;
 use super::actor::{Actor, Cmd, Done, Reply};
 use super::reading;
 
+mod details;
 mod links;
 mod lists;
 mod reveal;
+mod room_actions;
 mod search;
 mod targets;
 mod threads;
@@ -51,6 +53,7 @@ use crate::error::{ErrorInfo, Refusal};
 use crate::room::{Room, RoomObserver, RoomShared};
 use crate::thread_list::ListShared;
 use crate::{FfiError, runtime};
+pub(crate) use details::DetailsCmd;
 pub(crate) use links::{LocateStep, located};
 pub(crate) use targets::JoinCode;
 pub(super) use threads::HandleKind;
@@ -161,6 +164,9 @@ pub(crate) enum RoomCmd {
         offset: u32,
         reply: Reply<crate::dto::search::SearchPage>,
     },
+    /// `Room.details`, `members`, `message_list`, `files` and
+    /// `Account.user_card` (`details`).
+    Details(details::DetailsCmd),
     /// `Room.reveal`. No `Debug`: the id is the caller's.
     Reveal {
         handle: u64,
@@ -238,6 +244,17 @@ pub(crate) enum RoomCmd {
     TestWait {
         wait: Duration,
     },
+    /// `Room.set_favorite`, `hide`, `leave` (`room_actions`).
+    Action {
+        handle: u64,
+        action: rustket_core::room_details::RoomAction,
+        reply: Reply<()>,
+    },
+    /// The facade's tests: how long a room action waits for its change
+    /// (`room_actions`).
+    TestActionWait {
+        wait: Duration,
+    },
 }
 
 /// Results of spawned room work. Watches are checked against the session
@@ -283,8 +300,12 @@ pub(crate) enum RoomDone {
     Upload(uploads::UpDone),
     /// A write of `targets` came back.
     Target(targets::TargetDone),
+    /// A room action's request or wait ended (`room_actions`).
+    Action(room_actions::ActionDone),
     /// The request of a `Room.search` ended (`search`).
     Search(search::SearchDone),
+    /// A request of `details` ended.
+    Details(Box<details::DetailsDone>),
     /// Row (e)'s grace period of an open room ended ([`Grace`]).
     GraceOver {
         epoch: u64,
@@ -388,6 +409,8 @@ pub(super) struct RoomsState {
     uploads: uploads::Uploads,
     /// Opens, creations and joins whose request runs (`targets`).
     targets: targets::Targets,
+    /// The room actions running and waiting (`room_actions`).
+    actions: room_actions::Actions,
     /// The reading rule the open rooms last followed
     /// (`ui.mark_read_on_open`), to act when it changes.
     rule: Option<bool>,
@@ -724,6 +747,12 @@ pub(super) fn handle(actor: &mut Actor, cmd: RoomCmd) {
             reply,
         } => targets::join(actor, handle, code, reply),
         RoomCmd::TestWait { wait } => targets::set_wait(actor, wait),
+        RoomCmd::Action {
+            handle,
+            action,
+            reply,
+        } => room_actions::start(actor, handle, action, reply),
+        RoomCmd::TestActionWait { wait } => room_actions::set_wait(actor, wait),
         RoomCmd::TestClock { grace, advance } => {
             if grace.is_some() {
                 actor.rooms.grace = grace;
@@ -736,6 +765,7 @@ pub(super) fn handle(actor: &mut Actor, cmd: RoomCmd) {
             offset,
             reply,
         } => search::start(actor, handle, &text, offset, reply),
+        RoomCmd::Details(cmd) => details::handle(actor, cmd),
         RoomCmd::Reveal {
             handle,
             id,
@@ -810,7 +840,9 @@ pub(super) fn done(actor: &mut Actor, done: RoomDone) {
         RoomDone::Act(done) => super::actions::done(actor, done),
         RoomDone::Upload(done) => uploads::done(actor, done),
         RoomDone::Target(done) => targets::done(actor, done),
+        RoomDone::Action(done) => room_actions::done(actor, done),
         RoomDone::Search(done) => search::done(actor, done),
+        RoomDone::Details(done) => details::done(actor, *done),
         RoomDone::Resolved {
             epoch,
             handle,
@@ -1115,10 +1147,12 @@ fn room_filled(actor: &mut Actor, b: &RoomBefore) {
 /// watch, which unsubscribes; the next session's [`on_reconnect`] watches
 /// again. What was reported before counts no more (rule B), and every open
 /// room catches up ([`start_catch_up`]). A creation or a join waiting for
-/// its subscription answers its read's error (`targets::suspended`).
+/// its subscription answers its read's error (`targets::suspended`); a room
+/// action waiting for its change applies it (`room_actions::suspended`).
 pub(super) fn drop_watches(actor: &mut Actor) {
     // No session brings a subscription now.
     targets::suspended(actor);
+    room_actions::suspended(actor);
     start_catch_up(actor);
     threads::suspended(actor);
     for rid in open_rids(actor) {
@@ -1154,6 +1188,7 @@ pub(super) fn workspace_replaced(actor: &mut Actor) {
     actor.rooms.failed.clear();
     uploads::clear(actor);
     targets::workspace_replaced(actor);
+    room_actions::workspace_replaced(actor);
     reveal::end_all(actor, &FfiError::NotSignedIn);
     // A dropped reply would reach its caller as `AccountStopped`.
     for (_, o) in std::mem::take(&mut actor.rooms.opening) {
@@ -1211,6 +1246,7 @@ pub(super) fn after_changes(actor: &mut Actor, changes: &Changes) {
         prune_failed(actor);
     }
     targets::check_waits(actor);
+    room_actions::check(actor);
     reveal::step(actor);
     publish(actor);
     uploads::publish(actor);

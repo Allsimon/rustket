@@ -1,0 +1,17 @@
+{
+ "roles": [
+  {
+   "_id": "6b217536c303b7948fab7815",
+   "rid": "6b217536c303b7948fab7814",
+   "u": {
+    "_id": "Er3h8XYKahaopbSA7",
+    "username": "alice",
+    "name": "Alice"
+   },
+   "roles": [
+    "owner"
+   ]
+  }
+ ],
+ "success": true
+}

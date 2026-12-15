@@ -56,9 +56,9 @@ use crate::models::admin::{
 use crate::models::lenient::{Counted, DropLog, LoggedId, raw_time};
 use crate::models::{
     Contact, ContactChannel, DirectoryEntry, History, Inquiry, JoinableCall, LivechatAgent,
-    Message, Paginated, ReadReceipt, Removed, Room, RoomParent, RoomSummary, Subscription,
-    SyncMessages, Team, TeamAutocompleteItem, TeamListItem, TeamMember, TeamRoomOfUser,
-    UpdatedSince, User, UserSummary, UserTeam, VideoConference,
+    Message, Paginated, ReadReceipt, Removed, Room, RoomParent, RoomRole, RoomSummary,
+    Subscription, SyncMessages, Team, TeamAutocompleteItem, TeamListItem, TeamMember,
+    TeamRoomOfUser, UpdatedSince, User, UserSummary, UserTeam, VideoConference,
 };
 
 /// A record response of at most this many bytes is parsed from the collected
@@ -256,6 +256,7 @@ gated_records!(
     UserInRole => bound::USER_IN_ROLE,
     VideoConference => bound::VIDEO_CONFERENCE,
     ReadReceipt => bound::READ_RECEIPT,
+    RoomRole => bound::ROOM_ROLE,
     JoinableCall => bound::JOINABLE_CALL,
     crate::models::Visitor => bound::VISITOR,
     Contact => bound::CONTACT,

@@ -16,8 +16,8 @@ use rocketchat::models::admin::{
 };
 use rocketchat::models::{
     Contact, ContactChannel, DirectoryEntry, FileItem, Inquiry, JoinableCall, LivechatAgent,
-    Message, ReadReceipt, Room, RoomParent, RoomSummary, Subscription, Team, TeamAutocompleteItem,
-    TeamMember, User, UserSummary, VideoConfUser, VideoConference, Visitor,
+    Message, ReadReceipt, Room, RoomParent, RoomRole, RoomSummary, Subscription, Team,
+    TeamAutocompleteItem, TeamMember, User, UserSummary, VideoConfUser, VideoConference, Visitor,
 };
 use rocketchat::rest::RawUserWithoutKey;
 use serde_json::Value;
@@ -135,6 +135,7 @@ pub fn profiles() -> &'static [ProfileEntry] {
             USER_IN_ROLE => UserInRole,
             VIDEO_CONFERENCE => VideoConference,
             READ_RECEIPT => ReadReceipt,
+            ROOM_ROLE => RoomRole,
             JOINABLE_CALL => JoinableCall,
             VISITOR => Visitor,
             CONTACT_CHANNEL => ContactChannel,

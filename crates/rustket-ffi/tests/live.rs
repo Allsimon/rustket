@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use rustket_ffi::{
     AccountNotice, AccountPhase, AuthRejection, BrowserCompletion, Delivery, FfiError, LinkOutcome,
-    LoginOutcome, LoginServiceKind, TwoFactorMethod,
+    LoginOutcome, LoginServiceKind, TwoFactorMethod, UserRef,
 };
 use support::account::{Seen, online};
 use support::live::*;
@@ -2902,5 +2902,198 @@ fn live_reveal_pages_back_to_the_first_message() {
         assert!(t.rows.len() >= 120);
         r.detach();
     }
+    assert_eq!(logout(&alice), Ok(()));
+}
+
+/// The details slice against the real server: a private group the test
+/// made (named `f8-`, deleted at the end) with bob; its details from the
+/// account's state, its members, a pinned message in its pinned list, a
+/// file alice sent in its files (downloaded by the row's address), and a
+/// member's card with the room's roles.
+#[test]
+fn live_room_details() {
+    use rustket_ffi::{FileKind, FilesQuery, MembersQuery, MessageListKind, RoomKind};
+    let Some(server) = server() else { return };
+    let alice_rest = Rest::login(&server, "alice");
+    let room = alice_rest.group_named(
+        format!("f8-{}", rocketchat::ids::random_id_len(10).to_lowercase()),
+        &["bob"],
+    );
+    let pinned = alice_rest.post(&room.rid, "f8 pinned");
+    block("chat.pinMessage", alice_rest.0.pin_message(&pinned)).unwrap();
+    let device = Device::new(&server, "live-details");
+    let (alice, _rec) = device.signed_in("alice");
+    let (alice_room, obs) = open(&alice, &room.rid);
+    wait_timeline(&obs, "the room's state", |t| {
+        t.header.kind == RoomKind::Private
+    });
+
+    let r = alice_room.clone();
+    let d = call("details", async move { r.details().await }).unwrap();
+    assert_eq!(d.rid, room.rid);
+    assert_eq!(d.room_name, room.name);
+    assert_eq!(d.kind, RoomKind::Private);
+    assert!(d.joined && !d.favorite && !d.encrypted);
+    assert_eq!(d.member_count, Some(2));
+    assert!(d.actions.favorite && d.actions.hide);
+
+    let r = alice_room.clone();
+    let query = MembersQuery {
+        text: String::new(),
+        online_only: false,
+        offset: 0,
+    };
+    let page = call("members", async move { r.members(query).await }).unwrap();
+    assert_eq!(page.total, 2);
+    let names: Vec<&str> = page.rows.iter().map(|m| m.username.as_str()).collect();
+    assert_eq!(names, ["alice", "bob"]);
+    assert_eq!(page.rows[0].roles, ["owner"]);
+
+    let r = alice_room.clone();
+    let list = call("message_list", async move {
+        r.message_list(MessageListKind::Pinned, 0).await
+    })
+    .unwrap();
+    assert!(list.hits.iter().any(|h| h.message_id == pinned), "{list:?}");
+
+    let notes = std::path::PathBuf::from(&device.dirs.data_dir).join("f8-notes.txt");
+    std::fs::write(&notes, "f8 notes\n").unwrap();
+    let file = rustket_ffi::FileToSend {
+        path: notes.to_string_lossy().into_owned(),
+        name: "f8-notes.txt".into(),
+        mime: Some("text/plain".into()),
+    };
+    let r = alice_room.clone();
+    call("send_file", async move {
+        r.send_file(file, rustket_ffi::FileOptions::default()).await
+    })
+    .unwrap();
+    wait_timeline(&obs, "the file sent", |t| {
+        t.rows.iter().any(|r| {
+            r.attachments.iter().any(|a| {
+                matches!(&a.content, rustket_ffi::AttachmentContent::File { name, .. }
+                    if name.as_deref() == Some("f8-notes.txt"))
+            })
+        })
+    });
+    let r = alice_room.clone();
+    let query = FilesQuery {
+        kind: FileKind::Texts,
+        text: "f8-notes".into(),
+        offset: 0,
+    };
+    let files = call("files", async move { r.files(query).await }).unwrap();
+    let row = files
+        .rows
+        .into_iter()
+        .find(|f| f.name == "f8-notes.txt")
+        .expect("the file in the room's files");
+    assert_eq!(row.size, 9);
+    assert!(row.url.starts_with(&server), "{}", row.url);
+    assert!(row.uploader.as_ref().is_some_and(|u| u.is_me));
+    let (a, u) = (alice.clone(), row.url.clone());
+    let saved = call("download", async move {
+        a.download(u, Some(row.name), None, None).await
+    })
+    .unwrap();
+    assert_eq!(std::fs::read(&saved.path).unwrap(), b"f8 notes\n");
+
+    let (a, rid) = (alice.clone(), room.rid.clone());
+    let bob = call("user_card", async move {
+        a.user_card(
+            UserRef::Username {
+                username: "bob".into(),
+            },
+            Some(rid),
+        )
+        .await
+    })
+    .unwrap();
+    assert_eq!(bob.username, "bob");
+    assert!(!bob.is_me);
+    assert_eq!(bob.room_roles, Some(Vec::new()));
+    let (a, rid) = (alice.clone(), room.rid.clone());
+    let me = call("user_card", async move {
+        a.user_card(
+            UserRef::Username {
+                username: "alice".into(),
+            },
+            Some(rid),
+        )
+        .await
+    })
+    .unwrap();
+    assert!(me.is_me);
+    assert_eq!(me.room_roles, Some(vec!["owner".to_owned()]));
+    alice_room.detach();
+    assert_eq!(logout(&alice), Ok(()));
+}
+
+/// Favouriting, hiding and leaving on the dev server: alice favourites and
+/// unfavourites a private group she made (named `f8-`, deleted at the end),
+/// cannot leave it as its last owner, and hides it (out of her room list,
+/// her handle still open); she leaves a group admin made with her as a
+/// member: it leaves her room list and her handle ends with `Gone`. Each
+/// answer read against the published room list when the call returns.
+#[test]
+fn live_room_actions() {
+    use rustket_ffi::{Refusal, RoomClosedReason, RoomKind};
+    let Some(server) = server() else { return };
+    let suffix = rocketchat::ids::random_id_len(10).to_lowercase();
+    let alice_rest = Rest::login(&server, "alice");
+    let admin_rest = Rest::login(&server, "admin");
+    let own = alice_rest.group_named(format!("f8-{suffix}"), &[]);
+    let theirs = admin_rest.group_named(format!("f8-{suffix}-l"), &["alice"]);
+    let device = Device::new(&server, "live-room-actions");
+    let (alice, _rec) = device.signed_in("alice");
+    let (own_room, obs) = open(&alice, &own.rid);
+    wait_timeline(&obs, "the room's state", |t| {
+        t.header.kind == RoomKind::Private
+    });
+    let favourite = |on: bool| {
+        let (r, a, rid) = (own_room.clone(), alice.clone(), own.rid.clone());
+        call("set_favorite", async move {
+            let result = r.set_favorite(on).await;
+            let row = row_of(&a.room_list(), &rid).map(|x| x.favorite);
+            let details = r.details().await.map(|d| d.favorite);
+            (result, row, details)
+        })
+    };
+    assert_eq!(favourite(true), (Ok(()), Some(true), Ok(true)));
+    assert_eq!(favourite(false), (Ok(()), Some(false), Ok(false)));
+
+    let r = own_room.clone();
+    assert_eq!(
+        call("leave", async move { r.leave().await }),
+        Err(FfiError::Refused {
+            refusal: Refusal::LastOwner
+        })
+    );
+    assert!(row_of(&alice.room_list(), &own.rid).is_some());
+
+    let (r, a, rid) = (own_room.clone(), alice.clone(), own.rid.clone());
+    let (result, listed) = call("hide", async move {
+        let result = r.hide().await;
+        (result, row_of(&a.room_list(), &rid).is_some())
+    });
+    assert_eq!((result, listed), (Ok(()), false));
+    let r = own_room.clone();
+    assert!(call("details", async move { r.details().await }).is_ok());
+    assert!(obs.closed().is_empty());
+
+    let (their_room, their_obs) = open(&alice, &theirs.rid);
+    wait_timeline(&their_obs, "the room's state", |t| {
+        t.header.kind == RoomKind::Private
+    });
+    let (r, a, rid) = (their_room.clone(), alice.clone(), theirs.rid.clone());
+    let (result, listed) = call("leave", async move {
+        let result = r.leave().await;
+        (result, row_of(&a.room_list(), &rid).is_some())
+    });
+    assert_eq!((result, listed), (Ok(()), false));
+    poll_until("the handle ended", || {
+        their_obs.closed() == vec![RoomClosedReason::Gone]
+    });
+    own_room.detach();
     assert_eq!(logout(&alice), Ok(()));
 }

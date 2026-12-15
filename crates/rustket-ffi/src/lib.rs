@@ -58,6 +58,10 @@ pub use account::{Account, AccountObserver};
 pub use dto::account::*;
 pub use dto::actions::{MessageAction, ReactionUsers, Reactor, WhoReacted};
 pub use dto::attachment::{Attachment, AttachmentContent, FileMedia};
+pub use dto::details::{
+    FileKind, FileRow, FileShape, FilesPage, FilesQuery, MemberRow, MembersPage, MembersQuery,
+    MessageListKind, RoomActions, RoomDetails, UserCard, UserRef,
+};
 pub use dto::find::{
     DirectoryKind, DirectoryPage, DirectoryQuery, DirectoryRow, DirectoryRowKind, DirectorySort,
     FindResults, FoundPerson, FoundRoom, NameCheck, NewRoom, RoomTarget, UserRow,
