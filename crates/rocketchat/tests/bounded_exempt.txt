@@ -1,0 +1,304 @@
+# The decisions of the guard (tests/bounded_fields.rs, design §3.12): every type
+# read from JSON that is not a gated record, a part of one, read only under a
+# rule, or made of numbers and booleans says here where its data comes from.
+#
+# Format: `path: Name  CLASS  reason` (path from the workspace root).
+# [types]       `Type  CLASS  where its data comes from`
+#               (RULE: the reason starts with the TABLE.key of the rule
+#               that bounds the value it is parsed from; a GAP type that a
+#               rule bounds on one path and only a read's cap on another
+#               starts with that TABLE.key too, and guard 3a counts it)
+# [containers]  `Type.field  HAND  how it is read instead of a lenient read`
+# [rest]        `Owner::function  CLASS  why it reads whole what only a walk bounds`,
+#               or `Owner::function  N  CLASS  …` for a function on the record
+#               path that also reads N answers whole
+# [rest-value]  `Owner::function  CLASS  who bounds the raw Value it returns`
+# [rest-drop]   `Owner::function  N  CLASS  what the answer it drops holds`
+#               (N: the answers it reads whole only to drop them)
+# [whole-body]  `Owner::function  N  CLASS  what the answer holds and who sets it`
+#               (N: the number of whole-body reads in the function, REST
+#               reads and DDP method calls, each covered by the line)
+#
+# The classes each section allows (checked; tests/bounded_fields.rs
+# SECTIONS holds the same lists):
+# [types]       ADMIN SERVER APP SELF LOCAL TRANSPORT BUILT RULE GAP
+# [containers]  HAND
+# [rest]        ADMIN SERVER APP SELF TRANSPORT GAP
+# [rest-value]  ADMIN SERVER APP SELF TRANSPORT GAP
+# [rest-drop]   ADMIN SERVER APP SELF TRANSPORT GAP
+# [whole-body]  ADMIN SERVER APP SELF TRANSPORT WALKED GAP
+#               (WALKED: reads a value a gate has already walked)
+#
+# The guard checks that each line names something that exists and still needs
+# it; it does not judge the reason: the reviewer does.
+
+[types]
+crates/meteor-ddp/src/message.rs: EnvelopeKey  TRANSPORT  a DDP frame's `msg`/`id` key, read by the frame reader
+crates/meteor-ddp/src/message.rs: MeteorError  TRANSPORT  a server error object (`Meteor.Error`) of a DDP frame, within the frame reader's weight cap
+crates/meteor-ddp/src/message.rs: RawData  TRANSPORT  added/changed/removed envelope of a DDP frame; its fields are the records the gates read
+crates/meteor-ddp/src/message.rs: ServerMessage  TRANSPORT  the DDP frame envelope; read from the weighed Value (from_value), the derive is the tests' oracle
+crates/meteor-ddp/src/message.rs: ShortString  TRANSPORT  an envelope string of at most ENVELOPE_FIELD_MAX bytes, longer ones skipped unbuilt
+crates/rocketchat/src/auth/mod.rs: TwoFactorCode  SELF  the second-factor code the user types
+crates/rocketchat/src/bound/mod.rs: MessageMarks  LOCAL  the gate's marks, read back only from Rustket's cache (from_cache); network copies are removed by the walk
+crates/rocketchat/src/e2e/file.rs: AttachmentEncryption  RULE  ATTACHMENT.encryption (VALUE 4 KiB): an encrypted file's key and iv, set by its sender
+crates/rocketchat/src/e2e/file.rs: OctJwk  RULE  ATTACHMENT.encryption (VALUE 4 KiB): the file key inside it
+crates/rocketchat/src/e2e/keychain.rs: KtyOnly  LOCAL  probe of a private key read from the OS keychain (keychain.rs)
+crates/rocketchat/src/e2e/payload.rs: FileHashes  RULE  ATTACHMENT.hashes (VALUE 1 KiB): an encrypted file's hash, set by its sender
+crates/rocketchat/src/e2e/payload.rs: FileMetadata  BUILT  made by rustket-core e2e/files.rs for the user's own upload and sent encrypted; the derive is read by a test only
+crates/rocketchat/src/e2e/room_key.rs: OctJwkIn  RULE  SUBSCRIPTION.E2EKey (KEY 16 KiB): the room key JWK decrypted from it (or from a suggested key, same bound)
+crates/rocketchat/src/e2e/user_key.rs: PrivateJwk  SELF  the user's own private key backup (e2e.fetchMyKeys), decrypted with their password
+crates/rocketchat/src/e2e/user_key.rs: PublicJwk  RULE  RAW_USER_WITHOUT_KEY.public_key (KEY 16 KiB): a member's public key (wrap_for_users), or the user's own
+crates/rocketchat/src/error.rs: ErrorBody  TRANSPORT  a non-2xx REST body, read within the 64 KiB error-body bound (design §3.2.3)
+crates/rocketchat/src/error.rs: LastOwnerRooms  TRANSPORT  `details` of a user-last-owner error: room names inside an error body (64 KiB read)
+crates/rocketchat/src/error.rs: MethodError  TRANSPORT  the error object of a method.call / DDP result, within the method body or frame cap
+crates/rocketchat/src/models/admin/integrations.rs: Integration  ADMIN  integrations.list / get: webhooks configured by administrators
+crates/rocketchat/src/models/admin/integrations.rs: IntegrationHistory  GAP  integrations.history: each run stores the triggering member's message, the room and the user (updateHistory.ts) and the webhook's answer; read whole (Paginated, every Value kept), bounded only by the REST body cap
+crates/rocketchat/src/models/admin/integrations.rs: ScriptError  ADMIN  scriptError of an administrator's integration script
+crates/rocketchat/src/models/admin/misc.rs: Banner  ADMIN  banners shown to all users, created by administrators (or the cloud)
+crates/rocketchat/src/models/admin/misc.rs: CustomSound  ADMIN  custom sounds managed by administrators (manage-sounds)
+crates/rocketchat/src/models/admin/misc.rs: EmailInbox  ADMIN  email-inbox.list: configured by administrators
+crates/rocketchat/src/models/admin/misc.rs: EmailInboxServer  ADMIN  SMTP/IMAP part of an administrator's e-mail inbox
+crates/rocketchat/src/models/admin/misc.rs: Invite  SERVER  listInvites / findOrCreateInvite: ids, counts, dates and the URL the server makes
+crates/rocketchat/src/models/admin/misc.rs: MessageResult  SERVER  an i18n key answered by LDAP tests and sync
+crates/rocketchat/src/models/admin/misc.rs: OAuthApp  ADMIN  oauth-apps.list: OAuth clients registered by administrators
+crates/rocketchat/src/models/admin/misc.rs: PermissionDef  ADMIN  permissions.listAll: permissions and their roles, set by administrators
+crates/rocketchat/src/models/admin/moderation.rs: UserReportedMessages  TRANSPORT  envelope of moderation.user.reportedMessages; its user and messages are gated (REPORT_USER, REPORTED_MESSAGE)
+crates/rocketchat/src/models/admin/moderation.rs: UserReportsByUser  TRANSPORT  envelope of moderation.user.reportsByUserId; its user and reports are gated (REPORT_USER, MODERATION_REPORT)
+crates/rocketchat/src/models/admin/settings.rs: ActionResult  ADMIN  the answer of a setting's action, run by an administrator
+crates/rocketchat/src/models/admin/settings.rs: FileConstraints  ADMIN  fileConstraints of an asset setting (private-settings/get)
+crates/rocketchat/src/models/admin/settings.rs: LookupOption  ADMIN  options of a lookup setting, fetched for the administrator's settings editor
+crates/rocketchat/src/models/admin/settings.rs: SamlMetadata  ADMIN  saml.parseMetadata of metadata an administrator pasted
+crates/rocketchat/src/models/admin/settings.rs: SelectOption  ADMIN  values of a select setting (private-settings/get)
+crates/rocketchat/src/models/admin/settings.rs: SettingChange  ADMIN  an item of a bulk settings save the administrator sends
+crates/rocketchat/src/models/admin/settings.rs: SettingDef  GAP  private-settings/get: every setting, also the public Livechat_* texts (Livechat_title, Livechat_offline_message, …) that livechat managers and monitors write through livechat/appearance (view-livechat-manager) with no length limit; read whole for the administrators' settings editor
+crates/rocketchat/src/models/admin/settings.rs: SettingPatch  GAP  a partial setting of a private-settings-changed event, also a Livechat_* text livechat managers and monitors write through livechat/appearance; its own parse (from_stream_args) has no caller yet: administrators' sessions read that event whole as a Setting (see Setting), and the desktop's settings editor builds a SettingPatch from it by hand
+crates/rocketchat/src/models/admin/settings.rs: SettingType  ADMIN  the type name of a setting (hand Deserialize, unknown names kept)
+crates/rocketchat/src/models/admin/stats.rs: CloudRegistrationStatus  SERVER  cloud.registrationStatus of the workspace
+crates/rocketchat/src/models/admin/stats.rs: Instance  SERVER  instances.get: the server's cluster instances
+crates/rocketchat/src/models/admin/stats.rs: InstanceRecord  SERVER  an instance's record in instances.get
+crates/rocketchat/src/models/admin/stats.rs: LicenseInfo  SERVER  licenses.info: the workspace licence
+crates/rocketchat/src/models/admin/stats.rs: Statistics  SERVER  GET statistics: counts and versions the server computes
+crates/rocketchat/src/models/admin/stats.rs: StatisticsApps  SERVER  apps part of the statistics
+crates/rocketchat/src/models/admin/stats.rs: StatisticsMigration  SERVER  migration part of the statistics
+crates/rocketchat/src/models/admin/stats.rs: StatisticsProcess  SERVER  process part of the statistics
+crates/rocketchat/src/models/admin/users.rs: ActiveStatusResult  SERVER  users.setActiveStatus: an id and a flag
+crates/rocketchat/src/models/admin/users.rs: LastOwnerDetails  TRANSPORT  `details` of a user-last-owner error: room names inside an error body (64 KiB read)
+crates/rocketchat/src/models/apps.rs: ActionButton  APP  GET /api/apps/actionButtons: buttons declared by installed apps
+crates/rocketchat/src/models/apps.rs: ActionButtonWhen  APP  `when` of an app's action button
+crates/rocketchat/src/models/apps.rs: AppAuthor  APP  the author block of an app's manifest
+crates/rocketchat/src/models/apps.rs: AppInfo  APP  GET /api/apps/installed: an installed app's manifest and state
+crates/rocketchat/src/models/apps.rs: AppLogEntry  GAP  an entry of an app's log: its `args` are whatever the app logged, which can be a member's message or input the app handled; read whole (administrators' app logs page)
+crates/rocketchat/src/models/apps.rs: AppLogItem  GAP  an app's log item: holds AppLogEntry (members' input an app logged), read whole
+crates/rocketchat/src/models/apps.rs: AppLogs  APP  envelope of an app's logs
+crates/rocketchat/src/models/apps.rs: AppLogsDistinct  APP  distinct instance ids and methods of an app's logs
+crates/rocketchat/src/models/apps.rs: AppPermission  APP  a permission an app's manifest asks for
+crates/rocketchat/src/models/apps.rs: AppSetting  APP  an app's setting: declared by the app, values set by administrators
+crates/rocketchat/src/models/apps.rs: AppSettingValue  APP  an option of an app's select setting
+crates/rocketchat/src/models/apps.rs: AppStatusInfo  APP  GET /api/apps/:id/status
+crates/rocketchat/src/models/apps.rs: Banner  ADMIN  GET banners: banners created by administrators (or the cloud); the view is parsed by uikit::RawView
+crates/rocketchat/src/models/message.rs: OutgoingMessage  SELF  the body of chat.sendMessage the user writes
+crates/rocketchat/src/models/misc.rs: CustomEmoji  ADMIN  custom emoji, managed with manage-emoji (administrators)
+crates/rocketchat/src/models/misc.rs: CustomUserStatus  ADMIN  custom user statuses, managed with manage-user-status (administrators)
+crates/rocketchat/src/models/misc.rs: History  TRANSPORT  envelope of loadHistory / rooms.history; its messages are gated (MESSAGE)
+crates/rocketchat/src/models/misc.rs: Permission  ADMIN  permissions.listAll: roles per permission, set by administrators
+crates/rocketchat/src/models/misc.rs: Presence  TRANSPORT  envelope of users.presence; its users are gated (USER_SUMMARY)
+crates/rocketchat/src/models/misc.rs: RawHistory  TRANSPORT  loadHistory envelope before its list is read element by element through the gate
+crates/rocketchat/src/models/misc.rs: RawSyncMessages  TRANSPORT  chat.syncMessages envelope before its lists are read element by element
+crates/rocketchat/src/models/misc.rs: Role  ADMIN  roles.list: roles defined by administrators
+crates/rocketchat/src/models/misc.rs: SlashCommand  APP  commands.list: commands of the server and installed apps
+crates/rocketchat/src/models/misc.rs: SpotlightResult  TRANSPORT  envelope of spotlight; its users and rooms are gated (USER_SUMMARY, ROOM_SUMMARY)
+crates/rocketchat/src/models/misc.rs: SyncMessages  TRANSPORT  envelope of chat.syncMessages; its messages are gated (MESSAGE)
+crates/rocketchat/src/models/misc.rs: UploadedFile  SERVER  rooms.media: the id and URL the server gives the user's upload
+crates/rocketchat/src/models/mod.rs: RawUpdatedSince  TRANSPORT  update/remove envelope before its lists are read element by element
+crates/rocketchat/src/models/mod.rs: Removed  TRANSPORT  an entry of a `remove` list: ids, refused past MAX_ID by its Record (rest/record.rs)
+crates/rocketchat/src/models/mod.rs: UpdatedSince  TRANSPORT  update/remove envelope; its records are read by their Record (gated where they have a profile)
+crates/rocketchat/src/models/omnichannel.rs: AgentDepartment  GAP  livechat/agents/:uid/departments: `departmentName` set by livechat managers and monitors (manage-livechat-departments), `username` the agent's own (no length limit); read whole
+crates/rocketchat/src/models/omnichannel.rs: CannedResponse  GAP  livechat agents (save-canned-responses) write shortcut, text and tags with no length limit; read whole over REST and from the canned-responses stream (every save is broadcast)
+crates/rocketchat/src/models/omnichannel.rs: CustomFieldDef  GAP  livechat/custom-fields: label, options and regexp set by livechat managers and monitors (custom-fields.save needs view-livechat-manager); read whole
+crates/rocketchat/src/models/omnichannel.rs: Department  GAP  livechat departments: name, description, email and closing tags set by livechat managers and monitors (manage-livechat-departments), no length limit; read whole
+crates/rocketchat/src/models/omnichannel.rs: DepartmentAgentChange  SERVER  departmentAgentData events: ids and an action
+crates/rocketchat/src/models/omnichannel.rs: LicenseInfo  SERVER  licenses.info: the workspace licence
+crates/rocketchat/src/models/omnichannel.rs: Priority  GAP  omnichannel priorities: names set by livechat managers (manage-livechat-priorities); read whole
+crates/rocketchat/src/models/omnichannel.rs: ServedBy  RULE  ROOM.servedBy (VALUE 16 KiB): the serving agent, read from the walked value
+crates/rocketchat/src/models/omnichannel.rs: Sla  GAP  omnichannel SLA policies: name and description set by livechat managers (manage-livechat-sla); read whole
+crates/rocketchat/src/models/omnichannel.rs: Tag  GAP  omnichannel tags: name and description set by livechat managers (manage-livechat-tags); read whole
+crates/rocketchat/src/models/search.rs: SearchDocs  TRANSPORT  `message` envelope of rocketchatSearch.search; its docs are gated (MESSAGE)
+crates/rocketchat/src/models/search.rs: SearchProvider  ADMIN  rocketchatSearch.getProvider: the provider administrators configured
+crates/rocketchat/src/models/search.rs: SearchResult  TRANSPORT  envelope of rocketchatSearch.search
+crates/rocketchat/src/models/service_room.rs: ServiceMarker  RULE  ROOM.customFields (VALUE 256 KiB): Rustket's marker in the user's own service room
+crates/rocketchat/src/models/settings.rs: ClientConfig  ADMIN  clientConfig of a login service set by administrators
+crates/rocketchat/src/models/settings.rs: LoginServiceConfig  ADMIN  settings.oauth / service.configurations: login services set by administrators
+crates/rocketchat/src/models/settings.rs: MinimumClientVersions  SERVER  GET info: client versions the server asks for
+crates/rocketchat/src/models/settings.rs: ServerBuildInfo  SERVER  GET info: the server's build
+crates/rocketchat/src/models/settings.rs: ServerInfo  SERVER  GET info: the server's version and URLs
+crates/rocketchat/src/models/settings.rs: Setting  GAP  settings.public / public-settings-changed: every public setting, also the Livechat_* texts (Livechat_title, Livechat_offline_message, Livechat_conversation_finished_text) livechat managers and monitors write through livechat/appearance with no length limit; read whole by every client at every sync and kept; private-settings-changed (sent only to users who may view privileged settings): read whole too, applied only by the desktop's settings editor while it is open
+crates/rocketchat/src/models/team.rs: RoomInfoExtended  TRANSPORT  envelope of rooms.info; its room, team and parent are gated (ROOM, TEAM, ROOM_PARENT)
+crates/rocketchat/src/models/team.rs: TeamListItem  TRANSPORT  entry of teams.list: a gated TEAM plus counts, refused by team_entry past MAX_ID
+crates/rocketchat/src/models/team.rs: TeamRoomOfUser  TRANSPORT  entry of teams.listRoomsOfUser: a gated ROOM plus a flag
+crates/rocketchat/src/models/team.rs: UserTeam  TRANSPORT  entry of users.listTeams: a gated TEAM plus a flag, refused by team_entry past MAX_ID
+crates/rocketchat/src/models/videoconf.rs: JoinResult  APP  video-conference.join: the URL of the provider app
+crates/rocketchat/src/models/videoconf.rs: ProviderCapabilities  APP  video-conference.capabilities of the provider app
+crates/rocketchat/src/models/videoconf.rs: VideoConfProvider  APP  video-conference.providers: installed provider apps
+crates/rocketchat/src/rest/admin/email_inbox.rs: IdResult  SERVER  the id the server gives a saved inbox
+crates/rocketchat/src/rest/admin/email_inbox.rs: SearchResult  ADMIN  email-inbox.search: an administrator's inbox
+crates/rocketchat/src/rest/admin/permissions.rs: RolesSync  ADMIN  roles.sync envelope: roles defined by administrators
+crates/rocketchat/src/rest/admin/settings.rs: LookupData  ADMIN  envelope of a lookup setting's options (the administrator's settings editor)
+crates/rocketchat/src/rest/admin/settings.rs: SingleSetting  GAP  settings/:_id: any setting read whole, also a Livechat_* text livechat managers and monitors write; today's one caller (screens/admin/invites.rs) reads Accounts_Registration_InviteUrlType, which only administrators set
+crates/rocketchat/src/rest/admin/sounds.rs: Created  SERVER  the id envelope of an uploaded custom sound
+crates/rocketchat/src/rest/admin/sounds.rs: IdOnly  SERVER  the id the server gives a custom sound
+crates/rocketchat/src/rest/admin/users.rs: DeleteResult  ADMIN  users.delete answer to an administrator: the rooms removed with the user
+crates/rocketchat/src/rest/apps.rs: OrderedSettings  APP  an app's settings in declaration order (hand Deserialize)
+crates/rocketchat/src/rest/apps.rs: SettingsBody  APP  envelope of GET /api/apps/:id/settings
+crates/rocketchat/src/rest/auth.rs: LoginResult  SELF  `data` of the user's own login; its `me` is gated (USER)
+crates/rocketchat/src/rest/e2e.rs: MyKeys  SELF  e2e.fetchMyKeys: the user's own key pair
+crates/rocketchat/src/rest/misc.rs: EmojiEnvelope  ADMIN  emoji-custom.list envelope: custom emoji managed by administrators
+crates/rocketchat/src/rest/mod.rs: Credentials  SELF  the user's own id and auth token
+crates/rocketchat/src/server_url.rs: ServerUrl  LOCAL  the server address the user entered, kept in Rustket's config (hand Deserialize, checked)
+crates/rocketchat/src/session/events.rs: BulkDelete  BUILT  built by the event decoder after its entries are checked (design §3.4: 10,000 exact entries); the derive is not read
+crates/rocketchat/src/session/events.rs: CustomSound  ADMIN  custom-sounds events: sounds managed by administrators
+crates/rocketchat/src/session/events.rs: DesktopNotification  BUILT  built from RawNotification with every string cut (design §3.4 events); the derive is the tests' oracle
+crates/rocketchat/src/session/events.rs: EmojiData  ADMIN  updateEmojiCustom event: custom emoji managed by administrators
+crates/rocketchat/src/session/events.rs: FirstActions  TRANSPORT  a notification's first actions, borrowed from the DDP frame (hand Deserialize, at most NOTIFICATION_ACTIONS)
+crates/rocketchat/src/session/events.rs: NotificationAction  BUILT  part of DesktopNotification, built from RawAction
+crates/rocketchat/src/session/events.rs: NotificationMessage  BUILT  part of DesktopNotification, built from RawMessage (msg cut to 4 KiB, content VALUE 64 KiB)
+crates/rocketchat/src/session/events.rs: NotificationPayload  BUILT  part of DesktopNotification, built from RawPayload (ids checked, name cut)
+crates/rocketchat/src/session/events.rs: RawAction  TRANSPORT  borrowed view of an action in the DDP frame; nothing is copied before the cut
+crates/rocketchat/src/session/events.rs: RawMessage  TRANSPORT  borrowed view of a notification's message in the DDP frame
+crates/rocketchat/src/session/events.rs: RawNotification  TRANSPORT  borrowed view of a notification in the DDP frame, within the frame reader's cap
+crates/rocketchat/src/session/events.rs: RawPayload  TRANSPORT  borrowed view of a notification's payload in the DDP frame
+crates/rocketchat/src/session/events.rs: RawUserRef  TRANSPORT  borrowed view of a notification's sender in the DDP frame
+crates/rocketchat/src/session/events.rs: SoundData  ADMIN  custom-sounds event envelope: sounds managed by administrators
+crates/rocketchat/src/session/events.rs: UserStatusData  ADMIN  updateCustomUserStatus event: statuses managed by administrators
+crates/rocketchat/src/uikit/text.rs: TextI18n  GAP  MESSAGE.blocks (VALUE 256 KiB) bounds it in a message; in an app's view it is bounded on the uiInteraction stream by UI_INTERACTION_LIMIT (4 MiB of JSON), over REST (ui_interaction) only by JSON_BODY_MAX (64 MiB): uikit::Limits caps counts, every string is kept whole; an i18n text object of a block (app views: set by apps, the "App answers" gap)
+crates/rocketchat/src/uikit/text.rs: TextObject  GAP  MESSAGE.blocks (VALUE 256 KiB) bounds it in a message; in an app's view it is bounded on the uiInteraction stream by UI_INTERACTION_LIMIT (4 MiB of JSON), over REST (ui_interaction) only by JSON_BODY_MAX (64 MiB): uikit::Limits caps counts, every string is kept whole; a text object of a block (app views: set by apps, the "App answers" gap)
+crates/rustket-core/src/cache/db.rs: Rid  LOCAL  the rid of a row of Rustket's cache
+crates/rustket-core/src/cache/mod.rs: CachedFollowed  LOCAL  Rustket's cache: a room's followed threads (bounded on read-back, 9e)
+crates/rustket-core/src/cache/mod.rs: CachedLaterScan  LOCAL  Rustket's cache: a room's last Later scan
+crates/rustket-core/src/cache/mod.rs: CachedParentsSynced  LOCAL  Rustket's cache: a room's thread-parent sync mark
+crates/rustket-core/src/cache/mod.rs: CachedStarred  LOCAL  Rustket's cache: a room's starred threads (bounded on read-back, 9e)
+crates/rustket-core/src/config.rs: AppConfig  LOCAL  Rustket's config file
+crates/rustket-core/src/config.rs: Language  LOCAL  the UI language in Rustket's config (checked to a locale code)
+crates/rustket-core/src/config.rs: PendingBlob  LOCAL  pending service-blob edits in Rustket's config
+crates/rustket-core/src/config.rs: PendingFlags  LOCAL  pending flag edits in Rustket's config
+crates/rustket-core/src/config.rs: PinnedCertificate  LOCAL  a certificate pin the user approved, in Rustket's config
+crates/rustket-core/src/config.rs: ServerEntry  LOCAL  a configured server in Rustket's config
+crates/rustket-core/src/config.rs: ServerId  LOCAL  Rustket's local id of a configured server
+crates/rustket-core/src/config.rs: UiPrefs  LOCAL  UI preferences in Rustket's config
+crates/rustket-core/src/notify.rs: IncomingNotification  BUILT  built in the desktop's notifications (desktop/notifications) from the bounded DesktopNotification; the derive is read by tests only
+crates/rustket-core/src/notify.rs: NotificationMessage  BUILT  part of IncomingNotification, built in code
+crates/rustket-core/src/notify.rs: NotificationPayload  BUILT  part of IncomingNotification, built in code
+crates/rustket-core/src/quiet.rs: StatusExpiry  LOCAL  a status expiry in Rustket's config
+crates/rustket-core/src/quiet.rs: StatusHold  LOCAL  a held status in Rustket's config
+crates/rustket-core/src/quiet.rs: WorkingHours  LOCAL  working hours in Rustket's config
+crates/rustket-core/src/sidebar_layout.rs: KeptThread  LOCAL  a kept thread in Rustket's config (bounded on read-back, 9e)
+crates/rustket-core/src/sidebar_layout.rs: SectionId  LOCAL  a sidebar section id in Rustket's config
+crates/rustket-core/src/sidebar_layout.rs: SidebarGroup  LOCAL  a user-defined sidebar section in Rustket's config
+crates/rustket-core/src/word_filter.rs: HiddenWords  LOCAL  the user's hidden words in Rustket's config
+crates/rustket/src/room/panel/api.rs: Invite  SERVER  findOrCreateInvite: the invite's id, URL and counts the server makes
+crates/rustket/src/room/panel/api.rs: RoomRole  GAP  channels.roles / groups.roles: each holder's `u.name` and `u.username` are member-set and read whole (room_roles)
+crates/rustket/src/screens/account/api.rs: PersonalToken  SELF  users.getPersonalAccessTokens: the user's own tokens
+crates/rustket/src/screens/account/api.rs: TotpSetup  SELF  2fa:enable: the user's own TOTP secret
+crates/rustket/src/screens/account/security.rs: DeviceSession  SELF  sessions/list: the user's own login sessions
+crates/rustket/src/screens/account/security.rs: SessionDevice  SELF  the device of one of the user's own sessions
+crates/rustket/src/screens/account/security.rs: SessionOs  SELF  the OS of one of the user's own sessions
+crates/rustket/src/ui_state.rs: UiState  LOCAL  the desktop's UI state file
+crates/rustket/src/updater/github.rs: GhAsset  SERVER  api.github.com: an asset of a Rustket release, published by its maintainers
+crates/rustket/src/updater/github.rs: GhRelease  SERVER  api.github.com: a Rustket release, published by its maintainers
+
+[containers]
+crates/rocketchat/src/models/admin/moderation.rs: UserReportsRow.reported_user  HAND  the row is read only through UserReportsRow::gate (rest/record.rs Record impl): refused without reportedUser._id, then walked under USER_REPORTS_ROW, whose reportedUser rule bounds it
+crates/rocketchat/src/models/team.rs: TeamListItem.team  HAND  flatten; read through team_entry (rest/record.rs): an entry whose _id or roomId is over MAX_ID is refused, then the derive, where `team` goes through Team's gate
+crates/rocketchat/src/models/team.rs: UserTeam.team  HAND  flatten; read through team_entry (rest/record.rs), as TeamListItem.team
+crates/rocketchat/src/models/team.rs: TeamRoomOfUser.room  HAND  flatten; one list element at a time through its Record (typed, rest/record.rs): `room` goes through Room's gate and a failing entry drops only itself
+crates/rocketchat/src/models/team.rs: RoomInfoExtended.room  HAND  built by RestClient::rooms_info_extended from OneSlot<Room> (rest/teams.rs); the derive is not used on server data
+
+[rest]
+crates/rocketchat/src/rest/admin/integrations.rs: RestClient::integrations_list  ADMIN  integrations.list: integrations administrators configure; the UserRef read whole is `_createdBy`, the creating administrator
+crates/rocketchat/src/rest/admin/integrations.rs: RestClient::integration_get  ADMIN  integrations.get: as integrations_list
+crates/rocketchat/src/rest/admin/integrations.rs: RestClient::integration_create  ADMIN  integrations.create: the administrator's new integration, as integrations_list
+crates/rocketchat/src/rest/admin/integrations.rs: RestClient::integration_update  ADMIN  integrations.update: the administrator's integration, as integrations_list
+crates/rocketchat/src/rest/admin/oauth_apps.rs: RestClient::oauth_apps_list  ADMIN  oauth-apps.list: OAuth apps administrators register; the UserRef read whole is `_createdBy`, the registering administrator
+crates/rocketchat/src/rest/admin/oauth_apps.rs: RestClient::oauth_app_get  ADMIN  oauth-apps.get: as oauth_apps_list
+crates/rocketchat/src/rest/admin/oauth_apps.rs: RestClient::oauth_app_create  ADMIN  oauth-apps.create: the administrator's new app, as oauth_apps_list
+crates/rocketchat/src/rest/admin/oauth_apps.rs: RestClient::oauth_app_update  ADMIN  oauth-apps.update: the administrator's app, as oauth_apps_list
+crates/rocketchat/src/rest/apps.rs: RestClient::ui_interaction  GAP  apps/ui.interaction: an installed app's answer to a member's click or submit (a view whose texts the app sets, which can be members' input), read whole to JSON_BODY_MAX (64 MiB), though the same view on the uiInteraction stream is refused past UI_INTERACTION_LIMIT (4 MiB); uikit::Limits caps only counts (blocks, elements, options), every string is kept whole and RawView keeps the raw value
+crates/rocketchat/src/rest/apps.rs: RestClient::ui_interaction_with_timeout  GAP  as ui_interaction (the same read with a caller's time limit)
+crates/rocketchat/src/rest/livechat.rs: RestClient::livechat_transfer_history  GAP  livechat/transfer.history: TransferData of every forward of the room (the forwarding staff's free-text comment, no maxLength; the agents' names and usernames; the previous department whole), read whole into Paginated through lenient::counted; no caller yet
+crates/rocketchat/src/rest/livechat.rs: RestClient::livechat_department_autocomplete  GAP  livechat/department.autocomplete: DepartmentRef names set by livechat managers and monitors, read whole; no caller yet
+crates/rocketchat/src/rest/livechat.rs: RestClient::canned_responses_all  GAP  canned-responses.get: CannedResponse (see [types]) read whole, with its createdBy UserRef
+crates/rocketchat/src/rest/livechat.rs: RestClient::canned_responses  GAP  canned-responses: as canned_responses_all, one page; no caller yet
+crates/rocketchat/src/rest/livechat.rs: RestClient::canned_response  GAP  canned-responses/:_id: one CannedResponse read whole; no caller yet
+
+[rest-value]
+crates/rocketchat/src/rest/admin/ee.rs: RestClient::engagement_dashboard  GAP  engagement-dashboard/*: counts and, for the channel lists, room names members set; read whole into a Value; no caller yet
+crates/rocketchat/src/rest/admin/ee.rs: RestClient::sessions_list_all  GAP  sessions/list.all: every member's login sessions (device and OS names the server parses from each member's own user agent, and each member's name and username, _user.name and _user.username), read whole; no caller yet
+crates/rocketchat/src/rest/admin/ee.rs: RestClient::sessions_info_admin  GAP  sessions/info.admin: one member's session with the member's name and username, as sessions_list_all; no caller yet
+crates/rocketchat/src/rest/admin/ee.rs: RestClient::audit_settings  GAP  audit.settings: setting changes with their values, also the Livechat_* texts livechat managers and monitors write through livechat/appearance (with their username and raw user agent) and changes made by apps; read whole into a Value; no caller yet
+crates/rocketchat/src/rest/admin/settings.rs: RestClient::setting_value  GAP  settings/:_id: any setting's value read whole into a Value, also a Livechat_* text livechat managers and monitors write; its one caller (screens/admin/invites.rs) reads Accounts_Registration_InviteUrlType, which only administrators set
+crates/rocketchat/src/rest/admin/settings.rs: RestClient::setting_execute  ADMIN  settings/:_id execute: the answer of an administrator's setting action; no caller yet
+crates/rocketchat/src/rest/admin/users.rs: RestClient::admin_user_delete  SERVER  users.delete: the ids of the rooms removed with the user; the one caller drops them
+crates/rocketchat/src/rest/auth.rs: LoginRequest::body  SELF  a login request body built from what the user entered; no server data
+crates/rocketchat/src/rest/auth.rs: LoginRequest::body_with_code  SELF  LoginRequest::body with the user's two-factor code; no server data
+crates/rocketchat/src/rest/misc.rs: RestClient::commands_run  GAP  commands.run: what the command's executor returns (server code, or an installed app answering the member's own slash command: what an app answers can be members' input), read whole to JSON_BODY_MAX (64 MiB); uikit/commands.rs holds the whole value in Ran.result until the answer is handled, then keeps only whether it failed
+crates/rocketchat/src/rest/mod.rs: RestClient::method_call_raw  TRANSPORT  the generic method reader: its callers outside rest/ are [whole-body] sites (guard 3b); inside rest/ method_call and method_call_anon (which guard 3a counts as whole-body readers), dm_set_blocked (rest/rooms.rs, the answer dropped: [rest-drop]), private_settings (rest/admin/settings.rs, the settings as SettingDef: the "Settings" gap) and setting_action_method (rest/admin/settings.rs, an ActionResult)
+crates/rocketchat/src/rest/rooms.rs: im_block_user_body  SELF  a request body built from the caller's room id and flag; no server data
+crates/rocketchat/src/rest/rooms.rs: block_user_method  SELF  a method's name and params built from the caller's ids; no server data
+crates/rocketchat/src/rest/teams.rs: TeamRef::body  SELF  a request body built from the caller's team reference; no server data
+crates/rocketchat/src/rest/teams.rs: CreateTeam::body  SELF  the teams.create body the user fills; no server data
+crates/rocketchat/src/rest/teams.rs: delete_body  SELF  a request body built from the caller's arguments; no server data
+crates/rocketchat/src/rest/teams.rs: leave_body  SELF  a request body built from the caller's arguments; no server data
+crates/rocketchat/src/rest/teams.rs: remove_member_body  SELF  a request body built from the caller's arguments; no server data
+crates/rocketchat/src/rest/users.rs: delete_own_account_body  SELF  the user's own account-deletion body (password digest); no server data
+crates/rocketchat/src/rest/users.rs: set_status_body  SELF  the user's own status body; no server data
+
+[rest-drop]
+crates/rocketchat/src/rest/admin/ee.rs: RestClient::sessions_logout  1  ADMIN  sessions/logout (EE, administrators): answers the session id
+crates/rocketchat/src/rest/admin/email_inbox.rs: RestClient::email_inbox_delete  1  ADMIN  DELETE email-inbox/:_id (administrators): answers the deleted inbox's id
+crates/rocketchat/src/rest/admin/email_inbox.rs: RestClient::email_inbox_send_test  1  ADMIN  email-inbox.send-test (administrators): answers the inbox's id
+crates/rocketchat/src/rest/admin/integrations.rs: RestClient::integration_remove  1  ADMIN  integrations.remove (administrators): answers the removed integration, which administrators configured
+crates/rocketchat/src/rest/admin/invites.rs: RestClient::remove_invite  1  SERVER  removeInvite/:_id: answers whether the invite was removed
+crates/rocketchat/src/rest/admin/oauth_apps.rs: RestClient::oauth_app_delete  1  ADMIN  oauth-apps.delete (administrators): answers the result of deleting an administrator's app
+crates/rocketchat/src/rest/admin/settings.rs: RestClient::save_settings  1  ADMIN  POST settings (administrators): answers success
+crates/rocketchat/src/rest/admin/settings.rs: RestClient::settings_add_custom_oauth  1  ADMIN  settings.addCustomOAuth (administrators): answers success
+crates/rocketchat/src/rest/admin/settings.rs: RestClient::settings_remove_custom_oauth  1  ADMIN  settings.removeCustomOAuth (administrators): answers success
+crates/rocketchat/src/rest/admin/settings.rs: RestClient::settings_refresh_oauth_services  1  ADMIN  settings.refreshOAuthServices (administrators): answers success
+crates/rocketchat/src/rest/admin/users.rs: RestClient::admin_reset_totp  1  ADMIN  users.resetTOTP of another user (administrators): answers success
+crates/rocketchat/src/rest/admin/users.rs: RestClient::admin_reset_e2e_key  1  ADMIN  users.resetE2EKey of another user (edit-other-user-e2ee, administrators): answers success
+crates/rocketchat/src/rest/e2e.rs: RestClient::e2e_reset_own_key  1  SERVER  users.resetE2EKey of the user's own key: answers success only (voidSuccessResponse)
+crates/rocketchat/src/rest/livechat.rs: RestClient::livechat_room_join  1  SERVER  livechat/room.join: answers success only
+crates/rocketchat/src/rest/livechat.rs: RestClient::livechat_clear_room_priority  1  SERVER  DELETE livechat/room/:rid/priority: answers success only
+crates/rocketchat/src/rest/livechat.rs: RestClient::livechat_cancel_email_transcript  1  SERVER  DELETE livechat/transcript/:rid: answers success only
+crates/rocketchat/src/rest/livechat.rs: RestClient::delete_canned_response  1  SERVER  DELETE canned-responses/:_id: answers success only
+crates/rocketchat/src/rest/mod.rs: RestClient::post_ok  1  GAP  every action's answer (its many callers: chat.delete, room and member actions, livechat actions, …) is parsed whole into a Value (to JSON_BODY_MAX) only to see `success`, then dropped; answers hold what members set (chat.delete answers the sender's username and name, room actions a room record); a check of `success` that does not build the value would close it for every caller
+crates/rocketchat/src/rest/rooms.rs: RestClient::dm_set_blocked  1  SERVER  the blockUser / unblockUser method over method.call (servers before im.blockUser; the newer path is post_ok): the method answers true
+crates/rocketchat/src/rest/users.rs: RestClient::users_set_avatar  1  SERVER  users.setAvatar: answers success only
+
+[whole-body]
+crates/rocketchat/src/e2e/payload.rs: list  1  WALKED  attachments and files of the plaintext value the PLAINTEXT gate has already walked (DecryptedMessage::from_walked)
+crates/rocketchat/src/models/admin/integrations.rs: channels  1  ADMIN  the channel list of an integration administrators configure
+crates/rocketchat/src/models/admin/settings.rs: parse_private_settings  1  GAP  private-settings/get: every setting with its value, read whole (method_call_raw, to METHOD_BODY_MAX) for the administrators' settings editor; the Livechat_* texts among them are set by livechat managers and monitors through livechat/appearance (the "Settings" gap)
+crates/rocketchat/src/models/misc.rs: History::from  1  TRANSPORT  the serde path of History (tests, a cached copy): every element goes through Message's gate (lenient::counted); the REST reads use record::history_from
+crates/rocketchat/src/models/misc.rs: SyncMessages::from  2  TRANSPORT  the serde path of SyncMessages: every element goes through Message's gate; the REST reads use record::sync_from
+crates/rocketchat/src/models/mod.rs: UpdatedSince::from  2  TRANSPORT  the serde path of UpdatedSince: every element goes through its type's Deserialize (the gate where it has a profile); the REST reads use the record helpers
+crates/rustket/src/app/components.rs: App::idle_presence  1  SERVER  the DDP method UserPresence:away / :online (Session::call): its answer, a flag or nothing, is dropped; only an error is logged
+crates/rustket/src/omnichannel/glue.rs: AgentSignOut::revoke  1  SERVER  the DDP method logout (Session::call): it answers nothing; only whether it failed is kept
+crates/rustket/src/dialogs/create_room.rs: create  1  SELF  teams.create: reads only team.roomId of the team the user just created
+crates/rustket/src/dialogs/create_room.rs: name_exists  1  SERVER  rooms.nameExists: one boolean
+crates/rustket/src/room/panel/api.rs: room_roles  2  GAP  channels.roles / groups.roles: RoomRole entries read whole (see RoomRole under [types])
+crates/rustket/src/room/panel/api.rs: run_call  1  SERVER  the answer of a room action is discarded (`let _: Value`)
+crates/rustket/src/room/panel/api.rs: invite_users  1  GAP  channels.invite / groups.invite answer a whole room record (member-set name, topic, announcement and its last message) read whole into a Value, then dropped
+crates/rustket/src/room/panel/api.rs: find_or_create_invite  1  SERVER  findOrCreateInvite: the invite's id, URL, counts and dates the server makes
+crates/rustket/src/screens/account/api.rs: password_policy  1  ADMIN  pw.getPolicy: the password policy administrators set
+crates/rustket/src/screens/account/api.rs: update_own_basic_info  1  SELF  users.updateOwnBasicInfo: the user's own record, read as User (its Deserialize is the USER gate)
+crates/rustket/src/screens/account/api.rs: username_available  1  SERVER  users.checkUsernameAvailability: one boolean
+crates/rustket/src/screens/account/api.rs: totp_enable  2  SELF  users.enableTotp / 2fa:enable: the user's own TOTP secret and URL
+crates/rustket/src/screens/account/api.rs: totp_validate  2  SELF  users.validateTotp / 2fa:validateTempToken: the user's own backup codes
+crates/rustket/src/screens/account/api.rs: totp_disable  2  SERVER  users.disableTotp / 2fa:disable: one boolean
+crates/rustket/src/screens/account/api.rs: totp_regenerate_codes  2  SELF  users.regenerateTotpCodes / 2fa:regenerateCodes: the user's own backup codes
+crates/rustket/src/screens/account/api.rs: totp_codes_remaining  2  SERVER  users.totpCodesRemaining / 2fa:checkCodesRemaining: one number
+crates/rustket/src/screens/account/api.rs: email_2fa_disable  1  SERVER  users.2fa.disableEmail: the answer is discarded
+crates/rustket/src/screens/account/api.rs: list_tokens  1  SELF  users.getPersonalAccessTokens: the user's own tokens (names the user gave)
+crates/rustket/src/screens/account/api.rs: generate_token  1  SELF  users.generatePersonalAccessToken: the user's new token
+crates/rustket/src/screens/account/api.rs: regenerate_token  1  SELF  users.regeneratePersonalAccessToken: the user's new token
+crates/rustket/src/screens/account/api.rs: remove_token  1  SERVER  users.removePersonalAccessToken: the answer is discarded
+crates/rustket/src/screens/account/security.rs: sessions_list  1  SELF  sessions/list: the user's own login sessions (at most 50)

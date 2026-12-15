@@ -27,17 +27,18 @@ pub use e2e::{
     ENCRYPTED_UPLOAD_MIME, EncryptedMediaConfirm, MyKeys, SetKeyIdOutcome, SuggestedKey,
     SuggestedOldKey, UserPublicKeyEntry,
 };
-/// The gated entry of the members without a room key, for the bound tests.
-#[cfg(test)]
-pub(crate) use e2e::{RawE2e, RawUserWithoutKey};
+/// The gated entry of the members without a room key, for the bound tests
+/// (`tests/bounded_fields.rs` records its fields).
+#[doc(hidden)]
+pub use e2e::{RawE2e, RawUserWithoutKey};
 pub use files::{Download, ProgressFn, UploadRequest, UploadSource};
 pub use livechat::{
     AgentQuery, CannedResponseQuery, DepartmentQuery, LivechatPage, LivechatRoomsQuery,
 };
 pub use messages::{HistoryCursor, HistoryOptions};
-#[doc(hidden)]
-pub use record::streamed_parses;
 pub(crate) use record::value_within;
+#[doc(hidden)]
+pub use record::{built_depth, streamed_parses};
 pub use rooms::{
     CreateRoom, IM_BLOCK_USER_SINCE, RoomMembersOptions, block_user_method, im_block_user_body,
 };

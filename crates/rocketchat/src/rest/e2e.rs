@@ -67,7 +67,8 @@ pub struct UserPublicKeyEntry {
 #[derive(Deserialize, Default)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 #[serde(default)]
-pub(crate) struct RawUserWithoutKey {
+#[doc(hidden)]
+pub struct RawUserWithoutKey {
     #[serde(rename = "_id")]
     pub(crate) id: String,
     pub(crate) e2e: Option<RawE2e>,
@@ -86,7 +87,8 @@ impl crate::bound::Bounded for RawUserWithoutKey {
 #[derive(Deserialize, Default)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 #[serde(default)]
-pub(crate) struct RawE2e {
+#[doc(hidden)]
+pub struct RawE2e {
     pub(crate) public_key: Option<String>,
 }
 

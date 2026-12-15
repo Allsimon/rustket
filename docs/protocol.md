@@ -326,20 +326,24 @@ Verified against the dev server (Rocket.Chat 8.9.1) with curl and the live tests
   `name`, `e2eKeyId` or `livechatData` and a user's `username` over its bound are dropped (a
   subscription's `name` becomes `""`), `muted` and `unmuted` keep their tails with the total, a
   livechat room keeps at most 256 tags of at most 1 KiB, `customFields` past 256 KiB (a user's:
-  64 KiB), depth 16 or the 4 MiB weight is removed (`custom_fields_dropped`), and each record
-  keeps within its budget
-  (room 1 MiB, subscription 512 KiB, user 128 KiB, inquiry 256 KiB). What was cut is noted in
-  the record's `bounded` (stored in the cache under `_rustketBounded` only when not empty; never
-  read from the network; a stored mark that the walked record contradicts is dropped). A mark
-  makes an editor field read-only and keeps the cut text from being sent back. A service room
-  whose marker was dropped reads `Unreadable`; only a room the account bound is then taken for
-  its service room (hidden, its reads fail with `Error::ServiceDataUnreadable` instead of
-  creating a second room), never a room by its shape alone. Its data is then the room's last
-  readable fields (`Workspace::service_copies`, kept in the cache's `meta` row `service_copies`,
-  at most 1 MiB, read with `bound::read_stored` and `ServiceFields::parse`): shown, never a
-  seed of a write; a copy goes when the binding drops its room, its marker names someone else
-  or the server no longer lists the room. A push given up on such a room resumes once the
-  workspace reads the room again.
+  64 KiB), depth 16 or the 4 MiB weight is removed (`custom_fields_dropped`). A record's budget
+  (room 1 MiB, subscription 512 KiB, user 128 KiB, inquiry 256 KiB) governs the parts the walk
+  may shorten; the parts it keeps whole, those capped on their own (`customFields`, a room's
+  `lastMessage`) and the fields of a must-keep order are bounded by their own rules, not by the
+  budget. The most weight a walked record can keep is pinned per kind in `CEILINGS`
+  (`crates/rocketchat/tests/bounded_inflate.rs`): a room 7,453,064, a subscription 4,718,855, a
+  user 143,378 (its `settings` apart), an inquiry 2,339,929, a message 9,441,547. What was cut
+  is noted in the record's `bounded` (stored in the cache under `_rustketBounded` only when not
+  empty; never read from the network; a stored mark that the walked record contradicts is
+  dropped). A mark makes an editor field read-only and keeps the cut text from being sent back.
+  A service room whose marker was dropped reads `Unreadable`; only a room the account bound is
+  then taken for its service room (hidden, its reads fail with `Error::ServiceDataUnreadable`
+  instead of creating a second room), never a room by its shape alone. Its data is then the
+  room's last readable fields (`Workspace::service_copies`, kept in the cache's `meta` row
+  `service_copies`, at most 1 MiB, read with `bound::read_stored` and `ServiceFields::parse`):
+  shown, never a seed of a write; a copy goes when the binding drops its room, its marker names
+  someone else or the server no longer lists the room. A push given up on such a room resumes
+  once the workspace reads the room again.
   Recovery (desktop, `workspace::service_sync::take_recovery`): while the account's own bound
   service room reads `Unreadable` on a live, connected workspace and no push is in flight, the
   desktop plans one recovery per session and room (state in the server's `Shared`, keyed by
@@ -352,7 +356,7 @@ Verified against the dev server (Rocket.Chat 8.9.1) with curl and the live tests
   recovery possible starts it.
   `RestClient::read_service_fields_for_recovery` reads `subscriptions.getOne` through the record
   transport with its own bound: the `customFields` object at most `RECOVERY_FIELDS_MAX` (4 MiB)
-  by `bound::raw_json_size` and depth 16, ids at most `MAX_ID` (a longer one refuses the
+  by `bound::json_size` and depth 16, ids at most `MAX_ID` (a longer one refuses the
   record); past it the read fails with `ServiceDataUnreadable` and nothing is written. The
   room must be the one the binding names, a private group the user owns that is no
   discussion or team, with a marker naming the user in a known format (`ServiceFields::
@@ -367,6 +371,19 @@ Verified against the dev server (Rocket.Chat 8.9.1) with curl and the live tests
   with the new fields (seen on 8.9.1: `rooms-changed` and `subscriptions-changed`, both
   readable), and the workspace reads the room again. A room still past 4 MiB costs one read
   per session and no write.
+- **A field added later**: three test binaries of `crates/rocketchat` stop a change that would
+  read server data around the bounds. `tests/bounded_fields.rs` stops a `Deserialize` type, a
+  REST function or a whole-body read that no gate covers and `tests/bounded_exempt.txt` does not
+  list with a class and a reason (out of scope is only what an administrator sets; the `GAP`
+  lines are counted), a model field without a rule and a rule without a field.
+  `tests/bounded_inflate.rs` stops a rule the walk does not honour: every string and value is
+  inflated past its bound, every list past its count, every slot given every foreign JSON
+  shape, and each kind's most weight is pinned in `CEILINGS` (a moved ceiling fails until it is
+  pinned again). A rule's own bound (a label's length, a list's count) is not pinned: the guard
+  tests the bound the table gives, and a change that the record's budget absorbs moves no
+  ceiling, so the diff of `bound/rules.rs` is the visible decision. `tests/stack.rs` stops a gate
+  that lets a document through deeper than the typed models can read on a small stack, and a
+  moved depth limit until the stacks are measured again.
 - **Stored rows** (`bound::read_stored`): the cache reads a row of a gated kind with the record
   transport's builder before `bound::from_cache`; a stored row whose raw weight passes
   `bound::MAX_STORED_WEIGHT` (128 MiB) while it is read is skipped without being held, like a

@@ -101,7 +101,7 @@ pub(crate) const RAW_TIME_MAX: usize = 255;
 pub(crate) fn raw_time(v: &Value) -> Option<RcDate> {
     let small = match v {
         Value::String(s) => s.len() <= RAW_TIME_MAX,
-        Value::Object(_) => crate::bound::raw_json_size(v, RAW_TIME_MAX, 2).is_some(),
+        Value::Object(_) => crate::bound::json_size(v, RAW_TIME_MAX, 2).is_some(),
         _ => false,
     };
     if small {

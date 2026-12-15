@@ -758,6 +758,30 @@ pub(crate) fn value_within(text: &str, cap: u64) -> serde_json::Result<(Option<V
     Ok(((!weigh.over).then_some(v), weigh.used))
 }
 
+/// For the stack test (`tests/stack.rs`): builds `text` with
+/// [`value_within`], the builder every DDP frame and every gated REST record
+/// is read with, clones and drops what it built, and gives the nesting of
+/// the value (a scalar is 1), or `None` past the cap.
+#[doc(hidden)]
+pub fn built_depth(text: &str, cap: u64) -> serde_json::Result<Option<usize>> {
+    let Some(v) = value_within(text, cap)?.0 else {
+        return Ok(None);
+    };
+    let copy = v.clone();
+    drop(v);
+    let mut most = 0;
+    let mut stack = vec![(&copy, 1usize)];
+    while let Some((v, d)) = stack.pop() {
+        most = most.max(d);
+        match v {
+            Value::Array(a) => stack.extend(a.iter().map(|x| (x, d + 1))),
+            Value::Object(o) => stack.extend(o.values().map(|x| (x, d + 1))),
+            _ => {}
+        }
+    }
+    Ok(Some(most))
+}
+
 /// An object key, counted; `None` (nothing allocated) once the cap is passed.
 struct Key<'a>(&'a mut Weigh);
 
