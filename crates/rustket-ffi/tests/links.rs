@@ -417,3 +417,197 @@ fn locate_an_empty_thread_id_is_no_thread() {
     assert_eq!((place.thread_id, place.ts_ms), (None, T0 + 7_000));
     assert_eq!(locate(&main, "et-2").unwrap().thread_id, None);
 }
+
+fn quote_target(room: &Arc<Room>, id: &str, quoted: &str) -> Result<Option<LinkTarget>, FfiError> {
+    let (r, id, quoted) = (room.clone(), id.to_owned(), quoted.to_owned());
+    call(
+        "quote_target",
+        async move { r.quote_target(id, quoted).await },
+    )
+}
+
+/// No target (`Ok(None)`).
+fn none(r: Result<Option<LinkTarget>, FfiError>) -> bool {
+    matches!(r, Ok(None))
+}
+
+/// A quote attachment of message `id` whose own link is `link`, with
+/// `nested` inside it.
+fn quote_of(link: &str, id: &str, nested: Vec<serde_json::Value>) -> serde_json::Value {
+    json!({"message_link": link, "text": format!("quoted {id}"), "author_name": "carol",
+           "attachments": nested})
+}
+
+/// `Room.quote_target`: the quote of a message of another room the account
+/// has (`Room`), of a channel it does not have (`Name`), a nested quote;
+/// `None` for a quote of this room, of another server, a quote the row does
+/// not hold and a row the timeline does not hold; nothing asked; bad ids
+/// refused.
+#[test]
+fn quote_targets() {
+    if proxied() {
+        return;
+    }
+    let s = setup_links("links-quotes");
+    let obs = RoomRec::new();
+    let room = open(&s.account, MAIN, &obs).unwrap();
+    obs.wait_timeline("the first page", first_page);
+    let base = s.mock.url();
+    let mut m = live_message(MAIN, "q-row", T0 + 900_000, "see these");
+    m["attachments"] = json!([
+        quote_of(&format!("{base}/channel/main?msg=same1"), "same1", vec![]),
+        quote_of(
+            &format!("{base}/group/quiet?msg=had1"),
+            "had1",
+            vec![quote_of(
+                &format!("{SITE}/channel/elsewhere?msg=deep1"),
+                "deep1",
+                vec![]
+            ),]
+        ),
+        quote_of(
+            &format!("{base}/channel/elsewhere?msg=name1"),
+            "name1",
+            vec![]
+        ),
+        quote_of(
+            "https://other.example/channel/main?msg=far1",
+            "far1",
+            vec![]
+        ),
+    ]);
+    push_message(&s.mock, m);
+    obs.wait_timeline("the quoting row", |t| row(t, "q-row").is_some());
+    let before = s.mock.requests().len();
+    assert!(none(quote_target(&room, "q-row", "same1")));
+    assert_eq!(
+        room_of(quote_target(&room, "q-row", "had1").unwrap()),
+        Some((QUIET.to_owned(), "had1".to_owned()))
+    );
+    assert_eq!(
+        name_of(quote_target(&room, "q-row", "name1").unwrap()),
+        Some(("elsewhere".to_owned(), "name1".to_owned()))
+    );
+    assert_eq!(
+        name_of(quote_target(&room, "q-row", "deep1").unwrap()),
+        Some(("elsewhere".to_owned(), "deep1".to_owned())),
+        "a quote inside a quote, on Site_Url"
+    );
+    // Another server's link has no quoted id: no such quote.
+    assert!(none(quote_target(&room, "q-row", "far1")));
+    assert!(none(quote_target(&room, "q-row", "nothing")));
+    assert!(none(quote_target(&room, "no-such-row", "had1")));
+    assert_eq!(s.mock.requests().len(), before);
+    for (id, quoted) in [("", "had1"), ("q-row", ""), (&*"i".repeat(256), "had1")] {
+        assert!(matches!(
+            quote_target(&room, id, quoted),
+            Err(FfiError::InvalidArgument { .. })
+        ));
+    }
+    room.detach();
+    assert!(matches!(
+        quote_target(&room, "q-row", "had1"),
+        Err(FfiError::UnknownRoom)
+    ));
+}
+
+/// `Room.quote_target` within the row's own bounds: `None` for a row of a
+/// kind that shows no text (a system message); a quote nested to the depth
+/// limit is found, one nested deeper is not; the attachments after the
+/// 32nd looked at are not.
+#[test]
+fn quote_targets_are_bounded() {
+    if proxied() {
+        return;
+    }
+    let s = setup_links("links-quotes-bounded");
+    let obs = RoomRec::new();
+    let room = open(&s.account, MAIN, &obs).unwrap();
+    obs.wait_timeline("the first page", first_page);
+    let base = s.mock.url();
+    let link = |id: &str| format!("{base}/group/quiet?msg={id}");
+    let quiet = |id: &str| Some((QUIET.to_owned(), id.to_owned()));
+
+    let mut system = live_message(MAIN, "q-system", T0 + 900_000, "bob");
+    system["t"] = json!("uj");
+    system["attachments"] = json!([quote_of(&link("sys1"), "sys1", vec![])]);
+    push_message(&s.mock, system);
+    let mut deep = live_message(MAIN, "q-deep", T0 + 900_100, "nested");
+    deep["attachments"] = json!([quote_of(
+        &link("d0"),
+        "d0",
+        vec![quote_of(
+            &link("d1"),
+            "d1",
+            vec![quote_of(
+                &link("d2"),
+                "d2",
+                vec![quote_of(&link("d3"), "d3", vec![])]
+            )]
+        )]
+    )]);
+    push_message(&s.mock, deep);
+    let cards = |n: usize| -> Vec<serde_json::Value> {
+        (0..n)
+            .map(|i| json!({"title": format!("card {i}"), "text": "t"}))
+            .collect()
+    };
+    for (id, n) in [("q-cap-in", 31), ("q-cap-out", 32)] {
+        let mut m = live_message(MAIN, id, T0 + 900_200, "many");
+        let mut list = cards(n);
+        list.push(quote_of(&link("last"), "last", vec![]));
+        m["attachments"] = json!(list);
+        push_message(&s.mock, m);
+    }
+    obs.wait_timeline("the rows", |t| {
+        ["q-deep", "q-cap-in", "q-cap-out"]
+            .iter()
+            .all(|id| row(t, id).is_some())
+    });
+
+    assert!(none(quote_target(&room, "q-system", "sys1")));
+    assert_eq!(
+        room_of(quote_target(&room, "q-deep", "d2").unwrap()),
+        quiet("d2")
+    );
+    assert!(none(quote_target(&room, "q-deep", "d3")));
+    assert_eq!(
+        room_of(quote_target(&room, "q-cap-in", "last").unwrap()),
+        quiet("last")
+    );
+    assert!(none(quote_target(&room, "q-cap-out", "last")));
+}
+
+/// `Room.quote_target` on a thread's handle for the thread's parent row
+/// (fetched for the thread, the room not open): the parent's quote.
+#[test]
+fn quote_targets_in_a_thread_parent() {
+    if proxied() {
+        return;
+    }
+    let s = setup_links("links-quote-parent");
+    let threads = ThreadRoutes::install(&s.mock, &s.rooms);
+    let base = s.mock.url();
+    let pid = "tp-quoting";
+    let mut parent = live_message(THREADS, pid, T0 + 1_000, "parent text");
+    parent["tcount"] = json!(1);
+    parent["tlm"] = json!({"$date": T0 + 2_000});
+    parent["attachments"] = json!([quote_of(
+        &format!("{base}/group/quiet?msg=had1"),
+        "had1",
+        vec![]
+    )]);
+    threads.message_reply.lock().unwrap().insert(
+        pid.into(),
+        Reply::json(200, json!({"message": parent, "success": true})),
+    );
+    let obs = RoomRec::new();
+    let th = open_thread(&s.account, THREADS, pid, &obs).unwrap();
+    obs.wait_timeline("the parent row", |t| {
+        t.thread.as_ref().is_some_and(|i| i.parent.is_some())
+    });
+    assert_eq!(
+        room_of(quote_target(&th, pid, "had1").unwrap()),
+        Some((QUIET.to_owned(), "had1".to_owned()))
+    );
+}

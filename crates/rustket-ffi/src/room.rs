@@ -17,7 +17,7 @@ use crate::dto::details::{
     FilesPage, FilesQuery, MembersPage, MembersQuery, MessageListKind, RoomDetails,
 };
 use crate::dto::room_list::RoomKind;
-use crate::dto::search::{MessagePlace, Reveal, SearchPage};
+use crate::dto::search::{LinkTarget, MessagePlace, Reveal, SearchPage};
 use crate::dto::thread_list::ThreadFilter;
 use crate::dto::timeline::{
     RoomClosedReason, RoomHeader, SendAvailability, SendOptions, TimelineSnapshot,
@@ -1034,6 +1034,39 @@ impl Room {
             handle,
             id: message_id,
             ts_ms,
+            reply,
+        })
+        .await
+    }
+
+    /// Where the quote of message `quoted_message_id` in the row
+    /// `message_id` of this handle's timeline leads, when it quotes a message
+    /// of another room: the room to open and the message (`LinkTarget`, as
+    /// `Account.link_target` answers the quote's own link: open the target,
+    /// then `locate` and `reveal` there). `None` when the row or the quote
+    /// is not there (the quote's id is `AttachmentContent::Quote.message_id`,
+    /// found as the row's attachments nest), its link is no message link of
+    /// this server, or it names this room: show the message in this room
+    /// then (`locate`, `reveal`). Answered from what the account holds: no
+    /// request, nothing changes. Refused: `InvalidArgument` for an empty id
+    /// or one longer than 255 bytes; `UnknownRoom` after `detach`. The ids
+    /// and the link reach no log line and no error text.
+    pub async fn quote_target(
+        &self,
+        message_id: String,
+        quoted_message_id: String,
+    ) -> Result<Option<LinkTarget>, FfiError> {
+        let bad = |s: &str| s.is_empty() || s.len() > crate::dto::text::MAX_ID_LEN;
+        if bad(&message_id) || bad(&quoted_message_id) {
+            return Err(FfiError::invalid_argument(
+                "a message id is empty or longer than 255 bytes",
+            ));
+        }
+        let handle = self.handle;
+        self.ask(|reply| RoomCmd::QuoteTarget {
+            handle,
+            message_id,
+            quoted: quoted_message_id,
             reply,
         })
         .await

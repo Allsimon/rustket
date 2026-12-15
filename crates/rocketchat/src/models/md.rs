@@ -445,7 +445,12 @@ struct TextOut<'a> {
     left: Option<usize>,
     /// Nodes written so far.
     visited: usize,
+    /// Links (by their target and label) that are not written.
+    skip: Option<&'a SkipLink<'a>>,
 }
+
+/// Whether a link (its target, its label) is left out of the plain text.
+pub type SkipLink<'a> = dyn Fn(&str, &[Inline]) -> bool + 'a;
 
 impl<'a> TextOut<'a> {
     fn all(out: &'a mut String) -> Self {
@@ -453,6 +458,7 @@ impl<'a> TextOut<'a> {
             out,
             left: None,
             visited: 0,
+            skip: None,
         }
     }
 
@@ -527,6 +533,9 @@ fn write_inline(i: &Inline, o: &mut TextOut<'_>) {
         Inline::Link { value } => {
             let (before, left) = (o.out.len(), o.left);
             let label = value.label.as_slice();
+            if o.skip.is_some_and(|skip| skip(&value.src.value, label)) {
+                return;
+            }
             write_inlines(label, o);
             // A label cut short is blank only if the rest of it is.
             if o.out[before..].trim().is_empty() && (!o.full() || !label.iter().any(has_text)) {
@@ -700,6 +709,27 @@ pub fn to_plain_text_prefix(root: &[Block], max_chars: usize) -> String {
             out: &mut out,
             left: Some(max_chars),
             visited: 0,
+            skip: None,
+        },
+    );
+    out
+}
+
+/// [`to_plain_text_prefix`] without the links `skip` names (it is asked
+/// with each link's target and label before the label is written).
+pub fn to_plain_text_prefix_without(
+    root: &[Block],
+    max_chars: usize,
+    skip: &SkipLink<'_>,
+) -> String {
+    let mut out = String::new();
+    write_root(
+        root,
+        &mut TextOut {
+            out: &mut out,
+            left: Some(max_chars),
+            visited: 0,
+            skip: Some(skip),
         },
     );
     out
@@ -1092,6 +1122,29 @@ mod tests {
         assert_eq!(m.plain_text_prefix(chars + 5), m.plain_text());
     }
 
+    /// A link `skip` names is not written (neither its label nor its
+    /// target); others are, and `skip` is asked about links only.
+    #[test]
+    fn plain_text_prefix_without_skips_links() {
+        let link = |src: &str, label: &str| {
+            serde_json::json!({"type": "LINK", "value": {
+                "src": plain(src), "label": [plain(label)]}})
+        };
+        let root: Root = serde_json::from_value(serde_json::json!([
+            {"type": "PARAGRAPH", "value": [link("q", " "), plain(" a "), link("o", " ")]},
+            {"type": "PARAGRAPH", "value": [link("q", "see")]},
+        ]))
+        .unwrap();
+        let asked = std::cell::Cell::new(0);
+        let skip = |src: &str, label: &[Inline]| {
+            asked.set(asked.get() + 1);
+            src == "q" && label.iter().all(|i| !has_text(i))
+        };
+        assert_eq!(to_plain_text_prefix_without(&root, 100, &skip), " a o\nsee");
+        assert_eq!(asked.get(), 3);
+        assert_eq!(to_plain_text_prefix_without(&root, 2, &skip), " a");
+    }
+
     /// The walk stops when the prefix is written: a long tree is not read
     /// to its end.
     #[test]
@@ -1109,6 +1162,7 @@ mod tests {
             out: &mut out,
             left: Some(20),
             visited: 0,
+            skip: None,
         };
         write_root(&root, &mut o);
         assert!(o.visited < 20, "{}", o.visited);

@@ -423,6 +423,32 @@ fn plain_cut(text: &str, limit: usize) -> (RichText, bool) {
     (RichText { blocks }, meter.is_cut())
 }
 
+/// `[ ](permalink)` of a quote or forward: a blank label and the target
+/// of one of the message's attachments (as the desktop decides; `links`
+/// gives them, [`quote_links_of`]). The target is looked up first: the
+/// label is read only for a quote link. A link longer than [`MAX_URL_LEN`]
+/// is never one, and is not hashed.
+pub(crate) fn is_quote_link<'l>(
+    src: &str,
+    label: &[Inline],
+    links: impl FnOnce() -> &'l HashSet<&'l str>,
+) -> bool {
+    if src.len() > MAX_URL_LEN {
+        return false;
+    }
+    let links = links();
+    !links.is_empty() && links.contains(src) && label.iter().all(is_blank)
+}
+
+/// The quote links of a message's attachments `a`: their `message_link`,
+/// those not longer than [`MAX_URL_LEN`].
+pub(crate) fn quote_links_of(a: &[rocketchat::models::MessageAttachment]) -> HashSet<&str> {
+    a.iter()
+        .filter_map(|a| a.message_link.as_deref())
+        .filter(|l| l.len() <= MAX_URL_LEN)
+        .collect()
+}
+
 /// `text` without the `[ ](link)` lines a quote reply starts with.
 pub(crate) fn without_quote_lines(text: &str) -> &str {
     let mut rest = text;
@@ -1183,23 +1209,15 @@ impl Walker<'_, '_> {
         }
     }
 
-    /// `[ ](permalink)` of a quote or forward: a blank label and the target
-    /// of one of the message's attachments (as the desktop decides). The
-    /// target is looked up first: the label is read only for a quote link.
-    /// A link longer than [`MAX_URL_LEN`] is never one, and is not hashed.
+    /// [`is_quote_link`] against the message's attachments (or the given
+    /// links), collected once.
     fn is_quote_link(&self, src: &str, label: &[Inline]) -> bool {
-        if src.len() > MAX_URL_LEN {
-            return false;
-        }
-        let links = self.quote_links.get_or_init(|| match self.source.links {
-            Links::Attachments(a) => a
-                .iter()
-                .filter_map(|a| a.message_link.as_deref())
-                .filter(|l| l.len() <= MAX_URL_LEN)
-                .collect(),
-            Links::Given(l) => l.iter().map(String::as_str).collect(),
-        });
-        !links.is_empty() && links.contains(src) && label.iter().all(is_blank)
+        is_quote_link(src, label, || {
+            self.quote_links.get_or_init(|| match self.source.links {
+                Links::Attachments(a) => quote_links_of(a),
+                Links::Given(l) => l.iter().map(String::as_str).collect(),
+            })
+        })
     }
 
     fn mention_user(&self, name: &str, style: &Style) -> TextSpan {

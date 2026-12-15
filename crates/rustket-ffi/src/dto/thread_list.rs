@@ -125,7 +125,7 @@ pub(crate) fn list_row(
     p.author = None;
     if p.kind == CorePreview::Text {
         p.text = Some(label(
-            &m.plain_text_prefix(PREVIEW_SOURCE_CHARS),
+            &super::search::one_line_source(m, PREVIEW_SOURCE_CHARS),
             PREVIEW_CHARS,
         ));
     }
@@ -275,6 +275,24 @@ mod tests {
         let row = list_row(&ws, &url(), &cut, true);
         assert_eq!(row.follower_count, 30_000);
         assert_eq!(row.author.name, "Bob");
+    }
+
+    /// A parent that quotes a message starts its text without the quote's
+    /// link, as a search hit does (`search::one_line_source`).
+    #[test]
+    fn quote_links_are_left_out_of_the_preview() {
+        let ws = Workspace::new();
+        let link = "https://chat.example.com/channel/x?msg=abc";
+        let m = parent(json!({
+            "msg": format!("[ ]({link}) hello"),
+            "md": [{"type": "PARAGRAPH", "value": [
+                {"type": "LINK", "value": {"src": {"type": "PLAIN_TEXT", "value": link},
+                                           "label": [{"type": "PLAIN_TEXT", "value": " "}]}},
+                {"type": "PLAIN_TEXT", "value": " hello"}]}],
+            "attachments": [{"message_link": link, "text": "quoted"}],
+        }));
+        let row = list_row(&ws, &url(), &m, false);
+        assert_eq!(text_of(&row.preview), "hello");
     }
 
     /// A follow patched into a row without its parent: idempotent, a new

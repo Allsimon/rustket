@@ -179,6 +179,13 @@ pub(crate) enum RoomCmd {
         url: String,
         reply: Reply<Option<crate::dto::search::LinkTarget>>,
     },
+    /// `Room.quote_target`. No `Debug`: the ids are the caller's.
+    QuoteTarget {
+        handle: u64,
+        message_id: String,
+        quoted: String,
+        reply: Reply<Option<crate::dto::search::LinkTarget>>,
+    },
     /// `Room.locate`. No `Debug`: the id is the caller's.
     Locate {
         handle: u64,
@@ -774,6 +781,15 @@ pub(super) fn handle(actor: &mut Actor, cmd: RoomCmd) {
         } => reveal::start(actor, handle, id, ts_ms, reply),
         RoomCmd::LinkTarget { url, reply } => {
             let _ = reply.send(Ok(links::link_target(actor, &url)));
+        }
+        RoomCmd::QuoteTarget {
+            handle,
+            message_id,
+            quoted,
+            reply,
+        } => {
+            let r = links::quote_target(actor, handle, &message_id, &quoted);
+            answer(actor, reply, r);
         }
         RoomCmd::Locate { handle, id, reply } => {
             let _ = reply.send(links::locate_step(actor, handle, &id));

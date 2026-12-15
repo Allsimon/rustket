@@ -829,8 +829,26 @@ fn room_link_for_known_server() {
             server_id: account.server_id(),
             rid: Some("R1".into()),
             path: Some("channel/general".into()),
+            message_id: None,
         })
     );
+    // A path that names a message (`?msg=`, encoded in the link) gives it;
+    // an id longer than 64 bytes is none.
+    for (msg, expected) in [("abc", Some("abc".to_owned())), (&*"m".repeat(65), None)] {
+        let link = format!(
+            "rocketchat://room?host={}&rid=R1&path=channel%2Fgeneral%3Fmsg%3D{msg}",
+            mock.url()
+        );
+        assert_eq!(
+            handle(&rk, &link),
+            Ok(LinkOutcome::OpenRoom {
+                server_id: account.server_id(),
+                rid: Some("R1".into()),
+                path: Some(format!("channel/general?msg={msg}")),
+                message_id: expected,
+            })
+        );
+    }
 }
 
 #[test]

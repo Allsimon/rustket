@@ -351,10 +351,16 @@ pub enum LinkOutcome {
     /// Both are identifiers from the link, as it gave them (any length, any
     /// characters): resolve them against the account's rooms and show the
     /// room's own name, never the values themselves.
+    ///
+    /// `message_id` is the message the path names (its `msg` parameter, at
+    /// most 64 bytes; `None` without one): once the room is open, go on as
+    /// for a message link (`Room.locate`, then `Room.reveal` on the right
+    /// handle). It decides nothing about signing in.
     OpenRoom {
         server_id: String,
         rid: Option<String>,
         path: Option<String>,
+        message_id: Option<String>,
     },
     /// A server that is not configured: offer to add it (the address comes
     /// from the link; probe it first).

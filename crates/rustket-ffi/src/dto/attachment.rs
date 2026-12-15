@@ -116,8 +116,9 @@ pub enum AttachmentContent {
         /// The id of the quoted message when its link (`message_link`) is a
         /// permalink of this server. It names a message of this server in
         /// any room (a forward, or anything a member put into a quote), one
-        /// the user may not see, or none at all: scroll to it only when it
-        /// is a row of the open timeline (no call finds its room yet).
+        /// the user may not see, or none at all: on a tap ask
+        /// `Room.quote_target(row, message_id)` for its room first; without
+        /// an answer it is a message of this room (`locate`, `reveal`).
         message_id: Option<String>,
     },
     /// An integration's card (or a picture or file of another server):
@@ -323,25 +324,8 @@ fn attachment<'a>(
     if c.done() {
         return;
     }
-    let is_file = a.kind.as_deref() == Some("file");
-    let (content, texts) = if a.kind.as_deref() == Some("removed-file") {
-        (AttachmentContent::Removed, Vec::new())
-    } else if a.is_quote() {
-        quote(a, cx)
-    } else if let Some(image) = a.image_url.as_deref() {
-        image_content(a, image, is_file, cx).unwrap_or_else(|| card(a, cx))
-    } else if a.audio_url.is_some() || a.video_url.is_some() || (is_file && a.title_link.is_some())
-    {
-        file_content(a, m, depth, cx).unwrap_or_else(|| card(a, cx))
-    } else {
-        card(a, cx)
-    };
-    // Quotes and cards show their nested attachments (the desktop's
-    // `quote_card` and `generic_card`).
-    let nests = matches!(
-        content,
-        AttachmentContent::Quote { .. } | AttachmentContent::Card { .. }
-    );
+    let (content, texts) = content_of(a, m, depth, cx);
+    let nests = nests(&content);
     if !c.take(Attachment { depth, content }, texts) {
         return;
     }
@@ -353,6 +337,81 @@ fn attachment<'a>(
             attachment(n, m, depth + 1, cx, c);
         }
     }
+}
+
+/// What attachment `a` (of `m`, at `depth`) shows, without its texts.
+fn content_of<'a>(
+    a: &'a MessageAttachment,
+    m: &'a Message,
+    depth: u8,
+    cx: &AttachmentContext<'_>,
+) -> Unfilled<'a> {
+    let is_file = a.kind.as_deref() == Some("file");
+    if a.kind.as_deref() == Some("removed-file") {
+        (AttachmentContent::Removed, Vec::new())
+    } else if a.is_quote() {
+        quote(a, cx)
+    } else if let Some(image) = a.image_url.as_deref() {
+        image_content(a, image, is_file, cx).unwrap_or_else(|| card(a, cx))
+    } else if a.audio_url.is_some() || a.video_url.is_some() || (is_file && a.title_link.is_some())
+    {
+        file_content(a, m, depth, cx).unwrap_or_else(|| card(a, cx))
+    } else {
+        card(a, cx)
+    }
+}
+
+/// Quotes and cards show their nested attachments (the desktop's
+/// `quote_card` and `generic_card`).
+fn nests(content: &AttachmentContent) -> bool {
+    matches!(
+        content,
+        AttachmentContent::Quote { .. } | AttachmentContent::Card { .. }
+    )
+}
+
+/// The link (`message_link`) of the quote among `m`'s attachments whose
+/// `message_id` is `quoted`, found as the row's attachments are walked
+/// ([`shells`]: nested in quotes and cards down to [`MAX_DEPTH`], at most
+/// [`MAX_ATTACHMENTS`] of them looked at). `None` when there is none.
+pub(crate) fn quote_link<'a>(
+    m: &'a Message,
+    cx: &AttachmentContext<'_>,
+    quoted: &str,
+) -> Option<&'a str> {
+    fn walk<'a>(
+        list: &'a [MessageAttachment],
+        m: &'a Message,
+        depth: u8,
+        cx: &AttachmentContext<'_>,
+        quoted: &str,
+        seen: &mut usize,
+    ) -> Option<&'a str> {
+        for a in list {
+            if *seen >= MAX_ATTACHMENTS {
+                return None;
+            }
+            *seen += 1;
+            let (content, _) = content_of(a, m, depth, cx);
+            if let AttachmentContent::Quote {
+                message_id: Some(id),
+                ..
+            } = &content
+                && id == quoted
+            {
+                return a.message_link.as_deref();
+            }
+            if nests(&content) && depth < MAX_DEPTH {
+                let nested = a.attachments.as_deref().unwrap_or_default();
+                if let Some(l) = walk(nested, m, depth + 1, cx, quoted, seen) {
+                    return Some(l);
+                }
+            }
+        }
+        None
+    }
+    let own = m.attachments.as_deref().unwrap_or_default();
+    walk(own, m, 0, cx, quoted, &mut 0)
 }
 
 /// The bytes UniFFI writes for an attachment: exactly what it weighs.

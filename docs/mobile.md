@@ -499,7 +499,7 @@ the notice.
 | `ConfirmAccount { confirmation }` | A Token link, or a SAML link with a token the server made, names an account that may not be the user's | Asks "sign in as …?", then `Account.confirm_account(id, accept)`; a SAML link's two-factor prompt may come first |
 | `LoginCancelled { server_id }` | A second account link for one browser login: someone else may be sending links | The browser login ended |
 | `AuthError { server_id, reason }` | The login page reported an error; the browser login goes on | Quotes `reason` (the sender's text: one line, cut after 120 characters) inside its own message |
-| `OpenRoom { server_id, rid, path }` | A room of a configured server | Resolves the identifiers against the account's rooms; shows the room's own name |
+| `OpenRoom { server_id, rid, path, message_id }` | A room of a configured server; `message_id` is the message its path names (`msg`, at most 64 bytes) | Resolves the identifiers against the account's rooms; shows the room's own name; with a `message_id` goes on with `Room.locate` and `Room.reveal` |
 | `OfferAddServer { url }` | A server that is not configured | Asks, then probes |
 | `OtherOrigin { server_id, url }` | A configured host under another scheme or port | Warns; never adds it |
 | `Unsupported` | An invite | |
@@ -739,8 +739,9 @@ the notice.
     id when its link is a permalink of this server (its address or
     `Site_Url`). It names a message of this server in any room (a forward,
     or whatever a member put into a quote), possibly one the user cannot see
-    or none: until a later call finds a message's room, a host scrolls to it
-    only when it is a row of the open timeline. Its own attachments follow
+    or none: on a tap the host asks `Room.quote_target(row, message_id)`
+    for its room first (Searching a room and showing a message). Its own
+    attachments follow
     it one level deeper; its text leaves out its own quote links as a
     message's does.
   - `Card { title, link, author, text }`: an integration's card, or a
@@ -1882,7 +1883,11 @@ desktop's paced search view) is not in the facade yet.
   sender, with its avatar address and `is_me`), `text` (the message's text
   as plain text on one line, markup not rendered, at most 1,000
   characters with `…` when cut; empty for a file alone and for an encrypted
-  message), `files` (the count of attached files) and `edited`. System
+  message; the blank-labelled links to its own quotes that a quoting
+  message starts with are left out by the timeline's rule, so a message
+  that is only quotes has an empty text; a thread list row's and a `tshow`
+  row's one-line text leave them out the same way), `files` (the count of
+  attached files) and `edited`. System
   messages, messages the timeline does not show (a type the server's or the
   room's settings hide, `command` messages), messages of another room and
   ids or thread ids longer than 255 bytes are left out, and a page holds at
@@ -2016,6 +2021,26 @@ desktop's paced search view) is not in the facade yet.
   steps when its thread is not known; a search hit already carries
   `thread_id` and `ts_ms` and needs no `locate`. The link and the id reach
   no error text; `LinkTarget` has no `Debug`.
+- A quote's tap: `Room.quote_target(message_id, quoted_message_id) ->
+  Option<LinkTarget>` on the handle whose timeline shows the row
+  `message_id` (on a thread's handle also its parent's row) answers where
+  the row's quote of `quoted_message_id` (its `AttachmentContent::Quote`
+  `message_id`, found as the row's attachments nest) leads: the quote's
+  own link resolved by `link_target`'s rule (the same function). With an
+  answer open it as a link's target (`open_target`, `locate`, `reveal`);
+  `None` (the row or the quote not there, a link that is no message link
+  of this server, or one into this very room) means: show the message in
+  this room (`locate`, then `reveal` on the right handle). It answers from
+  the account's workspace: no request, nothing in a snapshot changes.
+  Refused: `InvalidArgument` for an empty id or one over 255 bytes,
+  `UnknownRoom` after `detach`.
+- A `rocketchat://room` link (`Rustket.handle_url`) answers
+  `LinkOutcome::OpenRoom { server_id, rid, path, message_id }`;
+  `message_id` is the message its path names (the core's
+  `deeplink::message_id_from_path`: a `msg` parameter of at most 64
+  bytes), `None` without one. With one, once the room is open go on as for
+  a link's target (`locate`, then `reveal`). It decides nothing about
+  signing in.
 
 #### Room details
 
@@ -2884,6 +2909,19 @@ The writes:
     a room whose newest messages are all hidden stays empty. Loops of a
     host that page (a jump to the first unread, a quote) go on after a
     `true` without waiting for the list to move.
+14. New call `Room.quote_target(message_id, quoted_message_id) ->
+    LinkTarget?` (Kotlin `room.quoteTarget(id, quotedId)`, Swift
+    `quoteTarget(messageId:quotedMessageId:)`), async, on the handle that
+    shows the row. A quote's tap asks it first: with an answer open the
+    target as a link's (item 11); without one locate the message in this
+    room (item 12).
+15. `LinkOutcome.OpenRoom` gains `message_id` (Kotlin `messageId`): with
+    one, once the room is open, go on with `locate` and `reveal` as for a
+    link's target (item 11).
+16. `SearchHit.text` (also of `Room.message_list`) no longer starts with
+    the address of a quoted message: the leading quote links are left out
+    as in the timeline; a message that is only quotes has an empty text.
+    A thread list row's and a `tshow` row's text change the same way.
 
 #### Changes for hosts in the details slice
 

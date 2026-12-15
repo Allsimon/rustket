@@ -600,7 +600,7 @@ fn excerpt(parent: &Message) -> String {
         return String::new();
     }
     label(
-        &parent.plain_text_prefix(EXCERPT_SOURCE_CHARS),
+        &super::search::one_line_source(parent, EXCERPT_SOURCE_CHARS),
         EXCERPT_CHARS,
     )
 }
@@ -1185,7 +1185,7 @@ impl RowContext<'_> {
 /// Whether `m`'s body is its text ([`MessageBody::Rich`]): not removed,
 /// a system message, undecrypted or an encrypted stub (`shown::is_stub`).
 /// Only such a message shows attachments.
-fn shows_text(m: &Message) -> bool {
+pub(crate) fn shows_text(m: &Message) -> bool {
     m.t.as_deref() != Some("rm")
         && !m.is_system()
         && !(m.is_encrypted() && (!shown::is_decrypted(m) || shown::is_stub(m)))
@@ -1651,6 +1651,26 @@ mod tests {
         TextValue::Text { value: v.into() }
     }
 
+    /// A `tshow` row's excerpt of a parent that quotes a message starts
+    /// without the quote's link, as a search hit does.
+    #[test]
+    fn excerpts_leave_quote_links_out() {
+        let link = "https://chat.example.com/channel/x?msg=abc";
+        let parent = msg(
+            "p",
+            0,
+            "bob",
+            json!({
+                "msg": format!("[ ]({link}) hello"),
+                "md": [{"type": "PARAGRAPH", "value": [
+                    {"type": "LINK", "value": {"src": {"type": "PLAIN_TEXT", "value": link},
+                                               "label": [{"type": "PLAIN_TEXT", "value": " "}]}},
+                    {"type": "PLAIN_TEXT", "value": " hello"}]}],
+                "attachments": [{"message_link": link, "text": "quoted"}],
+            }),
+        );
+        assert_eq!(excerpt(&parent), "hello");
+    }
     #[test]
     fn rows_by_message_kind() {
         let mut ws = open();
