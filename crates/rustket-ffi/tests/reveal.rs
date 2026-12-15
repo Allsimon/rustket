@@ -857,3 +857,156 @@ fn the_wait_is_bounded_in_a_thread() {
     assert_eq!(thread_pages(&s) - before, 101);
     gate.open();
 }
+
+/// A seek in a room whose history never ends and shows nothing (the
+/// reviewer's probe P7): the seek's own page starts a chain of pages asked
+/// by themselves; after 100 requests in all the seek answers `NotLoaded`,
+/// the chain in flight ends after its 200, and nothing more is asked. Seen to catch: no bound on the chain (before the fix the pages
+/// went on at full speed until the handle closed).
+#[test]
+fn a_seek_through_an_endless_hidden_history() {
+    if proxied() {
+        return;
+    }
+    let s = setup("reveal-endless");
+    let (room, _obs) = opened(&s, THREADS);
+    let parent = mid(THREADS, 0);
+    s.mock.route_fn("GET", HISTORY, move |r| {
+        let count: i64 = r
+            .query_param("count")
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(50);
+        let before: i64 = r
+            .query_param("previous")
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(T0);
+        let ms: Vec<serde_json::Value> = (1..=count)
+            .map(|i| {
+                let ts = before - i;
+                let mut m = message(THREADS, &format!("x{ts}"), ts, (BOB, "bob"), "r");
+                m["tmid"] = json!(parent);
+                m
+            })
+            .collect();
+        support::mock_rc::Reply::json(200, json!({"messages": ms, "success": true}))
+    });
+    assert_eq!(reveal(&room, "f7-none", None), Ok(Reveal::NotLoaded));
+    // The seek's own page and 200 more: the 101st request ends the seek,
+    // its chain goes on to its 200th.
+    wait_until("the chain's end", || pages(&s, THREADS) == 1 + 1 + CHAIN);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(pages(&s, THREADS), 1 + 1 + CHAIN);
+    assert!(!room.snapshot().loading_before);
+}
+
+/// Pages asked by themselves in a row at most (the facade's
+/// `PAGES_BY_THEMSELVES`).
+const CHAIN: usize = 200;
+
+/// A seek started in the middle of a chain goes over the chain's end: the
+/// room opens under a history of thread replies (its first page and 200
+/// by themselves), a parked `load_older` starts a new chain, the seek
+/// starts at its 151st request; at the chain's end `load_older` answers
+/// `true` and the seek asks its own page, whose chain reaches the wanted
+/// message (69 requests of the seek, one page of its own). Seen to catch:
+/// a seek that waits for a chain that ended.
+#[test]
+fn a_seek_goes_over_the_end_of_a_chain() {
+    if proxied() {
+        return;
+    }
+    let s = setup("reveal-chain-end");
+    let parent = mid(THREADS, 0);
+    // The first page holds `T0 - 1` down to `T0 - 50`; each further one
+    // brings 49 new messages (the cursor asks from the oldest it holds):
+    // the wanted message is on page 421.
+    let wanted = T0 - 50 - 49 * 419 - 25;
+    s.mock.route_fn("GET", HISTORY, move |r| {
+        let count: i64 = r
+            .query_param("count")
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(50);
+        let before: i64 = r
+            .query_param("previous")
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(T0);
+        let ms: Vec<serde_json::Value> = (1..=count)
+            .map(|i| {
+                let ts = before - i;
+                if ts == wanted {
+                    return message(THREADS, "f7-deep", ts, (BOB, "bob"), "d");
+                }
+                let mut m = message(THREADS, &format!("x{ts}"), ts, (BOB, "bob"), "r");
+                m["tmid"] = json!(parent);
+                m
+            })
+            .collect();
+        support::mock_rc::Reply::json(200, json!({"messages": ms, "success": true}))
+    });
+    let obs = RoomRec::new();
+    let room = open(&s.account, THREADS, &obs).unwrap();
+    obs.wait_timeline("the first chain's end", |t| {
+        t.first_page_loaded && !t.loading_before
+    });
+    assert_eq!(pages(&s, THREADS), 1 + CHAIN);
+    let gate = hold(&s);
+    let parked = {
+        let r = room.clone();
+        begin(async move { r.load_older().await })
+    };
+    let at = 1 + CHAIN + 151;
+    let gate = walk(
+        gate,
+        || hold(&s),
+        || pages(&s, THREADS),
+        2 + CHAIN,
+        at,
+        &parked,
+    );
+    let rx = start(&room, "f7-deep", Some(wanted));
+    sync(&room);
+    gate.open();
+    assert_eq!(answer(&parked), Ok(true));
+    assert_eq!(answer(&rx), Ok(Reveal::Shown));
+    assert!(row(&room.snapshot(), "f7-deep").is_some());
+    assert_eq!(pages(&s, THREADS), 421);
+}
+
+/// A seek on a thread whose server repeats one page (probe P7d): no page
+/// follows by itself, so each of the seek's 20 pages is its own; then
+/// `NotLoaded` and nothing more.
+#[test]
+fn a_seek_on_a_thread_that_repeats_a_page() {
+    if proxied() {
+        return;
+    }
+    let (s, _t) = thread_setup("reveal-repeating");
+    let parent = mid(THREADS, 0);
+    let p = parent.clone();
+    s.mock.route_fn("GET", THREAD_PAGES, move |r| {
+        let offset: u64 = r
+            .query_param("offset")
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let ms: Vec<serde_json::Value> = (10..60)
+            .rev()
+            .map(|i| {
+                let ts = T0 + i as i64 * 1000;
+                let mut m = message(THREADS, &mid(THREADS, i), ts, (BOB, "bob"), "t");
+                m["tmid"] = json!(p);
+                m
+            })
+            .collect();
+        support::mock_rc::Reply::json(
+            200,
+            json!({"messages": ms, "count": 50, "offset": offset, "total": 1000,
+                   "success": true}),
+        )
+    });
+    let (th, _obs) = opened_thread(&s, &parent);
+    let first = thread_pages(&s);
+    assert_eq!(reveal(&th, "f7-none", None), Ok(Reveal::NotLoaded));
+    assert_eq!(thread_pages(&s) - first, 20);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(thread_pages(&s) - first, 20);
+}

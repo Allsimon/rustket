@@ -102,6 +102,9 @@ pub(in crate::account) struct OpenThread {
     history_error: Option<ErrorInfo>,
     /// `load_older` callers waiting for the page in flight.
     older: Vec<Reply<bool>>,
+    /// Pages asked in a row by a page that showed nothing
+    /// (`rooms::PAGES_BY_THEMSELVES`).
+    chain: u32,
     /// `load_older` callers waiting for a parent fetch (no page was left).
     parent_waiters: Vec<Reply<bool>>,
     /// A handle of the thread sent a reply since it was opened (the
@@ -935,8 +938,15 @@ pub(super) fn parent_done(
 // --- pages ------------------------------------------------------------------
 
 /// Requests the next older page of thread `tmid` (newest first, offset from
-/// the newest reply).
+/// the newest reply); a new chain of pages asked by themselves starts with
+/// it.
 pub(super) fn start_page(actor: &mut Actor, rid: &str, tmid: &str) -> PageStart {
+    start_page_as(actor, rid, tmid, false)
+}
+
+/// [`start_page`]; `by_itself`: asked because the page before showed
+/// nothing (one more of its chain).
+fn start_page_as(actor: &mut Actor, rid: &str, tmid: &str, by_itself: bool) -> PageStart {
     let Some(rest) = actor.rest.clone() else {
         return PageStart::NoRest;
     };
@@ -956,6 +966,13 @@ pub(super) fn start_page(actor: &mut Actor, rid: &str, tmid: &str) -> PageStart 
                 st.page_before = false;
             }
         }
+    }
+    if let Some(t) = thread_mut(actor, rid, tmid) {
+        t.chain = if by_itself {
+            t.chain.saturating_add(1)
+        } else {
+            0
+        };
     }
     super::reveal::count(actor, rid, Some(tmid));
     let (tx, epoch) = (actor.done_tx.clone(), actor.epoch);
@@ -1054,7 +1071,12 @@ fn release_older(actor: &mut Actor, rid: &str, tmid: &str) {
 
 /// A thread page answered. A failure is shown without the server's text; a
 /// page refused because the parent does not exist asks the parent to tell.
-/// A page that shows nothing new (hidden replies) asks the next at once.
+/// A page that shows nothing new (hidden replies) asks the next at once,
+/// but only when it added a reply the thread did not hold, or the core
+/// dropped it because a loaded reply was deleted meanwhile (the desktop
+/// asks again too; a server that repeats a page is not asked it again),
+/// and at most
+/// `rooms::PAGES_BY_THEMSELVES` in a row.
 pub(super) fn page_done(
     actor: &mut Actor,
     rid: &str,
@@ -1104,11 +1126,20 @@ pub(super) fn page_done(
         }
         return;
     }
-    let more = actor
-        .ws
-        .thread(tmid)
-        .is_some_and(|t| t.pagination.has_more_before);
-    if after <= before && more && start_page(actor, rid, tmid) == PageStart::Started {
+    let (more, moved) = actor.ws.thread(tmid).map_or((false, false), |t| {
+        let p = &t.pagination;
+        (
+            p.has_more_before,
+            p.last_page_added > 0 || p.last_page_dropped,
+        )
+    });
+    let chain = thread_mut(actor, rid, tmid).map_or(0, |t| t.chain);
+    if after <= before
+        && more
+        && moved
+        && chain < super::PAGES_BY_THEMSELVES
+        && start_page_as(actor, rid, tmid, true) == PageStart::Started
+    {
         return;
     }
     let waiters = thread_mut(actor, rid, tmid)

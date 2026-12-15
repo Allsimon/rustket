@@ -102,6 +102,9 @@ pub struct Pagination {
     /// Thread: loaded-prefix replies deleted while the request was outstanding
     /// (server positions moved down by this much).
     shift_in_flight: u64,
+    /// Thread: the last page was dropped because loaded replies were deleted
+    /// while it was out (the offset moved); the same place is asked again.
+    pub last_page_dropped: bool,
 }
 
 type Key = (i64, String);
@@ -789,6 +792,7 @@ impl Timeline {
         self.pagination.in_flight = Some(self.next_request);
         self.pagination.deleted_in_flight.clear();
         self.pagination.shift_in_flight = 0;
+        self.pagination.last_page_dropped = false;
         self.pagination.loading_before = true;
         self.bump();
         PageTicket {
@@ -954,6 +958,7 @@ impl Timeline {
             Ok(_) if shift > 0 => {
                 self.pagination.error = None;
                 self.pagination.last_page_added = 0;
+                self.pagination.last_page_dropped = true;
             }
             Ok(mut page) => {
                 self.pagination.error = None;

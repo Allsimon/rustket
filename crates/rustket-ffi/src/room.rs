@@ -330,7 +330,11 @@ impl Room {
     }
 
     /// Loads the next older page of history. `true` once a page was loaded
-    /// and published (pages of hidden thread replies are skipped); `false`
+    /// and published; pages that show nothing (hidden thread replies or
+    /// system messages) are skipped, at most 200 in a row, after which it
+    /// answers `true` with nothing new shown and `has_more_before` as the
+    /// server says (call again to go on); on a thread handle a page that
+    /// added no reply also answers `true`. `false`
     /// when the start of the room was reached or a page is loading already.
     /// A failed page is returned as the error and also shown as the
     /// timeline's `history_error`; calling again retries it. Offline, the

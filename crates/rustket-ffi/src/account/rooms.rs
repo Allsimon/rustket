@@ -494,6 +494,9 @@ struct OpenRoom {
     /// requested: a page requested before a sync started may miss what a
     /// catch-up missed ([`sync_filled`]).
     page_at: Option<u64>,
+    /// History pages asked in a row by a page that showed nothing
+    /// ([`PAGES_BY_THEMSELVES`]).
+    chain: u32,
     read: ReadState,
 }
 
@@ -1459,6 +1462,15 @@ fn watched(actor: &mut Actor, generation: u64, rid: &str, result: rocketchat::Re
 
 // --- history ----------------------------------------------------------------
 
+/// Pages that follow one another by themselves, in a row, because the one
+/// before showed nothing (hidden thread replies or system messages): at
+/// most this many, then the chain ends as a page that loaded something
+/// does, and the next `load_older` or seek starts a new one. 200 pages are
+/// about 10,000 hidden messages in a row, more than honest rooms hold (a
+/// long run of thread replies, join messages after a bulk add of users):
+/// a bound against a history that never ends, not a pace.
+pub(super) const PAGES_BY_THEMSELVES: u32 = 200;
+
 #[derive(PartialEq, Eq)]
 enum PageStart {
     Started,
@@ -1467,8 +1479,15 @@ enum PageStart {
     NoRest,
 }
 
-/// Requests the next older page of `rid` on the account's REST client.
+/// Requests the next older page of `rid` on the account's REST client; a
+/// new chain of pages asked by themselves starts with it.
 fn start_page(actor: &mut Actor, rid: &str) -> PageStart {
+    start_page_as(actor, rid, false)
+}
+
+/// [`start_page`]; `by_itself`: asked because the page before showed
+/// nothing (one more of its chain).
+fn start_page_as(actor: &mut Actor, rid: &str, by_itself: bool) -> PageStart {
     let Some(rest) = actor.rest.clone() else {
         return PageStart::NoRest;
     };
@@ -1476,8 +1495,15 @@ fn start_page(actor: &mut Actor, rid: &str) -> PageStart {
     let Some((mut cursor, ticket)) = actor.ws.begin_load_older_ticket(rid) else {
         return PageStart::Nothing;
     };
-    if first && let Some(room) = actor.rooms.rooms.get_mut(rid) {
-        room.page_at = Some(actor.rooms.syncs);
+    if let Some(room) = actor.rooms.rooms.get_mut(rid) {
+        if first {
+            room.page_at = Some(actor.rooms.syncs);
+        }
+        room.chain = if by_itself {
+            room.chain.saturating_add(1)
+        } else {
+            0
+        };
     }
     reveal::count(actor, rid, None);
     let (tx, epoch, rid) = (actor.done_tx.clone(), actor.epoch, rid.to_owned());
@@ -1591,13 +1617,15 @@ fn page_done(
         return;
     }
     // A page that shows nothing new (thread replies, hidden system
-    // messages): the next one at once.
+    // messages): the next one at once, up to the end of the chain.
     let empty = shown_after <= shown_before
         && actor
             .ws
             .timeline(rid)
             .is_some_and(|t| t.pagination.has_more_before);
-    if empty && start_page(actor, rid) == PageStart::Started {
+    let chain = actor.rooms.rooms.get(rid).map_or(0, |r| r.chain);
+    if empty && chain < PAGES_BY_THEMSELVES && start_page_as(actor, rid, true) == PageStart::Started
+    {
         return;
     }
     let waiters = actor
