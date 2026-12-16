@@ -98,6 +98,13 @@ impl CacheHandle {
         self.write_failed.swap(false, Ordering::AcqRel)
     }
 
+    /// Makes the handle report a failed write, as if a batch was dropped
+    /// (tests of the rewrite that follows).
+    #[cfg(test)]
+    pub(crate) fn fail_write(&self) {
+        self.write_failed.store(true, Ordering::Release);
+    }
+
     /// Queues a batch (empty batches are dropped).
     pub fn write(&self, batch: Batch) {
         if !batch.is_empty() {

@@ -23,6 +23,7 @@
 //! database that is corrupt or was written by a newer schema is moved aside
 //! and a fresh one is started.
 
+pub mod account;
 mod db;
 pub mod sanitize;
 mod worker;

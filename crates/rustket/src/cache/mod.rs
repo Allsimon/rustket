@@ -47,17 +47,20 @@ use std::time::{Duration, Instant};
 
 use iced::Task;
 use iced::futures::{SinkExt, Stream};
-use rocketchat::models::{Message as RcMessage, OutgoingMessage, Permission, Setting};
+use rocketchat::models::{Message as RcMessage, OutgoingMessage};
 use rocketchat::{RcDate, RestClient};
 use rust_i18n::t;
+pub use rustket_core::cache::account::cached_later;
+use rustket_core::cache::account::{
+    AccountCache, Epoch, OpenOutcome, Pass, PurgedDirs, Restored, SeedAsk, apply_seed, live,
+};
 use rustket_core::cache::{
-    Batch, CacheHandle, CachedState, CachedTimeline, FLUSH_BYTES_PER_TIMELINE,
-    MESSAGES_PER_TIMELINE, Opened, OutboxEntry, TimelineKey, server_dir,
+    Batch, CacheHandle, CachedTimeline, Opened, OutboxEntry, TimelineKey, server_dir,
 };
 use rustket_core::e2e::OutgoingEncrypted;
-use rustket_core::timeline::{DeliveryState, Timeline};
-use rustket_core::workspace::{Changes, ConnectionState};
-use rustket_core::{Dirty, ServerId, Workspace};
+use rustket_core::timeline::DeliveryState;
+use rustket_core::workspace::ConnectionState;
+use rustket_core::{ServerId, Workspace};
 use rustket_ui::widget::BannerKind;
 
 use crate::app::App;
@@ -71,9 +74,6 @@ const QUIT_FLUSH: Duration = Duration::from_secs(2);
 /// How far before a message's local time deletions are looked up (clock
 /// differences between the client and the server).
 const DELETED_LOOKBACK_MS: i64 = 15 * 60 * 1000;
-/// Minimum time between two writes of the sidebar's thread data (it changes
-/// with every thread parent update; quitting writes it too).
-const THREADS_WRITE_INTERVAL: Duration = Duration::from_secs(60);
 /// Tries of a queued message failing with a transient error (network,
 /// 5xx, rate limit) while connected before it is left failed: these go out
 /// with nobody watching (written offline, scheduled).
@@ -99,8 +99,6 @@ fn retries(e: &rocketchat::Error, tried: bool, tries: u32) -> bool {
     e.is_transient() && (!tried || tries < MAX_SEND_TRIES)
 }
 
-/// A timeline instance (see `Timeline::epoch`).
-type Epoch = (u64, u64);
 /// An outbox entry as last written: id, queued, maybe sent, error, send
 /// time, a hash of the text (scheduled texts can be edited) and the
 /// reactions to add once sent.
@@ -124,7 +122,7 @@ pub struct Caches {
     pub clearing: bool,
     /// Directories purged while their cache was still opening: deleted
     /// again when the late open arrives.
-    purged: HashSet<PathBuf>,
+    purged: PurgedDirs,
 }
 
 impl Caches {
@@ -133,7 +131,7 @@ impl Caches {
             base,
             size: None,
             clearing: false,
-            purged: HashSet::new(),
+            purged: PurgedDirs::default(),
         }
     }
 
@@ -150,22 +148,8 @@ pub fn default_base() -> Option<PathBuf> {
 /// Per-server cache state (`ServerState::cache`).
 #[derive(Debug, Default)]
 pub struct ServerCache {
-    handle: Option<CacheHandle>,
-    /// Account the open cache belongs to.
-    user: Option<String>,
-    /// Account whose cache is being opened.
-    opening: Option<String>,
-    /// Opening failed for this account (not retried in this run).
-    failed_for: Option<String>,
-    /// When the shown cache was written (Unix ms).
-    pub saved_at: Option<i64>,
-    /// Write every document and loaded timeline at the next chance (the
-    /// cache was opened after the initial load, or cleared).
-    needs_full: bool,
-    /// Timeline epoch and version last written.
-    captured: HashMap<TimelineKey, (Epoch, u64)>,
-    /// Cached messages asked for, per timeline epoch.
-    seed_asked: HashSet<(TimelineKey, Epoch)>,
+    /// The write, seed and open rules (`rustket_core::cache::account`).
+    core: AccountCache,
     /// The persisted outbox was put back into the workspace.
     outbox_restored: bool,
     /// What the outbox looked like when last written.
@@ -193,17 +177,6 @@ pub struct ServerCache {
     /// No queued message is sent before this (UTC ms; after a transient
     /// failure).
     retry_at: Option<i64>,
-    /// The `THREAD_INDEX` revision last written.
-    threads_rev: Option<u64>,
-    /// When the thread data was last written.
-    threads_written: Option<Instant>,
-    /// The `LATER` revision last written.
-    later_rev: Option<u64>,
-    /// When the Later data was last written.
-    later_written: Option<Instant>,
-    /// Later's messages as last written ([`later_key`]):
-    /// later writes carry only the ones that changed.
-    later_keys: HashMap<String, u64>,
 }
 
 impl ServerCache {
@@ -224,30 +197,33 @@ impl ServerCache {
 
     /// The next pass writes everything shown, as if nothing was written.
     fn write_all_again(&mut self) {
-        self.captured.clear();
-        self.needs_full = true;
+        self.core.rewrite_all();
         self.outbox_sig = None;
-        self.later_keys.clear();
     }
 
     /// The open cache (searches read it).
     pub fn handle(&self) -> Option<&CacheHandle> {
-        self.handle.as_ref()
+        self.core.handle()
     }
 
     pub fn is_open(&self) -> bool {
-        self.handle.is_some()
+        self.core.is_open()
     }
 
     /// Whether the cache is being opened for an account.
     pub fn is_opening(&self) -> bool {
-        self.opening.is_some()
+        self.core.is_opening()
+    }
+
+    /// When the shown cache was written (Unix ms).
+    pub fn saved_at(&self) -> Option<i64> {
+        self.core.saved_at()
     }
 
     /// Whether the outbox (and scheduled messages) of this account are kept
     /// on disk: caching is on and opening did not fail.
     pub fn persists(&self, caches: &Caches) -> bool {
-        caches.enabled() && self.failed_for.is_none()
+        caches.enabled() && !self.core.open_failed()
     }
 
     /// Whether a message waits to be sent automatically.
@@ -314,11 +290,6 @@ pub(crate) fn online(s: &ServerState) -> bool {
         && *s.workspace.connection() == ConnectionState::Connected
 }
 
-/// Data in the workspace came from the server in this session.
-fn live(ws: &Workspace) -> bool {
-    ws.last_sync().is_some() && !ws.from_cache()
-}
-
 /// Pending messages hold the plaintext until they are encrypted at send
 /// time, so only those of rooms known to be unencrypted are persisted. One
 /// read from disk stays while its room is not known yet (the cached rooms
@@ -354,357 +325,48 @@ pub fn after_update(
         // No cache: queued messages (due scheduled ones) still go out.
         return send_queued(s);
     };
-    let Some(user) = s.credentials.as_ref().map(|c| c.user_id.clone()) else {
-        return Task::none();
-    };
-    if s.cache.user.as_deref() != Some(user.as_str()) {
-        if s.cache.opening.as_deref() == Some(user.as_str()) {
-            return Task::none();
+    let user = s.credentials.as_ref().map(|c| c.user_id.clone());
+    match s.cache.core.pass(base, &s.id, user.as_deref(), last_room) {
+        Pass::SignedOut | Pass::Opening => return Task::none(),
+        Pass::Failed => return send_queued(s),
+        Pass::Open(req) => {
+            // Another account (or the first pass): nothing of the old state
+            // is kept, the outbox's either.
+            let core = std::mem::take(&mut s.cache.core);
+            s.cache = ServerCache {
+                core,
+                ..Default::default()
+            };
+            let sid = s.id.clone();
+            let user = req.user.clone();
+            return Task::perform(
+                CacheHandle::open(req.dir, req.user, req.preload),
+                move |r| {
+                    wrap(Msg::Opened(
+                        sid.clone(),
+                        user.clone(),
+                        Box::new(r.map_err(|e| e.to_string())),
+                    ))
+                },
+            );
         }
-        if s.cache.failed_for.as_deref() == Some(user.as_str()) {
-            return send_queued(s);
+        Pass::Ready { rewrote } => {
+            if rewrote {
+                // A dropped batch: the outbox is written again too.
+                s.cache.outbox_sig = None;
+            }
         }
-        s.cache = ServerCache {
-            opening: Some(user.clone()),
-            ..Default::default()
-        };
-        let dir = server_dir(base, &s.id);
-        let preload = last_room.map(TimelineKey::room);
-        let sid = s.id.clone();
-        return Task::perform(CacheHandle::open(dir, user.clone(), preload), move |r| {
-            wrap(Msg::Opened(
-                sid.clone(),
-                user.clone(),
-                Box::new(r.map_err(|e| e.to_string())),
-            ))
-        });
     }
-    let Some(handle) = s.cache.handle.clone() else {
-        return Task::none();
-    };
-    if handle.take_write_failed() {
-        // A dropped batch: everything is written again.
-        s.cache.write_all_again();
-    }
-    let mut batch = Batch::default();
-    if live(&s.workspace) {
-        let full = std::mem::take(&mut s.cache.needs_full);
-        collect_documents(&s.workspace, full, &mut batch);
-        collect_timelines(&s.workspace, &mut s.cache, full, &mut batch);
-        collect_threads(s, full, Instant::now(), &mut batch);
-        collect_later(s, full, Instant::now(), &mut batch);
-    }
+    let threads = |ws: &Workspace| crate::workspace::threads::cached_threads(ws, &s.threads);
+    let mut batch = s
+        .cache
+        .core
+        .collect(&s.workspace, Instant::now(), Some(&threads));
     collect_outbox(s, &mut batch);
-    handle.write(batch);
-    let seeds = ask_seeds(s, &handle);
+    s.cache.core.write(batch);
+    let seeds = ask_seeds(s);
     let sends = send_queued(s);
     Task::batch([seeds, sends])
-}
-
-/// The sidebar's thread data (once the workspace is live) when it changed,
-/// at most every [`THREADS_WRITE_INTERVAL`] (right away with a full write).
-/// Changes are seen by revision: they may be marked after this pass took
-/// the workspace's pending changes (the thread config is applied later).
-fn collect_threads(s: &mut ServerState, full: bool, now: Instant, batch: &mut Batch) {
-    if !live(&s.workspace) {
-        return;
-    }
-    let rev = s.workspace.revision(Dirty::THREAD_INDEX);
-    let changed = s.cache.threads_rev != Some(rev);
-    let due = s
-        .cache
-        .threads_written
-        .is_none_or(|t| now.duration_since(t) >= THREADS_WRITE_INTERVAL);
-    if !full && !(changed && due) {
-        return;
-    }
-    s.cache.threads_rev = Some(rev);
-    s.cache.threads_written = Some(now);
-    batch.threads = Some(crate::workspace::threads::cached_threads(
-        &s.workspace,
-        &s.threads,
-    ));
-}
-
-/// The Later view's data ([`cached_later`]) once the workspace is live,
-/// when it changed, at most every [`THREADS_WRITE_INTERVAL`] (right away
-/// with a full write).
-fn collect_later(s: &mut ServerState, full: bool, now: Instant, batch: &mut Batch) {
-    if !live(&s.workspace) {
-        return;
-    }
-    let rev = s.workspace.revision(Dirty::LATER);
-    let changed = s.cache.later_rev != Some(rev);
-    let due = s
-        .cache
-        .later_written
-        .is_none_or(|t| now.duration_since(t) >= THREADS_WRITE_INTERVAL);
-    if !full && !(changed && due) {
-        return;
-    }
-    s.cache.later_rev = Some(rev);
-    s.cache.later_written = Some(now);
-    batch.later = Some(later_write(&s.workspace, &mut s.cache.later_keys, full));
-}
-
-/// A hash of everything of `m` a Later write keeps that changes: a write
-/// carries the messages whose hash changed.
-fn later_key(m: &rocketchat::models::Message) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    m.id.hash(&mut h);
-    m.updated_at.map(|d| d.timestamp_millis()).hash(&mut h);
-    m.msg.hash(&mut h);
-    m.e2e.hash(&mut h);
-    m.tcount.hash(&mut h);
-    m.tlm.map(|d| d.timestamp_millis()).hash(&mut h);
-    m.dcount.hash(&mut h);
-    m.pinned.hash(&mut h);
-    m.starred.as_ref().map(Vec::len).hash(&mut h);
-    m.temp.hash(&mut h);
-    if let Some(r) = &m.reactions {
-        for (k, v) in r {
-            k.hash(&mut h);
-            v.usernames.hash(&mut h);
-        }
-    }
-    m.replies.hash(&mut h);
-    h.finish()
-}
-
-/// The Later write: everything (`full`, or nothing written yet), else
-/// the messages that changed since the last write and the ones gone.
-fn later_write(
-    ws: &Workspace,
-    written: &mut HashMap<String, u64>,
-    full: bool,
-) -> rustket_core::cache::CachedLater {
-    let idx = ws.later_index();
-    let keys: HashMap<String, u64> = idx
-        .starred()
-        .chain(idx.copies())
-        .map(|m| (m.id.clone(), later_key(m)))
-        .collect();
-    if full || written.is_empty() {
-        *written = keys;
-        return cached_later(ws);
-    }
-    let mut l = cached_later_scans(ws);
-    l.delta = true;
-    l.messages = idx
-        .starred()
-        .chain(idx.copies())
-        .filter(|m| written.get(&m.id) != keys.get(&m.id))
-        .cloned()
-        .collect();
-    l.removed = written
-        .keys()
-        .filter(|id| !keys.contains_key(*id))
-        .cloned()
-        .collect();
-    *written = keys;
-    l
-}
-
-/// The rooms' Later scans, no messages. A room with a starred message
-/// dropped for the index's byte budget is written as never scanned: the
-/// stand-ins are not stored, so after a restart that room is scanned again
-/// at once (which rebuilds them) and none of its Later entries reads as an
-/// orphan before that.
-fn cached_later_scans(ws: &Workspace) -> rustket_core::cache::CachedLater {
-    let idx = ws.later_index();
-    let dropped: HashSet<&str> = idx.dropped().map(|(_, d)| d.rid.as_str()).collect();
-    rustket_core::cache::CachedLater {
-        scans: idx
-            .scans()
-            .map(|(rid, s)| {
-                let kept = !dropped.contains(rid);
-                rustket_core::cache::CachedLaterScan {
-                    rid: rid.to_owned(),
-                    scanned_at: s.scanned_at.filter(|_| kept),
-                    scanned_lm: s.lm.filter(|_| kept),
-                }
-            })
-            .collect(),
-        ..Default::default()
-    }
-}
-
-/// What the Later index holds: starred messages, reminder copies and the
-/// rooms' scans (messages pass `sanitize` when written).
-pub fn cached_later(ws: &Workspace) -> rustket_core::cache::CachedLater {
-    let idx = ws.later_index();
-    rustket_core::cache::CachedLater {
-        messages: idx.starred().chain(idx.copies()).cloned().collect(),
-        ..cached_later_scans(ws)
-    }
-}
-
-fn full_state(ws: &Workspace) -> CachedState {
-    CachedState {
-        me: ws.me().cloned(),
-        server_info: ws.server_info().cloned(),
-        settings: settings(ws),
-        permissions: permissions(ws),
-        roles: ws.roles().values().cloned().collect(),
-        subscriptions: ws.rooms().values().filter_map(|e| e.sub.clone()).collect(),
-        rooms: ws
-            .rooms()
-            .values()
-            .filter(|e| e.sub.is_some())
-            .filter_map(|e| e.room.clone())
-            .collect(),
-        custom_emoji: ws.emoji().custom().cloned().collect(),
-        custom_statuses: ws.custom_statuses().cloned().collect(),
-        saved_at: None,
-        // Written separately (`collect_threads`, `collect_later`).
-        threads: Default::default(),
-        later: Default::default(),
-        // Written beside it (`collect_documents`): a full write of the
-        // documents leaves the stored copies alone.
-        service_copies: Vec::new(),
-    }
-}
-
-fn permissions(ws: &Workspace) -> Vec<Permission> {
-    ws.permissions()
-        .iter()
-        .map(|(id, roles)| Permission {
-            id: id.clone(),
-            roles: roles.clone(),
-            updated_at: None,
-        })
-        .collect()
-}
-
-/// Documents of the changed areas (all of them after an initial load).
-fn collect_documents(ws: &Workspace, full: bool, batch: &mut Batch) {
-    let ch: &Changes = ws.pending_changes();
-    // The service copies go with the room rows that changed them (one
-    // batch, one transaction); a full write carries them too.
-    if full || ch.areas.contains(Dirty::SERVICE) {
-        batch.service_copies = Some(
-            ws.service_copies()
-                .map(|(rid, f)| (rid.to_owned(), f.clone()))
-                .collect(),
-        );
-    }
-    if full || ch.areas.contains(Dirty::ALL) {
-        batch.full = Some(Box::new(full_state(ws)));
-        return;
-    }
-    let a = ch.areas;
-    if a.contains(Dirty::ME) {
-        batch.me = ws.me().cloned();
-    }
-    if a.contains(Dirty::SERVER_INFO) {
-        batch.server_info = ws.server_info().cloned();
-    }
-    if a.contains(Dirty::SETTINGS) {
-        batch.settings = Some(settings(ws));
-    }
-    if a.contains(Dirty::PERMISSIONS) {
-        batch.permissions = Some(permissions(ws));
-    }
-    if a.contains(Dirty::ROLES) {
-        batch.roles = Some(ws.roles().values().cloned().collect());
-    }
-    if a.contains(Dirty::EMOJI) {
-        batch.custom_emoji = Some(ws.emoji().custom().cloned().collect());
-    }
-    if a.contains(Dirty::CUSTOM_STATUSES) {
-        batch.custom_statuses = Some(ws.custom_statuses().cloned().collect());
-    }
-    if a.contains(Dirty::ROOMS) {
-        for rid in &ch.rooms {
-            // Previewed rooms (no subscription) are not kept.
-            let entry = ws.room(rid).filter(|e| e.sub.is_some());
-            batch.rooms.push((
-                rid.clone(),
-                entry.and_then(|e| e.sub.clone()),
-                entry.and_then(|e| e.room.clone()),
-            ));
-        }
-    }
-}
-
-/// Public settings only: the workspace never takes private ones
-/// (`Workspace::apply_setting_event`).
-fn settings(ws: &Workspace) -> Vec<Setting> {
-    ws.settings()
-        .iter()
-        .map(|(id, value)| Setting {
-            id: id.to_owned(),
-            value: value.clone(),
-            ..Default::default()
-        })
-        .collect()
-}
-
-/// The newest messages of a loaded timeline (oldest first): at most
-/// [`MESSAGES_PER_TIMELINE`] and [`FLUSH_BYTES_PER_TIMELINE`], at least one.
-fn newest(t: &Timeline) -> Vec<RcMessage> {
-    let mut bytes = 0;
-    let mut out: Vec<RcMessage> = t
-        .iter()
-        .rev()
-        .filter(|i| !i.is_pending())
-        .take(MESSAGES_PER_TIMELINE)
-        .take_while(|i| {
-            let first = bytes == 0;
-            bytes += i.message.held_bytes();
-            first || bytes <= FLUSH_BYTES_PER_TIMELINE
-        })
-        .map(|i| i.message.clone())
-        .collect();
-    out.reverse();
-    out
-}
-
-/// Loaded timelines of joined rooms that changed since they were last
-/// written.
-fn collect_timelines(ws: &Workspace, cache: &mut ServerCache, full: bool, batch: &mut Batch) {
-    let ch = ws.pending_changes();
-    let joined = |rid: &str| ws.room(rid).is_some_and(|e| e.sub.is_some());
-    let rooms: Vec<String> = if full {
-        ws.rooms_with_timelines().into_iter().collect()
-    } else {
-        ch.timelines.iter().cloned().collect()
-    };
-    for rid in rooms {
-        let Some(t) = ws.timeline(&rid) else { continue };
-        if !t.pagination.loaded || !joined(&rid) {
-            continue;
-        }
-        let key = TimelineKey::room(rid.as_str());
-        let sig = (t.epoch(), t.version());
-        if cache.captured.get(&key) == Some(&sig) {
-            continue;
-        }
-        cache.captured.insert(key.clone(), sig);
-        batch.timelines.push(CachedTimeline {
-            key,
-            parent: None,
-            messages: newest(t),
-        });
-    }
-    for tmid in &ch.threads {
-        let Some(t) = ws.thread(tmid) else { continue };
-        if !t.pagination.loaded || !joined(t.rid()) {
-            continue;
-        }
-        let key = TimelineKey::thread(t.rid(), tmid.as_str());
-        let sig = (t.epoch(), t.version());
-        if cache.captured.get(&key) == Some(&sig) {
-            continue;
-        }
-        cache.captured.insert(key.clone(), sig);
-        batch.timelines.push(CachedTimeline {
-            key,
-            parent: t.parent().cloned(),
-            messages: newest(t),
-        });
-    }
 }
 
 /// Persists the outbox when it changed. Messages that appear while the
@@ -793,29 +455,12 @@ fn collect_outbox(s: &mut ServerState, batch: &mut Batch) {
 
 /// While the server is not reachable (or the cache is shown), timelines
 /// opened without their first page get their cached messages.
-fn ask_seeds(s: &mut ServerState, handle: &CacheHandle) -> Task<Message> {
-    let ws = &s.workspace;
-    if !(ws.from_cache() || *ws.connection() != ConnectionState::Connected) {
+fn ask_seeds(s: &mut ServerState) -> Task<Message> {
+    let Some(handle) = s.cache.core.handle().cloned() else {
         return Task::none();
-    }
-    let ch = ws.pending_changes();
-    let mut wanted: Vec<(TimelineKey, Epoch)> = Vec::new();
-    let unloaded = |t: &Timeline| !t.pagination.loaded && !t.has_seeded();
-    for rid in &ch.timelines {
-        if let Some(t) = ws.timeline(rid).filter(|t| unloaded(t)) {
-            wanted.push((TimelineKey::room(rid.as_str()), t.epoch()));
-        }
-    }
-    for tmid in &ch.threads {
-        if let Some(t) = ws.thread(tmid).filter(|t| unloaded(t)) {
-            wanted.push((TimelineKey::thread(t.rid(), tmid.as_str()), t.epoch()));
-        }
-    }
+    };
     let mut tasks = Vec::new();
-    for (key, epoch) in wanted {
-        if !s.cache.seed_asked.insert((key.clone(), epoch)) {
-            continue;
-        }
+    for SeedAsk { key, epoch } in s.cache.core.seeds_wanted(&s.workspace) {
         let (h, sid) = (handle.clone(), s.id.clone());
         let k = key.clone();
         tasks.push(Task::perform(
@@ -997,17 +642,7 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Message> {
             let Some(s) = app.servers.get_mut(&sid) else {
                 return Task::none();
             };
-            let ws = &mut s.workspace;
-            let current = match &key.tmid {
-                None => ws.timeline(&key.rid).map(Timeline::epoch),
-                Some(tmid) => ws.thread(tmid).map(Timeline::epoch),
-            };
-            if current == Some(epoch) {
-                let CachedTimeline {
-                    parent, messages, ..
-                } = *t;
-                ws.seed_cached_messages(&key.rid, key.tmid.as_deref(), parent, messages);
-            }
+            apply_seed(&mut s.workspace, &SeedAsk { key, epoch }, *t);
             Task::none()
         }
         Msg::Sent(sid, generation, r) => {
@@ -1115,7 +750,7 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Message> {
             // What is shown is written again in full (the outbox too), after
             // the clear on each writer's queue; also after a partial failure.
             for s in app.servers.values_mut() {
-                if s.cache.handle.is_some() {
+                if s.cache.is_open() {
                     s.cache.write_all_again();
                 }
             }
@@ -1136,55 +771,56 @@ fn on_opened(
 ) -> Task<Message> {
     let last_room = app.config.server(&sid).and_then(|e| e.last_room.clone());
     let active = app.active.as_ref() == Some(&sid);
-    let current = app.servers.get(&sid).is_some_and(|s| {
-        s.cache.opening.as_deref() == Some(user.as_str())
-            && s.credentials.as_ref().map(|c| c.user_id.as_str()) == Some(user.as_str())
-    });
-    if !current {
+    let dir = app.offline.base.as_ref().map(|b| server_dir(b, &sid));
+    let outcome = match app.servers.get_mut(&sid) {
+        Some(s) => {
+            let signed_in = s.credentials.as_ref().map(|c| c.user_id.clone());
+            s.cache.core.opened(
+                &mut s.workspace,
+                user,
+                signed_in.as_deref(),
+                r,
+                dir.as_deref(),
+                &mut app.offline.purged,
+            )
+        }
+        // Removed meanwhile.
+        None => OpenOutcome::Stale {
+            destroy: app.offline.purged.stale_open(dir.as_deref(), r),
+        },
+    };
+    let restored = match outcome {
         // Signed out, removed or another account meanwhile: the handle is
         // dropped; a cache purged while it was opening is deleted again
         // (the open may have recreated it).
-        let dir = app.offline.base.as_ref().map(|b| server_dir(b, &sid));
-        if let (Some(dir), Ok(o)) = (dir, r)
-            && app.offline.purged.remove(&dir)
-        {
-            return Task::perform(o.handle.destroy(), |r| {
+        OpenOutcome::Stale { destroy: Some(h) } => {
+            return Task::perform(h.destroy(), |r| {
                 if let Err(e) = r {
                     tracing::warn!(error = %e, "cannot delete the offline cache");
                 }
                 Message::Noop
             });
         }
-        return Task::none();
-    }
-    let Some(s) = app.servers.get_mut(&sid) else {
-        return Task::none();
-    };
-    s.cache.opening = None;
-    let o = match r {
-        Ok(o) => o,
-        Err(e) => {
+        OpenOutcome::Stale { destroy: None } => return Task::none(),
+        OpenOutcome::Failed(e) => {
             tracing::warn!(server = %sid, error = %e, "offline cache unavailable");
-            s.cache.failed_for = Some(user);
             return Task::none();
         }
+        OpenOutcome::Ready(r) => *r,
     };
-    if let Some(path) = &o.report.moved_aside {
+    if let Some(path) = &restored.moved_aside {
         tracing::warn!(path = %path.display(), "unusable offline cache moved aside");
     }
-    let Opened {
-        handle,
-        state,
+    let Restored {
+        shown,
         outbox,
         interrupted_uploads,
         preloaded,
-        report: _,
-    } = o;
-    s.cache.handle = Some(handle);
-    s.cache.user = Some(user);
-    s.cache.needs_full = true;
-    s.cache.saved_at = state.saved_at;
-    let shown = !state.is_empty() && s.workspace.apply_cached(state);
+        moved_aside: _,
+    } = restored;
+    let Some(s) = app.servers.get_mut(&sid) else {
+        return Task::none();
+    };
     restore_outbox(s, outbox);
     let mut tasks = Vec::new();
     if !interrupted_uploads.is_empty() {
@@ -1302,26 +938,13 @@ pub fn purge(app: &mut App, sid: &ServerId) -> Task<Message> {
         .get_mut(sid)
         .map(|s| std::mem::take(&mut s.cache))
         .unwrap_or_default();
-    if cache.handle.is_none() && cache.opening.is_some() {
-        app.offline.purged.insert(dir.clone());
-    }
-    let handle = cache.handle;
-    Task::perform(
-        async move {
-            match handle {
-                Some(h) => h.destroy().await,
-                None => tokio::task::spawn_blocking(move || rustket_core::cache::destroy(&dir))
-                    .await
-                    .unwrap_or_else(|e| Err(std::io::Error::other(e))),
-            }
-        },
-        |r| {
-            if let Err(e) = r {
-                tracing::warn!(error = %e, "cannot delete the offline cache");
-            }
-            Message::Noop
-        },
-    )
+    let job = cache.core.into_purge(dir, &mut app.offline.purged);
+    Task::perform(job.run(), |r| {
+        if let Err(e) = r {
+            tracing::warn!(error = %e, "cannot delete the offline cache");
+        }
+        Message::Noop
+    })
 }
 
 /// Settings → Storage → "Clear": every server's cached data (unsent
@@ -1335,11 +958,11 @@ pub fn clear_all(app: &mut App) -> Task<Message> {
     let mut handles = Vec::new();
     let mut closed = Vec::new();
     for s in app.servers.values_mut() {
-        match s.cache.handle.clone() {
+        match s.cache.handle().cloned() {
             // Written again in full once cleared (`Msg::Cleared`): a full
             // write queued now would land before the clear.
             Some(h) => handles.push(h),
-            None if s.cache.opening.is_none() => closed.push(server_dir(&base, &s.id)),
+            None if !s.cache.is_opening() => closed.push(server_dir(&base, &s.id)),
             None => {}
         }
     }
@@ -1395,24 +1018,18 @@ pub fn size_task(app: &App) -> Task<Message> {
 /// kept current live is current now).
 fn quit_batch(s: &ServerState) -> Batch {
     let names = crate::room::upload::running_names(s.id.as_str());
-    let threads = live(&s.workspace)
-        .then(|| crate::workspace::threads::cached_threads(&s.workspace, &s.threads));
-    let later = live(&s.workspace).then(|| cached_later(&s.workspace));
     Batch {
         interrupted_uploads: (!names.is_empty()).then_some(names),
-        threads,
-        later,
-        ..Default::default()
+        ..suspend_batch(s)
     }
 }
 
-/// What a suspension writes: what quitting writes, without the running
-/// uploads (the app names them at once; they were not cut by a quit).
+/// What a suspension writes (`AccountCache::close`): what quitting writes,
+/// without the running uploads (the app names them at once; they were not
+/// cut by a quit).
 fn suspend_batch(s: &ServerState) -> Batch {
-    Batch {
-        interrupted_uploads: None,
-        ..quit_batch(s)
-    }
+    let threads = |ws: &Workspace| crate::workspace::threads::cached_threads(ws, &s.threads);
+    AccountCache::final_batch(&s.workspace, Some(&threads))
 }
 
 /// Closes a server's cache without deleting it (the policy suspended the
@@ -1422,9 +1039,8 @@ fn suspend_batch(s: &ServerState) -> Batch {
 pub fn close(s: &mut ServerState) {
     let mut cache = std::mem::take(&mut s.cache);
     cache.abort_sends();
-    if let Some(h) = &cache.handle {
-        h.write(suspend_batch(s));
-    }
+    let threads = |ws: &Workspace| crate::workspace::threads::cached_threads(ws, &s.threads);
+    cache.core.close(&s.workspace, Some(&threads));
 }
 
 /// The app quits: running uploads are recorded (reported on the next
@@ -1432,7 +1048,7 @@ pub fn close(s: &mut ServerState) {
 /// (bounded wait).
 pub fn on_quit(app: &App) {
     for s in app.servers.values() {
-        let Some(h) = &s.cache.handle else { continue };
+        let Some(h) = s.cache.handle() else { continue };
         h.write(quit_batch(s));
         if !h.flush_blocking(QUIT_FLUSH) {
             tracing::warn!(server = %s.id, "offline cache not flushed before quitting");

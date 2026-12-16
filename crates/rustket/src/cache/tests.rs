@@ -6,31 +6,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
 
-/// A timeline write takes the newest messages up to
-/// [`FLUSH_BYTES_PER_TIMELINE`] (at least the newest one), not all of
-/// [`MESSAGES_PER_TIMELINE`] whatever they weigh; pending ones stay out.
-#[test]
-fn newest_stops_at_the_byte_budget_and_keeps_one() {
-    let at = |id: &str, ms: i64, mib: u32| RcMessage {
-        id: id.into(),
-        rid: "r".into(),
-        ts: rocketchat::RcDate::from_millis(ms),
-        weight: mib * 1024 * 1024,
-        ..Default::default()
-    };
-    let mut t = Timeline::new_room("r");
-    t.extend((0..10).map(|n| at(&format!("m{n}"), 1000 + n, 3)));
-    t.insert_pending(at("p", 5000, 30));
-    let ids: Vec<String> = newest(&t).into_iter().map(|m| m.id).collect();
-    assert_eq!(ids, ["m5", "m6", "m7", "m8", "m9"]);
-    t.extend([at("big", 2000, 40)]);
-    let ids: Vec<String> = newest(&t).into_iter().map(|m| m.id).collect();
-    assert_eq!(ids, ["big"]);
-    let mut light = Timeline::new_room("r");
-    light.extend((0..150).map(|n| at(&format!("l{n}"), 1000 + n, 0)));
-    assert_eq!(newest(&light).len(), MESSAGES_PER_TIMELINE);
-}
-
 /// A blip at the due time of an unattended message (scheduled, written
 /// offline) is tried again with a growing wait; a refusal is not.
 #[test]
@@ -219,9 +194,14 @@ fn collect(
     full: bool,
     at: Instant,
 ) -> Option<rustket_core::cache::CachedThreads> {
-    let mut batch = Batch::default();
-    collect_threads(s, full, at, &mut batch);
-    batch.threads
+    if full && live(&s.workspace) {
+        s.cache.core.rewrite_all();
+    }
+    let threads = |ws: &Workspace| crate::workspace::threads::cached_threads(ws, &s.threads);
+    s.cache
+        .core
+        .collect(&s.workspace, at, Some(&threads))
+        .threads
 }
 
 /// A signed-in server with unencrypted room `a`, its outbox restored.
@@ -250,88 +230,6 @@ fn room_a_server() -> ServerState {
     });
     s.cache.outbox_restored = true;
     s
-}
-
-/// The service copies are written when they change, in the batch of
-/// the room rows that changed them, and with every full write; a row
-/// that changes without changing them (the room turned unreadable)
-/// leaves the stored copies alone.
-#[test]
-fn service_copies_go_out_with_the_rows_that_changed_them() {
-    use rocketchat::models::{RoomType, ServiceFields, Subscription, UserRef};
-    use rustket_core::workspace::Change;
-    let me = UserRef {
-        id: "me".into(),
-        username: Some("me".into()),
-        name: None,
-    };
-    let mut user = rocketchat::models::User {
-        id: "me".into(),
-        username: Some("me".into()),
-        ..Default::default()
-    };
-    user.settings = serde_json::from_value(serde_json::json!({
-        "preferences": { "dontAskAgainList": [
-            { "action": "rustket-service-room:svc", "label": "Rustket sync" },
-        ] },
-    }))
-    .unwrap();
-    let fields = ServiceFields::new("me");
-    let svc = |readable: bool| {
-        let cf = readable.then(|| fields.to_custom_fields());
-        let mut sub = Subscription {
-            id: "sub-svc".into(),
-            rid: "svc".into(),
-            name: "rustket-sync-me".into(),
-            t: RoomType::Private,
-            u: me.clone(),
-            roles: Some(vec!["owner".into()]),
-            custom_fields: cf.clone(),
-            ..Default::default()
-        };
-        sub.bounded.custom_fields_dropped = !readable;
-        let mut room = rocketchat::models::Room {
-            id: "svc".into(),
-            t: RoomType::Private,
-            u: Some(me.clone()),
-            users_count: Some(1),
-            custom_fields: cf,
-            ..Default::default()
-        };
-        room.bounded.custom_fields_dropped = !readable;
-        (sub, room)
-    };
-    let mut ws = Workspace::new();
-    ws.apply_me(user);
-    ws.take_changes();
-    let (sub, room) = svc(true);
-    ws.apply_subscription(Change::Inserted, sub);
-    ws.apply_room(Change::Inserted, room);
-    let mut batch = Batch::default();
-    collect_documents(&ws, false, &mut batch);
-    assert_eq!(
-        batch.service_copies,
-        Some(vec![("svc".into(), fields.clone())])
-    );
-    assert!(
-        batch
-            .rooms
-            .iter()
-            .any(|(rid, s, _)| rid == "svc" && s.is_some())
-    );
-    ws.take_changes();
-    let (sub, room) = svc(false);
-    ws.apply_subscription(Change::Updated, sub);
-    ws.apply_room(Change::Updated, room);
-    assert!(ws.service_data_unreadable());
-    let mut batch = Batch::default();
-    collect_documents(&ws, false, &mut batch);
-    assert!(batch.rooms.iter().any(|(rid, _, _)| rid == "svc"));
-    assert_eq!(batch.service_copies, None);
-    let mut batch = Batch::default();
-    collect_documents(&ws, true, &mut batch);
-    assert!(batch.full.is_some());
-    assert_eq!(batch.service_copies.map(|c| c.len()), Some(1));
 }
 
 #[test]
@@ -445,19 +343,6 @@ fn thread_data_is_written_live_and_throttled() {
 }
 
 #[test]
-fn writing_all_again_rewrites_later_in_full() {
-    let mut s = thread_server();
-    go_live(&mut s);
-    s.cache.later_keys.insert("gone".into(), 1);
-    s.cache.captured.insert(TimelineKey::room("a"), ((1, 1), 1));
-    s.cache.write_all_again();
-    assert!(s.cache.needs_full && s.cache.captured.is_empty());
-    let l = later_write(&s.workspace, &mut s.cache.later_keys, false);
-    assert!(!l.delta, "a full Later write, not a delta");
-    assert!(l.removed.is_empty());
-}
-
-#[test]
 fn quitting_writes_the_thread_data_once_live() {
     let mut s = thread_server();
     assert!(quit_batch(&s).threads.is_none());
@@ -559,7 +444,7 @@ async fn queued_messages_go_out_in_order_one_at_a_time() {
 // a real cache on disk (they move into the core; these tests stay). ---
 
 use rocketchat::models::{Paginated, Room, Subscription, User, UserRef};
-use rustket_core::cache::CacheDb;
+use rustket_core::cache::{CacheDb, CachedState};
 use rustket_core::secrets::{MemoryStore, SecretBackend, SwitchableStore};
 use rustket_core::sync::InitialData;
 use rustket_core::workspace::Change;
@@ -1100,9 +985,10 @@ async fn before_the_initial_load_only_the_outbox_is_written() {
 #[test]
 fn later_is_written_when_changed_at_most_every_minute_and_as_a_delta() {
     let later = |s: &mut ServerState, full: bool, now: Instant| {
-        let mut batch = Batch::default();
-        collect_later(s, full, now, &mut batch);
-        batch.later
+        if full && live(&s.workspace) {
+            s.cache.core.rewrite_all();
+        }
+        s.cache.core.collect(&s.workspace, now, None).later
     };
     let ids = |l: &rustket_core::cache::CachedLater| {
         let mut ids: Vec<String> = l.messages.iter().map(|m| m.id.clone()).collect();
