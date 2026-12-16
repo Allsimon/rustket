@@ -46,6 +46,7 @@ import io.github.sokolcloud.rustket.app.OpenThreadList
 import io.github.sokolcloud.rustket.app.QuoteDraft
 import io.github.sokolcloud.rustket.app.SavedEdit
 import io.github.sokolcloud.rustket.app.SavedNav
+import io.github.sokolcloud.rustket.app.SettingsEdits
 import io.github.sokolcloud.rustket.app.ThreadQuery
 import io.github.sokolcloud.rustket.app.text
 import io.github.sokolcloud.rustket.ffi.ConnectionState
@@ -166,6 +167,8 @@ class MainActivity : ComponentActivity() {
                 outState.putBoolean(KEY_NEW_BROADCAST, f.broadcast)
             }
         }
+        // The room's settings form on top: the user's edits (the form's own field texts), nothing else of the room.
+        nav.settings?.let { e -> putSettings(outState, e) }
         // The same of the thread on screen, which has a composer of its own.
         nav.thread?.let { t ->
             outState.putString(KEY_THREAD_DRAFT, DraftRules.forSavedState(core.threadDraft(t)))
@@ -250,7 +253,34 @@ class MainActivity : ComponentActivity() {
             layers = if (server != null && rid != null) readLayers(state, server, state.getStringArray(KEY_BELOW).orEmpty().toList()) else emptyList(),
             searchAll = state.getString(KEY_SEARCH_ALL),
             searchAllText = state.getString(KEY_SEARCH_ALL_TEXT),
+            settings = readSettings(state),
         )
+    }
+
+    private fun putSettings(outState: Bundle, e: SettingsEdits) {
+        e.name?.let { outState.putString(KEY_EDIT_NAME, it) }
+        e.topic?.let { outState.putString(KEY_EDIT_TOPIC, it) }
+        e.announcement?.let { outState.putString(KEY_EDIT_ANNOUNCEMENT, it) }
+        e.description?.let { outState.putString(KEY_EDIT_DESCRIPTION, it) }
+        e.private?.let { outState.putBoolean(KEY_EDIT_PRIVATE, it) }
+        e.readOnly?.let { outState.putBoolean(KEY_EDIT_READ_ONLY, it) }
+        e.reactWhenReadOnly?.let { outState.putBoolean(KEY_EDIT_REACT, it) }
+        e.hideSystemMessages?.let { outState.putBoolean(KEY_EDIT_HIDE_SYSTEM, it) }
+    }
+
+    private fun readSettings(state: Bundle): SettingsEdits? {
+        fun flag(key: String): Boolean? = if (state.containsKey(key)) state.getBoolean(key) else null
+        val e = SettingsEdits(
+            name = state.getString(KEY_EDIT_NAME),
+            topic = state.getString(KEY_EDIT_TOPIC),
+            announcement = state.getString(KEY_EDIT_ANNOUNCEMENT),
+            description = state.getString(KEY_EDIT_DESCRIPTION),
+            private = flag(KEY_EDIT_PRIVATE),
+            readOnly = flag(KEY_EDIT_READ_ONLY),
+            reactWhenReadOnly = flag(KEY_EDIT_REACT),
+            hideSystemMessages = flag(KEY_EDIT_HIDE_SYSTEM),
+        )
+        return e.takeUnless { it.isEmpty }
     }
 
     private fun readCreate(state: Bundle): OpenNew? {
@@ -402,6 +432,14 @@ private const val KEY_NEW_MEMBERS = "nav.new.members"
 private const val KEY_NEW_MEMBER_TITLES = "nav.new.member_titles"
 private const val KEY_NEW_READ_ONLY = "nav.new.read_only"
 private const val KEY_NEW_BROADCAST = "nav.new.broadcast"
+private const val KEY_EDIT_NAME = "nav.edit.name"
+private const val KEY_EDIT_TOPIC = "nav.edit.topic"
+private const val KEY_EDIT_ANNOUNCEMENT = "nav.edit.announcement"
+private const val KEY_EDIT_DESCRIPTION = "nav.edit.description"
+private const val KEY_EDIT_PRIVATE = "nav.edit.private"
+private const val KEY_EDIT_READ_ONLY = "nav.edit.read_only"
+private const val KEY_EDIT_REACT = "nav.edit.react_when_read_only"
+private const val KEY_EDIT_HIDE_SYSTEM = "nav.edit.hide_system_messages"
 
 // Prefixes of a composer's keys: the room's ("nav.room.quote_ids", …) and the thread's.
 private const val ROOM = "nav.room."

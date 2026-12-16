@@ -520,6 +520,15 @@ fn try_client(server: &str) -> Option<RestClient> {
 pub struct Rest(pub RestClient);
 
 impl Rest {
+    /// [`Self::login`] that answers `None` where it would panic (for a
+    /// guard's `drop`).
+    pub fn try_login(server: &str, user: &str) -> Option<Self> {
+        let c = try_client(server)?;
+        let (r, u) = (c.clone(), user.to_owned());
+        quietly(async move { r.login_password(&u, &format!("{u}pass"), None).await })?.ok()?;
+        Some(Self(c))
+    }
+
     pub fn login(server: &str, user: &str) -> Self {
         let c = client(server);
         block(
@@ -617,6 +626,59 @@ impl Drop for RoomGuard {
                 std::io::stderr(),
                 "could not delete the test room {}",
                 self.name
+            );
+        }
+    }
+}
+
+/// Removes, when dropped (also when the test fails), the invite links of
+/// room `rid`: the server keeps a link after its room is deleted, and only a
+/// user with the global `create-invite-links` (an admin on the dev server)
+/// may remove it (`listInvites`, `DELETE removeInvite/<id>`). Signs in as
+/// `admin` for it and out again (this token only). Never prints a link.
+pub struct InviteSweep {
+    pub server: String,
+    pub rid: String,
+}
+
+impl Drop for InviteSweep {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+        let rid = self.rid.clone();
+        let swept = Rest::try_login(&self.server, "admin").and_then(|admin| {
+            let c = admin.0.clone();
+            quietly(async move {
+                // A failed list is a failed sweep (said below), never
+                // "nothing to remove".
+                let list: Vec<serde_json::Value> = c
+                    .get("listInvites", &rocketchat::rest::Query::new())
+                    .await
+                    .ok()?;
+                let mut removed = Some(0usize);
+                for invite in list {
+                    if invite["rid"] != rid.as_str() {
+                        continue;
+                    }
+                    let Some(id) = invite["_id"].as_str() else {
+                        continue;
+                    };
+                    let done: Result<serde_json::Value, _> = c
+                        .delete(
+                            &format!("removeInvite/{id}"),
+                            &rocketchat::rest::Query::new(),
+                        )
+                        .await;
+                    removed = removed.zip(done.ok()).map(|(n, _)| n + 1);
+                }
+                removed
+            })
+            .flatten()
+        });
+        if swept.is_none() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "could not remove the invite links of the test room {}",
+                self.rid
             );
         }
     }

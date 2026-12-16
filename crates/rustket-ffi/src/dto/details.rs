@@ -15,6 +15,7 @@ use std::fmt;
 use rocketchat::ServerUrl;
 use rocketchat::models::{FileItem, User, UserRef as RcUserRef, UserSummary};
 use rustket_core::Workspace;
+use rustket_core::room_admin as admin;
 use rustket_core::room_details::{
     self as core, FILE_TYPES, RoomAction, card_server_role, member_row_role,
 };
@@ -22,8 +23,10 @@ use rustket_core::room_list::{self as core_list, Avatar};
 
 use super::account::PresenceStatus;
 use super::attachment::{clean_mime, own_asset};
+use super::people::{MemberActions, member_actions};
 use super::rich::MAX_URL_LEN;
 use super::room_list::{AVATAR_PX, RoomKind, avatar_url, cut_id};
+use super::settings::{ArchiveAction, archive_action};
 use super::text::{MAX_ID_LEN, MAX_LABEL, label, paragraphs, sanitize_bidi};
 use super::timeline::{Author, dm_partner};
 
@@ -116,6 +119,27 @@ pub struct RoomActions {
     /// Leave the room (a member of a channel or private group with the
     /// permission to leave it).
     pub leave: bool,
+    /// Add people to the room (`Room.invite`): a channel or private group,
+    /// with `add-user-to-joined-room` in a room the user is in, or
+    /// `add-user-to-any-c-room` / `add-user-to-any-p-room`.
+    pub invite: bool,
+    /// Get the room's invite link (`Room.invite_link`): a channel or
+    /// private group, with `create-invite-links`.
+    pub invite_link: bool,
+    /// Edit the room's settings (`Room.settings`, `Room.save_settings`): a
+    /// channel or private group, with `edit-room`, whose record the account
+    /// holds (a room known only by the user's subscription is not offered:
+    /// its fields would all be locked); `RoomSettings.locks` says which
+    /// fields.
+    pub edit: bool,
+    /// Archive or unarchive the room (`Room.set_archived`): a channel or
+    /// private group, with `archive-room` / `unarchive-room`.
+    pub archive: ArchiveAction,
+    /// Delete the room (`Room.delete`): `delete-c`, `delete-p` or
+    /// `delete-d` (in a team's room also `delete-team-channel` /
+    /// `delete-team-group` there); never a team's main room or a federated
+    /// room.
+    pub delete: bool,
 }
 
 /// The details of room `rid` as the workspace holds them.
@@ -153,6 +177,11 @@ pub(crate) fn details(ws: &Workspace, url: &ServerUrl, rid: &str, real_names: bo
                 favorite: false,
                 hide: false,
                 leave: false,
+                invite: false,
+                invite_link: false,
+                edit: false,
+                archive: ArchiveAction::NotOffered,
+                delete: false,
             },
         };
     };
@@ -207,6 +236,13 @@ pub(crate) fn details(ws: &Workspace, url: &ServerUrl, rid: &str, real_names: bo
             favorite: allowed(RoomAction::Favorite(true)),
             hide: allowed(RoomAction::Hide),
             leave: allowed(RoomAction::Leave),
+            invite: admin::add_users_offered(ws, rid),
+            invite_link: admin::invite_link_offered(ws, rid),
+            // The facade's own condition beside the rule: without the
+            // room's record every field of `Room.settings` is locked.
+            edit: room.is_some() && admin::Allowed::compute(ws, rid).edit,
+            archive: archive_action(ws, rid),
+            delete: allowed(RoomAction::Delete),
         },
     }
 }
@@ -552,6 +588,11 @@ pub struct UserCard {
     /// The user's offset from UTC in minutes, when they shared it: the
     /// host shows their local time.
     pub utc_offset_min: Option<i32>,
+    /// What the user may do to this person in the room named by `rid`
+    /// (`Room.member_action` on a handle of that room): `None` when no room
+    /// was named, the room is not a channel or a private group, or nothing
+    /// is offered. The role actions need `room_roles`: none without them.
+    pub member: Option<MemberActions>,
     /// It is the signed-in user.
     pub is_me: bool,
     /// The account's own one-to-one room with this user, when it has one
@@ -577,6 +618,7 @@ impl fmt::Debug for UserCard {
             .field("room_roles", &self.room_roles)
             .field("bio_chars", &self.bio.as_ref().map(|s| s.chars().count()))
             .field("utc_offset_min", &self.utc_offset_min)
+            .field("member", &self.member)
             .field("is_me", &self.is_me)
             .field("direct_rid", &self.direct_rid)
             .field("can_message", &self.can_message)
@@ -595,14 +637,15 @@ pub(crate) fn bounded_roles<'a>(roles: impl Iterator<Item = &'a String>) -> Vec<
 }
 
 /// The card of `user` (a `users.info` answer for `asked`), with the user's
-/// roles in the room asked about (`None` when none was, or they could not
-/// be had). `None` when the record has an id longer than 255 bytes, names
+/// roles in the room `rid` asked about (`None` when none was, or they could
+/// not be had) and what may be done to them there. `None` when the record has an id longer than 255 bytes, names
 /// another user, or (asked by id) has no user name of at most 255 bytes.
 pub(crate) fn card(
     ws: &Workspace,
     url: &ServerUrl,
     asked: &UserRef,
     user: &User,
+    rid: Option<&str>,
     room_roles: Option<Vec<String>>,
 ) -> Option<UserCard> {
     if user.id.is_empty() || user.id.len() > MAX_ID_LEN {
@@ -636,6 +679,8 @@ pub(crate) fn card(
     let status_text = core::user_status_text(ws, &user.id, user.status_text.as_deref())
         .map(|s| label(&s, MAX_LABEL))
         .filter(|s| !s.is_empty());
+    let member =
+        rid.and_then(|rid| member_actions(ws, rid, &user.id, username, room_roles.as_deref()));
     Some(UserCard {
         user_id: user.id.clone(),
         username: username.to_owned(),
@@ -645,6 +690,7 @@ pub(crate) fn card(
         status_text,
         roles: bounded_roles(user.roles.iter().flatten().filter(|r| card_server_role(r))),
         room_roles,
+        member,
         bio: user
             .bio
             .as_deref()

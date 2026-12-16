@@ -260,10 +260,7 @@ pub fn menu_entries_counted(
         v.push(item(icon, key, kind));
     }
     // Direct messages do not accept invites (`error-room-type-not-allowed`).
-    let invitable = matches!(room_type, Some(RoomType::Channel | RoomType::Private));
-    if invitable
-        && (permissions::can_add_users(ws, rid) || permissions::can_create_invite_links(ws, rid))
-    {
+    if rustket_core::room_admin::invite_offered(ws, rid) {
         v.push(item(
             Icon::UserPlus,
             "room_header.invite",

@@ -79,6 +79,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sokolcloud.rustket.R
 import io.github.sokolcloud.rustket.app.AccountEntry
+import io.github.sokolcloud.rustket.app.AddPeopleModel
 import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.AttachmentRules
 import io.github.sokolcloud.rustket.app.DetailsEntry
@@ -100,6 +101,7 @@ import io.github.sokolcloud.rustket.app.PanelKind
 import io.github.sokolcloud.rustket.app.RoomAction
 import io.github.sokolcloud.rustket.app.RoomDetailsModel
 import io.github.sokolcloud.rustket.app.RoomFilesModel
+import io.github.sokolcloud.rustket.app.RoomSettingsForm
 import io.github.sokolcloud.rustket.app.RowRules
 import io.github.sokolcloud.rustket.app.Screen
 import io.github.sokolcloud.rustket.app.Shown
@@ -124,7 +126,7 @@ fun PanelBar(core: AppCore, screen: Screen.Panel) {
     val details = (core.panels.collectAsStateWithLifecycle().value[PanelKey(screen.room, PanelKind.DETAILS)] as? RoomDetailsModel)
         ?.state?.collectAsStateWithLifecycle()?.value?.details
     TopAppBar(
-        navigationIcon = { IconButton(onClick = { core.back(screen) }) { Icon(AppIcons.Back, contentDescription = str(R.string.login_back)) } },
+        navigationIcon = { IconButton(onClick = { core.backFrom(screen) }) { Icon(AppIcons.Back, contentDescription = str(R.string.login_back)) } },
         title = {
             Column {
                 val members = if (screen.kind == PanelKind.MEMBERS) {
@@ -166,6 +168,8 @@ fun PanelScreen(core: AppCore, entry: AccountEntry, screen: Screen.Panel, paddin
         }
         PanelKind.FILES -> @Suppress("UNCHECKED_CAST") (model as? RoomFilesModel)?.let { FilesScreen(core, entry, screen, it, padding) }
         PanelKind.MEMBERS -> MembersScreen(core, entry, screen, padding)
+        PanelKind.ADD_PEOPLE -> (model as? AddPeopleModel)?.let { AddPeopleScreen(core, entry, it, padding) }
+        PanelKind.EDIT -> (model as? RoomSettingsForm)?.let { SettingsScreen(core, screen, it, padding) }
     }
 }
 
@@ -221,13 +225,17 @@ private fun DetailsScreen(core: AppCore, entry: AccountEntry, screen: Screen.Pan
                 }
             }
         }
-        val actions = DetailsRules.actions(d)
-        if (actions.isNotEmpty()) item { HorizontalDivider(Modifier.padding(vertical = 8.dp)) }
+        val actions = DetailsRules.actions(d, admin = true)
+        val edit = DetailsRules.edit(d)
+        if (actions.isNotEmpty() || edit) item { HorizontalDivider(Modifier.padding(vertical = 8.dp)) }
+        // The room's settings form, where the facade offers it.
+        if (edit) item(key = "edit") { EntryRow(AppIcons.Edit, str(R.string.room_panel_edit)) { core.openPanel(screen.room, PanelKind.EDIT) } }
         for (a in actions) {
             item(key = a) { ActionRow(a, d, state.busy) { if (DetailsRules.confirms(a)) asking = a else model.run(a) } }
         }
     }
-    asking?.let { a -> ConfirmAction(a, d?.name.orEmpty(), onConfirm = { asking = null; model.run(a) }, onDismiss = { asking = null }) }
+    // A question restored after a process death waits for the details: it names the room.
+    if (d != null) asking?.let { a -> ConfirmAction(a, d.name, onConfirm = { asking = null; model.run(a) }, onDismiss = { asking = null }) }
 }
 
 /** The avatar and the name large, the kind with its marks, the member count. */
@@ -328,11 +336,13 @@ private fun EntryRow(icon: ImageVector, label: String, onClick: () -> Unit) {
 @Composable
 private fun ActionRow(action: RoomAction, d: RoomDetails, busy: RoomAction?, onClick: () -> Unit) {
     val favourite = action == RoomAction.FAVORITE || action == RoomAction.UNFAVORITE
-    val color = if (action == RoomAction.LEAVE) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+    val color = if (DetailsRules.destructive(action)) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
     val icon = when (action) {
         RoomAction.FAVORITE, RoomAction.UNFAVORITE -> AppIcons.Starred
         RoomAction.HIDE -> AppIcons.Hide
         RoomAction.LEAVE -> AppIcons.Leave
+        RoomAction.ARCHIVE, RoomAction.UNARCHIVE -> AppIcons.Archive
+        RoomAction.DELETE -> AppIcons.Delete
     }
     val label = if (favourite) str(R.string.sidebar_favorites) else tr(DetailsRules.label(action))
     val busyText = str(R.string.mobile_details_busy)
@@ -361,7 +371,7 @@ private fun ActionRow(action: RoomAction, d: RoomDetails, busy: RoomAction?, onC
     }
 }
 
-/** The question before hiding or leaving, with the room's name (the desktop's sentences). */
+/** The question before hiding, leaving, archiving, unarchiving or deleting, with the room's name; the button named for the action. */
 @Composable
 private fun ConfirmAction(action: RoomAction, name: String, onConfirm: () -> Unit, onDismiss: () -> Unit) {
     val question = DetailsRules.question(action, name) ?: return
@@ -371,8 +381,8 @@ private fun ConfirmAction(action: RoomAction, name: String, onConfirm: () -> Uni
         confirmButton = {
             TextButton(onClick = onConfirm) {
                 Text(
-                    tr(DetailsRules.label(action)),
-                    color = if (action == RoomAction.LEAVE) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    tr(DetailsRules.button(action)),
+                    color = if (DetailsRules.destructive(action)) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                 )
             }
         },

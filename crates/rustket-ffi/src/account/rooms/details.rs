@@ -34,6 +34,11 @@ pub(crate) enum DetailsCmd {
         handle: u64,
         reply: Reply<RoomDetails>,
     },
+    /// `Room.settings`.
+    Settings {
+        handle: u64,
+        reply: Reply<crate::dto::settings::RoomSettings>,
+    },
     Members {
         handle: u64,
         query: MembersQuery,
@@ -82,6 +87,8 @@ enum End {
     },
     Card {
         who: UserRef,
+        /// The room asked about.
+        rid: Option<String>,
         /// The user's record, and their roles in the room asked about
         /// (`None`: none asked, or they could not be had).
         result: Ended<Box<(User, Option<Vec<String>>)>>,
@@ -98,6 +105,11 @@ pub(super) fn handle(actor: &mut Actor, cmd: DetailsCmd) {
                 dto_details::details(&actor.ws, &actor.url, &rid, names)
             });
             // Through the room replies, after the batch is published.
+            super::answer(actor, reply, answer);
+        }
+        DetailsCmd::Settings { handle, reply } => {
+            let answer = handle_of(actor, handle)
+                .map(|(rid, _)| crate::dto::settings::settings(&actor.ws, &rid));
             super::answer(actor, reply, answer);
         }
         DetailsCmd::Members {
@@ -249,6 +261,7 @@ fn card(actor: &Actor, who: UserRef, rid: Option<String>, reply: Reply<UserCard>
     };
     spawn(actor, request, reply, move |result, reply| End::Card {
         who,
+        rid,
         result,
         reply,
     });
@@ -317,11 +330,18 @@ pub(super) fn done(actor: &mut Actor, done: DetailsDone) {
                 next_offset: search::next_offset(offset, page.raw_len),
             })
         }),
-        End::Card { who, result, reply } => answer(current, result, reply, card_error, |found| {
+        End::Card {
+            who,
+            rid,
+            result,
+            reply,
+        } => answer(current, result, reply, card_error, |found| {
             let (user, roles) = *found;
-            dto_details::card(ws, url, &who, &user, roles).ok_or(FfiError::Refused {
-                refusal: Refusal::UnknownUser,
-            })
+            dto_details::card(ws, url, &who, &user, rid.as_deref(), roles).ok_or(
+                FfiError::Refused {
+                    refusal: Refusal::UnknownUser,
+                },
+            )
         }),
     }
 }

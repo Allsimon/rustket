@@ -340,6 +340,26 @@ pub fn wait_log(logs: &Logs, sid: &str, needle: &str) {
     }
 }
 
+/// Starts `fut` on this thread and finishes it on a thread of its own: a
+/// facade call sends its command at its first poll, so a call made after
+/// this returns reaches the account's actor after it (commands are taken in
+/// order). Join it with [`join_within`].
+pub fn begun<T: Send + 'static>(
+    fut: impl std::future::Future<Output = T> + Send + 'static,
+) -> std::thread::JoinHandle<T> {
+    use std::task::{Context, Poll, Waker};
+    let mut fut = Box::pin(fut);
+    match fut.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(out) => std::thread::spawn(move || out),
+        Poll::Pending => std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(fut)
+        }),
+    }
+}
+
 /// Polls `fut` once from a foreign thread and drops it, as Kotlin does when
 /// the calling coroutine is cancelled.
 pub fn poll_once_and_drop<F: std::future::Future + Send + 'static>(fut: F) {

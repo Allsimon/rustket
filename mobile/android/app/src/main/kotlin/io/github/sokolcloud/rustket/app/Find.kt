@@ -79,6 +79,25 @@ object TextLimits {
     /** [text] cut to at most [max] characters (code points), never inside a surrogate pair. */
     fun cut(text: String, max: Int): String =
         if (text.length <= max || text.codePointCount(0, text.length) <= max) text else text.substring(0, text.offsetByCodePoints(0, max))
+
+    /**
+     * [new] as an edit of [old], within [max] characters (code points): what the edit put in (between
+     * the longest common prefix and suffix of the two) is cut so the whole fits, and the rest of the
+     * text is kept whole; never inside a surrogate pair. An [old] already over [max]: [cut].
+     */
+    fun fit(old: String, new: String, max: Int): String {
+        if (new.length <= max || new.codePointCount(0, new.length) <= max) return new
+        var p = 0
+        while (p < old.length && p < new.length && old[p] == new[p]) p++
+        var s = 0
+        while (s < old.length - p && s < new.length - p && old[old.length - 1 - s] == new[new.length - 1 - s]) s++
+        // Neither edge inside a pair: the prefix does not end on a high surrogate, the suffix does not start on a low one.
+        if (p > 0 && Character.isHighSurrogate(new[p - 1])) p--
+        if (s > 0 && Character.isLowSurrogate(new[new.length - s])) s--
+        val end = new.length - s
+        val room = max - new.codePointCount(0, p) - new.codePointCount(end, new.length)
+        return if (room < 0) cut(new, max) else new.substring(0, p) + cut(new.substring(p, end), room) + new.substring(end)
+    }
 }
 
 object FindRules {

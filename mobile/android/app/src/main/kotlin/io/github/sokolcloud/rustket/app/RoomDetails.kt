@@ -1,5 +1,6 @@
 package io.github.sokolcloud.rustket.app
 
+import io.github.sokolcloud.rustket.ffi.ArchiveAction
 import io.github.sokolcloud.rustket.ffi.ErrorKind
 import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.LocalizedText
@@ -25,6 +26,9 @@ enum class RoomAction {
     UNFAVORITE,
     HIDE,
     LEAVE,
+    ARCHIVE,
+    UNARCHIVE,
+    DELETE,
 }
 
 /** An entry of the details screen: a list over the details, or one of the room's own screens. */
@@ -107,15 +111,32 @@ object DetailsRules {
         DetailsEntry.THREADS, DetailsEntry.SEARCH -> null
     }
 
-    /** The actions offered now, by the facade's word only: the favourite's (as it stands), hide, leave. */
-    fun actions(d: RoomDetails): List<RoomAction> = buildList {
+    /**
+     * The actions offered now, by the facade's word only: the favourite's (as it stands), hide,
+     * leave; with [admin] (the details screen, not the room list's sheet) also archive or
+     * unarchive (`actions.archive`) and delete.
+     */
+    fun actions(d: RoomDetails, admin: Boolean = false): List<RoomAction> = buildList {
         if (d.actions.favorite) add(if (d.favorite) RoomAction.UNFAVORITE else RoomAction.FAVORITE)
         if (d.actions.hide) add(RoomAction.HIDE)
         if (d.actions.leave) add(RoomAction.LEAVE)
+        if (!admin) return@buildList
+        when (d.actions.archive) {
+            ArchiveAction.ARCHIVE -> add(RoomAction.ARCHIVE)
+            ArchiveAction.UNARCHIVE -> add(RoomAction.UNARCHIVE)
+            ArchiveAction.NOT_OFFERED -> {}
+        }
+        if (d.actions.delete) add(RoomAction.DELETE)
     }
 
-    /** Whether [action] asks first (a dialog with the room's name). */
-    fun confirms(action: RoomAction): Boolean = action == RoomAction.HIDE || action == RoomAction.LEAVE
+    /** Whether the room's settings form is offered ("Edit"). */
+    fun edit(d: RoomDetails): Boolean = d.actions.edit
+
+    /** Whether [action] asks first (a dialog with the room's name): all but the favourite's. */
+    fun confirms(action: RoomAction): Boolean = action != RoomAction.FAVORITE && action != RoomAction.UNFAVORITE
+
+    /** Whether [action] is drawn in the error colour (it ends something for the user or for everyone). */
+    fun destructive(action: RoomAction): Boolean = action == RoomAction.LEAVE || action == RoomAction.DELETE
 
     /** The action's label (on the row, the sheet and the dialog's button). */
     fun label(action: RoomAction): LocalizedText = when (action) {
@@ -123,12 +144,21 @@ object DetailsRules {
         RoomAction.UNFAVORITE -> text("room_panel.unfavorite")
         RoomAction.HIDE -> text("room_panel.hide")
         RoomAction.LEAVE -> text("room_panel.leave")
+        RoomAction.ARCHIVE -> text("mobile.details.archive")
+        RoomAction.UNARCHIVE -> text("mobile.details.unarchive")
+        RoomAction.DELETE -> text("room_panel.delete")
     }
+
+    /** The confirming button of [action]'s question: named for the action ("Delete", never "OK"). */
+    fun button(action: RoomAction): LocalizedText = if (action == RoomAction.DELETE) text("admin.delete") else label(action)
 
     /** The question before [action], with the room's [name] (the desktop's sentences). */
     fun question(action: RoomAction, name: String): LocalizedText? = when (action) {
         RoomAction.HIDE -> text("room_panel.confirm_hide", "room" to name)
         RoomAction.LEAVE -> text("room_panel.confirm_leave", "room" to name)
+        RoomAction.ARCHIVE -> text("mobile.details.confirm_archive", "room" to name)
+        RoomAction.UNARCHIVE -> text("mobile.details.confirm_unarchive", "room" to name)
+        RoomAction.DELETE -> text("mobile.details.confirm_delete", "room" to name)
         RoomAction.FAVORITE, RoomAction.UNFAVORITE -> null
     }
 
@@ -161,6 +191,8 @@ object DetailsRules {
         PanelKind.FILES -> text("room_panel.files")
         PanelKind.MEMBERS -> text("room_panel.members")
         PanelKind.DETAILS -> text("room_panel.room_info")
+        PanelKind.ADD_PEOPLE -> text("room_panel.add_users")
+        PanelKind.EDIT -> text("room_panel.room_settings")
     }
 
     /** The facade's list of a message list's screen, null for the other screens. */
@@ -181,17 +213,29 @@ object DetailsRules {
     }
 
     /**
-     * The sentence of an action that failed: a refusal its own; after a rate limit, the network,
-     * a time-out or the server's error the action may have happened (the room list tells); the
-     * rest as the room's errors.
+     * The sentence of an action that failed: a refusal its own; not connected: nothing was
+     * changed; after a rate limit, the network, a time-out, the server's or an internal error, or
+     * an exception that is not the facade's, the action may have happened (the room list tells);
+     * the rest as the room's errors.
      */
-    fun failure(e: FfiException): LocalizedText {
+    fun failure(e: Exception): LocalizedText {
+        if (e !is FfiException) return text("mobile.details.unknown_outcome")
         val info = ErrorText.info(e)
         return when (val kind = info.kind) {
             is ErrorKind.Refused -> ErrorText.refusal(kind.refusal, null)
-            is ErrorKind.RateLimited, ErrorKind.Network, ErrorKind.Timeout, ErrorKind.Server -> text("mobile.details.unknown_outcome")
-            else -> ErrorText.room(info)
+            ErrorKind.NotConnected -> text("mobile.admin.not_connected")
+            else -> if (unknownOutcome(e)) text("mobile.details.unknown_outcome") else ErrorText.room(info)
         }
+    }
+
+    /**
+     * Whether the action may have happened all the same (docs/mobile.md: after a write, these all
+     * mean "may have happened"; so does an exception that is not the facade's, a panic in the core).
+     */
+    fun unknownOutcome(e: Throwable): Boolean = when (e) {
+        is FfiException.RateLimited, is FfiException.Network, is FfiException.Timeout, is FfiException.Server, is FfiException.Internal -> true
+        is FfiException, is CancellationException -> false
+        else -> e is Exception
     }
 
     private val ADDRESS = Regex("""(?i)(?:https?://|mailto:)\S+""")
@@ -211,6 +255,9 @@ object DetailsRules {
     fun done(action: RoomAction): LocalizedText? = when (action) {
         RoomAction.HIDE -> text("room_panel.hidden_ok")
         RoomAction.LEAVE -> text("room_panel.left_ok")
+        RoomAction.ARCHIVE -> text("preview.system.room-archived")
+        RoomAction.UNARCHIVE -> text("preview.system.room-unarchived")
+        RoomAction.DELETE -> text("room_panel.deleted_ok")
         RoomAction.FAVORITE, RoomAction.UNFAVORITE -> null
     }
 }
@@ -306,7 +353,8 @@ class RoomDetailsModel(
                 null
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: FfiException) {
+            } catch (e: Exception) {
+                // Also one that is not the facade's: it may have happened all the same.
                 e
             } finally {
                 // Every way out, also an exception that is not the facade's (a panic in the core).
@@ -314,7 +362,8 @@ class RoomDetailsModel(
             }
             if (failed == null) {
                 DetailsRules.done(action)?.let(post)
-                if (action == RoomAction.FAVORITE || action == RoomAction.UNFAVORITE) reload()
+                // The marks and the actions follow the details read after it.
+                if (action == RoomAction.FAVORITE || action == RoomAction.UNFAVORITE || action == RoomAction.ARCHIVE || action == RoomAction.UNARCHIVE) reload()
                 done(action)
             } else {
                 log("room action failed: ${failed.javaClass.simpleName}")

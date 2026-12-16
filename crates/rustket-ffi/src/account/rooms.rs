@@ -40,9 +40,11 @@ mod commands;
 mod details;
 mod links;
 mod lists;
+mod people;
 mod reveal;
 mod room_actions;
 mod search;
+mod settings;
 mod suggest;
 mod targets;
 mod threads;
@@ -57,6 +59,8 @@ use crate::thread_list::ListShared;
 use crate::{FfiError, runtime};
 pub(crate) use details::DetailsCmd;
 pub(crate) use links::{LocateStep, located};
+pub(crate) use people::Job as PeopleJob;
+pub(crate) use room_actions::Job as QueueJob;
 pub(crate) use targets::JoinCode;
 pub(super) use threads::HandleKind;
 use threads::{OpenThread, Opening};
@@ -266,11 +270,12 @@ pub(crate) enum RoomCmd {
         text: String,
         reply: Reply<()>,
     },
-    /// `Room.set_favorite`, `hide`, `leave` (`room_actions`).
+    /// `Room.set_favorite`, `hide`, `leave` and the writes of `people`
+    /// (`member_action`, `invite`, `invite_link`): the room's queue
+    /// (`room_actions`).
     Action {
         handle: u64,
-        action: rustket_core::room_details::RoomAction,
-        reply: Reply<()>,
+        job: room_actions::Job,
     },
     /// The facade's tests: how long a room action waits for its change
     /// (`room_actions`).
@@ -783,11 +788,7 @@ pub(super) fn handle(actor: &mut Actor, cmd: RoomCmd) {
             reply,
         } => targets::join(actor, handle, code, reply),
         RoomCmd::TestWait { wait } => targets::set_wait(actor, wait),
-        RoomCmd::Action {
-            handle,
-            action,
-            reply,
-        } => room_actions::start(actor, handle, action, reply),
+        RoomCmd::Action { handle, job } => room_actions::start(actor, handle, job),
         RoomCmd::TestActionWait { wait } => room_actions::set_wait(actor, wait),
         RoomCmd::TestClock { grace, advance } => {
             if grace.is_some() {

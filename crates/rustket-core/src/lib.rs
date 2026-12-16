@@ -58,6 +58,7 @@ pub mod reactions;
 pub mod reads;
 pub mod receipts;
 pub mod reminders;
+pub mod room_admin;
 pub mod room_details;
 pub mod room_list;
 pub mod scheduled;

@@ -1,5 +1,6 @@
 package io.github.sokolcloud.rustket.app
 
+import io.github.sokolcloud.rustket.ffi.ArchiveAction
 import io.github.sokolcloud.rustket.ffi.Attachment
 import io.github.sokolcloud.rustket.ffi.Author
 import io.github.sokolcloud.rustket.ffi.BlockKind
@@ -18,7 +19,9 @@ import io.github.sokolcloud.rustket.ffi.RoomDetails
 import io.github.sokolcloud.rustket.ffi.RoomHeader
 import io.github.sokolcloud.rustket.ffi.RoomKind
 import io.github.sokolcloud.rustket.ffi.RoomReading
+import io.github.sokolcloud.rustket.ffi.RoomSettings
 import io.github.sokolcloud.rustket.ffi.SendAvailability
+import io.github.sokolcloud.rustket.ffi.SettingLocks
 import io.github.sokolcloud.rustket.ffi.TextBlock
 import io.github.sokolcloud.rustket.ffi.TextSpan
 import io.github.sokolcloud.rustket.ffi.ThreadInfo
@@ -118,6 +121,18 @@ fun timeline(
     unreadThreads: List<String> = emptyList(),
 ) = TimelineSnapshot("R", epoch, 1u, header(send, unreadThreads), rows.toList(), more, loading, loaded, error, divider, null, reading, firstUnread, thread)
 
+/** A room's actions: favourite, hide and leave offered, the administration's actions not unless asked. */
+fun roomActions(
+    favorite: Boolean = true,
+    hide: Boolean = true,
+    leave: Boolean = true,
+    invite: Boolean = false,
+    inviteLink: Boolean = false,
+    edit: Boolean = false,
+    archive: ArchiveAction = ArchiveAction.NOT_OFFERED,
+    delete: Boolean = false,
+) = RoomActions(favorite, hide, leave, invite, inviteLink, edit, archive, delete)
+
 fun roomDetails(
     name: String = "room",
     kind: RoomKind = RoomKind.Channel,
@@ -133,8 +148,31 @@ fun roomDetails(
     joined: Boolean = true,
     favorite: Boolean = false,
     dmUsername: String? = null,
-    actions: RoomActions = RoomActions(favorite = true, hide = true, leave = true),
+    actions: RoomActions = roomActions(),
 ) = RoomDetails(
     "R", name, roomName, kind, "https://chat.example.com/avatar/room/R", topic, announcement, description, memberCount,
     readOnly, archived, encrypted, broadcast, joined, favorite, dmUsername, actions,
 )
+
+fun settingLocks(
+    name: Boolean = false,
+    topic: Boolean = false,
+    announcement: Boolean = false,
+    description: Boolean = false,
+    private: Boolean = false,
+    readOnly: Boolean = false,
+    reactWhenReadOnly: Boolean = false,
+    hideSystemMessages: Boolean = false,
+) = SettingLocks(name, topic, announcement, description, private, readOnly, reactWhenReadOnly, hideSystemMessages)
+
+fun roomSettings(
+    name: String = "general",
+    topic: String = "",
+    announcement: String = "",
+    description: String = "",
+    private: Boolean = false,
+    readOnly: Boolean = false,
+    reactWhenReadOnly: Boolean = false,
+    hideSystemMessages: Boolean = false,
+    locks: SettingLocks = settingLocks(),
+) = RoomSettings(name, topic, announcement, description, private, readOnly, reactWhenReadOnly, hideSystemMessages, locks)

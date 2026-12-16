@@ -45,6 +45,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sokolcloud.rustket.R
@@ -151,7 +152,7 @@ fun NewRoomScreen(core: AppCore, serverId: String, screen: NewScreen.Room, paddi
         OutlinedTextField(
             value = name,
             onValueChange = {
-                name = TextLimits.cut(it, FormRules.MAX_NAME)
+                name = TextLimits.fit(name, it, FormRules.MAX_NAME)
                 form.name(name)
             },
             label = { Text(str(R.string.create_room_name)) },
@@ -176,7 +177,7 @@ fun NewRoomScreen(core: AppCore, serverId: String, screen: NewScreen.Room, paddi
         OutlinedTextField(
             value = topic,
             onValueChange = {
-                topic = TextLimits.cut(it, FormRules.MAX_TOPIC)
+                topic = TextLimits.fit(topic, it, FormRules.MAX_TOPIC)
                 form.topic(topic)
             },
             label = { Text(str(R.string.create_room_topic)) },
@@ -237,15 +238,24 @@ private fun SwitchWithHelp(label: String, help: String, checked: Boolean, enable
 
 /**
  * The people picker: the chosen people as chips (each with its remove button), a search field
- * over people, and the people found for the text on screen ([PickerLines]).
+ * over people, and the people found for the text on screen ([PickerLines]). [chipsMaxHeight]:
+ * the chips' wrapping rows scroll within this height (many chips keep the field in reach).
  */
 @Composable
-private fun ColumnScope.PeoplePickerPart(core: AppCore, serverId: String, picker: PeoplePicker, title: String, enabled: Boolean) {
+internal fun ColumnScope.PeoplePickerPart(
+    core: AppCore,
+    serverId: String,
+    picker: PeoplePicker,
+    title: String,
+    enabled: Boolean,
+    chipsMaxHeight: Dp = Dp.Unspecified,
+) {
     val chosen by picker.chosen.collectAsStateWithLifecycle()
     val find by picker.search.state.collectAsStateWithLifecycle()
     Text(title, style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 4.dp))
     if (chosen.isNotEmpty()) {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        val bounded = if (chipsMaxHeight == Dp.Unspecified) Modifier else Modifier.heightIn(max = chipsMaxHeight).verticalScroll(rememberScrollState())
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth().then(bounded)) {
             for (person in chosen) {
                 val remove = str(R.string.mobile_new_remove, person.title)
                 InputChip(

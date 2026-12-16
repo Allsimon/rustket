@@ -7,7 +7,10 @@ import io.github.sokolcloud.rustket.ffi.ErrorKind
 import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.FilesPage
 import io.github.sokolcloud.rustket.ffi.FilesQuery
+import io.github.sokolcloud.rustket.ffi.InviteLink
+import io.github.sokolcloud.rustket.ffi.InviteOutcome
 import io.github.sokolcloud.rustket.ffi.LinkTarget
+import io.github.sokolcloud.rustket.ffi.MemberAction
 import io.github.sokolcloud.rustket.ffi.MembersPage
 import io.github.sokolcloud.rustket.ffi.MembersQuery
 import io.github.sokolcloud.rustket.ffi.MessageListKind
@@ -19,6 +22,8 @@ import io.github.sokolcloud.rustket.ffi.Reveal
 import io.github.sokolcloud.rustket.ffi.Refusal
 import io.github.sokolcloud.rustket.ffi.RoomClosedReason
 import io.github.sokolcloud.rustket.ffi.RoomObserver
+import io.github.sokolcloud.rustket.ffi.RoomSettings
+import io.github.sokolcloud.rustket.ffi.RoomSettingsChanges
 import io.github.sokolcloud.rustket.ffi.RoomReading
 import io.github.sokolcloud.rustket.ffi.SearchPage
 import io.github.sokolcloud.rustket.ffi.SendAvailability
@@ -375,6 +380,69 @@ class FakeRoom : RoomHandle {
         check()
         commandAnswer(text)
         calls += "command answered:$text"
+    }
+
+    /** What `member_action` does (each call; may throw or wait); recorded as "member:<action>|<user id>|<user name>", then "member answered:<action>". */
+    var memberAnswer: suspend (MemberAction) -> Unit = {}
+
+    override suspend fun memberAction(userId: String, username: String, action: MemberAction) {
+        calls += "member:$action|$userId|$username"
+        check()
+        memberAnswer(action)
+        calls += "member answered:$action"
+    }
+
+    /** What `invite` answers (each call; may throw or wait); recorded as "invite:<names>". */
+    var inviteAnswer: suspend (List<String>) -> InviteOutcome = { InviteOutcome(it, emptyList(), null) }
+
+    override suspend fun invite(usernames: List<String>): InviteOutcome {
+        calls += "invite:${usernames.joinToString(",")}"
+        check()
+        return inviteAnswer(usernames)
+    }
+
+    /** What `invite_link` answers (each call; may throw or wait); recorded as "invite link". */
+    var inviteLinkAnswer: suspend () -> InviteLink = { throw FfiException.Refused(Refusal.NOT_ALLOWED) }
+
+    override suspend fun inviteLink(): InviteLink {
+        calls += "invite link"
+        check()
+        return inviteLinkAnswer()
+    }
+
+    /** What `settings` answers (each call; may throw or wait); recorded as "settings". */
+    var settingsAnswer: suspend () -> RoomSettings = { roomSettings() }
+
+    override suspend fun settings(): RoomSettings {
+        calls += "settings"
+        check()
+        return settingsAnswer()
+    }
+
+    /** Every `save_settings` call's changes, in order. */
+    val saved = CopyOnWriteArrayList<RoomSettingsChanges>()
+
+    /** What `save_settings` does (each call; may throw or wait); recorded as "save settings", then "save answered". */
+    var saveAnswer: suspend (RoomSettingsChanges) -> Unit = {}
+
+    override suspend fun saveSettings(changes: RoomSettingsChanges) {
+        calls += "save settings"
+        saved += changes
+        check()
+        saveAnswer(changes)
+        calls += "save answered"
+    }
+
+    override suspend fun setArchived(archived: Boolean) {
+        calls += "archived:$archived"
+        check()
+        actionAnswer("archived:$archived")
+    }
+
+    override suspend fun delete() {
+        calls += "delete room"
+        check()
+        actionAnswer("delete room")
     }
 }
 

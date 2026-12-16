@@ -6,6 +6,7 @@ import io.github.sokolcloud.rustket.ffi.DirectoryRowKind
 import io.github.sokolcloud.rustket.ffi.ErrorKind
 import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.LocalizedText
+import io.github.sokolcloud.rustket.ffi.MemberAction
 import io.github.sokolcloud.rustket.ffi.MemberRow
 import io.github.sokolcloud.rustket.ffi.MembersPage
 import io.github.sokolcloud.rustket.ffi.MembersQuery
@@ -156,12 +157,6 @@ object CardRules {
     /** How long until the next minute starts after [nowMs] (1 to 60,000 ms): the card's clock moves then. */
     fun untilNextMinute(nowMs: Long): Long = MINUTE_MS - Math.floorMod(nowMs, MINUTE_MS)
 
-    /** The font scale from which the card's sheet opens to its full height (its half would not show the person). */
-    const val LARGE_FONT = 1.3f
-
-    /** Whether the card's sheet opens to its full height: in landscape and at a large font scale. */
-    fun fullHeight(landscape: Boolean, fontScale: Float): Boolean = landscape || fontScale >= LARGE_FONT
-
     fun failure(e: FfiException): CardFailure {
         val info = ErrorText.info(e)
         return when (val kind = info.kind) {
@@ -179,16 +174,23 @@ object CardRules {
 
 /**
  * What a user's card shows: the [card] read, [loading] while it is asked, [failure] when it could
- * not be (Retry takes a tap once [canRetry]: after a rate limit's wait).
+ * not be (Retry takes a tap once [canRetry]: after a rate limit's wait). A member's action:
+ * [busy] while it runs (one at a time), [said] the sentence of how the last one ended,
+ * [actionsGone] once the member was removed or found not in the room, or the room is gone (their
+ * actions leave the card).
  */
 data class CardState(
     val card: UserCard? = null,
     val loading: Boolean = true,
     val failure: CardFailure? = null,
     val canRetry: Boolean = true,
+    val busy: MemberAction? = null,
+    val said: CardLine? = null,
+    val actionsGone: Boolean = false,
 ) {
     // Names, the bio and the status text are never written out.
-    override fun toString(): String = "CardState(card=${card != null}, loading=$loading, failure=${failure != null}, canRetry=$canRetry)"
+    override fun toString(): String =
+        "CardState(card=${card != null}, loading=$loading, failure=${failure != null}, canRetry=$canRetry, busy=$busy, said=${said != null}, actionsGone=$actionsGone)"
 }
 
 /**
@@ -196,6 +198,13 @@ data class CardState(
  * when it opens; Retry after a failure. A snapshot of the moment: nothing is asked again by
  * itself. [over]: the navigation it was opened over (a sheet closes when that changes); null for
  * the partner's card on a direct message's details. [close] cancels the call.
+ *
+ * A member's action ([act], on a card opened from room [rid]: `Room.member_action` on that room's
+ * handle) runs once per tap, in [actionScope] (the app's): closing the card does not stop it.
+ * Its end is said in the card ([CardState.said]) and the card is read again
+ * ([MemberRules.outcome]); once the card is closed, a failure or an outcome not known is said by
+ * [post] (the room's screen) and success says nothing more. Done or not known, the room's members
+ * list is read again ([membersChanged], also once the card is closed). Never repeated by the app.
  */
 class UserCardModel(
     val serverId: String,
@@ -205,9 +214,14 @@ class UserCardModel(
     private val load: suspend (UserRef, String?) -> UserCard,
     private val log: (String) -> Unit,
     internal val over: NavState? = null,
+    private val act: (suspend (MemberAction, String, String) -> Unit)? = null,
+    private val actionScope: CoroutineScope = scope,
+    private val post: (LocalizedText) -> Unit = {},
+    private val membersChanged: () -> Unit = {},
 ) : PanelModel {
     private val lock = Any()
     private var asks = 0L
+    private var closed = false
     private var job: Job? = null
     private val stateFlow = MutableStateFlow(CardState())
 
@@ -225,7 +239,55 @@ class UserCardModel(
         ask()
     }
 
+    /** Whether the card's actions take a tap: none runs and the card is not being read (again). */
+    fun takesATap(s: CardState = stateFlow.value): Boolean = s.busy == null && !s.loading
+
+    /** The member actions the card offers now: what `member` offers, none once they left the room or without a room's handle. */
+    fun actions(s: CardState = stateFlow.value): List<MemberAction> =
+        if (act == null || s.actionsGone) emptyList() else MemberRules.offered(s.card?.member)
+
+    /**
+     * Carries out [action] on the card's person (confirmed already where it asks first): nothing
+     * while another runs or the card is read again after it ([takesATap]: the card on screen is
+     * the one before the action), after the card closed, or when the card does not offer it.
+     */
+    fun run(action: MemberAction) {
+        val call = act ?: return
+        val card = synchronized(lock) {
+            val s = stateFlow.value
+            val c = s.card
+            if (closed || c == null || !takesATap(s) || action !in actions(s)) return
+            stateFlow.value = s.copy(busy = action, said = null)
+            c
+        }
+        val name = card.name.ifEmpty { card.username }
+        actionScope.launch {
+            val error = try {
+                call(action, card.userId, card.username)
+                null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e
+            }
+            // Only the kinds: never who.
+            if (error != null) log("member action $action failed: ${error.javaClass.simpleName}")
+            val outcome = MemberRules.outcome(action, name, error)
+            if (outcome.membersChanged) membersChanged()
+            val shown = synchronized(lock) {
+                if (closed) return@synchronized false
+                stateFlow.update {
+                    it.copy(busy = null, said = CardLine(outcome.line, outcome.failed), actionsGone = it.actionsGone || outcome.actionsGone)
+                }
+                if (outcome.readAgain) ask()
+                true
+            }
+            if (!shown && outcome.failed) post(outcome.line)
+        }
+    }
+
     override fun close() = synchronized(lock) {
+        closed = true
         asks++
         scope.cancel()
     }
@@ -246,12 +308,12 @@ class UserCardModel(
             synchronized(lock) {
                 if (mine != asks) return@launch
                 answer.fold(
-                    onSuccess = { c -> stateFlow.value = CardState(card = c, loading = false) },
+                    onSuccess = { c -> stateFlow.update { it.copy(card = c, loading = false, failure = null, canRetry = true) } },
                     onFailure = { e ->
                         // Only the class: never who.
                         log("user card failed: ${e.javaClass.simpleName}")
                         val wait = (ErrorText.info(e as FfiException).kind as? ErrorKind.RateLimited)?.retryAfterMs
-                        stateFlow.value = CardState(loading = false, failure = CardRules.failure(e), canRetry = wait == null)
+                        stateFlow.update { it.copy(card = null, loading = false, failure = CardRules.failure(e), canRetry = wait == null) }
                         if (wait != null) {
                             scope.launch {
                                 delay(wait.toLong())

@@ -246,6 +246,8 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
         LaunchedEffect(screen is Screen.Home) { if (screen !is Screen.Home) core.closeRoomSheet() }
         // A user's card, over the screen it was opened from (a change of the navigation closes it).
         UserCardHost(core)
+        // The invite link over a room's members (a change of the navigation closes it, the link with it).
+        InviteLinkHost(core)
         if (prefsOpen && shownPrefs != null && screen is Screen.Home) {
             PrefsSheet(shownPrefs, onChange = core::setPrefs, onDismiss = { prefsOpen = false })
         }

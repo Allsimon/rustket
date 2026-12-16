@@ -16,8 +16,9 @@ import androidx.compose.ui.unit.dp
  * first Back seemed ignored: the Files' player kept playing with its controls on screen). Every
  * modal sheet of the app takes its state from here. A short sheet passes [skipPartiallyExpanded]:
  * with no half state, one Back closes it however it became expanded (content that came late, a
- * drag up); only the message menu, the reaction picker (a grid taller than the screen) and the
- * user's card in portrait keep a half state.
+ * drag up); only the message menu and the reaction picker (a grid taller than the screen) keep a
+ * half state. The user's card has none: its member's actions lie below a half, and a card
+ * without them gains nothing from one.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

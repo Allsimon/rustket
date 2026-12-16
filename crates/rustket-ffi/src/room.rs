@@ -10,14 +10,16 @@ use std::sync::{Arc, OnceLock};
 use tokio::sync::oneshot;
 
 use crate::account::actions::ActCmd;
-use crate::account::rooms::{DetailsCmd, RoomCmd};
+use crate::account::rooms::{DetailsCmd, PeopleJob, QueueJob, RoomCmd};
 use crate::account::{AccountShared, Cmd, Reply};
 use crate::dto::actions::{MessageAction, WhoReacted};
 use crate::dto::details::{
     FilesPage, FilesQuery, MembersPage, MembersQuery, MessageListKind, RoomDetails,
 };
+use crate::dto::people::{InviteLink, InviteOutcome, MemberAction, check_invites};
 use crate::dto::room_list::RoomKind;
 use crate::dto::search::{LinkTarget, MessagePlace, Reveal, SearchPage};
+use crate::dto::settings::{RoomSettings, RoomSettingsChanges, check_changes};
 use crate::dto::suggest::Suggestions;
 use crate::dto::thread_list::ThreadFilter;
 use crate::dto::timeline::{
@@ -182,8 +184,34 @@ impl Room {
         let handle = self.handle;
         self.ask(|reply| RoomCmd::Action {
             handle,
-            action,
-            reply,
+            job: QueueJob::Room { action, reply },
+        })
+        .await
+    }
+
+    /// Sends a write of the room's administration (`save_settings`,
+    /// `set_archived`) to the room's queue and waits for its reply; the
+    /// write runs on when the caller stops waiting.
+    async fn room_job(&self, make: impl FnOnce(Reply<()>) -> QueueJob) -> Result<(), FfiError> {
+        let handle = self.handle;
+        self.ask(|reply| RoomCmd::Action {
+            handle,
+            job: make(reply),
+        })
+        .await
+    }
+
+    /// Sends a write of a room's people (`account::rooms::people`) to the
+    /// room's queue and waits for its reply; the write runs on when the
+    /// caller stops waiting.
+    async fn people<T: Send + 'static>(
+        &self,
+        make: impl FnOnce(Reply<T>) -> PeopleJob,
+    ) -> Result<T, FfiError> {
+        let handle = self.handle;
+        self.ask(|reply| RoomCmd::Action {
+            handle,
+            job: QueueJob::People(make(reply)),
         })
         .await
     }
@@ -926,8 +954,10 @@ impl Room {
     /// `Refused { LastOwner }` (`/leave`), `Refused { MessageGone }` (the
     /// thread is not the room's), `UnknownRoom`, `InvalidArgument` (the
     /// parameters), the others as for the other actions, never the
-    /// server's text. After `RateLimited`, `Network`, `Timeout` or `Server`
-    /// the command may have run all the same; a sign-out while a request
+    /// server's text. After `RateLimited`, `Network`, `Timeout`, `Server` or
+    /// `Internal` the command may have run all the same (only
+    /// `NotConnected`, a refusal and the argument errors mean it did not);
+    /// a sign-out while a request
     /// runs answers `NotSignedIn` and the command may still run. The text
     /// reaches no log line and no error.
     pub async fn run_command(&self, text: String) -> Result<(), FfiError> {
@@ -1110,6 +1140,269 @@ impl Room {
     /// cancellation and the other refusals as for `set_favorite`.
     pub async fn leave(&self) -> Result<(), FfiError> {
         self.room_action(rustket_core::room_details::RoomAction::Leave)
+            .await
+    }
+
+    /// Acts on a member of the room as the desktop's user panel does, when
+    /// the member's card (`Account.user_card(UserRef.Id(…), rid)` with this
+    /// room's `rid`) offers it in `UserCard.member`: gives or takes a room
+    /// role (`channels|groups.addOwner`, `removeOwner`, `addModerator`,
+    /// `removeModerator`, `addLeader`, `removeLeader`), mutes or unmutes
+    /// (`rooms.muteUser`, `rooms.unmuteUser`, by user name), removes the
+    /// member (`channels|groups.kick`; in a team's main room
+    /// `teams.removeMember`, which takes them out of the team), ignores or
+    /// stops ignoring them (`chat.ignoreUser`). `user_id` and `username`
+    /// are the card's. Ask the user to confirm first where the desktop does
+    /// (muting and removing). On a thread's handle it acts in the thread's
+    /// room.
+    ///
+    /// A write in the room's queue (with `set_favorite`, `hide`, `leave`,
+    /// `invite`, `invite_link`): one call of a room at a time, in the order
+    /// made, each checked again at its turn by the rule that offers it (the
+    /// permission, never oneself for mute, remove and ignore, a channel or
+    /// private group); the request runs to its end when the caller stops
+    /// waiting (Kotlin), and is never sent twice. A role or a removal
+    /// answers after the server's answer: the card asked again reads the
+    /// room roles from the server each time (and the members list asked
+    /// again shows a removal). A mute, an unmute, an ignore and an unignore
+    /// answer once the account's state shows them, so that the card asked
+    /// right after the answer offers the opposite action (except a mute in
+    /// a read-only room seen by a user with `post-readonly`: the server
+    /// only takes the member out of `unmuted`, and such a user sees them as
+    /// muted only when the room lists them in `muted`, as the web client
+    /// does, so the card offers Mute again): the server
+    /// streams the room's record (its `muted` list) or the user's
+    /// subscription (its `ignored` list) within moments of its answer; when
+    /// that has not arrived 5 seconds after the answer (or the app is
+    /// suspended meanwhile), the account applies what the server confirmed
+    /// to the copy the request started from and answers after that publish.
+    /// When a newer copy came meanwhile, that copy stands and the server's
+    /// next one corrects it. Read the card again after the call's answer and
+    /// whenever it opens: a mute or an ignore made from another client shows
+    /// at the card's next read. Other clients see the change by the
+    /// server's stream.
+    ///
+    /// Refused, with nothing asked: `InvalidArgument` for an empty id or
+    /// user name or one longer than 255 bytes; `UnknownRoom` after `detach`
+    /// or when the room is gone by the call's turn; `NotSignedIn`;
+    /// `Refused { NotAllowed }` where the card would not offer it;
+    /// `NotConnected` while the app is suspended or without a client;
+    /// `CleartextNotAllowed`. The server's refusals by their code, never its
+    /// text: `Refused { NotInRoom }` (`error-user-not-in-room`), `Refused
+    /// { NoChange }` (the member has the role already or has it not:
+    /// `error-user-already-owner`, `error-user-not-moderator`, …; taking a
+    /// role from someone who left, the server's `error-invalid-room` there,
+    /// is `NotInRoom`), `Refused { LastOwner }` (taking the role from the
+    /// last owner, removing the last owner: the room would be left without
+    /// an owner), `Refused { UnknownUser }`, `Refused { NotAllowed }` (no
+    /// permission, an archived room), `UnknownRoom`, the others as for the
+    /// other actions. Muting a muted member or unmuting one who is not muted
+    /// is no refusal on Rocket.Chat 8.9.1. After `Network`, `Timeout`,
+    /// `Server`, `RateLimited` or `Internal` the action may have happened:
+    /// ask the card again (no automatic retry); only `NotConnected`, a
+    /// refusal and the argument errors mean it did not (`NotConnected` after
+    /// the call reached its turn means nothing was sent). A sign-out while
+    /// the request runs answers `NotSignedIn` (the request may still reach
+    /// the server).
+    pub async fn member_action(
+        &self,
+        user_id: String,
+        username: String,
+        action: MemberAction,
+    ) -> Result<(), FfiError> {
+        let bad = |s: &str| s.is_empty() || s.len() > crate::dto::text::MAX_ID_LEN;
+        if bad(&user_id) || bad(&username) {
+            return Err(FfiError::invalid_argument(
+                "the user id or name is empty or longer than 255 bytes",
+            ));
+        }
+        self.people(|reply| PeopleJob::member(user_id, username, action, reply))
+            .await
+    }
+
+    /// Adds people to the room as the desktop's invite panel does
+    /// (`channels.invite`, `groups.invite`), when `RoomDetails.actions.invite`
+    /// offers it: one request a user name, in the order given (names from
+    /// `Account.find` or a card: `FoundPerson.username`, `UserCard.username`).
+    /// The answer says what happened to each name: `added` (also a name
+    /// that was a member already: the server answers both alike), `failed`
+    /// with the server's refusal of that name (`UnknownUser`, `NotAllowed`
+    /// for a user banned from the room, `Other`; the next names are still
+    /// tried), and `stopped` when the call ended before its last name: a
+    /// refusal that holds for every name (`Refused { NotAllowed }`: no
+    /// permission, an archived room; that name is in `failed`), the room
+    /// gone (`UnknownRoom`), a rate limit, a connection that could not be
+    /// made (the names in `not_tried` were not carried out), or an outcome
+    /// that is not known (`Network`, `Timeout`, `Server`, `Internal`: an
+    /// answer lost, cut or not understood after the request was sent; that
+    /// name is `unsure`, it may be a member now), a sign-out (`NotSignedIn`)
+    /// or the suspension (`NotConnected`) before the next name. A name in
+    /// `not_tried` was never carried out; `unsure` may have been. Nothing is
+    /// asked again by itself: offer the `not_tried` names again. A server's
+    /// default rate limit is ten calls a minute for an endpoint and this
+    /// call makes one a name, so an invite of more names stops with
+    /// `RateLimited` and its `not_tried` list: offer that list again after
+    /// the wait the error carries (`retry_after_ms`).
+    ///
+    /// A write in the room's queue as `member_action`; it runs to its end
+    /// when the caller stops waiting, also when the host detaches or drops
+    /// the handle of a room the user is in (the handle is checked only at
+    /// the call's turn; a previewed room is forgotten with its last handle,
+    /// and the invite stops before its next name with `UnknownRoom`); each
+    /// later name is
+    /// checked again before its request (the room there by its id, the
+    /// rule, signed in, not suspended, the cleartext rule).
+    /// Refused, with nothing asked: `InvalidArgument` for no name, more than
+    /// 50 (`MAX_INVITES`, which the bindings do not carry: 50), an empty one
+    /// or one longer than 255 bytes, or a name given twice
+    /// (in any case); `UnknownRoom`; `NotSignedIn`; `Refused { NotAllowed }`
+    /// where `actions.invite` is false; `NotConnected`;
+    /// `CleartextNotAllowed`. The names reach no log line and no error.
+    pub async fn invite(&self, usernames: Vec<String>) -> Result<InviteOutcome, FfiError> {
+        check_invites(&usernames)?;
+        self.people(|reply| PeopleJob::Invite {
+            names: usernames,
+            reply,
+        })
+        .await
+    }
+
+    /// The room's invite link, as the desktop's invite panel gets it
+    /// (`findOrCreateInvite` with its defaults: valid one day, no limit of
+    /// uses; the server gives the same link again while it is valid), when
+    /// `RoomDetails.actions.invite_link` offers it. Whoever has the link
+    /// may join the room: show it, copy or share it only when the user asks,
+    /// and never log it. `url` is an `https://` address (the server's link
+    /// service) or one of the account's own server, written out as the
+    /// facade parsed and checked it (another parser reads the same host in
+    /// it); any other answer is `Server` and nothing is returned. A write in
+    /// the room's queue as `member_action`. Refused, with nothing asked: `UnknownRoom`;
+    /// `NotSignedIn`; `Refused { NotAllowed }` where `actions.invite_link`
+    /// is false; `NotConnected`; `CleartextNotAllowed`. The server's
+    /// refusals by code: `Refused { NotAllowed }` (no `create-invite-links`,
+    /// a room the user is not in, a room type without links), the others as
+    /// for the other actions; after `Network`, `Timeout`, `Server`,
+    /// `RateLimited` or `Internal` the server may have made a link (asking
+    /// again gives the same one).
+    pub async fn invite_link(&self) -> Result<InviteLink, FfiError> {
+        self.people(|reply| PeopleJob::Link { reply }).await
+    }
+
+    /// The room's settings as the desktop's settings panel shows them, from
+    /// what the account holds (no request, so it answers at once, also
+    /// offline): name, topic, announcement, description, private, read-only,
+    /// reacting when read-only, hidden system messages, and per field
+    /// whether the user may change it (`locks`). Offered where
+    /// `RoomDetails.actions.edit` is true; elsewhere every field is locked.
+    /// Read it when the settings screen opens, and again after a save. On a
+    /// thread's handle it answers for the thread's room. `UnknownRoom` after
+    /// `detach`. Its texts reach no log line and no `Debug` output.
+    pub async fn settings(&self) -> Result<RoomSettings, FfiError> {
+        let handle = self.handle;
+        self.ask(|reply| RoomCmd::Details(DetailsCmd::Settings { handle, reply }))
+            .await
+    }
+
+    /// Saves what the user changed of the room's settings
+    /// (`rooms.saveRoomSettings`, one request with only the changed fields,
+    /// as the desktop's panel sends it). Pass in `changes` the fields the
+    /// user changed and `None` for the others; a field passed with the value
+    /// `settings()` shows is not sent. A call that leaves nothing to send
+    /// (nothing changed, or every value equal to the server's) answers `Ok`
+    /// at once without a request: the room already shows what was asked.
+    ///
+    /// A write in the room's queue (with `set_favorite`, `hide`, `leave`,
+    /// the people's writes, `set_archived`, `delete`): one call of a room at
+    /// a time, in the order made, each checked again at its turn by the rule
+    /// that offers it; it runs to its end when the caller stops waiting
+    /// (Kotlin), and is never sent twice. When this returns `Ok`, the
+    /// account's state shows the change (`settings()`, `details()`, the
+    /// room list's name): the server streams the room's new record and the
+    /// user's subscription within moments of its answer, and the call
+    /// answers after the publish that shows the change; or, when the server
+    /// confirmed it and 5 seconds passed (or the app is suspended
+    /// meanwhile), after the change was applied to the copies of the room
+    /// and the subscription the request started from; when a newer copy
+    /// came meanwhile, that copy stands (also one that shows an earlier
+    /// save's value) and the server's next one corrects it.
+    /// Making a channel private (or a group public) keeps the room, its id
+    /// and its open handles; the room list's row follows. Ask the user to
+    /// confirm making a room private: afterwards only its members can find
+    /// and join it.
+    ///
+    /// Refused, with nothing asked: `InvalidArgument` for a name longer than
+    /// 300 characters or a text longer than 2,000 (before anything reads
+    /// it), and at its turn for an empty name or, on a server that does not
+    /// allow special characters, a name with white space; `UnknownRoom`
+    /// after `detach` or when the room is gone by its turn; `NotSignedIn`;
+    /// `Refused { NotAllowed }` when a field that differs is locked;
+    /// `NotConnected` while the app is suspended or without a client;
+    /// `CleartextNotAllowed`. The server's refusals by their code, never its
+    /// text: `Refused { NameTaken }` (`error-duplicate-channel-name`,
+    /// `error-archived-duplicate-name`, `error-duplicate-handle`), `Refused
+    /// { NameInvalid }` (`error-invalid-room-name`: the server's name
+    /// rules), `Refused { NotAllowed }` (`error-action-not-allowed`: no
+    /// permission, a broadcast room's read-only, the type of a room the
+    /// user may not change), `UnknownRoom`, the others as for the other
+    /// actions. A refused save of several fields may have saved some of
+    /// them (the server saves the fields one after the other and stops at
+    /// the one it refuses): the account reads the room once before it
+    /// answers, and `settings()` after the answer shows what the room holds.
+    /// After `Network`, `Timeout`, `Server`, `RateLimited` or `Internal` the
+    /// change may have happened: read `settings()` again (no automatic
+    /// retry); only `NotConnected`, a refusal and the argument errors mean
+    /// it did not (`NotConnected` after the call reached its turn means
+    /// nothing was sent). A sign-out while it runs answers `NotSignedIn`.
+    pub async fn save_settings(&self, changes: RoomSettingsChanges) -> Result<(), FfiError> {
+        check_changes(&changes)?;
+        self.room_job(|reply| QueueJob::Settings { changes, reply })
+            .await
+    }
+
+    /// Archives the room (`true`) or unarchives it
+    /// (`rooms.changeArchivationState`), when `RoomDetails.actions.archive`
+    /// offers it (`Archive`, `Unarchive`). When this returns `Ok`, the
+    /// account's state shows it (`details().archived`): an archived room
+    /// leaves the room list (the server closes the user's subscription) and
+    /// takes no messages; unarchiving brings it back. The room's open
+    /// handles go on. Asking for the state the room has already does
+    /// nothing. Ask the user to confirm archiving. The queue, the wait for
+    /// the change, cancellation and the refusals as for `save_settings`
+    /// (`Refused { NotAllowed }` where it is not offered; the server's
+    /// `error-not-authorized`, `error-direct-message-room`). After
+    /// `Network`, `Timeout`, `Server`, `RateLimited` or `Internal` the room
+    /// may be archived (or unarchived) all the same: `details()` shows it
+    /// when it is; only `NotConnected`, a refusal and the argument errors
+    /// mean it was not.
+    pub async fn set_archived(&self, archived: bool) -> Result<(), FfiError> {
+        self.room_job(|reply| QueueJob::Archive { archived, reply })
+            .await
+    }
+
+    /// Deletes the room with all its messages and files (`rooms.delete`),
+    /// when `RoomDetails.actions.delete` offers it. It cannot be undone:
+    /// ask the user to confirm, naming the room. When this returns `Ok`,
+    /// the room is out of the account (the room list, `Account.open_target`)
+    /// and every open handle of it, this one included, has ended as when
+    /// the room is deleted from another client: its calls answer
+    /// `UnknownRoom`, and its `on_closed(Gone)` was queued before this
+    /// returned (it may reach the observer's thread just after), once for
+    /// each handle. The server removes the room and the subscription and
+    /// streams it; when that has not arrived 5 seconds after its answer (or
+    /// the app is suspended meanwhile), the account removes the room itself.
+    /// The queue, cancellation and the refusals with nothing asked as for
+    /// `save_settings` (`Refused { NotAllowed }` where it is not offered).
+    /// The server's refusals by their code: `Refused { NotAllowed }`
+    /// (`error-not-allowed`, a team's main room
+    /// `error-cannot-delete-team-channel`, a federated room, an app that
+    /// prevents it `error-app-prevented-deleting`), `UnknownRoom` (the room
+    /// no longer exists: `error-invalid-room`), the others as for the other
+    /// actions. After `Network`, `Timeout`, `Server`, `RateLimited` or
+    /// `Internal` the room may be gone all the same: the room list shows it
+    /// when it is; only `NotConnected`, a refusal and `UnknownRoom` at the
+    /// call's turn mean it was not asked.
+    pub async fn delete(&self) -> Result<(), FfiError> {
+        self.room_action(rustket_core::room_details::RoomAction::Delete)
             .await
     }
 

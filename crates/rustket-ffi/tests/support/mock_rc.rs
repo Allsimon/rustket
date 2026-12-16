@@ -649,9 +649,20 @@ impl MockRc {
     }
 
     /// Closes the listening port for good: a new connection (REST or DDP)
-    /// cannot be made, the live DDP sockets stay.
+    /// cannot be made, the live DDP sockets stay. Returns once a connection
+    /// to the port is refused (the listener goes in the mock's own task: a
+    /// connection made before would be reset after it was made, which reads
+    /// as a lost answer); panics when the port is still open after 10 s.
     pub fn close(&self) {
         self.shared.close.notify_one();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::net::TcpStream::connect(("127.0.0.1", self.port)).is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the mock's port is still open 10 s after close"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// While on, every new connection is dropped at once.
