@@ -1,5 +1,6 @@
 //! Searching the messages of one room (`Room.search`, the server's
-//! `chat.search`): a page of small hit records, not timeline rows.
+//! `chat.search`): a page of small hit records, not timeline rows; and of
+//! every room at once (`MessageSearch`): the same records, grouped by room.
 //!
 //! A hit carries what a host lists (the author, the time, the text on one
 //! line, the count of files, the edited mark) and what `Room.reveal` needs
@@ -13,9 +14,12 @@ use rocketchat::ServerUrl;
 use rocketchat::models::{Message, md};
 use rustket_core::Workspace;
 
+use rustket_core::room_list::RoomListItem;
+
 use super::find::RoomTarget;
 use super::rich::{is_quote_link, quote_links_of, without_quote_lines};
-use super::text::{MAX_ID_LEN, MAX_LINE, label};
+use super::room_list::{RoomKind, avatar_url};
+use super::text::{MAX_ID_LEN, MAX_LABEL, MAX_LINE, label};
 use super::timeline::{Author, author_of, shown_filter, ts_ms};
 
 /// Hits a page asks for and holds at most (the desktop's panel pages by 25).
@@ -122,6 +126,161 @@ pub struct MessagePlace {
     pub ts_ms: i64,
 }
 
+/// Where a search of every room is (`MessageSearchSnapshot.phase`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SearchPhase {
+    /// No query: nothing is searched (an empty text, or none set yet).
+    Idle,
+    /// The rooms are being asked; more hits may come.
+    Searching,
+    /// The server's rate limit paused the search; it goes on by itself.
+    Waiting,
+    /// Every room was asked (some may have failed: `rooms_failed`).
+    Done,
+    /// The search ended before every room was asked; the hits found so far
+    /// stay.
+    Stopped { why: SearchStop },
+}
+
+/// Why a search of every room stopped (`SearchPhase::Stopped`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SearchStop {
+    /// The server keeps rejecting the query (three rooms in a row), or its
+    /// server-wide search failed: change the query, or search a room.
+    Rejected,
+    /// An answer of the server was too large to load.
+    TooLarge,
+    /// The search holds its most hits (1,000): narrow the query.
+    TooMany,
+    /// The account could not ask the server any more (the app was suspended,
+    /// or the account has no client): ask again with `set_query`.
+    NotConnected,
+}
+
+/// Why a `MessageSearch` ended without `detach` (`on_closed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SearchClosedReason {
+    /// The account signed out, the server ended its session, or it signed
+    /// in again.
+    SignedOut,
+    /// `Account.open_message_search` opened another search of the account.
+    Replaced,
+}
+
+/// The hits of one room (`MessageSearchSnapshot.groups`). No `Debug` of its
+/// name: it is the user's.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SearchGroup {
+    /// At most 255 bytes.
+    pub rid: String,
+    /// The room's name as the room list shows it: on one line, at most 300
+    /// characters.
+    pub name: String,
+    pub kind: RoomKind,
+    /// The room's picture as the room list shows it (same-origin; load it
+    /// with `Account.fetch_asset`).
+    pub avatar_url: String,
+    /// The room's newest hits, newest first, at most five; all of them with
+    /// `MessageSearch.room_hits(rid, serial)`.
+    pub hits: Vec<SearchHit>,
+    /// How many hits the search holds for the room.
+    pub count: u32,
+    /// The server's answer for the room reached its limit (25 a room, 100
+    /// for a server-wide search): there may be more, which the room's own
+    /// search (`Room.search`) finds.
+    pub cut: bool,
+}
+
+/// Counts and kinds, never the name or a text.
+impl fmt::Debug for SearchGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SearchGroup")
+            .field("rid", &self.rid)
+            .field("kind", &self.kind)
+            .field("name_chars", &self.name.chars().count())
+            .field("hits", &self.hits)
+            .field("count", &self.count)
+            .field("cut", &self.cut)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A search of every room of the account (`MessageSearch`), as last
+/// published.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MessageSearchSnapshot {
+    /// The number `MessageSearch.set_query` returned for the query this
+    /// snapshot shows; 0 before the first.
+    pub serial: u64,
+    pub phase: SearchPhase,
+    /// Rooms asked and answered, or given up after being asked (failed
+    /// ones included). A server-wide search asks every room at once: 0,
+    /// then `rooms_total`. The rooms a stop left unasked, or whose request
+    /// it dropped, are `rooms_total - rooms_done`.
+    pub rooms_done: u32,
+    /// Rooms the search asks: at most 200 one by one (the most recently
+    /// active), every room of the account for a server-wide search.
+    pub rooms_total: u32,
+    /// Rooms given up after being asked (no access, repeated failures, a
+    /// rejection); never the rooms a stop left unasked.
+    pub rooms_failed: u32,
+    /// End-to-end encrypted rooms, not asked one by one (the server holds
+    /// only their ciphertext; a server-wide answer may bring their
+    /// unencrypted messages).
+    pub rooms_encrypted: u32,
+    /// Rooms left out of a one-by-one search beyond its 200: an `in:`
+    /// filter searches any room.
+    pub rooms_skipped: u32,
+    /// Hits the search holds, at most 1,000.
+    pub hits_total: u32,
+    /// Rooms with hits, by their newest hit (newest first), at most 100.
+    pub groups: Vec<SearchGroup>,
+    /// Rooms with hits beyond the 100 of `groups` (rooms gone from the
+    /// account among them).
+    pub groups_more: u32,
+}
+
+impl MessageSearchSnapshot {
+    /// The snapshot of a search without a query.
+    pub(crate) fn idle(serial: u64) -> Self {
+        Self {
+            serial,
+            phase: SearchPhase::Idle,
+            rooms_done: 0,
+            rooms_total: 0,
+            rooms_failed: 0,
+            rooms_encrypted: 0,
+            rooms_skipped: 0,
+            hits_total: 0,
+            groups: Vec::new(),
+            groups_more: 0,
+        }
+    }
+}
+
+/// The group of `item`'s room (a room of the workspace, as the room list
+/// builds its row): `None` for a room id longer than [`MAX_ID_LEN`].
+pub(crate) fn group(
+    item: &RoomListItem,
+    server: &ServerUrl,
+    hits: Vec<SearchHit>,
+    count: usize,
+    cut: bool,
+) -> Option<SearchGroup> {
+    if item.rid.len() > MAX_ID_LEN {
+        return None;
+    }
+    Some(SearchGroup {
+        rid: item.rid.clone(),
+        name: label(&item.display_name, MAX_LABEL),
+        kind: item.kind.into(),
+        avatar_url: avatar_url(server, &item.avatar, &item.rid),
+        hits,
+        count: u32::try_from(count).unwrap_or(u32::MAX),
+        cut,
+    })
+}
+
 /// The hits of room `rid` among `messages` (a `chat.search` answer): at most
 /// [`SEARCH_PAGE`], each built once; system messages, messages the timeline
 /// would not show, messages of another room and ids longer than
@@ -137,19 +296,26 @@ pub(crate) fn hits(
     let shown = shown_filter(ws, rid);
     messages
         .iter()
-        .filter(|m| {
-            m.rid == rid
-                && !m.is_system()
-                && m.tmid.as_ref().is_none_or(|t| t.len() <= MAX_ID_LEN)
-                // `shown` tests the ids' lengths first.
-                && shown(m)
-        })
+        .filter(|m| listed(m, rid, &shown))
         .take(SEARCH_PAGE as usize)
         .map(|m| hit(ws, url, m, real_names))
         .collect()
 }
 
-fn hit(ws: &Workspace, url: &ServerUrl, m: &Message, real_names: bool) -> SearchHit {
+/// Whether `m` is a hit of room `rid` (`shown`: the timeline's rule for
+/// `rid`, `timeline::shown_filter`): of that room, not a system message,
+/// shown by the timeline, its ids at most [`MAX_ID_LEN`].
+pub(crate) fn listed(m: &Message, rid: &str, shown: &impl Fn(&Message) -> bool) -> bool {
+    m.rid == rid
+        && !m.is_system()
+        && m.tmid.as_ref().is_none_or(|t| t.len() <= MAX_ID_LEN)
+        // `shown` tests the ids' lengths first.
+        && shown(m)
+}
+
+/// The record of hit `m` (a message [`listed`] keeps), read once: at most
+/// [`SOURCE_CHARS`] of its text.
+pub(crate) fn hit(ws: &Workspace, url: &ServerUrl, m: &Message, real_names: bool) -> SearchHit {
     let text = if m.is_encrypted() {
         String::new()
     } else {

@@ -130,7 +130,8 @@ need moves from `crates/rustket` into `rustket-core` in separate desktop-first c
   (`signout::purge_once`), so that a purge never deletes a token written after it read its list;
   it is taken with no other lock held, and the config and the secret store are taken inside it,
   never the other way round. Lock order: `secret_writes`, then the app's `accounts`, then an
-  account's actor link, then the config and the snapshot slots; `removing`, `purge`, `links`,
+  account's actor link, then the config and the snapshot slots (a message search's room lists,
+  `SearchShared::rooms`, before its snapshot slot); `removing`, `purge`, `links`,
   the network debounce and the value mutexes of `AccountShared` (`filter`, `server_version`) are
   leaves. Besides it, each account's download gate (`account::download`, an async semaphore): a
   download holds one shared permit from its start until its file is in place (network included),

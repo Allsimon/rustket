@@ -346,7 +346,9 @@ pub(super) fn phase(actor: &Actor) -> AccountPhase {
 /// session closes in the background; requests on the account's REST client
 /// go on (a client of a cleartext server the host no longer allows goes,
 /// `crate::cleartext`). Returns the close still running. Again while suspended: nothing
-/// more. A suspension not caught up yet (`resumed_from`) is kept.
+/// more. A suspension not caught up yet (`resumed_from`) is kept. A message
+/// search that is not over stops at the end of the batch (`search::drive`
+/// finds no client while suspended).
 fn suspend(actor: &mut Actor) -> Option<Closing> {
     if actor.life.suspended.is_none() {
         actor.life.suspended = Some(SystemTime::now());

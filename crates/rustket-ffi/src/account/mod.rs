@@ -14,7 +14,8 @@
 //! `login` (password login, two-factor rounds, cancelling, the login
 //! options), `restore` (how an account starts: restored from its stored token
 //! or signed out), `browser` (browser logins),
-//! `rooms` (open rooms), `find` (finding people and rooms), `lifecycle`
+//! `rooms` (open rooms), `find` (finding people and rooms), `search`
+//! (searching the messages of every room), `lifecycle`
 //! (reconnect, shutdown, suspend and resume), `signout` (signing out,
 //! a session the server ended, purging the secrets of signed-out accounts,
 //! removing a server), `session` (the session runner and sync) and `view`
@@ -30,6 +31,7 @@ pub(crate) mod login;
 mod reading;
 pub(crate) mod restore;
 pub(crate) mod rooms;
+pub(crate) mod search;
 mod session;
 pub(crate) mod signout;
 mod view;

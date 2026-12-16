@@ -260,6 +260,22 @@ where
         self.queue();
     }
 
+    /// Changes the value in place, without a copy (`f` says whether it
+    /// changed), and queues a delivery when it did. Nothing without a value.
+    pub(crate) fn modify(self: &Arc<Self>, f: impl FnOnce(&mut T) -> bool) {
+        {
+            let mut st = self.lock();
+            let Some(value) = st.value.as_mut() else {
+                return;
+            };
+            if !f(value) {
+                return;
+            }
+            st.seq += 1;
+        }
+        self.queue();
+    }
+
     /// Delivers the current value again, for example to a newly set observer.
     pub(crate) fn redeliver(self: &Arc<Self>) {
         {

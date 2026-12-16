@@ -3207,3 +3207,51 @@ fn live_run_command() {
     alice_room.detach();
     assert_eq!(logout(&alice), Ok(()));
 }
+
+// --- searching every room (f10) ------------------------------------------------
+
+/// Proves `Account.open_message_search` against the real server's search
+/// provider: a word alice posted in two rooms of her own is found in both,
+/// one group per room (an `in:` filter of the two keeps the run short). The
+/// query is asked again while the server's index lags, at most a minute.
+#[test]
+fn live_message_search() {
+    use rustket_ffi::SearchPhase;
+    use support::search_all::{SearchRec, open_search, set_query, wait_over};
+    let Some(server) = server() else { return };
+    let alice_rest = Rest::login(&server, "alice");
+    let suffix = rocketchat::ids::random_id_len(10).to_lowercase();
+    let one = alice_rest.group_named(format!("f10-{suffix}-a"), &[]);
+    let two = alice_rest.group_named(format!("f10-{suffix}-b"), &[]);
+    let word = format!("kumquat{suffix}");
+    let first = alice_rest.post(&one.rid, &format!("f10 {word} one"));
+    let second = alice_rest.post(&two.rid, &format!("f10 {word} two"));
+    let device = Device::new(&server, "live-search-all");
+    let (alice, rec) = device.signed_in("alice");
+    wait_list(&rec, "both rooms in the list", |l| {
+        row_of(l, &one.rid).is_some() && row_of(l, &two.rid).is_some()
+    });
+    let obs = SearchRec::new();
+    let search = open_search(&alice, &obs).unwrap();
+    let query = format!("{word} in:{} in:{}", one.name, two.name);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let done = loop {
+        let serial = set_query(&search, &query).unwrap();
+        let done = wait_over(&obs, serial);
+        if done.groups.len() == 2 {
+            break done;
+        }
+        assert!(std::time::Instant::now() < deadline, "{done:?}");
+        std::thread::sleep(Duration::from_secs(2));
+    };
+    assert_eq!(done.phase, SearchPhase::Done);
+    assert_eq!((done.rooms_total, done.rooms_failed), (2, 0));
+    let group = |rid: &str| done.groups.iter().find(|g| g.rid == rid).unwrap();
+    assert_eq!(group(&one.rid).name, one.name);
+    assert_eq!(group(&one.rid).hits[0].message_id, first);
+    assert_eq!(group(&two.rid).hits[0].message_id, second);
+    assert_eq!(group(&two.rid).hits[0].text, format!("f10 {word} two"));
+    assert_eq!(search.room_hits(one.rid.clone(), done.serial).len(), 1);
+    search.detach();
+    assert_eq!(logout(&alice), Ok(()));
+}

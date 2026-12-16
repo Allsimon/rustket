@@ -281,6 +281,7 @@ pub(super) fn on_runner(actor: &mut Actor, ev: RunnerEvent) {
             actor.session.clear_retry();
             // Rule B waits until the new session's sync is applied.
             rooms::start_catch_up(actor);
+            super::search::new_session(actor);
             // The session a resume started: the suspension restarted rule
             // B's ranges, and rows reported since the resume count.
             let restart = !lifecycle::take_resume_ready(actor);

@@ -668,6 +668,12 @@ pub(super) fn answer<T: Send + 'static>(
     }));
 }
 
+/// Runs `f` once the batch is published, with the held replies (an
+/// `on_closed` of another area).
+pub(super) fn later(actor: &mut Actor, f: impl FnOnce() + Send + 'static) {
+    actor.rooms.answers.push(Box::new(f));
+}
+
 pub(super) fn handle(actor: &mut Actor, cmd: RoomCmd) {
     match cmd {
         RoomCmd::Open {

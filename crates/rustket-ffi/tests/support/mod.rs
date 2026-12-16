@@ -9,6 +9,7 @@ pub mod live;
 pub mod mock_rc;
 pub mod rooms;
 pub mod search;
+pub mod search_all;
 
 use std::path::PathBuf;
 
