@@ -95,6 +95,17 @@ class MemberActionsTest {
 
     private suspend fun shown(m: UserCardModel) = m.state.await("shown") { it.card != null && !it.loading }
 
+    /**
+     * The card after an action's answer, read a second time. The count of reads is waited for by
+     * itself: it is no part of the state, and the state after the second read equals the one before
+     * it, which a state flow does not say twice. From the second read's start the card is `loading`
+     * until its answer.
+     */
+    private suspend fun UserCardModel.readAgain(what: String): CardState {
+        waitUntil(what) { loads.size == 2 }
+        return state.await(what) { it.said != null && !it.loading && it.card != null }
+    }
+
     // What is offered
 
     @Test
@@ -174,7 +185,7 @@ class MemberActionsTest {
         m.run(MemberAction.SET_OWNER)
         m.run(MemberAction.REMOVE)
         gate!!.complete(Unit)
-        m.state.await("done and read again") { it.busy == null && it.said != null && !it.loading }
+        m.readAgain("done and read again")
         assertEquals(listOf("SET_OWNER|u-bob|bob"), acts.toList())
         // The next tap is sent, once.
         gate = null
@@ -190,7 +201,8 @@ class MemberActionsTest {
         loadGate = CompletableDeferred()
         m.run(MemberAction.SET_OWNER)
         // Answered; the card is being read again and still shows the card from before the action.
-        val between = m.state.await("answered, read again") { it.busy == null && it.said != null && it.loading && loads.size == 2 }
+        val between = m.state.await("answered, read again") { it.busy == null && it.said != null && it.loading }
+        waitUntil("the second read") { loads.size == 2 }
         assertFalse(m.takesATap(between))
         m.run(MemberAction.SET_OWNER)
         m.run(MemberAction.REMOVE)
@@ -235,7 +247,7 @@ class MemberActionsTest {
             // The room's members list: read again when it was done or may have been, not after a refusal or `NotConnected`.
             assertEquals("$error: members list", if (error == null || sentence == mayHave) 1 else 0, membersRead.getAndSet(0))
             if (again) {
-                m.state.await("$error: read again") { loads.size == 2 && !it.loading && it.card != null }
+                m.readAgain("$error: read again")
             } else {
                 // Not read: the card stays as it was.
                 assertEquals("$error", 1, loads.size)
@@ -271,7 +283,7 @@ class MemberActionsTest {
         val m = card()
         shown(m)
         m.run(MemberAction.REMOVE)
-        val after = m.state.await("removed and read again") { it.said != null && !it.loading && loads.size == 2 }
+        val after = m.readAgain("removed and read again")
         assertEquals(text("room_panel.done_removed", "user" to "Bob"), after.said!!.text)
         assertTrue(after.card!!.member != null)
         assertTrue(m.actions().isEmpty())
@@ -280,7 +292,7 @@ class MemberActionsTest {
         val o = card()
         shown(o)
         o.run(MemberAction.SET_OWNER)
-        o.state.await("set and read again") { it.said != null && !it.loading && loads.size == 2 }
+        o.readAgain("set and read again")
         assertTrue(o.actions().isNotEmpty())
         // The room gone: the actions go too, the card is not read.
         actAnswer = { throw FfiException.UnknownRoom() }
