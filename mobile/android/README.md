@@ -263,7 +263,7 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   it, the saved state), `PeopleTest` (the local
   time from the offset, also with minutes and across midnight, and when the clock moves on; a
   card's "Message" (the direct room, by user name, none on one's own card or when the user cannot
-  write), its role chips (the room's first), the sheet's full height; which card is asked by id and
+  write), its role chips (the room's first); which card is asked by id and
   which by user name; a card loading, shown, failed with Retry, a rate limit's wait, an unknown
   user without Retry, closed with its call cancelled; the members asked at once with their total,
   paged once per reach, "online only" and a text replacing the rows with an older call cancelled,
@@ -273,7 +273,27 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   user name; one's own card; a `@user` mention opening the card and a room's mention the room; a
   card closed by any change of the navigation and by another card, its call cancelled; a direct
   room's partner on its details, "Message" showing that room, the card ended with the details; a
-  directory person's card without a room and Back to the directory).
+  directory person's card without a room and Back to the directory), `MemberActionsTest` (each
+  action `member` offers shown and no other, the confirmations before mute and remove only, one
+  action at a time, the card read again after each outcome, each outcome's sentence, a call not
+  stopped by closing the card, nothing sent again by a card opened anew, no name in the state),
+  `AddPeopleTest` (the picker's limit of 50 and its stale answers, Add sent once, each part of the
+  outcome where it belongs, "Try again" with exactly the names not tried after the rate limit's
+  wait, a call left before its end, no name in the state), `InviteLinkTest` (the link asked once
+  per tap, each failure's sentence, the caption, the link never in a `toString`), `AdminCoreTest`
+  (`AppCore` over the REST stub: a member's action on the room's handle going on when the card
+  closes, "Add users" over the members, the invite link only in its sheet and never in the saved
+  state), `RoomSettingsTest` (the form's fields from the record and each lock, Save only on a
+  difference and only the fields that differ, texts sent exactly as typed, the question before a
+  type change, each outcome rebuilt from the record read again with the user's edits kept after a
+  refusal or an unknown outcome, one save at a time, "Discard changes?", a form left while it
+  saves, a restored form, the saved state and no text in a `toString`), `RoomAdminActionsTest`
+  (archive, unarchive and delete offered by the record and only on the details, their
+  confirmations and buttons, busy while running, each outcome's sentence), `SettingsCoreTest`
+  (`AppCore` over the REST stub: the form saved on the room's handle and closed after `Ok`, Back
+  with unsaved edits, its edits in the saved state and back after a process death with nothing
+  sent, archive on the room's handle, a delete closing the room quietly after `Ok` and after an
+  outcome not known when the room ends a moment later, and a later end said when it did not).
 - `LiveFlowTest` walks the app's path through `AccountFlows` and `RoomFlows` against the dev
   server: alice signs in, a private room made over REST appears, a message is sent and one from
   bob arrives, older pages, read, `use {}`/`detach()`, `onClosed`, suspend and resume, sign-out,
@@ -704,7 +724,8 @@ and reads its `details()`, since a row cannot say whether leaving is allowed (th
 DM, an omnichannel room); the handle is detached when the sheet closes (once an action on it has
 ended). The sheet covers the notices: an action's failure is a line in the sheet, above its
 actions, while it is open, and a notice once it was closed. The texts, names and addresses
-are never logged or saved.
+are never logged or saved. The room's administration (Edit, Archive or Unarchive, Delete) is on
+the details only, not in the sheet: Room settings below.
 
 The members (`app/People` `Members`, a `Pager` of `Room.members`; `ui/People` `MembersScreen`), over
 the details: a search field (after the search's pause, at most 256 characters) and an "Online only"
@@ -723,8 +744,8 @@ asked by id from a member's row, a message's author (a tap on the avatar or the 
 and in a thread, a 48 dp target; the long press stays the message's menu) and a person's row of
 the directory or of the room list's search (a long press; a tap still opens the direct message), by user name from a tapped `@user` mention and
 a direct room's partner, with the room's id when opened from a room (for the user's roles there).
-It shows as a bottom sheet over the screen it was opened from (to its full height in landscape and
-at a large font scale), and any change of the navigation closes it, its call cancelled; it is
+It shows as a bottom sheet over the screen it was opened from, without a half state (the first
+Back closes it, also after a drag up to the member's actions), and any change of the navigation closes it, its call cancelled; it is
 not kept across a process death. A one-to-one DM's details show the partner's card in place of
 the room's texts (`AppCore.partnerCard`, kept while the details are on the navigation). The card:
 progress, then the avatar with presence, the name, `@username`, the presence with the status text,
@@ -739,8 +760,120 @@ direct room on screen itself shows in front of its details). A failure says why 
 without Retry. A card is a snapshot too: reopen it for the current presence. No name, bio, status
 text or search text is logged or saved.
 
-Not there yet: inviting, removing and muting members, changing roles, editing or deleting a room,
-a room's notification preferences, blocking (ignoring) and reporting a user.
+Not there yet: a room's notification preferences, reporting a user.
+
+## Managing a room's people
+
+What a room's owner or moderator does with its members, by the facade's word only
+(`UserCard.member` on a card, `RoomDetails.actions.invite` and `invite_link`; `app/Admin`,
+`ui/Admin`). Every write is the user's own tap, sent once and never repeated by the app; it runs
+on the room's handle as it is at the tap (`AppCore.liveHandle`) in the app's scope, so closing
+its screen does not stop it, and a result that comes after its screen is gone is said by the
+room's screen (`AppCore.postFor`: a failure or an outcome not known; a success of "Add users" as
+a count). Said on another screen than the room's (the room list, another room, another account),
+such a notice begins with the room's name as the app shows it ("general: …"; without it when the
+app holds no name for the room).
+
+A member's card opened from a room (the members, a message's author; not from the directory or
+the room list's search, which have no room) lists what `member` offers in the desktop's order
+(`MemberRules.offered`): the three roles ("Set as owner" / "Remove as owner", moderator, leader),
+"Mute" or "Unmute" (both for `Either`), "Remove from room" ("from team" in a team's main room, in
+the error colour), "Ignore" or "Unignore". Muting and removing ask first, naming the person and the
+room. One action at a time on a card: its row shows a busy mark (read out as busy), the others are
+disabled, and every row stays disabled until the card has been read again after it (a second tap
+in between would send the action twice). When the call returns the card is read again and shows
+the change; the outcome is a line inside the sheet (a notice would be drawn under it), right above
+the member's actions and brought into view (in landscape or at a large font the card scrolls): the
+desktop's "done" sentence (after "Remove from room" the actions go: the facade's `member` does not
+look at membership), a refusal's (`NotInRoom` and `UnknownRoom`: the actions go, the card stays;
+`LastOwner`: "Name another owner first"),
+"Not connected to the server: nothing was changed.", or "This may have been done. Check the
+member's state." after a rate limit, the network, a time-out, the server's or an internal error.
+
+"Add users" over the members (`PanelKind.ADD_PEOPLE`, `AddPeopleModel`): the people picker of a
+new room (`PeoplePicker`: the find screen's pause and stale-answer rules, at most 50 people as
+chips; people already in the room are not hidden, the server answers for them as added) and Add,
+sent once; "Adding… It goes on even if you leave this screen." while it runs (Back leaves without
+a question). The outcome (`InviteReport`): who was added; each name not added with its refusal's
+sentence; when the call stopped, why, the name that "may have been added" and the names not tried
+with "Try again" (exactly those, once, enabled only after a rate limit's wait, counted down).
+During that wait Add is disabled too, and an outcome that comes while names not tried are shown
+keeps those it did not send under "Not added yet": a name the user chose is always sent, a chip,
+or shown as not added yet. A notice of a call left before its end counts a name whose outcome is
+not known as one that may have been added. The
+members list is asked again after an outcome that added or may have added someone. Restored idle
+after a process death, the picker empty.
+
+"Invite link" (`InviteLinkModel`, a sheet like the card): `Room.invite_link` on a tap, then the
+link with its expiry and the uses left, Copy (the clip marked sensitive, so the system's preview
+does not show it) and Share (the system's share sheet, plain text). The link is a secret that lets
+anyone join: it lives only in the sheet's model (`ShownLink`, whose `toString` omits it), never in
+a saved state, a log line or an exception text; any change of the navigation closes the sheet and
+drops it, and after a process death the sheet is not there. The link is not selectable (it leaves
+the sheet only through Copy and Share), and the sheet is a secure window
+(`SecureFlagPolicy.SecureOn`): it cannot be captured by a screenshot or a screen recording, and the
+system's Recents thumbnail does not keep the link. A second tap on "Invite link" while the sheet is
+open or asking does nothing.
+
+## Room settings
+
+"Edit" on the details where `RoomDetails.actions.edit` (`PanelKind.EDIT`; `app/Settings`
+`RoomSettingsForm`, `SettingsRules`; `ui/Settings`) opens the room's settings form, the desktop's
+settings panel: the name, the topic, the announcement and the description as text fields, then
+"Private", "Read-only", "Allow reactions when read-only" (only while read-only is on) and "Hide
+system messages" as switches, each with the desktop's label. It is filled from `Room.settings()`
+(no request; a progress, then the form, or the failure with Retry). A locked field
+(`SettingLocks`) is shown with a lock mark, disabled and read out as not editable; the record does
+not say why, so no reason is shown. A text goes into its field exactly as the record gives it and
+goes out exactly as the user left it: the fields are multi-line (no single-line field for a text
+that may hold line breaks), nothing on the way trims, collapses or changes a line ending
+(`SettingsRules.changes`; a description with tabs, indentation, blank lines and a trailing space is
+sent as typed). The facade's limits are 300 characters for the name and 2,000 for a text, counted
+in code points: an edit that would pass a limit takes only what fits of what it put in, where it
+was typed or pasted, never inside a surrogate pair, and the rest of the text is never cut
+(`TextLimits.fit`; the new-room form does the same). The field itself holds that text, so it never
+shows more than Save sends.
+
+Save is enabled only while something differs from the record, and sends only the fields that
+differ (`SettingsRules.edits`, compared exactly), once per tap. A change of the room's type asks
+first ("Make this room private?" / "public?", with what it means, the button named for it). The
+save runs on the room's handle in the app's scope; meanwhile the form is busy ("Saving…") and Back
+keeps it. Afterwards the record is read again and the form rebuilt from it by one rule
+(`SettingsRules.rebuild`): `Ok` takes the record, the form closes and "Room settings saved" is a
+notice on the details; after a refusal, `NotConnected` or an outcome not known each field the user
+had changed keeps the user's value and the others show what the room holds now (a refused save of
+several fields may have saved some), and "differs" is computed against the new record. A refusal of
+the name (`NameTaken`, `NameInvalid`, the facade's `InvalidArgument` for a name) is said under the
+name field, other sentences above Save: a refusal's, "Not connected to the server: nothing was
+changed.", or "The changes may have been saved…" after a rate limit, the network, a time-out, the
+server's or an internal error; never a retry by the app. A refusal after which the record read
+again shows that a field the user had changed no longer differs (the server saved the fields
+before the one it refused) adds "Some of your changes were saved." (`SettingsRules.partlySaved`).
+A form left while it saves (a link, a notification) does not stop the save; its outcome is then a
+notice, and after `Ok` the form leaves the navigation wherever it is (under another of the room's
+screens or under another room).
+
+Back with unsaved edits asks "Discard changes?" (Discard, Keep editing), also on a restored form
+whose record has not come back yet. A rotation keeps the form
+(its model lives in `AppCore`); after a process death the form comes back with the user's edits
+(`SavedNav.settings`: only the fields that differ, the form's own field texts, nothing else of the
+room's) over the record read again; a save in flight when the process died is not made again, the
+form comes back idle. No text of the room is logged or written out by a `toString`.
+
+Archive or Unarchive (by `actions.archive`) and Delete room (when `actions.delete`) are rows of the
+details beside Favorites, Hide and Leave (not in the room list's sheet), each after a confirmation
+naming the room and saying what happens: archiving stops everyone writing and takes the room out
+of the room lists, unarchiving lets the members write again, deleting removes the room and all its
+messages for everyone and cannot be undone (its button is "Delete", in the error colour). Each is
+an action of the room's gate (busy mark, one at a time, once per tap) with the outcomes of the other
+actions: "Room archived", "Room unarchived", "Room deleted"; a refusal's sentence; "Not connected to
+the server: nothing was changed."; after a rate limit, the network, a time-out, the server's or an
+internal error, or an exception that is not the facade's, that it may have happened. The details are read again after an archiving. A delete
+marks the room as the user's own ending (`AppCore.roomAction`, the mark that Leave and a slash
+command's `/leave` use): after `Ok` the facade has ended the room's handles (`Gone`) and its screens
+close quietly, as after a leave; after an outcome not known the room may end a moment later, and an
+end within `RoomSession.COMMAND_END_MS` is taken as the delete's own as well; a room that did not
+end stays, and a later end is said as ever.
 
 ## Pictures and files
 
@@ -971,7 +1104,8 @@ held on the device matched (the list then appears only with that answer).
   where it lives: Showing a message); an integration's card and a link preview with their link through the safe path; a
   removed file as one quiet line. The top bar's search opens the room's message search (Searching
   a room), its title the room's details (Room details: `app/RoomDetails`, `app/Panels`,
-  `app/People`; `ui/RoomDetails`, `ui/People`), and a tap on a message's author or a `@user`
+  `app/People`; `ui/RoomDetails`, `ui/People`; its administration: `app/Admin`, `app/Settings`,
+  `ui/Admin`, `ui/Settings`), and a tap on a message's author or a `@user`
   mention the person's card. Reactions show custom emoji as pictures (an empty place of the
   picture's size while it loads) and "+N" for the ones
   not listed (`more_reactions`). What the core's size bounds cut is said in a dimmed line

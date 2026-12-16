@@ -13,7 +13,10 @@ import io.github.sokolcloud.rustket.ffi.RoomDetails
 import io.github.sokolcloud.rustket.ffi.FileToSend
 import io.github.sokolcloud.rustket.ffi.ErrorKind
 import io.github.sokolcloud.rustket.ffi.FfiException
+import io.github.sokolcloud.rustket.ffi.InviteLink
+import io.github.sokolcloud.rustket.ffi.InviteOutcome
 import io.github.sokolcloud.rustket.ffi.LocalizedText
+import io.github.sokolcloud.rustket.ffi.MemberAction
 import io.github.sokolcloud.rustket.ffi.MessageAction
 import io.github.sokolcloud.rustket.ffi.MessagePlace
 import io.github.sokolcloud.rustket.ffi.MessageRow
@@ -21,6 +24,8 @@ import io.github.sokolcloud.rustket.ffi.Reveal
 import io.github.sokolcloud.rustket.ffi.Room
 import io.github.sokolcloud.rustket.ffi.RoomClosedReason
 import io.github.sokolcloud.rustket.ffi.RoomObserver
+import io.github.sokolcloud.rustket.ffi.RoomSettings
+import io.github.sokolcloud.rustket.ffi.RoomSettingsChanges
 import io.github.sokolcloud.rustket.ffi.RoomReading
 import io.github.sokolcloud.rustket.ffi.SearchPage
 import io.github.sokolcloud.rustket.ffi.SendAvailability
@@ -174,6 +179,27 @@ interface RoomHandle {
     /** Runs the slash command [text] on the server (`Room.run_command`). */
     suspend fun runCommand(text: String)
 
+    /** [action] on the member [userId] ([username]: the card's) of the room (`Room.member_action`). */
+    suspend fun memberAction(userId: String, username: String, action: MemberAction)
+
+    /** Adds the people [usernames] (1 to 50) to the room, one at a time (`Room.invite`). */
+    suspend fun invite(usernames: List<String>): InviteOutcome
+
+    /** The room's invite link (`Room.invite_link`): a secret, never written out. */
+    suspend fun inviteLink(): InviteLink
+
+    /** The room's settings form as the account holds the room (`Room.settings`, no request). */
+    suspend fun settings(): RoomSettings
+
+    /** Saves the fields given in [changes] (`Room.save_settings`): a write, sent once. */
+    suspend fun saveSettings(changes: RoomSettingsChanges)
+
+    /** Archives or unarchives the room (`Room.set_archived`). */
+    suspend fun setArchived(archived: Boolean)
+
+    /** Deletes the room for everyone (`Room.delete`): its handles end with `Gone` first. */
+    suspend fun delete()
+
     /** Ends the handle: no callback starts afterwards; releases the object. */
     fun detach()
 }
@@ -260,6 +286,20 @@ class FfiRoomHandle(private val room: Room) : RoomHandle {
         room.suggest(text, cursor.coerceAtLeast(0).toUInt(), askServer)
 
     override suspend fun runCommand(text: String) = room.runCommand(text)
+
+    override suspend fun memberAction(userId: String, username: String, action: MemberAction) = room.memberAction(userId, username, action)
+
+    override suspend fun invite(usernames: List<String>): InviteOutcome = room.invite(usernames)
+
+    override suspend fun inviteLink(): InviteLink = room.inviteLink()
+
+    override suspend fun settings(): RoomSettings = room.settings()
+
+    override suspend fun saveSettings(changes: RoomSettingsChanges) = room.saveSettings(changes)
+
+    override suspend fun setArchived(archived: Boolean) = room.setArchived(archived)
+
+    override suspend fun delete() = room.delete()
 
     override fun detach() {
         room.detach()
@@ -1302,6 +1342,13 @@ class RoomSession(
     /** A page of the room's search (`Room.search`), once the handle is open; `UnknownRoom` after it closed. */
     suspend fun search(text: String, offset: UInt): SearchPage = withHandle { it.search(text, offset) }
 
+    /**
+     * The room's handle as it is now, null while it is not open (opening, closed): what a write the
+     * user started from a screen over this room runs on ([AppCore.liveHandle]); the write is not
+     * stopped when the session closes meanwhile (the facade carries it to its end).
+     */
+    fun liveHandle(): RoomHandle? = synchronized(lock) { handle.takeUnless { closed } }
+
     /** [block] on the room's handle, once it is open; `UnknownRoom` when it will not be (it could not be opened, or closed). */
     suspend fun <T> withHandle(block: suspend (RoomHandle) -> T): T {
         phase.first { it != RoomPhase.Opening }
@@ -1435,7 +1482,7 @@ class RoomSession(
         scope.cancel()
     }
 
-    private companion object {
+    internal companion object {
         const val PAGE_WAIT_MS = 10_000L
         const val BUSY_WAIT_MS = 2_000L
         const val HIGHLIGHT_MS = 3_000L

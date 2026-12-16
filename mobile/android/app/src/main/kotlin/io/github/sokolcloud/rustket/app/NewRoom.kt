@@ -328,10 +328,10 @@ class NewRoomForm(
         synchronized(lock) { recheck(pause = false) }
     }
 
-    /** The name field holds [input], cut to [FormRules.MAX_NAME]. */
+    /** The name field holds [input], kept within [FormRules.MAX_NAME] ([TextLimits.fit]). */
     fun name(input: String) = synchronized(lock) {
-        val typed = TextLimits.cut(input, FormRules.MAX_NAME)
         val s = stateFlow.value
+        val typed = TextLimits.fit(s.name, input, FormRules.MAX_NAME)
         if (typed == s.name) return
         val again = typed.trim() != s.name.trim()
         stateFlow.value = s.copy(name = typed)
@@ -341,8 +341,8 @@ class NewRoomForm(
         }
     }
 
-    /** The topic field holds [input], cut to [FormRules.MAX_TOPIC]. */
-    fun topic(input: String) = TextLimits.cut(input, FormRules.MAX_TOPIC).let { typed -> stateFlow.update { it.copy(topic = typed) } }
+    /** The topic field holds [input], kept within [FormRules.MAX_TOPIC] ([TextLimits.fit]). */
+    fun topic(input: String) = stateFlow.update { it.copy(topic = TextLimits.fit(it.topic, input, FormRules.MAX_TOPIC)) }
 
     /** Read-only follows the switch, except while broadcast holds it on. */
     fun readOnly(on: Boolean) = stateFlow.update { if (it.broadcast) it else it.copy(readOnly = on) }

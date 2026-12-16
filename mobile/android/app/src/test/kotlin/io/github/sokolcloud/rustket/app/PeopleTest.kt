@@ -4,6 +4,7 @@ import io.github.sokolcloud.rustket.await
 import io.github.sokolcloud.rustket.ffi.Author
 import io.github.sokolcloud.rustket.ffi.DirectoryRowKind
 import io.github.sokolcloud.rustket.ffi.FfiException
+import io.github.sokolcloud.rustket.ffi.MemberActions
 import io.github.sokolcloud.rustket.ffi.MemberRow
 import io.github.sokolcloud.rustket.ffi.MembersPage
 import io.github.sokolcloud.rustket.ffi.MembersQuery
@@ -46,9 +47,10 @@ fun userCard(
     directRid: String? = null,
     canMessage: Boolean = true,
     statusText: String? = null,
+    member: MemberActions? = null,
 ) = UserCard(
     userId, username, name, "https://chat.example.com/avatar/$username", PresenceStatus.AWAY, statusText, roles, roomRoles, bio,
-    utcOffsetMin, isMe, directRid, canMessage,
+    utcOffsetMin, member, isMe, directRid, canMessage,
 )
 
 /**
@@ -123,14 +125,6 @@ class PeopleTest {
         assertNull(chips[3].label)
         assertEquals(listOf("leader"), RoleRules.chips(listOf("leader", " ")).map { it.id })
         assertTrue(CardRules.roles(userCard()).isEmpty())
-    }
-
-    @Test
-    fun theSheetIsFullHeightInLandscapeAndAtALargeFont() {
-        assertFalse(CardRules.fullHeight(landscape = false, fontScale = 1f))
-        assertTrue(CardRules.fullHeight(landscape = true, fontScale = 1f))
-        assertTrue(CardRules.fullHeight(landscape = false, fontScale = 1.3f))
-        assertFalse(CardRules.fullHeight(landscape = false, fontScale = 1.15f))
     }
 
     // Where a card is asked from

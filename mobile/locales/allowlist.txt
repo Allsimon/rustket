@@ -393,6 +393,61 @@ room_panel.role_admin
 room_panel.role_bot
 room_panel.cancel
 
+# Room administration on Android, people: a member's actions on the card, adding people, the invite link.
+room_panel.set_owner
+room_panel.unset_owner
+room_panel.set_moderator
+room_panel.unset_moderator
+room_panel.set_leader
+room_panel.unset_leader
+room_panel.mute_user
+room_panel.unmute_user
+room_panel.remove_from_room
+room_panel.remove_from_team
+room_panel.ignore
+room_panel.unignore
+room_panel.done_set_owner
+room_panel.done_unset_owner
+room_panel.done_set_moderator
+room_panel.done_unset_moderator
+room_panel.done_set_leader
+room_panel.done_unset_leader
+room_panel.done_muted
+room_panel.done_unmuted
+room_panel.done_removed
+room_panel.done_ignored
+room_panel.done_unignored
+room_panel.confirm_remove
+room_panel.confirm_mute
+room_panel.add_users
+room_panel.choose_users
+room_panel.users_added
+room_panel.invite_link
+room_panel.copy
+room_panel.link_copied
+room_panel.link_expires
+room_panel.link_expires_or_uses
+room_panel.link_uses_left
+room_panel.link_never_expires
+
+# Room administration on Android, settings: the settings form, archiving and deleting a room.
+room_panel.room_settings
+room_panel.edit
+room_panel.save
+room_panel.name
+room_panel.private
+room_panel.private_hint
+room_panel.read_only_hint
+room_panel.react_when_read_only
+room_panel.hide_system_messages
+room_panel.room_saved
+room_panel.err_duplicate_name
+room_panel.err_invalid_name
+room_panel.delete
+room_panel.deleted_ok
+admin.delete
+admin.discard
+
 # Input helpers: the list of suggestions above the composer and the commands' own texts
 # (the server's i18n keys of Rocket.Chat's commands, `Suggestion.hint_key`/`subtitle_key`).
 room_composer.ac.*

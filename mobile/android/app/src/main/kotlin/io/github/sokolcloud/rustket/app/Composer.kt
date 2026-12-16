@@ -62,7 +62,7 @@ object SendText {
      */
     fun commandFailure(e: Exception, send: SendAvailability?): LocalizedText = when (e) {
         is FfiException.RateLimited, is FfiException.Network, is FfiException.Timeout, is FfiException.Server,
-        is FfiException.NotSignedIn, is FfiException.AccountStopped,
+        is FfiException.Internal, is FfiException.NotSignedIn, is FfiException.AccountStopped,
         -> text("mobile.composer.command_may_have_run")
         is FfiException.NotConnected -> text("mobile.composer.command_not_connected")
         // The text's checks passed at `send`: the server refused the parameters.

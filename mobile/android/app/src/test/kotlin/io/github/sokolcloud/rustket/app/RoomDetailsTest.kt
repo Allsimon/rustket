@@ -4,7 +4,6 @@ import io.github.sokolcloud.rustket.await
 import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.Refusal
-import io.github.sokolcloud.rustket.ffi.RoomActions
 import io.github.sokolcloud.rustket.ffi.RoomDetails
 import io.github.sokolcloud.rustket.ffi.RoomKind
 import io.github.sokolcloud.rustket.waitUntil
@@ -144,9 +143,9 @@ class RoomDetailsTest {
     fun theActionsAreTheFacadesAndTheMarksAndTextsTheRecords() {
         assertEquals(listOf(RoomAction.FAVORITE, RoomAction.HIDE, RoomAction.LEAVE), DetailsRules.actions(roomDetails()))
         assertEquals(RoomAction.UNFAVORITE, DetailsRules.actions(roomDetails(favorite = true)).first())
-        assertEquals(listOf(RoomAction.HIDE), DetailsRules.actions(roomDetails(actions = RoomActions(favorite = false, hide = true, leave = false))))
+        assertEquals(listOf(RoomAction.HIDE), DetailsRules.actions(roomDetails(actions = roomActions(favorite = false, hide = true, leave = false))))
         // A preview: the facade offers nothing.
-        assertTrue(DetailsRules.actions(roomDetails(joined = false, actions = RoomActions(false, false, false))).isEmpty())
+        assertTrue(DetailsRules.actions(roomDetails(joined = false, actions = roomActions(false, false, false))).isEmpty())
         assertTrue(DetailsRules.confirms(RoomAction.LEAVE) && DetailsRules.confirms(RoomAction.HIDE))
         assertFalse(DetailsRules.confirms(RoomAction.FAVORITE))
         assertEquals(text("room_panel.confirm_leave", "room" to "general"), DetailsRules.question(RoomAction.LEAVE, "general"))

@@ -1,6 +1,5 @@
 package io.github.sokolcloud.rustket.ui
 
-import android.content.res.Configuration
 import android.text.format.DateFormat
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -50,7 +49,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -65,6 +63,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sokolcloud.rustket.R
 import io.github.sokolcloud.rustket.app.AccountEntry
 import io.github.sokolcloud.rustket.app.AppCore
+import io.github.sokolcloud.rustket.app.CardLine
 import io.github.sokolcloud.rustket.app.CardRules
 import io.github.sokolcloud.rustket.app.KindIcon
 import io.github.sokolcloud.rustket.app.MembersModel
@@ -78,6 +77,7 @@ import io.github.sokolcloud.rustket.app.RoleRules
 import io.github.sokolcloud.rustket.app.RowRules
 import io.github.sokolcloud.rustket.app.Screen
 import io.github.sokolcloud.rustket.app.TextLimits
+import io.github.sokolcloud.rustket.app.RoomDetailsModel
 import io.github.sokolcloud.rustket.app.UserCardModel
 import io.github.sokolcloud.rustket.app.text
 import io.github.sokolcloud.rustket.ffi.MemberRow
@@ -95,17 +95,15 @@ fun PartnerCard(core: AppCore, entry: AccountEntry, room: OpenRoom, username: St
 }
 
 /**
- * The user's card open over the screen on display ([AppCore.card]): a bottom sheet, opened to
- * its full height in landscape and at a large font scale ([CardRules.fullHeight]); it scrolls.
+ * The user's card open over the screen on display ([AppCore.card]): a bottom sheet without a half
+ * state (the first Back closes it, also after a drag up to the member's actions); it scrolls.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun UserCardHost(core: AppCore) {
     val model by core.card.collectAsStateWithLifecycle()
     val m = model ?: return
-    val config = LocalConfiguration.current
-    val full = CardRules.fullHeight(config.orientation == Configuration.ORIENTATION_LANDSCAPE, LocalDensity.current.fontScale)
-    val sheet = rememberSheetState(skipPartiallyExpanded = full)
+    val sheet = rememberSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(onDismissRequest = { core.closeCard() }, sheetState = sheet) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 16.dp)) {
             Text(
@@ -118,14 +116,19 @@ fun UserCardHost(core: AppCore) {
     }
 }
 
-/** A card's content: progress, the failure with Retry, or the person. */
+/**
+ * A card's content: progress, the failure with Retry, or the person; how the last member action
+ * ended right above the member's actions (above the rest when the person is not shown).
+ */
 @Composable
 private fun CardBody(core: AppCore, serverId: String, model: UserCardModel) {
     val state by model.state.collectAsStateWithLifecycle()
     val card = state.card
     val failure = state.failure
+    // Said in the card: a notice would be drawn under the sheet.
+    if (card == null) state.said?.let { CardSaid(it) }
     when {
-        card != null -> Person(core, serverId, model, card)
+        card != null -> Person(core, serverId, model, card, state.said)
         failure != null -> Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth().padding(16.dp)) {
             Text(
                 tr(failure.text),
@@ -143,7 +146,7 @@ private fun CardBody(core: AppCore, serverId: String, model: UserCardModel) {
 /** The avatar with presence, the name, `@username`, the status, the roles, the local time, the bio and "Message". */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Person(core: AppCore, serverId: String, model: UserCardModel, card: UserCard) {
+private fun Person(core: AppCore, serverId: String, model: UserCardModel, card: UserCard, said: CardLine?) {
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val presence = tr(RowRules.presenceText(card.status))
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -178,6 +181,9 @@ private fun Person(core: AppCore, serverId: String, model: UserCardModel, card: 
             }
         }
     }
+    // Where the tapped row is: a sheet that scrolls (landscape, a large font) keeps it in view.
+    said?.let { CardSaid(it) }
+    MemberActionRows(core, model, card)
 }
 
 /** "Local time 14:05", moved on at each minute while it is shown (the wait ends with the card). */
@@ -231,7 +237,10 @@ fun MembersScreen(core: AppCore, entry: AccountEntry, screen: Screen.Panel, padd
         }
     }
     PagingEffect(m, listState)
+    val details = (models[PanelKey(screen.room, PanelKind.DETAILS)] as? RoomDetailsModel)?.state?.collectAsStateWithLifecycle()?.value?.details
     Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
+        // What the facade offers: adding people and the invite link.
+        details?.let { MembersAdminRows(core, screen.room, it.actions) }
         // The field mirrors the model's text (a rotation keeps it there); it is not in the saved state.
         var typed by remember(m) { mutableStateOf(m.state.value.text) }
         OutlinedTextField(

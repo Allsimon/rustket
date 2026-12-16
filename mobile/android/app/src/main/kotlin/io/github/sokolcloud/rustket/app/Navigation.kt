@@ -50,6 +50,10 @@ enum class PanelKind {
     STARRED,
     MENTIONS,
     FILES,
+    /** "Add users", over the members. */
+    ADD_PEOPLE,
+    /** The room's settings form ("Edit"), over the details. */
+    EDIT,
 }
 
 /**
@@ -171,6 +175,8 @@ data class SavedNav(
     /** The search of every room ([NavState.searchAll]) and the text in its field; never a result. */
     val searchAll: String? = null,
     val searchAllText: String? = null,
+    /** The user's edits in the settings form over [room] ([PanelKind.EDIT] on top of [panels]): the form's own field texts only. */
+    val settings: SettingsEdits? = null,
 ) {
     companion object {
         /**
@@ -191,6 +197,7 @@ data class SavedNav(
             searchText: String? = null,
             layerTexts: Map<OpenRoom, String> = emptyMap(),
             searchAllText: String? = null,
+            settings: SettingsEdits? = null,
         ): SavedNav {
             val top = nav.room?.takeIf { !preview }
             val under = nav.below.map { it.room }.filter { it !in previews }
@@ -219,6 +226,8 @@ data class SavedNav(
                 layers.filter { it.room in below },
                 nav.searchAll,
                 searchAllText?.takeIf { nav.searchAll != null },
+                // Only for the form on top of the room's screens, and only what differs.
+                settings?.takeIf { panels?.top == PanelKind.EDIT && !it.isEmpty },
             )
         }
     }
@@ -563,6 +572,17 @@ object ScreenRules {
         return if (over) nav else nav.copy(panels = panels.copy(kinds = panels.kinds + kind))
     }
 
+    /**
+     * [nav] with the screen [kind] over [room]'s details closed wherever it is (a form that is
+     * done): on top, under another of the room's screens, or in a layer under another room.
+     */
+    fun closePanel(nav: NavState, room: OpenRoom, kind: PanelKind): NavState {
+        fun drop(p: OpenPanels?): OpenPanels? =
+            if (p == null || p.room != room || kind !in p.kinds) p else p.kinds.filter { it != kind }.takeIf { it.isNotEmpty() }?.let { p.copy(kinds = it) }
+        if (drop(nav.panels) == nav.panels && nav.below.none { drop(it.panels) != it.panels }) return nav
+        return nav.copy(panels = drop(nav.panels), below = nav.below.map { l -> l.copy(panels = drop(l.panels)) })
+    }
+
     /** [nav] with the screens of [room]'s details closed (its room left, hidden). */
     fun closePanels(nav: NavState, room: OpenRoom): NavState = if (nav.panels?.room == room) nav.copy(panels = null) else nav
 
@@ -572,6 +592,16 @@ object ScreenRules {
 
     /** The request shown when there is no server at all. */
     val FIRST_SERVER = AddServerRequest(0, null)
+
+    /**
+     * Whether a screen of [room] is on top of [nav] ([accounts]: the server ids): its account is
+     * the one shown, no account screen or new server over it, and [room] is the room on screen
+     * (with its threads, details and lists over it).
+     */
+    fun showsRoom(nav: NavState, accounts: List<String>, room: OpenRoom): Boolean {
+        val id = selected(nav, accounts) ?: return false
+        return id == room.serverId && nav.addServer == null && !nav.diagnostics && nav.accountScreen != id && nav.room == room
+    }
 
     /** The account on screen: the chosen one while it exists, else the first. */
     fun selected(nav: NavState, accounts: List<String>): String? =

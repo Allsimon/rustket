@@ -53,6 +53,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.ZoneId
 
 /** A snapshot and when it arrived ([AppCore.clock]), for the countdowns that count from then. */
@@ -290,11 +291,15 @@ class AppCore(
     private val roomSheetFlow = MutableStateFlow<RoomSheet?>(null)
     /** The user's card open as a sheet ([openCard]). */
     private val cardFlow = MutableStateFlow<UserCardModel?>(null)
+    /** The room's invite link shown as a sheet over its members ([openInviteLink]); held only here, in memory. */
+    private val inviteLinkFlow = MutableStateFlow<InviteLinkModel?>(null)
     /** The partners' cards on the details of one-to-one direct messages, by room; under their own lock. */
     private val partnerCards = HashMap<OpenRoom, UserCardModel>()
     private val newFlow = MutableStateFlow<NewScreen?>(null)
     /** The fields the next form of [NavState.create] starts with ([restoreNav]). */
     @Volatile private var formStart: Pair<OpenNew, FormFields>? = null
+    /** The edits the next settings form of a room starts with ([restoreNav]). */
+    @Volatile private var editStart: Pair<OpenRoom, SettingsEdits>? = null
     /** What the next thread list session of [NavState.threadList] shows first ([openThreadList], [restoreNav]). */
     @Volatile private var listStart: Pair<OpenThreadList, ThreadQuery>? = null
     private val draftOwners = DraftOwners()
@@ -397,6 +402,12 @@ class AppCore(
     /** The user's card shown as a sheet over the screen it was opened from, while it is open ([openCard]). */
     val card: StateFlow<UserCardModel?> = cardFlow.asStateFlow()
 
+    /**
+     * The invite link's sheet over a room's members while it is open ([openInviteLink]): the link
+     * lives only in it, never in the navigation or the saved state.
+     */
+    val inviteLink: StateFlow<InviteLinkModel?> = inviteLinkFlow.asStateFlow()
+
     /** The "new direct message" screen or the new room's form on screen ([NavState.create]); kept across a rotation. */
     val newScreen: StateFlow<NewScreen?> = newFlow.asStateFlow()
 
@@ -443,7 +454,11 @@ class AppCore(
         }
         scope.launch {
             // A card belongs to the screen it was opened over: any change of the navigation closes it.
-            navFlow.collect { nav -> cardFlow.value?.let { c -> if (c.over != nav && navFlow.value != c.over) closeCard(c) } }
+            navFlow.collect { nav ->
+                cardFlow.value?.let { c -> if (c.over != nav && navFlow.value != c.over) closeCard(c) }
+                // So does the invite link's sheet (the link goes with it).
+                inviteLinkFlow.value?.let { l -> if (l.over != nav && navFlow.value != l.over) closeInviteLink(l) }
+            }
         }
         scope.launch {
             // A search restored behind its room asks its text once it comes to the front.
@@ -528,6 +543,8 @@ class AppCore(
         restored.threadList?.let { list -> listStart = list to (saved.listQuery ?: ThreadQuery()) }
         // The new room's form comes back with what was typed in it.
         restored.create?.let { create -> formStart = create to (saved.form ?: FormFields()) }
+        // The room's settings form comes back with the user's edits; its record is read again.
+        restored.panels?.takeIf { p -> p.top == PanelKind.EDIT }?.let { p -> saved.settings?.let { editStart = p.room to it } }
         // The searches come back with their texts only: their hits are asked again.
         synchronized(searchModels) {
             restored.search?.let { search -> searchStart[search.room] = saved.searchText.orEmpty() }
@@ -786,7 +803,8 @@ class AppCore(
         val texts = synchronized(searchModels) { searchModels.mapValues { it.value.state.value.text } }
         val searchText = nav.search?.room?.let(texts::get)
         val allText = searchAll.value?.takeIf { it.serverId == nav.searchAll }?.state?.value?.text
-        return SavedNav.of(nav, threadListQuery(), preview, form, previews, searchText, texts, allText)
+        val edits = nav.panels?.takeIf { it.top == PanelKind.EDIT }?.let { settingsForm(it.room)?.edits() }
+        return SavedNav.of(nav, threadListQuery(), preview, form, previews, searchText, texts, allText, edits)
     }
 
     // Searching a room's messages
@@ -928,13 +946,105 @@ class AppCore(
                 log,
                 front = false,
             )
+            PanelKind.ADD_PEOPLE -> entry(room.serverId)?.let { entry ->
+                AddPeopleModel(
+                    room,
+                    modelScope,
+                    searchPauseMs,
+                    { text -> entry.account.find(text) },
+                    log,
+                    me = { me(entry) },
+                    // A write: on the room's handle as it is at the tap, run to its end in the app's scope.
+                    invite = { names -> (liveHandle(room) ?: throw FfiException.UnknownRoom()).invite(names) },
+                    actionScope = scope,
+                    post = { postFor(room, it) },
+                    membersChanged = { (panelFlow.value[PanelKey(room, PanelKind.MEMBERS)] as? Pager<*>)?.refresh() },
+                )
+            }
+            PanelKind.EDIT -> {
+                val start = editStart?.takeIf { it.first == room }?.second ?: SettingsEdits()
+                editStart = null
+                RoomSettingsForm(
+                    room,
+                    modelScope,
+                    read = { roomSession(room).withHandle { it.settings() } },
+                    // After a save: the handle as it is (no request; a room gone answers `UnknownRoom`).
+                    readNow = { (liveHandle(room) ?: throw FfiException.UnknownRoom()).settings() },
+                    // A write: on the room's handle as it is at the tap, run to its end in the app's scope.
+                    save = { changes -> (liveHandle(room) ?: throw FfiException.UnknownRoom()).saveSettings(changes) },
+                    log = log,
+                    actionScope = scope,
+                    post = { postFor(room, it) },
+                    start = start,
+                ).also { form ->
+                    // Saved: the form closes (the details show the room as it is now).
+                    modelScope.launch {
+                        form.state.first { it.saved }
+                        updateNav { ScreenRules.closePanel(it, room, PanelKind.EDIT) }
+                    }
+                }
+            }
             PanelKind.PINNED, PanelKind.STARRED, PanelKind.MENTIONS -> null
         }
     }
 
-    /** Carries out [action] of [room] on a handle ([on]); a room being left says so itself when it ends. */
+    /** The settings form of [room] on the navigation, null when none is. */
+    private fun settingsForm(room: OpenRoom): RoomSettingsForm? = panelFlow.value[PanelKey(room, PanelKind.EDIT)] as? RoomSettingsForm
+
+    /**
+     * The answer to the settings form's "Discard changes?" on [screen]: the edits go and the form
+     * closes, or the form stays as it was.
+     */
+    fun answerDiscard(screen: Screen.Panel, discard: Boolean) {
+        val form = settingsForm(OpenRoom(screen.serverId, screen.rid)) ?: return
+        if (form.answerDiscard(discard)) back(screen)
+    }
+
+    /** The session of [room] open now: on screen, its thread's, or kept under another room; null when none is. */
+    private fun liveSession(room: OpenRoom): RoomSession? =
+        sessionFlow.value?.takeIf { it.key == room }
+            ?: threadSessionFlow.value?.takeIf { it.key == room }
+            ?: synchronized(keptSessions) { keptSessions[room] }
+
+    /**
+     * The handle of [room] as it is now (a write the user started from a screen over the room
+     * runs on it, in the app's scope: the room's screens closing meanwhile does not stop it, as a
+     * slash command's run); null when the room is not open.
+     */
+    private fun liveHandle(room: OpenRoom): RoomHandle? = liveSession(room)?.liveHandle()
+
+    /** The header of [room] open now (its name and kind for the card's questions); null when it is not open. */
+    fun roomHeader(room: OpenRoom): io.github.sokolcloud.rustket.ffi.RoomHeader? = liveSession(room)?.timeline?.value?.header
+
+    /**
+     * Opens the invite link's sheet of [room] over the screen on display: the link is asked at once
+     * (a tap: `Room.invite_link`); nothing while that room's sheet is open or asking (a double tap).
+     */
+    fun openInviteLink(room: OpenRoom) {
+        if (inviteLinkFlow.value?.key == room) return
+        val modelScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
+        val model = InviteLinkModel(room, modelScope, { (liveHandle(room) ?: throw FfiException.UnknownRoom()).inviteLink() }, log, over = navFlow.value)
+        inviteLinkFlow.getAndUpdate { model }?.close()
+    }
+
+    /** Closes the invite link's sheet: the link is dropped. */
+    fun closeInviteLink() {
+        inviteLinkFlow.value?.let(::closeInviteLink)
+    }
+
+    private fun closeInviteLink(model: InviteLinkModel) {
+        if (inviteLinkFlow.compareAndSet(model, null)) model.close()
+    }
+
+    /**
+     * Carries out [action] of [room] on a handle ([on]); a room being left or deleted says so
+     * itself when it ends. A delete whose outcome is not known may still end the room a moment
+     * later: as after a slash command's `Ok`, an end within [RoomSession.COMMAND_END_MS] is the
+     * delete's own and says nothing either (the screens close as after one that answered).
+     */
     private suspend fun roomAction(room: OpenRoom, action: RoomAction, onScreen: Boolean = true, on: suspend (suspend (RoomHandle) -> Unit) -> Unit) {
-        val track = onScreen && action == RoomAction.LEAVE
+        val track = onScreen && (action == RoomAction.LEAVE || action == RoomAction.DELETE)
+        val session = if (track) liveSession(room) else null
         if (track) synchronized(leaving) { leaving += room }
         try {
             on { h ->
@@ -943,22 +1053,29 @@ class AppCore(
                     RoomAction.UNFAVORITE -> h.setFavorite(false)
                     RoomAction.HIDE -> h.hide()
                     RoomAction.LEAVE -> h.leave()
+                    RoomAction.ARCHIVE -> h.setArchived(true)
+                    RoomAction.UNARCHIVE -> h.setArchived(false)
+                    RoomAction.DELETE -> h.delete()
                 }
             }
         } catch (e: Throwable) {
+            if (track && action == RoomAction.DELETE && e !is CancellationException && DetailsRules.unknownOutcome(e)) {
+                val ended = session != null && withTimeoutOrNull(RoomSession.COMMAND_END_MS) { session.phase.first { it is RoomPhase.Closed } } != null
+                if (ended) roomActionDone(room, action)
+            }
             if (track) synchronized(leaving) { leaving -= room }
             throw e
         }
     }
 
     /**
-     * The facade carried out [action] of [room]: a hidden or left room's screens close (the room
-     * under it on the stack shows, else the room list; after a leave the facade ends its handles
-     * too), the room list's sheet of it closes; then the room's end is no longer one's own leave.
+     * The facade carried out [action] of [room]: a hidden, left or deleted room's screens close (the
+     * room under it on the stack shows, else the room list; after a leave or a delete the facade
+     * ends its handles too), the room list's sheet of it closes; then the room's end is no longer one's own leave.
      * Nothing on screen changes when the account was signed out meanwhile (its rooms are gone).
      */
     private fun roomActionDone(room: OpenRoom, action: RoomAction) {
-        if (action != RoomAction.HIDE && action != RoomAction.LEAVE) return
+        if (action != RoomAction.HIDE && action != RoomAction.LEAVE && action != RoomAction.DELETE) return
         if (signedIn(room.serverId)) {
             updateNav { if (ScreenRules.stacked(it, room)) ScreenRules.dropRoom(it, room) else it }
             roomSheetFlow.value?.takeIf { it.key == room }?.let { closeRoomSheet() }
@@ -987,10 +1104,23 @@ class AppCore(
     private fun signedIn(serverId: String): Boolean =
         entry(serverId)?.timed?.value?.snapshot?.phase.let { it == AccountPhase.SignedIn || it == AccountPhase.Suspended }
 
-    /** A sentence of an action of [room]: not once its account was signed out meanwhile. */
+    /**
+     * A sentence of an action of [room]: not once its account was signed out meanwhile. Said on
+     * another screen than the room's (the room list, another room, another account), it names the
+     * room as the app shows it (its session's header, else its row of the room list), or nothing
+     * when the app holds no name for it.
+     */
     private fun postFor(room: OpenRoom, text: LocalizedText) {
-        if (signedIn(room.serverId)) post(text)
+        if (!signedIn(room.serverId)) return
+        val onRoom = ScreenRules.showsRoom(navFlow.value, accounts.value.map { it.serverId }, room)
+        val name = if (onRoom) null else roomName(room)
+        post(NoticeRules.forRoom(text, onRoom, name))
     }
+
+    /** The name of [room] as the app shows it now; null when it holds none (never logged). */
+    private fun roomName(room: OpenRoom): String? =
+        roomHeader(room)?.name?.takeIf { it.isNotEmpty() }
+            ?: entry(room.serverId)?.let { e -> e.viewFlow.value.row(room.rid) ?: e.openRowFlow.value?.takeIf { it.rid == room.rid } }?.name?.takeIf { it.isNotEmpty() }
 
     /**
      * The room list's sheet of the actions of [row] (a long press): the facade's word on what is
@@ -1041,7 +1171,23 @@ class AppCore(
     fun openCard(serverId: String, who: UserRef, rid: String?) {
         val entry = entry(serverId) ?: return
         val modelScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
-        val model = UserCardModel(serverId, who, rid, modelScope, { w, r -> startCalls.userCard(entry.account, w, r) }, log, over = navFlow.value)
+        val room = rid?.let { OpenRoom(serverId, it) }
+        val model = UserCardModel(
+            serverId,
+            who,
+            rid,
+            modelScope,
+            { w, r -> startCalls.userCard(entry.account, w, r) },
+            log,
+            over = navFlow.value,
+            // A member's action, on a card opened from a room: on the room's handle as it is at
+            // the tap, run to its end in the app's scope (closing the card does not stop it).
+            act = room?.let { r -> { action, userId, username -> (liveHandle(r) ?: throw FfiException.UnknownRoom()).memberAction(userId, username, action) } },
+            actionScope = scope,
+            post = { t -> room?.let { postFor(it, t) } },
+            // Done or not known: the room's members list, if it is open, is read again (as after "Add users").
+            membersChanged = { room?.let { r -> (panelFlow.value[PanelKey(r, PanelKind.MEMBERS)] as? Pager<*>)?.refresh() } },
+        )
         cardFlow.getAndUpdate { model }?.close()
     }
 
@@ -1499,6 +1645,11 @@ class AppCore(
         if (screen is Screen.Room) {
             val s = sessionFlow.value?.takeIf { it.key == OpenRoom(screen.serverId, screen.rid) }
             if (s != null && s.actions.holdLeave()) return
+        }
+        // The settings form: not while it saves; with unsaved edits it asks first.
+        if (screen is Screen.Panel && screen.kind == PanelKind.EDIT) {
+            val form = settingsForm(OpenRoom(screen.serverId, screen.rid))
+            if (form != null && form.holdLeave()) return
         }
         back(screen)
     }

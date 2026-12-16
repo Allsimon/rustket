@@ -147,6 +147,8 @@ class SlashCommandTest {
             FfiException.Network("x"),
             FfiException.Timeout(),
             FfiException.Server("x"),
+            // An answer that came whole and was not understood: the server may have run it.
+            FfiException.Internal("x"),
             // Signed out or the account ended while it ran: a request sent may still run.
             FfiException.NotSignedIn(),
             FfiException.AccountStopped(),
