@@ -228,6 +228,13 @@ data class RoomListView(
 
     private val rows: Map<String, RoomRow> by lazy { sections.flatMap { s -> s.rooms }.associateBy { it.rid } }
 
+    /** Whether this list has a direct room with user [username] (its `room_name`), folded sections included. */
+    fun directWith(username: String): Boolean = username.isNotEmpty() && username in partners
+
+    private val partners: Set<String> by lazy {
+        rows.values.filter { it.kind == RoomKind.Direct && it.roomName.isNotEmpty() }.mapTo(HashSet()) { it.roomName }
+    }
+
     companion object {
         val EMPTY = RoomListView(0u, "", emptyList(), 0)
 
@@ -494,6 +501,18 @@ object RoomRequestRules {
         return if (view.loaded) RoomRequestDecision.NotFound else RoomRequestDecision.Wait
     }
 
+    /**
+     * What a link whose room the list lacks opens (the desktop's): its room by id, or a
+     * channel's or private group's path by name; a direct message's path names nothing to ask
+     * for (null: "not in your list").
+     */
+    fun target(request: RoomRequest): AppTarget? {
+        request.rid?.takeIf { it.isNotEmpty() }?.let { return AppTarget.Room(it) }
+        val kind = request.path?.substringBefore('?')?.trim('/')?.substringBefore('/')
+        if (kind != "channel" && kind != "group") return null
+        return nameOf(request.path)?.let { AppTarget.Name(it) }
+    }
+
     /** The room name a path names: its second segment, percent-decoded (`?msg=…` and further segments cut). */
     fun nameOf(path: String?): String? {
         val parts = path?.substringBefore('?')?.trim('/')?.split('/') ?: return null
@@ -504,7 +523,8 @@ object RoomRequestRules {
 
 /** The room screen's room: its row in the list, while it is there. */
 sealed interface RoomScreenState {
-    data class Shown(val row: RoomRow) : RoomScreenState
+    /** [row]: the room's row in the list; null for a room opened from a target that the list lacks (a preview). */
+    data class Shown(val row: RoomRow?) : RoomScreenState
 
     /** Not known yet (the list has not loaded since a restart). */
     data object Waiting : RoomScreenState
@@ -519,10 +539,13 @@ object RoomScreenRules {
      * list may be filtered since); [view] the latest list. The list's row wins (fresh name and
      * avatar). [held]: the room's handle is open; a room the list dropped (archived) stays on
      * screen then, with its composer's line, until the facade closes it (deleted, left). Gone
-     * only once the account's first load was applied ([RoomListView.loaded]).
+     * only once the account's first load was applied ([RoomListView.loaded]). [fromTarget]: the
+     * room's session was opened from a target and has not closed: the room shows with or without
+     * its row (a preview is in no list), and only the facade's closing ends it.
      */
-    fun state(rid: String, view: RoomListView, remembered: RoomRow?, held: Boolean = false): RoomScreenState {
+    fun state(rid: String, view: RoomListView, remembered: RoomRow?, held: Boolean = false, fromTarget: Boolean = false): RoomScreenState {
         view.row(rid)?.let { return RoomScreenState.Shown(it) }
+        if (fromTarget) return RoomScreenState.Shown(remembered?.takeIf { it.rid == rid })
         val unfiltered = view.filter.isBlank() && view.revision > 0u
         if (unfiltered && view.loaded) {
             return remembered?.takeIf { held && it.rid == rid }?.let { RoomScreenState.Shown(it) } ?: RoomScreenState.Gone

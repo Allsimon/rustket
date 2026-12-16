@@ -7,6 +7,7 @@ import io.github.sokolcloud.rustket.ffi.Delivery
 import io.github.sokolcloud.rustket.ffi.EmojiRef
 import io.github.sokolcloud.rustket.ffi.ErrorInfo
 import io.github.sokolcloud.rustket.ffi.Indicator
+import io.github.sokolcloud.rustket.ffi.JoinOffer
 import io.github.sokolcloud.rustket.ffi.MentionRef
 import io.github.sokolcloud.rustket.ffi.MessageBody
 import io.github.sokolcloud.rustket.ffi.MessageRow
@@ -92,9 +93,11 @@ fun header(
     threads: Boolean = true,
     upload: UploadAvailability = UploadAvailability.ALLOWED,
     uploadMaxBytes: ULong? = null,
+    join: JoinOffer? = null,
+    canReact: Boolean = true,
 ) = RoomHeader(
-    "room", RoomKind.Channel, "https://chat.example.com/avatar/room/R", null, send, true, null, threads, threadsUnread, unreadThreads,
-    upload, uploadMaxBytes,
+    "room", RoomKind.Channel, "https://chat.example.com/avatar/room/R", null, send, canReact, null, threads, threadsUnread, unreadThreads,
+    upload, uploadMaxBytes, join,
 )
 
 fun timeline(

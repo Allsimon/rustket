@@ -14,7 +14,7 @@
 //! `login` (password login, two-factor rounds, cancelling, the login
 //! options), `restore` (how an account starts: restored from its stored token
 //! or signed out), `browser` (browser logins),
-//! `rooms` (open rooms), `lifecycle`
+//! `rooms` (open rooms), `find` (finding people and rooms), `lifecycle`
 //! (reconnect, shutdown, suspend and resume), `signout` (signing out,
 //! a session the server ended, purging the secrets of signed-out accounts,
 //! removing a server), `session` (the session runner and sync) and `view`
@@ -24,6 +24,7 @@ pub(crate) mod actions;
 pub(crate) mod actor;
 pub(crate) mod browser;
 pub(crate) mod download;
+pub(crate) mod find;
 pub(crate) mod lifecycle;
 pub(crate) mod login;
 mod reading;
@@ -40,7 +41,8 @@ use rustket_core::ServerId;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::dto::account::{
-    AccountInfo, AccountNotice, AccountPhase, AccountSnapshot, Connection, LoginOutcome, SyncStatus,
+    Abilities, AccountInfo, AccountNotice, AccountPhase, AccountSnapshot, Connection, LoginOutcome,
+    SyncStatus,
 };
 use crate::dto::room_list::RoomListSnapshot;
 use crate::notify::{NotifyHandle, ObserverCell, Slot};
@@ -344,6 +346,7 @@ impl AccountShared {
             sync: SyncStatus::Idle,
             me: None,
             login: None,
+            abilities: Abilities::default(),
         }
     }
 }

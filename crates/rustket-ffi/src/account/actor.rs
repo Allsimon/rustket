@@ -23,6 +23,7 @@ use tokio::task::JoinSet;
 
 use super::AccountShared;
 use super::browser::{self, BrowserCmd, BrowserDone};
+use super::find::{self, FindCmd, FindDone, FindState};
 use super::lifecycle::{self, LifeCmd, LifeDone, LifeState};
 use super::login::{self, LoginCmd, LoginDone, LoginState};
 use super::restore::{self, RestoreCmd, RestoreDone, RestoreState, StartMode};
@@ -30,7 +31,7 @@ use super::rooms::{self, RoomCmd, RoomDone, RoomsState};
 use super::session::{self, SessionDone, SessionState};
 use super::signout::{self, SignOutCmd, SignOutDone};
 use super::view::{self, ViewCmd, ViewState};
-use crate::dto::account::{AccountNotice, AccountPhase, AccountSnapshot, Me};
+use crate::dto::account::{Abilities, AccountNotice, AccountPhase, AccountSnapshot, Me};
 use crate::dto::room_list::AVATAR_PX;
 use crate::dto::text::{MAX_ID_LEN, MAX_LABEL, label};
 use crate::{AppShared, FfiError, runtime};
@@ -46,6 +47,7 @@ pub(crate) enum Cmd {
     Login(LoginCmd),
     Browser(BrowserCmd),
     Room(RoomCmd),
+    Find(FindCmd),
     Life(LifeCmd),
     View(ViewCmd),
     Restore(RestoreCmd),
@@ -61,6 +63,7 @@ pub(crate) enum Done {
     Browser(BrowserDone),
     Session(SessionDone),
     Room(RoomDone),
+    Find(FindDone),
     Restore(RestoreDone),
     Life(LifeDone),
     // No sign-out work posts a result: the revoke answers its caller itself.
@@ -105,6 +108,8 @@ pub(super) struct Actor {
     pub(super) login: LoginState,
     pub(super) restore: RestoreState,
     pub(super) rooms: RoomsState,
+    /// The searches of `find` (`find`).
+    pub(super) find: FindState,
     pub(super) life: LifeState,
     pub(super) view: ViewState,
     /// The last state published, without its revision.
@@ -159,6 +164,7 @@ pub(super) fn spawn(
         login: LoginState::default(),
         restore: RestoreState::default(),
         rooms: RoomsState::default(),
+        find: FindState::default(),
         life: LifeState::new(app.net.is_suspended()),
         view: ViewState::new(shared.filter()),
         last_state: None,
@@ -274,6 +280,7 @@ impl Actor {
             Input::Cmd(Cmd::Login(c)) => login::handle(self, c),
             Input::Cmd(Cmd::Browser(c)) => browser::handle(self, c),
             Input::Cmd(Cmd::Room(c)) => rooms::handle(self, c),
+            Input::Cmd(Cmd::Find(c)) => find::handle(self, c),
             Input::Cmd(Cmd::Life(c)) => return lifecycle::handle(self, c),
             Input::Cmd(Cmd::View(c)) => view::handle(self, c),
             Input::Cmd(Cmd::Restore(c)) => restore::handle(self, c),
@@ -284,6 +291,7 @@ impl Actor {
             Input::Done(Done::Browser(d)) => browser::done(self, d),
             Input::Done(Done::Session(d)) => session::done(self, d),
             Input::Done(Done::Room(d)) => rooms::done(self, d),
+            Input::Done(Done::Find(d)) => find::done(self, d),
             Input::Done(Done::Restore(d)) => restore::done(self, d),
             Input::Done(Done::SignOut(d)) => signout::done(self, d),
             Input::Done(Done::Life(d)) => lifecycle::done(self, d),
@@ -338,6 +346,11 @@ impl Actor {
             sync: session::sync_status(self),
             me: self.me(),
             login: login::screen(self),
+            abilities: if self.is_signed_in() {
+                Abilities::of(&self.ws)
+            } else {
+                Abilities::default()
+            },
         }
     }
 
@@ -366,6 +379,7 @@ impl Actor {
     /// of the old one are dropped from now on.
     pub(super) fn reset_workspace(&mut self) {
         rooms::workspace_replaced(self);
+        find::workspace_replaced(self);
         self.epoch += 1;
         self.ws = Workspace::new();
         self.timers.abort_all();
@@ -763,6 +777,7 @@ pub(super) mod tests {
             login: LoginState::default(),
             restore: RestoreState::default(),
             rooms: RoomsState::default(),
+            find: FindState::default(),
             life: LifeState::default(),
             view: ViewState::new(shared.filter()),
             last_state: None,

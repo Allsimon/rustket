@@ -1,0 +1,29 @@
+{
+  "users": [
+    {
+      "_id": "SLiu9igvh94B9T9Xu",
+      "username": "bob",
+      "name": "Bob",
+      "status": "offline",
+      "statusText": "",
+      "outside": true
+    },
+    {
+      "_id": "7j72ZLvMHKiAeuv9k",
+      "username": "jonas",
+      "name": "Jonas Berg",
+      "status": "offline",
+      "avatarETag": "XW37C3Rs9BTfptv3L",
+      "outside": true
+    },
+    {
+      "_id": "vvZtZfwJPSs79RgfJ",
+      "username": "sb-1794757141761-e69i",
+      "name": "Real sb-1794757141761-e69i",
+      "status": "offline",
+      "outside": true
+    }
+  ],
+  "rooms": [],
+  "success": true
+}

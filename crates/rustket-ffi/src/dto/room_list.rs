@@ -465,7 +465,7 @@ pub(crate) fn avatar_url(server: &ServerUrl, avatar: &Avatar, rid: &str) -> Stri
 }
 
 /// `id`, or nothing when it is longer than an id may be.
-fn cut_id(id: &str) -> &str {
+pub(crate) fn cut_id(id: &str) -> &str {
     if id.len() <= MAX_ID_LEN { id } else { "" }
 }
 

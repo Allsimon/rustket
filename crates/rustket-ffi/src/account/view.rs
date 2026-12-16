@@ -107,25 +107,7 @@ pub(super) fn publish(actor: &mut Actor) {
     if actor.view.key.as_ref() == Some(&key) {
         return;
     }
-    if actor
-        .view
-        .prefs
-        .as_ref()
-        .is_none_or(|(rev, _)| *rev != prefs_rev)
-    {
-        let ui = actor
-            .with_app(|app| app.config.read(|c| c.ui.clone()).ok())
-            .flatten()
-            .unwrap_or_default();
-        actor.view.prefs = Some((prefs_rev, ui));
-    }
-    let ui = actor
-        .view
-        .prefs
-        .as_ref()
-        .map(|(_, ui)| ui)
-        .cloned()
-        .unwrap_or_default();
+    let ui = ui_prefs(actor, prefs_rev);
     let sections = if key.signed_in {
         let opts = dto::options(&ui, &actor.ws, key.kept_unread.clone());
         let computed = room_list::compute(&actor.ws, &opts, &key.filter);
@@ -140,6 +122,47 @@ pub(super) fn publish(actor: &mut Actor) {
         sections,
     });
     actor.view.key = Some(key);
+}
+
+/// The settings of `prefs_rev`, read from the config when they changed.
+fn ui_prefs(actor: &mut Actor, prefs_rev: u64) -> UiPrefs {
+    if actor
+        .view
+        .prefs
+        .as_ref()
+        .is_none_or(|(rev, _)| *rev != prefs_rev)
+    {
+        let ui = actor
+            .with_app(|app| app.config.read(|c| c.ui.clone()).ok())
+            .flatten()
+            .unwrap_or_default();
+        actor.view.prefs = Some((prefs_rev, ui));
+    }
+    actor
+        .view
+        .prefs
+        .as_ref()
+        .map(|(_, ui)| ui)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The core's room-list options as the room list uses them, without its
+/// unread-first grouping (the quick switcher's: `Account.find`).
+pub(super) fn find_options(actor: &mut Actor) -> room_list::RoomListOptions {
+    let prefs_rev = actor
+        .with_app(|app| app.prefs_rev.load(Ordering::Acquire))
+        .unwrap_or_default();
+    let ui = ui_prefs(actor, prefs_rev);
+    let mut opts = dto::options(&ui, &actor.ws, None);
+    opts.unread_on_top = false;
+    opts
+}
+
+/// The first load of this sign-in was applied: the workspace holds the
+/// rooms, settings and permissions.
+pub(super) fn is_loaded(actor: &Actor) -> bool {
+    actor.is_signed_in() && actor.view.loaded == Some(actor.epoch)
 }
 
 impl AppShared {

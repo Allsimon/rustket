@@ -72,6 +72,8 @@ import io.github.sokolcloud.rustket.app.RoomListView
 import io.github.sokolcloud.rustket.app.RoomTime
 import io.github.sokolcloud.rustket.app.RowRules
 import io.github.sokolcloud.rustket.app.ScrollAnchor
+import io.github.sokolcloud.rustket.app.SearchItem
+import io.github.sokolcloud.rustket.app.SearchLines
 import io.github.sokolcloud.rustket.app.TimedSnapshot
 import io.github.sokolcloud.rustket.app.text
 import io.github.sokolcloud.rustket.ffi.Connection
@@ -92,13 +94,18 @@ fun RoomListScreen(core: AppCore, entry: AccountEntry, timed: TimedSnapshot, lis
             .imePadding(),
     ) {
         Strip(core, entry, timed)
-        HeldList(view, search?.filter ?: "", listState) { content ->
-            when (content) {
+        val filter = search?.filter ?: ""
+        HeldList(view, filter, listState) { content ->
+            when {
+                // The search's own rows, then the people and rooms the server adds.
+                filter.isNotBlank() -> SearchRooms(core, entry, content, filter, listState)
+                else -> when (content) {
                 ListContent.Searching -> LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 ListContent.Loading -> Centered { Progress(str(R.string.app_loading_rooms)) }
                 ListContent.NoRooms -> Centered { Quiet(str(R.string.sidebar_no_rooms)) }
                 ListContent.NothingFound -> Centered { Quiet(str(R.string.sidebar_no_results)) }
                 is ListContent.Rooms -> Rooms(core, entry, content.view, listState)
+                }
             }
         }
     }
@@ -171,6 +178,52 @@ private fun HeldList(
 
 @Composable
 private fun Rooms(core: AppCore, entry: AccountEntry, view: RoomListView, listState: LazyListState) {
+    val (roomTime, now) = rememberRoomTime()
+    LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+        items(view.items, key = { it.key }, contentType = { if (it is RoomItem.Header) 0 else 1 }) { item ->
+            when (item) {
+                is RoomItem.Header -> SectionHeader(item) { core.toggleSection(entry.serverId, item.sectionId) }
+                is RoomItem.Room -> RoomLine(core, entry.serverId, item, roomTime, now)
+            }
+        }
+    }
+}
+
+/**
+ * The list while the search has text: the account's own rows for it ([content]), then the
+ * people and rooms of `Account.find` for the same text ([SearchLines]).
+ */
+@Composable
+private fun SearchRooms(core: AppCore, entry: AccountEntry, content: ListContent, filter: String, listState: LazyListState) {
+    val (roomTime, now) = rememberRoomTime()
+    val find by entry.find.state.collectAsStateWithLifecycle()
+    val latest by entry.view.collectAsStateWithLifecycle()
+    val shown = (content as? ListContent.Rooms)?.view ?: latest
+    // The list's rows and its direct rooms' partners, whose people the sections leave out.
+    val lines = remember(content, find, filter, shown) {
+        SearchLines.of(content, find, filter, partner = shown::directWith) { shown.row(it) != null }
+    }
+    LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+        items(lines, key = { it.key }, contentType = { it::class.simpleName }) { line ->
+            when (line) {
+                is SearchItem.Own -> when (val item = line.item) {
+                    is RoomItem.Header -> SectionHeader(item) { core.toggleSection(entry.serverId, item.sectionId) }
+                    is RoomItem.Room -> RoomLine(core, entry.serverId, item, roomTime, now)
+                }
+                SearchItem.Waiting -> LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                is SearchItem.Title -> FoundTitle(tr(line.text))
+                is SearchItem.Found -> FoundRow(core, entry.serverId, line.line)
+                SearchItem.Asking -> FindAsking()
+                is SearchItem.Partial -> FindPartial(line.canRetry) { entry.find.retry() }
+                SearchItem.Nothing -> FindNothing()
+            }
+        }
+    }
+}
+
+/** The room list's clock and formats: the time of each row's last activity. */
+@Composable
+private fun rememberRoomTime(): Pair<RoomTime, Long> {
     val config = LocalConfiguration.current
     val context = LocalContext.current
     // Wall-clock "now" for the times; ticks so that "today" turns into "Yesterday" at midnight.
@@ -187,14 +240,7 @@ private fun Rooms(core: AppCore, entry: AccountEntry, view: RoomListView, listSt
             return@RoomTime { ms: Long -> format.format(java.util.Date(ms)) }
         }
     }
-    LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
-        items(view.items, key = { it.key }, contentType = { if (it is RoomItem.Header) 0 else 1 }) { item ->
-            when (item) {
-                is RoomItem.Header -> SectionHeader(item) { core.toggleSection(entry.serverId, item.sectionId) }
-                is RoomItem.Room -> RoomLine(core, entry.serverId, item, roomTime, now)
-            }
-        }
-    }
+    return roomTime to now
 }
 
 @Composable

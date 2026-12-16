@@ -3,7 +3,7 @@
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::record::{Element, Record};
+use super::record::{Element, OneSlot, Record};
 use super::{Query, RestClient};
 use crate::RcDate;
 use crate::error::{Error, Result};
@@ -116,6 +116,21 @@ impl RestClient {
     pub async fn rooms_info_by_name(&self, name: &str) -> Result<Room> {
         self.get_one("rooms.info", &Query::new().push("roomName", name), "room")
             .await
+    }
+
+    /// `GET rooms.nameExists?roomName=`: whether a room of that name exists
+    /// (any room, joined or not). An answer without a boolean `exists` is
+    /// `false`.
+    pub async fn rooms_name_exists(&self, name: &str) -> Result<bool> {
+        let q = Query::new().push("roomName", name);
+        let p = self
+            .records(
+                self.get_request("rooms.nameExists", &q),
+                (OneSlot::<bool>::new("exists", self.element_cap()),),
+            )
+            .await?;
+        let (exists,) = p.slots;
+        Ok(exists.kept().unwrap_or(false))
     }
 
     /// Mark a room (and its threads) as read.

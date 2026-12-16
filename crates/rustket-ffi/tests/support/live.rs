@@ -558,6 +558,32 @@ impl Rest {
         }
     }
 
+    /// A guard that deletes room `rid` (made otherwise, e.g. through the
+    /// facade) with this user's rights when dropped.
+    pub fn guard(&self, rid: String, name: String) -> RoomGuard {
+        RoomGuard {
+            owner: self.0.clone(),
+            rid,
+            name,
+        }
+    }
+
+    /// The guard of a room the facade was asked to create as `name`: of the
+    /// id it answered, or, after an error (the server may have made the
+    /// room all the same), of the room the server has by that name, if any.
+    pub fn guard_made<E>(&self, made: &Result<String, E>, name: &str) -> Option<RoomGuard> {
+        let rid = match made {
+            Ok(rid) => Some(rid.clone()),
+            Err(_) => {
+                let (c, n) = (self.0.clone(), name.to_owned());
+                quietly(async move { c.rooms_info_by_name(&n).await })
+                    .and_then(Result::ok)
+                    .map(|r| r.id)
+            }
+        };
+        rid.map(|rid| self.guard(rid, name.to_owned()))
+    }
+
     /// Posts `text` into `rid`; returns the message id.
     pub fn post(&self, rid: &str, text: &str) -> String {
         let m = block(

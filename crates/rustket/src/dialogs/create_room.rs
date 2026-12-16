@@ -4,7 +4,7 @@
 //! `start-discussion` permissions; opens the new room on success.
 //! Owner: account agent. Strings: `locales/create_room.yml` (`create_room.*`).
 
-pub mod names;
+pub use rustket_core::create_room::names;
 
 use std::time::Duration;
 
@@ -12,9 +12,11 @@ use iced::widget::{button, column, container, row, text, toggler};
 use iced::{Alignment, Element, Length, Subscription, Task};
 use rocketchat::RestClient;
 use rocketchat::models::{RoomSummary, RoomType, UserSummary};
-use rocketchat::rest::{CreateRoom as CreateParams, Query};
+use rocketchat::rest::CreateRoom as CreateParams;
 use rust_i18n::t;
 use rustket_core::Workspace;
+use rustket_core::create_room::extra_data as extra;
+pub use rustket_core::create_room::{Kind, Request, allowed, create};
 use rustket_core::permissions;
 use rustket_core::room_list::Avatar;
 use rustket_ui::icon::{self, Icon};
@@ -23,31 +25,29 @@ use rustket_ui::theme::{SPACE_1, SPACE_2, SPACE_3, TEXT_BODY, TEXT_CAPTION, TEXT
 use rustket_ui::widget::{
     AvatarShape, arrow_keys, avatar, dialog, primary_button, secondary_button, text_field,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::component::{Action, Ctx, Effect, ViewCtx};
 use crate::error::Res;
-use crate::screens::directory::open::{self, Opened, Target};
+use crate::screens::directory::open::{self, Opened};
 use names::NameError;
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
 const MAX_SUGGESTIONS: usize = 6;
 pub const NAME_ID: &str = "create-room-name";
 
-/// What to create.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
-pub enum Kind {
-    #[default]
-    Channel,
-    Group,
-    Team,
-    DirectMessage,
-    Discussion,
+/// What the dialog shows of a kind: its tab, label, help and icon.
+trait KindUi {
+    /// Kinds offered as tabs (`Group` is the channel tab with "private" on).
+    const TABS: [Kind; 4];
+    fn tab(self) -> Kind;
+    fn i18n_key(self) -> &'static str;
+    fn help_key(self) -> &'static str;
+    fn icon(self) -> Icon;
 }
 
-impl Kind {
-    /// Kinds offered as tabs (`Group` is the channel tab with "private" on).
-    pub const TABS: [Kind; 4] = [
+impl KindUi for Kind {
+    const TABS: [Kind; 4] = [
         Kind::Channel,
         Kind::Team,
         Kind::DirectMessage,
@@ -88,17 +88,6 @@ impl Kind {
             Kind::DirectMessage => Icon::AtSign,
             Kind::Discussion => Icon::MessagesSquare,
         }
-    }
-}
-
-/// Whether the user may create `kind`.
-pub fn allowed(ws: &Workspace, kind: Kind) -> bool {
-    match kind {
-        Kind::Channel => permissions::can_create_channel(ws),
-        Kind::Group => permissions::can_create_group(ws),
-        Kind::Team => permissions::can_create_team(ws),
-        Kind::DirectMessage => permissions::can_create_dm(ws),
-        Kind::Discussion => permissions::can_create_discussion(ws, None),
     }
 }
 
@@ -947,17 +936,6 @@ fn can_discuss_in(ws: &Workspace, rid: &str) -> bool {
     ws.room(rid).is_none() || permissions::can_create_discussion(ws, Some(rid))
 }
 
-fn extra(topic: Option<String>, broadcast: bool) -> Value {
-    let mut m = serde_json::Map::new();
-    if let Some(t) = topic {
-        m.insert("topic".into(), Value::String(t));
-    }
-    if broadcast {
-        m.insert("broadcast".into(), Value::Bool(true));
-    }
-    Value::Object(m)
-}
-
 fn toggle_row<'a>(
     label: String,
     help: String,
@@ -978,72 +956,9 @@ fn toggle_row<'a>(
     .into()
 }
 
-/// A creation request (pure data; see [`create`]).
-#[derive(Debug, Clone)]
-pub enum Request {
-    Room {
-        private: bool,
-        params: CreateParams,
-    },
-    Team(Value),
-    Direct(Vec<String>),
-    Discussion {
-        prid: String,
-        name: String,
-        reply: Option<String>,
-        users: Vec<String>,
-        /// Parent message (`pmid`).
-        pmid: Option<String>,
-    },
-}
-
-/// Creates the room and fetches it (with the subscription) for the workspace.
-pub async fn create(rest: RestClient, req: Request) -> rocketchat::Result<Opened> {
-    let rid = match req {
-        Request::Room { private, params } => {
-            let room = if private {
-                rest.groups_create(&params).await?
-            } else {
-                rest.channels_create(&params).await?
-            };
-            room.id
-        }
-        Request::Team(body) => {
-            let v: Value = rest.post("teams.create", &body).await?;
-            v.pointer("/team/roomId")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .ok_or_else(|| rocketchat::Error::Protocol("missing team.roomId".into()))?
-        }
-        Request::Direct(users) => return open::resolve(rest, Target::Users(users)).await,
-        Request::Discussion {
-            prid,
-            name,
-            reply,
-            users,
-            pmid,
-        } => {
-            let refs: Vec<&str> = users.iter().map(String::as_str).collect();
-            rest.rooms_create_discussion_from(
-                &prid,
-                pmid.as_deref(),
-                &name,
-                reply.as_deref(),
-                &refs,
-            )
-            .await?
-            .id
-        }
-    };
-    open::resolve(rest, Target::Room(rid)).await
-}
-
 /// `rooms.nameExists`.
 pub async fn name_exists(rest: &RestClient, name: &str) -> rocketchat::Result<bool> {
-    let v: Value = rest
-        .get("rooms.nameExists", &Query::new().push("roomName", name))
-        .await?;
-    Ok(v.get("exists").and_then(Value::as_bool).unwrap_or(false))
+    rest.rooms_name_exists(name).await
 }
 
 #[cfg(test)]

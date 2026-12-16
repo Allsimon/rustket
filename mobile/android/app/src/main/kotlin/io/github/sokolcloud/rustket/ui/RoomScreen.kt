@@ -86,6 +86,7 @@ import io.github.sokolcloud.rustket.R
 import io.github.sokolcloud.rustket.app.AccountEntry
 import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.AttachRules
+import io.github.sokolcloud.rustket.app.JoinRules
 import io.github.sokolcloud.rustket.app.Composer
 import io.github.sokolcloud.rustket.app.ErrorText
 import io.github.sokolcloud.rustket.app.ThreadRules
@@ -216,7 +217,7 @@ private fun Room(
     entry: AccountEntry,
     screen: Screen,
     session: RoomSession,
-    row: RoomRow,
+    row: RoomRow?,
     covered: Boolean,
     padding: PaddingValues,
 ) {
@@ -243,6 +244,15 @@ private fun Room(
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when {
                 phase is RoomPhase.Closed -> Unit
+                // A preview the server lets no non-member read: join, or it cannot be read.
+                JoinRules.unreadable(snapshot) != null -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                    Text(
+                        tr(JoinRules.unreadable(snapshot)!!),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                }
                 // The first page still loading (also when a live message came meanwhile).
                 snapshot == null || snapshot.loadingBefore && !snapshot.firstPageLoaded ->
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -579,6 +589,13 @@ private fun TopLine(item: TimelineItem.Top, messages: Int, onRetry: () -> Unit) 
  */
 @Composable
 private fun ComposerArea(composer: Composer, session: RoomSession, header: RoomHeader, onAttach: () -> Unit) {
+    // A room the user has not joined: the join bar in place of the composer, until the header says joined.
+    val joinBusy by session.joining.busy.collectAsStateWithLifecycle()
+    val joinError by session.joining.error.collectAsStateWithLifecycle()
+    JoinRules.bar(header, joinBusy, joinError)?.let { bar ->
+        JoinBar(bar, session.joining)
+        return
+    }
     val send = header.send
     val density = LocalDensity.current
     val windowDp = with(density) { LocalWindowInfo.current.containerSize.height.toDp() }.value.toInt()
@@ -805,22 +822,24 @@ private fun QuoteBar(quote: QuoteDraft, onCancel: () -> Unit) {
 
 /** The room's top bar title: avatar, name, and the topic, the partner's presence or the kind. */
 @Composable
-fun RoomTitle(core: AppCore, serverId: String, state: RoomScreenState) {
-    val row = (state as? RoomScreenState.Shown)?.row ?: return
+fun RoomTitle(core: AppCore, serverId: String, rid: String, state: RoomScreenState) {
+    if (state !is RoomScreenState.Shown) return
+    val row = state.row
     val session by core.session.collectAsStateWithLifecycle()
-    val s = session?.takeIf { it.key == OpenRoom(serverId, row.rid) }
+    val s = session?.takeIf { it.key == OpenRoom(serverId, rid) }
     val timeline = s?.timeline?.collectAsStateWithLifecycle()?.value
     // The handle's placeholder (before the first timeline: epoch and version 0, no avatar) is
     // not the room's header; a real header may have an empty avatar (a very long room id).
     val header = timeline?.takeUnless { it.epoch == 0uL && it.version == 0uL && it.header.avatarUrl.isEmpty() }?.header
-    val kind = RowRules.kind(header?.kind ?: row.kind)
-    val name = header?.name ?: row.name
-    val presence: PresenceStatus? = if (header != null) header.dmStatus else row.dmStatus
+    // A room opened from a target that the list lacks (a preview) has only its header.
+    val kind = RowRules.kind(header?.kind ?: row?.kind ?: return)
+    val name = header?.name ?: row?.name ?: return
+    val presence: PresenceStatus? = if (header != null) header.dmStatus else row?.dmStatus
     val topic = header?.topic?.takeIf { it.isNotBlank() }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Avatar(
             serverId,
-            header?.avatarUrl ?: row.avatarUrl,
+            header?.avatarUrl ?: row?.avatarUrl,
             name,
             kind,
             36.dp,

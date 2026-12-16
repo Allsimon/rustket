@@ -48,7 +48,7 @@ each error; this section is how the pieces fit.
 | `Rustket` | One per process: the config, the secret store, the accounts, the callback thread | its constructors |
 | `ServerCandidate` | An opaque probe result (`info()`): the host cannot forge the login metadata an account starts with | `Rustket.probe_server` |
 | `Account` | One configured server: its state, login, room list | `Rustket.account(id)` (the ids from `start` or `accounts()`), `add_server` |
-| `Room` | One open handle of a room: its timeline, sending, reading, acting on a message | `Account.open_room` |
+| `Room` | One open handle of a room (or of a thread): its timeline, sending, reading, acting on a message | `Account.open_room`, `Account.open_target`, `Account.open_thread` |
 
 Foreign traits, implemented by the host: `AccountObserver` (`on_state`,
 `on_room_list`, `on_notice`), `RoomObserver` (`on_timeline`, `on_closed`,
@@ -223,7 +223,7 @@ the resume), so from then on the account sends nothing.
 
 #### Account state
 
-`AccountSnapshot { revision, server_id, phase, connection, sync, me, login }`
+`AccountSnapshot { revision, server_id, phase, connection, sync, me, login, abilities }`
 is published whole on every change; `Account.state()` returns the latest,
 which exists from the moment the handle does. `revision` grows with every
 snapshot of the account, also across a restart of its actor.
@@ -1641,6 +1641,212 @@ upload's id once its row is in the uploads.
   line, an error text or a `Debug` output: the failure's log line names its
   kind only, and `UploadRow`'s `Debug` leaves the name out.
 
+#### Finding and starting conversations
+
+The reads of the find slice (`crates/rustket-ffi/src/account/find.rs`,
+records in `dto/find.rs`), then its writes: opening what was found,
+previews, new rooms and joining (`account/rooms/targets.rs`).
+
+- `Account.find(text) -> FindResults { rooms, people, complete,
+  retry_after_ms }`: the quick switcher. The account's own rooms that match
+  the text (the core's `find::candidates`, the desktop's switcher rules:
+  names, full names and partners scored; unread first, then the best
+  match, then the latest activity), hidden and archived ones included and
+  marked, then what the
+  server's `spotlight` adds: rooms the user can see but has not joined, and
+  people. A person with a direct room is listed as that room, or, when the
+  room is hidden, as a person whose `direct_rid` names it (open it, which
+  shows it again). At most 50 rooms and 50 people. The text is trimmed; an
+  empty text lists the own rooms in the switcher's order with no request
+  (`complete` true); `@` or `#` first asks the server for people or rooms
+  only, as the desktop does. `complete` is false when the server's part
+  failed (network, a 5xx, a refusal): the own rooms are still listed, and
+  `retry_after_ms` says how long to wait after a rate limit. One search
+  per account asks the server at a time: a call while one runs waits, and a
+  newer call replaces the waiting one, which ends `Cancelled`. A Kotlin
+  cancellation stops the call (the server's answer, if any, is dropped). A
+  sign-out or the account's end stops the request in flight and answers
+  it at once (`NotSignedIn`, `AccountStopped`); a suspension answers the
+  call in flight and the waiting one at once with the own rooms and
+  `complete` false.
+- `FoundRoom { rid, kind, title, name, avatar_url, joined, hidden,
+  archived }`: `kind` is the room list's `RoomKind`; `joined` false for a
+  room the user has not joined (`open_target` opens it as a preview;
+  `open_room` opens only the account's own rooms); a joined room beyond the
+  50 own rows that match can come back in the server's part with `joined`
+  true.
+- `FoundPerson { user, direct_rid }` with `UserRow { user_id, username,
+  name, avatar_url, status }` (`status` null when unknown). Never an
+  e-mail address.
+- `Account.directory(query) -> DirectoryPage { rows, offset, total,
+  next_offset }`:
+  one page (25 rows) of the server's directory. `DirectoryQuery { kind,
+  text, sort, ascending, offset }`, `kind` one of `Channels`, `People`,
+  `Teams`; `sort` (`Name`, `Username`, `Members`, `Created`) must be one the
+  kind offers: channels and teams `Name`, `Members`, `Created`; people
+  `Name`, `Username`, `Created` (another is `InvalidArgument`). Ask the
+  first page with `offset` 0 and the next one with the page's
+  `next_offset` while it is set (`None`: the server has no more). It counts
+  the rows the server sent, not `rows`: a page can hold fewer rows than
+  that (the service room and rows with over-long ids are left out), so
+  paging by the rows shown would bring a row twice. `total` is the server's
+  count, the rows left out included.
+  `DirectoryRow { id, kind, title, name, username, topic, users_count,
+  rooms_count, created_ms, avatar_url, joined }`, `kind` one of
+  `Channel { private }`, `Team { private }`, `User`; `joined` means
+  "already one of the user's rooms" (for a person: a direct room exists).
+  The account's own service room is never listed. Channels need
+  `Abilities.directory_rooms` and people `Abilities.directory_people`
+  (`Refused { NotAllowed }` with no request otherwise); teams need none.
+  Before the account's first load is done the answer is `NotConnected`
+  (the abilities are not known yet).
+- `Account.check_room_name(name) -> NameCheck`: `Empty` (only white
+  space), `Invalid` (the server's name rule as configured,
+  `UTF8_Channel_Names_Validation` and
+  `UI_Allow_room_names_with_special_chars`, read as the desktop's
+  `check_room_name` reads them), `Taken` (`rooms.nameExists`), `Ok`. For
+  the name field of a new room, while the user types; the server checks
+  again when the room is made. Before the account's first load the
+  settings are not read yet and the default rule applies, so `Invalid` can
+  come for a name the server allows (`create_room` answers `NotConnected`
+  then: wait for the load).
+- `AccountSnapshot.abilities: Abilities { create_channel, create_private,
+  create_direct, directory_rooms, directory_people }`: from the user's
+  roles and the server's permissions, republished when either changes, all
+  false while not signed in or before the first load. Hide what is false.
+- Every call needs a signed-in account (`NotSignedIn`) and follows the
+  cleartext rule (`CleartextNotAllowed`); a text or name over 256
+  characters is `InvalidArgument` before anything is read. Server errors
+  are mapped as for the message actions (Refusals, below): no server text,
+  `RateLimited` with its wait. The search text, names and topics reach no
+  log line and no error text.
+- Sizes: titles and names are labels (`dto::text::label`), a topic one line
+  (`MAX_LINE`), a row whose id or username is longer than 255 bytes is left
+  out, addresses within `MAX_URL_LEN`; the server's answers are bounded by
+  the protocol's gates before the facade reads them.
+
+The writes are actor commands that run to their end whatever the caller
+does (`open_target`, `create_room` and `Room.join` change the server: a
+room shown again, a direct message or a room made, a join): the request
+runs in a task of its own, the actor applies its result to the account's
+rooms, publishes the state and the room list (and the handle's timeline)
+and only then answers. A sign-out, a sign-in or the account's end while one
+is in flight answers it `NotSignedIn` (or `AccountStopped`), and its late
+result changes nothing.
+
+Membership is never guessed: a room counts as not joined only when the
+server answers that the user has no subscription to it
+(`subscriptions.getOne` with `subscription: null`). Any other failure of
+that read (a rate limit, the network, a server error) is the call's error,
+never a preview. A creation or a join the server carried out whose read
+failed waits for the session to bring the subscription (its stream does
+within moments while connected), at most 10 seconds, then answers the
+read's error; a suspension answers it at once, a sign-out `NotSignedIn`.
+
+- `Account.open_target(target, observer) -> Room`: opens what a search, the
+  directory, a mention or a link names, as `open_room` does (the first
+  timeline published before it returns; `Room.rid()` names the room).
+  `RoomTarget` is `Room { rid }` (a `FoundRoom`, a `DirectoryRow`, a
+  permalink's room), `Name { name }` (a `#room` mention or a link by name;
+  a leading `#` ignored), `User { username }` (a `@user` mention, a
+  `FoundPerson`, a person of the directory; a leading `@` ignored) or
+  `Users { usernames }` (a group direct message). A name opens a channel,
+  a group, a team or a discussion, never a direct message (whose name is
+  its partner's user name): the room's own name first, then its display
+  name; a `rooms.info` by name that answers a direct room is
+  `UnknownRoom`. A room the account has opens at once (the core's
+  `open::local`, with names narrowed so); otherwise one request round:
+  `rooms.info` and the user's subscription, `rooms.open` for a hidden room
+  (it is in the room list again when the call returns), and for people
+  `users.info` of each user (the server's `im.create` makes a room also
+  for a user name nobody has, so the facade looks the users up first; a
+  user counts only when the answer's user name is the one asked, since the
+  lookup also matches ids), then `im.create` when the account has no
+  direct room with them (a hidden one is shown again instead). `Users`
+  drops the user's own name and repeated names, then allows at most as many
+  as a direct room may have besides the user (the server's
+  `DirectMesssage_maxUsers` less one, 7 when the workspace does not know
+  it; more is `InvalidArgument`). Refused, with nothing opened: `InvalidArgument` (an empty id, name
+  or user name, more than 100 names, more users than a direct room may
+  have, no name but the user's own);
+  `UnknownRoom` for a room that does not exist or that the user may not see
+  (the server's `error-room-not-found`, `not-allowed`, any other refusal of
+  `rooms.info`; an id or name over 255 bytes, with no request);
+  `Refused { Other }` for a user name nobody has; `Refused { NotAllowed }`
+  to make a direct message without `Abilities.create_direct` (no request),
+  or when the server refuses; `NotConnected` where that ability is needed
+  before the first load, or without a client; `NotSignedIn`;
+  `CleartextNotAllowed`; transport errors and `RateLimited` (also when
+  the subscription read failed). After `im.create` made the direct room a
+  failed read-back (`rooms.info`, the subscription) answers its error all
+  the same: the room exists, arrives in the room list, and a retry finds
+  it.
+- A preview is a room the user has not joined, opened by `open_target`: its
+  header's `send` is `NotJoined` and `join` (`Option<JoinOffer {
+  code_required }>`) says whether it may be joined (a channel or a
+  discussion: the core's `permissions::can_join`) and whether a join code is
+  asked (`needs_join_code`: the room requires one and the user lacks
+  `join-without-join-code`); the history loads where the server lets
+  non-members read (`preview-c-room`). Where it does not, no page is asked
+  for: the timeline stays with `first_page_loaded` false, `loading_before`
+  false and no `history_error` (a page being loaded has `loading_before`
+  true): show "join to read" when `join` is set, else that the room cannot
+  be read. A thread handle's header never offers a join (join on the
+  room's handle). A preview is not in the room list.
+  It ends when its last handle is detached: the account forgets the room
+  (the next open asks the server again), or when it is joined (it becomes
+  one of the account's rooms). A Kotlin caller that stops waiting for an
+  `open_target` leaves no handle: a preview it would have shown is dropped
+  at once, a room shown again or a direct message made stays the user's
+  (it exists on the server) and is in the room list.
+- `Account.create_room(room) -> String` (the new room's id): `NewRoom {
+  private, name, topic, members, read_only, broadcast }` makes a public
+  channel (`channels.create`) or a private group (`groups.create`, sent
+  with `extraData.encrypted` false: this version cannot read an encrypted
+  room); teams, discussions and encrypted rooms are not in this version.
+  The name is trimmed and checked by the server's name rule first (the
+  core's `check_room_name`: `Refused { NameInvalid }`, no request); a name
+  in use is `Refused { NameTaken }` (`error-duplicate-channel-name`,
+  `error-archived-duplicate-name`), a name the server's rule refuses
+  `Refused { NameInvalid }` (`error-invalid-room-name`); without
+  `Abilities.create_channel` (or `create_private`) `Refused { NotAllowed }`
+  with no request, and so is a server that requires encrypted private
+  groups (`error-encrypted-private-rooms-enforced`). `members` are user
+  names (a leading `@` ignored, duplicates dropped), at most 100, each at
+  most 255 bytes and not empty (also not `@` alone); names the server does
+  not know it leaves out. A name over 256 characters or a topic over 1,000
+  is `InvalidArgument`. The room is taken from the creating call's own
+  answer (no `rooms.info`, whose rate limit is shared with every remote
+  open). `Ok(id)` comes only once the room and the user's subscription are
+  in the account's rooms and the room list is published: `open_room(id)`
+  opens it as the user's own. After `RateLimited`, `Network`, `Timeout` or
+  `Server` the room may exist all the same (made, then its subscription
+  could not be read within the wait, or the answer was lost): it then
+  arrives in the room list, and a retry may answer `NameTaken`.
+  `NotConnected` before the first load (the abilities are not known).
+- `Room.join(code)`: joins the handle's previewed room (`rooms.join` with
+  the code when given, then the user's subscription) and returns once the
+  handle's published header no longer says `NotJoined` and the room is in
+  the room list; the history then loads as a member's. A missing code where
+  `join.code_required` (also a blank one) is `Refused { WrongJoinCode }`
+  with no request; a wrong or missing code the server refuses
+  (`error-code-invalid`, `error-code-required`) is the same. One join of a
+  room runs at a time: a second call waits for the first to end, and is
+  then answered from its success, or, when the room is still not joined,
+  runs with its own code (a code is never answered by another call's
+  request). When the subscription read after a successful `rooms.join`
+  fails, the call waits for the session to bring it (at most 10 seconds),
+  then answers the read's error: the join may have gone through, and a
+  retry is harmless. Joining a room the user has already joined does
+  nothing; `UnknownRoom` after `detach` or on a thread handle;
+  `Refused { NotAllowed }` where `join` is `None`;
+  `InvalidArgument` for a code over 1,024 bytes. The code is the room's
+  password: the command that carries it has no `Debug`, and it reaches no
+  log line and no error text.
+- No error of the writes repeats a name, user name or code (refusals are by
+  the server's error code, `FfiError::of_action`); their log lines name the
+  error's kind and the room id only.
+
 #### Refusals
 
 `FfiError::Refused { refusal }` (inside records `ErrorKind::Refused`): the
@@ -1668,7 +1874,10 @@ that would hide one. `Refusal`, with the sentence each wants:
 | `FileEmpty` | `send_file`: the file is empty | "This file is empty." |
 | `FileTypeNotAllowed` | `send_file`: the server does not take files of this type (`error-invalid-file-type`) | "Files of this type cannot be sent here." |
 | `TooManyUploads` | `send_file`: the account has 50 uploads waiting, running or failed | "Too many files are waiting to be sent." |
-| `Other` | any other refusal of the server (a code without a kind of its own) | "The server refused this." |
+| `NameTaken` | `create_room`: a room of that name exists, possibly archived (`error-duplicate-channel-name`, `error-archived-duplicate-name`) | "This name is taken." |
+| `NameInvalid` | `create_room`: the server's name rules refuse the name (checked first by the facade, then `error-invalid-room-name`) | "This name cannot be used." |
+| `WrongJoinCode` | `Room.join`: the room asks for a code and it was missing or wrong (`error-code-required`, `error-code-invalid`) | "The code is wrong." (keep the field, ask again) |
+| `Other` | any other refusal of the server (a code without a kind of its own); `open_target`: a user name nobody has | "The server refused this." |
 
 Where it applies: the errors of a send (`Delivery::Failed`), of an upload
 (`UploadState::Failed`), of a history
@@ -2145,6 +2354,72 @@ sending files):
     user signed in on the account, the same address is downloaded again
     (the earlier user's files are removed anyway).
 
+#### Changes for hosts in the find slice
+
+The reads (the writes add their own items):
+
+1. New calls of `Account` (Finding and starting conversations, above):
+   `find(text)` (Kotlin `account.find(text)`, Swift `find(text:)`),
+   `directory(query)`, `check_room_name(name)`, all async.
+2. New records `FindResults`, `FoundRoom`, `FoundPerson`, `UserRow`,
+   `DirectoryQuery`, `DirectoryPage`, `DirectoryRow`, `Abilities`; new
+   enums `DirectoryKind`, `DirectorySort`, `DirectoryRowKind`, `NameCheck`.
+3. `AccountSnapshot` has a new field `abilities` (code that builds an
+   `AccountSnapshot` positionally, such as fakes, adds it): show the "new
+   channel", "new private group", "new direct message" and directory
+   entries by it.
+4. A `FindResults` with `complete` false is a partial answer, not an error:
+   show the rooms and say that the server's part is missing (after
+   `retry_after_ms` when set). A find replaced by a newer one ends
+   `Cancelled`: ignore it.
+4a. Page the directory by `DirectoryPage.next_offset` (start at 0, stop
+   when it is `None`), never by the number of rows shown (code that builds
+   a `DirectoryPage` positionally, such as fakes, adds `next_offset`).
+
+The writes:
+
+5. New calls: `Account.open_target(target, observer) -> Room` (Kotlin
+   `account.openTarget(target, observer)`), `Account.create_room(room) ->
+   String` (`createRoom`), `Room.join(code)` (`room.join(code)`), all async.
+6. New types: the enum `RoomTarget` (`Room { rid }`, `Name { name }`,
+   `User { username }`, `Users { usernames }`), the records `NewRoom
+   { private, name, topic, members, read_only, broadcast }` and `JoinOffer
+   { code_required }`.
+7. `RoomHeader` has a new field `join: JoinOffer?` (code that builds a
+   `RoomHeader` positionally, such as previews and fakes, adds it): show a
+   "Join" button in place of the composer when it is set, with a code field
+   when `code_required`.
+8. New refusal kinds `NameTaken`, `NameInvalid`, `WrongJoinCode` (an
+   exhaustive `when` over `Refusal` needs a sentence for each; Refusals,
+   above).
+9. What can now be opened that could not before: a row of `find` or of the
+   directory that the user has not joined (a preview), a person (their
+   direct room, made when needed), a mention's `@user` target
+   (`MentionRef` of kind `User`: `User { username: target }`) or `#room`
+   target (kind `Room`: `Name { name: target }`),
+   and a permalink's room (`Room { rid }`) that is not in the room list.
+   `open_room` still opens only the account's own rooms.
+10. A preview leaves no trace: once its handle is detached the room is not
+    kept; do not cache its id as one of the account's rooms. After a
+    successful `join` the same handle goes on as a member's. A preview the
+    server does not let the user read (not loaded, not loading, no error)
+    asks to join, not to wait. A thread header has no `join`.
+10a. `RateLimited`, `Network`, `Timeout` or `Server` from `create_room`
+    or `join` may follow a write the server carried out: say so ("the room
+    may have been created; it appears in your list"), do not offer a blind
+    retry of a creation. Both calls can take up to 10 seconds when the
+    server made the room or joined the user but the subscription could not
+    be read at once: keep the progress shown, with no shorter timeout of
+    your own. The same errors from `open_target` with `User` or `Users` may
+    follow a direct message the server made: a retry finds it.
+11. The Android app must add: the targets for found rows, directory rows,
+    people, mentions and permalinks (through `open_target` in place of
+    `open_room` where the room may be missing); the "new channel" and
+    "new private group" form (name field with `check_room_name`, topic,
+    members, read-only, broadcast) by `Abilities`; a "new direct message"
+    entry by `Abilities.create_direct`; the Join button and code prompt by
+    `RoomHeader.join`; sentences for the three new refusals.
+
 #### Signing out and removing a server
 
 - `logout(everywhere)`: allowed while `SignedIn`, `Suspended`, `Restoring`
@@ -2606,6 +2881,7 @@ request log, pushed stream events, killed sockets, a frozen reader):
 | `signout.rs` | Logout and revoking, the purge with a failing store, removing a server |
 | `files.rs` | `Account.download`: the path's layout and modes (Unix), the account's credentials and not the address's, an answer from the disk (no request, the same type, the file marked as used), hostile names (separators, `..`, a bidi override, 300 Cyrillic letters cut with the extension, an empty name, over 4 KiB refused), foreign addresses (no request, no address in the error), signed out, `max_bytes` by `Content-Length`, by the body and on the disk, progress (`(0, total)` first, the final count last, before the answer), a refusing listener (`Cancelled`), a Kotlin cancellation and a body cut short (no part file), an unwritable directory (`Storage { Denied }`, Unix), four at once (the fifth asks once one ended; a sixth cancelled while it waits never asks), a sign-out during a transfer (`NotSignedIn`, no file left), the account stopping (`AccountStopped`), `remove_server`, the start's sweep |
 | `uploads.rs` | `Room.send_file`: every refusal with nothing registered (no request, no row; no path or name in an error), uploads off and off in a direct message (the header agrees), a file's row listed before the answer and showing the whole file sent while the server holds its answer, then gone, `msg` and `description` in the confirm body and no `tmid` or `tshow`, the message shown once (also when the stream brings it), a thread's file with `tmid` and only in the thread's list, failures of step 1 and step 2 (the row stays, a retry sends both steps, discard), the server's refusal codes as kinds, a file removed before a retry (`InvalidArgument`, no request; the host's file untouched), two at once (the others wait, start once one ends), cancel while waiting and while running (no request, nothing posted), a handle opened later lists the upload, `UploadFailed` once with no handle open, a sign-out stops the uploads (nothing posted after it, an empty list after the next sign-in), at most 50 unfinished, nothing of the file in a log line |
+| `find.rs` | The find slice's reads: `find` (an empty text with no request, the own rooms merged with the server's rows in the switcher's order, hidden and archived rooms marked, a person whose direct room is hidden, a failed, refused or rate-limited server part keeping the own rooms, one request at a time with a newer call replacing the waiting one, a Kotlin cancellation freeing the search, two accounts searching on their own), `directory` (each kind against the dev server's payloads in `tests/fixtures/f7/`, the ability gate with no request, joined rows, the service room left out, rows over the bounds), `check_room_name` (each answer, `rooms.nameExists` only for a valid name), `abilities` following the permissions stream, the refusals before a request (long texts, sorts a kind does not offer, signed out, cleartext refused while the session runs), no search text in a log line; the writes: `open_target` of a known room and by name with no request, an unjoined room as a preview (its header's `join` with a code, not listed, its history, forgotten once detached), a hidden room shown again (`rooms.open`), a person's hidden direct room shown again and a new one made after `users.info` (`im.create` once), the refusals (an unknown room and name, an over-long id with no request, empty targets, a user nobody has with no `im.create`, the server refusing `im.create`, `create-d` missing with no request), a Kotlin cancellation leaving no handle (a preview not kept, a direct room made kept), `create_room` of both kinds as the server gets them (a group never encrypted) and in the room list and openable at the answer, its refusals (the local name rule and the bounds with no request, `NameTaken` and `NameInvalid` from the dev server's answers without their text, `create-c` missing), `join` (a missing code with no request, a wrong one, the right one trimmed, the header turned at the answer, no code in a log line, a channel with no code, after `detach`), a sign-out answering a creation and an open in flight `NotSignedIn`; and: the directory's `next_offset` counted from the rows the server sent (the service room in the middle of a page, the last page, an empty one) and `NotConnected` before the first load, a hostile search answer capped at 50 and 50, a sign-out and a suspension answering a running and a waiting `find` at once, a failed subscription read never taken for "not joined" (an unjoined room, a hidden room with no `rooms.open`, a person's new direct room), a creation and a join waiting for the subscription the stream brings (and a join asked meanwhile answered with it), ending with the read's error, a suspension and a sign-out during the wait, `join` and `create_room` read in the reply's continuation, two joins with different codes, a room that cannot be joined (no offer, no request), a preview the server does not let the user read, a thread's header with no join, a name never opening a direct room, the `Users` rules (own name, repeats, the limit by default and by the server's setting, the exact user name, a rate-limited lookup), the bounds of a code, a member and a user name, the writes' cleartext check |
 | `mock_rc_session.rs` | The mock against a real `rocketchat` session |
 | `log_sink.rs` | `set_log_sink` under the real global dispatcher |
 
@@ -2634,7 +2910,13 @@ read by call (the room header's `unread_threads` unlists it) in rooms named
 a reply with a link that stays unread until it was reported (skipped when
 the server's `API_Embed` is off), a thread followed and unfollowed from
 the room and from a thread list, and the thread list's filters and search
-against what the server lists, in rooms named `t2-…`,
+against what the server lists, in rooms named `t2-…`, a person and a
+private group found by `find`, a page of each directory kind, room names
+checked and a user's abilities, in a room named `f7-…`, a public channel
+bob makes through the facade that alice finds, previews, joins and posts
+into, a private group alice makes with bob (and its name then taken), and
+alice's direct room with bob opened by user name (rooms named `f7-…`,
+deleted afterwards; the direct room between the two dev users stays),
 the probe, and an OAuth browser login through Keycloak
 (`RUSTKET_TEST_KEYCLOAK`; that test skips itself when the server has no
 `keycloak` service or Keycloak does not answer, also with
@@ -3437,6 +3719,31 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
     break unevenly on a phone.
   - A selection in the notices covers only the blocks on screen (Compose's
     lazy list).
+
+- Find slice: the Android and iOS apps use none of it yet. Not in this
+  version: making teams and discussions (`teams.create`,
+  `rooms.createDiscussion`), encrypted rooms, and message search (in a
+  room, then across rooms: the next slice). A preview is dropped by a full
+  load unless the room's stream touched it after the load started (the
+  core's `workspace/load.rs`, inferred from the code; the desktop does the
+  same): an open preview then ends with `on_closed(Gone)`, for example
+  after the full load that follows a long suspension. A creation or a
+  join the server carried out whose subscription read failed, and that the
+  session did not bring within 10 seconds (offline, suspended), answers
+  the read's error: the room then arrives in the room list from the stream
+  or the next sync, and a second creation is `NameTaken` (a second join is
+  harmless). An `open_target` of a person whose read-back after
+  `im.create` failed answers its error, with the direct room made (a retry
+  finds it). `users.info` before `im.create` costs one request per user
+  (the server's default limit is 10 a minute per endpoint, so a group of 7
+  can meet it); on a server that does not let the user look users up it is
+  `Refused { NotAllowed }` (an HTTP 403), while "User not found." is
+  `Refused { Other }`. A rename between the lookup and `im.create` would
+  make the server answer the user's own direct room (negligible). On a
+  server that encrypts new direct messages by default
+  (`E2E_Enabled_Default_DirectRooms`), a direct message `open_target`
+  makes is encrypted: `im.create` takes no flag, and this version cannot
+  read it yet (next to "encrypted rooms" above).
 
 - Threads (F4): the iOS app uses none of it yet. A thread list shows no thread
   started after it was opened and keeps the order of its pages (Rocket.Chat

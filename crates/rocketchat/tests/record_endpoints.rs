@@ -1818,6 +1818,71 @@ async fn directory_rows_through_records() {
     }));
 }
 
+/// `directory_page` asks for the typed query and reads its rows through the
+/// gate: a user's e-mail in the answer reaches no row, a team's main room
+/// is a team, the page keeps the server's numbers.
+#[tokio::test]
+async fn directory_page_reads_typed_rows() {
+    use rocketchat::rest::{
+        DIRECTORY_PAGE_SIZE, DirectoryItemKind, DirectoryQuery, DirectorySort, DirectoryType,
+    };
+    let body = json!({"result": [
+            {"_id": "u1", "name": "Alice", "username": "alice",
+             "emails": [{"address": "alice@example.com", "verified": true}]},
+            {"_id": "u2", "name": "No Login"}],
+        "count": 2, "offset": 25, "total": 27, "success": true})
+    .to_string();
+    let (port, stats) = serve_stream(move |_| ok_json(body.clone())).await;
+    let c = client_with(port, SMALL_CAP);
+    let q = DirectoryQuery {
+        kind: DirectoryType::Users,
+        text: "al".into(),
+        sort: DirectorySort::Username,
+        ascending: true,
+        offset: 25,
+        count: DIRECTORY_PAGE_SIZE,
+    };
+    let page = c.directory_page(&q).await.unwrap();
+    assert_eq!((page.offset, page.total), (25, 27));
+    assert_eq!(page.rows.len(), 2);
+    assert!(page.rows.iter().all(|r| r.kind == DirectoryItemKind::User));
+    assert_eq!(page.rows[0].title(), "Alice");
+    assert_eq!(page.rows[1].username, None);
+    assert!(!format!("{:?}", page.rows).contains("example.com"));
+    let sent = stats.log.lock().unwrap().concat();
+    assert!(
+        sent.starts_with("GET /api/v1/directory?type=users&text=al&sort=%7B%22username%22%3A1%7D&count=25&offset=25"),
+        "{sent}"
+    );
+
+    let body = fixture("directory_teams.json");
+    let teams = DirectoryQuery {
+        kind: DirectoryType::Teams,
+        ..q
+    };
+    let page = serve(&body).await.directory_page(&teams).await.unwrap();
+    assert!(!page.rows.is_empty());
+    assert!(
+        page.rows
+            .iter()
+            .all(|r| matches!(r.kind, DirectoryItemKind::Team { .. }))
+    );
+}
+
+/// `rooms.nameExists` reads its one boolean; an answer without one is
+/// `false`, a failure an error.
+#[tokio::test]
+async fn rooms_name_exists_reads_one_boolean() {
+    let yes = serve(r#"{"exists": true, "success": true}"#).await;
+    assert!(yes.rooms_name_exists("general").await.unwrap());
+    let no = serve(r#"{"exists": false, "success": true}"#).await;
+    assert!(!no.rooms_name_exists("nothing-here").await.unwrap());
+    let odd = serve(r#"{"exists": "yes", "success": true}"#).await;
+    assert!(!odd.rooms_name_exists("x").await.unwrap());
+    let failed = serve(r#"{"success": false, "error": "nope"}"#).await;
+    assert!(failed.rooms_name_exists("x").await.is_err());
+}
+
 /// `im.members` and the files lists (`channels.files`, `groups.files`,
 /// `im.files`) read one record at a time: a member or a file past the cap is
 /// left out alone. The captured answers give the models of the whole-body

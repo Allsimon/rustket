@@ -7,7 +7,7 @@
 //! The setting is a JavaScript regex; only the usual `[class]+` form is
 //! evaluated here. Other patterns are left to the server.
 
-use rustket_core::Workspace;
+use crate::Workspace;
 
 pub const DEFAULT_PATTERN: &str = "[0-9a-zA-Z-_.]+";
 
@@ -155,7 +155,7 @@ mod tests {
         let mut ws = Workspace::new();
         for (id, v) in settings {
             ws.apply_setting(
-                rustket_core::workspace::Change::Inserted,
+                crate::workspace::Change::Inserted,
                 Setting {
                     id: (*id).to_owned(),
                     value: v.clone(),

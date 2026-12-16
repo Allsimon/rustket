@@ -139,6 +139,9 @@ object ErrorText {
         Refusal.FILE_EMPTY -> text("room_composer.upload.empty")
         Refusal.FILE_TYPE_NOT_ALLOWED -> text("mobile.refusal.file_type_not_allowed")
         Refusal.TOO_MANY_UPLOADS -> text("mobile.refusal.too_many_uploads")
+        Refusal.NAME_TAKEN -> text("create_room.err_name_taken")
+        Refusal.NAME_INVALID -> text("create_room.err_name_invalid")
+        Refusal.WRONG_JOIN_CODE -> text("mobile.refusal.wrong_join_code")
         Refusal.OTHER -> text("mobile.refusal.other")
     }
 

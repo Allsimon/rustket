@@ -1,0 +1,1 @@
+{"success":false,"error":"A channel with name 'general' exists [error-duplicate-channel-name]","errorType":"error-duplicate-channel-name","details":{"function":"RocketChat.getValidRoomName","channel_name":"general"}}

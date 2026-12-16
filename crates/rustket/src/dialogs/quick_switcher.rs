@@ -14,6 +14,7 @@ use iced::{Alignment, Element, Length, Subscription, Task};
 use rocketchat::models::{RoomType, SpotlightResult};
 use rust_i18n::t;
 use rustket_core::Workspace;
+use rustket_core::find::{Candidate, Limits, candidates};
 use rustket_core::indicators::{IndicatorScheme, RcBadge};
 use rustket_core::room_list::{self, Avatar, RoomKind, RoomListOptions};
 use rustket_core::workspace::RoomEntry;
@@ -108,50 +109,6 @@ pub struct QuickSwitcher {
     forward: Option<Vec<crate::room::ForwardRef>>,
 }
 
-/// Fuzzy score of `candidate` for `query` (lowercase); 0 = no match.
-pub fn score(query: &str, candidate: &str) -> u32 {
-    if query.is_empty() {
-        return 1;
-    }
-    let c = candidate.to_lowercase();
-    if c == query {
-        return 1000;
-    }
-    if c.starts_with(query) {
-        return 800 - c.len().min(200) as u32;
-    }
-    if let Some(i) = c.find(query) {
-        let boundary = c[..i]
-            .chars()
-            .next_back()
-            .is_some_and(|p| matches!(p, '-' | '_' | '.' | ' ' | '/'));
-        return if boundary { 600 } else { 400 } - i.min(100) as u32;
-    }
-    // Subsequence: every query char in order; tighter spans score higher.
-    let mut chars = c.char_indices();
-    let mut first = None;
-    let mut last = 0;
-    for q in query.chars() {
-        match chars.by_ref().find(|(_, ch)| *ch == q) {
-            Some((i, _)) => {
-                first.get_or_insert(i);
-                last = i;
-            }
-            None => return 0,
-        }
-    }
-    let span = last - first.unwrap_or(0) + 1;
-    (200usize.saturating_sub(span * 4)).max(10) as u32
-}
-
-/// What a `@` / `#` prefix limits the search to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Scope {
-    All,
-    People,
-    Rooms,
-}
-
 /// The rows for `query`: matching subscribed rooms, hidden and archived ones
 /// included (unread first, then score, then activity), then spotlight users
 /// without a listed DM and rooms not joined. `@` limits the search to people
@@ -184,114 +141,33 @@ pub fn results_for(
     remote: Option<&SpotlightResult>,
     forward: bool,
 ) -> Vec<Item> {
-    let query = query.trim();
-    let scope = if query.starts_with('@') {
-        Scope::People
-    } else if query.starts_with('#') {
-        Scope::Rooms
-    } else {
-        Scope::All
+    let target = |e: &RoomEntry| forward_target(ws, e);
+    let only: Option<&dyn Fn(&RoomEntry) -> bool> = if forward { Some(&target) } else { None };
+    let limits = Limits {
+        joined: MAX_LOCAL,
+        total: MAX_TOTAL,
     };
-    let q = query.trim_start_matches(['@', '#']).to_lowercase();
-    let mut local: Vec<(bool, u32, Option<rocketchat::RcDate>, &RoomEntry)> = ws
-        .rooms()
-        .values()
-        .filter(|e| e.sub.is_some() && !e.is_service_room())
-        .filter(|e| !forward || forward_target(ws, e))
-        .filter(|e| {
-            let direct = e.room_type() == RoomType::Direct;
-            match scope {
-                Scope::All => true,
-                Scope::People => direct,
-                Scope::Rooms => !direct,
-            }
-        })
-        .filter_map(|e| {
-            let shown = room_list::display_name(ws, e, opts.use_real_names);
-            let s = [Some(shown.as_str()), Some(e.name()), e.fname()]
-                .into_iter()
-                .flatten()
-                .map(|c| score(&q, c))
-                .max()
-                .unwrap_or(0);
-            (s > 0).then(|| (room_list::room_is_unread(e), s, e.last_activity(), e))
-        })
-        .collect();
-    local.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then(b.1.cmp(&a.1))
-            .then(b.2.cmp(&a.2))
-            .then(a.3.rid().cmp(b.3.rid()))
-    });
-    let mut out: Vec<Item> = local
+    candidates(ws, opts, query, remote, limits, only)
         .into_iter()
-        .take(MAX_LOCAL)
-        .map(|(_, _, _, e)| {
-            let i = room_list::item(ws, e, opts);
-            Item::Local {
-                badge_kind: crate::workspace::sidebar::badge_kind(&i.badge),
-                rc: i.rc,
-                unread: i.badge.count,
-                hidden: !e.sub.as_ref().is_some_and(|s| s.open),
-                archived: i.archived,
-                rid: i.rid,
-                name: i.display_name,
-                kind: i.kind,
-                avatar: i.avatar,
+        .map(|c| match c {
+            Candidate::Joined(e) => {
+                let i = room_list::item(ws, e, opts);
+                Item::Local {
+                    badge_kind: crate::workspace::sidebar::badge_kind(&i.badge),
+                    rc: i.rc,
+                    unread: i.badge.count,
+                    hidden: !e.sub.as_ref().is_some_and(|s| s.open),
+                    archived: i.archived,
+                    rid: i.rid,
+                    name: i.display_name,
+                    kind: i.kind,
+                    avatar: i.avatar,
+                }
             }
+            Candidate::Person { username, name } => Item::User { username, name },
+            Candidate::Room { rid, name, private } => Item::Room { rid, name, private },
         })
-        .collect();
-    if let Some(r) = remote {
-        let me = ws.username().unwrap_or_default();
-        let listed = |rid: &str| {
-            out.iter()
-                .any(|i| matches!(i, Item::Local { rid: r, .. } if r == rid))
-        };
-        let mut extra = Vec::new();
-        if scope != Scope::Rooms {
-            for u in &r.users {
-                let Some(username) = u.username.as_deref() else {
-                    continue;
-                };
-                // Skip people whose DM is in the sidebar or in the results,
-                // and in forward mode those whose (hidden) DM is no target.
-                let has_dm = open::local_dm(ws, username).is_some_and(|rid| {
-                    listed(&rid)
-                        || ws.subscription(&rid).is_some_and(|s| s.open)
-                        || (forward && !ws.room(&rid).is_some_and(|e| forward_target(ws, e)))
-                });
-                if username == me || has_dm {
-                    continue;
-                }
-                extra.push(Item::User {
-                    username: username.to_owned(),
-                    name: u.name.clone().unwrap_or_else(|| username.to_owned()),
-                });
-            }
-        }
-        if scope != Scope::People && !forward {
-            for room in &r.rooms {
-                if room.t == RoomType::Direct
-                    || (ws.subscription(&room.id).is_some() && listed(&room.id))
-                    || ws.is_service_room(&room.id)
-                {
-                    continue;
-                }
-                extra.push(Item::Room {
-                    rid: room.id.clone(),
-                    name: room
-                        .fname
-                        .clone()
-                        .or_else(|| room.name.clone())
-                        .unwrap_or_else(|| room.id.clone()),
-                    private: room.t == RoomType::Private,
-                });
-            }
-        }
-        out.extend(extra);
-    }
-    out.truncate(MAX_TOTAL);
-    out
+        .collect()
 }
 
 fn options(ctx_ws: &Workspace, prefs: &rustket_core::config::UiPrefs) -> RoomListOptions {
@@ -785,17 +661,6 @@ mod tests {
                 Item::User { username, .. } => format!("@{username}"),
             })
             .collect()
-    }
-
-    #[test]
-    fn fuzzy_scores() {
-        assert!(score("dev", "dev") > score("dev", "devops"));
-        assert!(score("dev", "devops") > score("dev", "my-dev"));
-        assert!(score("dev", "my-dev") > score("dev", "mydev"));
-        assert!(score("dev", "mydev") > score("dev", "d-e-v"));
-        assert!(score("dpb", "dev-public") > 0);
-        assert_eq!(score("xyz", "dev-public"), 0);
-        assert_eq!(score("", "anything"), 1);
     }
 
     #[test]

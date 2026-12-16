@@ -153,6 +153,20 @@ class FakeRoom : RoomHandle {
 
     override fun uploadIds(): List<String> = uploads.map { it.id }
 
+    /** The room's id, as `Room.rid` answers. */
+    var roomId = "R"
+
+    override fun rid(): String = roomId
+
+    /** What `join` does (each call; may throw); every call is recorded as "join:<code or ->". */
+    var joinAnswer: suspend (String?) -> Unit = {}
+
+    override suspend fun join(code: String?) {
+        calls += "join:" + (if (code == null) "-" else "code")
+        check()
+        joinAnswer(code)
+    }
+
     override fun detach() {
         calls += "detach"
     }

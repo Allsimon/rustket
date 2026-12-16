@@ -86,6 +86,7 @@ import io.github.sokolcloud.rustket.app.BusyReaction
 import io.github.sokolcloud.rustket.app.DayLabel
 import io.github.sokolcloud.rustket.app.DayRules
 import io.github.sokolcloud.rustket.app.KindIcon
+import io.github.sokolcloud.rustket.app.AppTarget
 import io.github.sokolcloud.rustket.app.LinkOpener
 import io.github.sokolcloud.rustket.app.MentionLook
 import io.github.sokolcloud.rustket.app.MenuRules
@@ -254,7 +255,9 @@ fun MessageLine(
                         }
                     }
                     if (!item.grouped) Header(row, formats)
-                    Body(row, model.body, revealed, { revealed = true }, formats, opener::open)
+                    Body(row, model.body, revealed, { revealed = true }, formats, opener::open) { target, label ->
+                        core.openTarget(serverId, target, label)
+                    }
                     RowTexts.textCut(row.body)?.let { Note(tr(it)) }
                     if (item.grouped && (row.edited || pending)) Marks(row)
                     if (model.attachments.isNotEmpty()) {
@@ -395,6 +398,7 @@ private fun Body(
     onReveal: () -> Unit,
     formats: RoomFormats,
     open: (String) -> Unit,
+    onMention: (AppTarget, String) -> Unit,
 ) {
     RowTexts.placeholder(row.body)?.let {
         Text(
@@ -406,7 +410,7 @@ private fun Body(
         return
     }
     if (blocks == null) return
-    RichBlocks(blocks, revealed, onReveal, formats.stamp, open)
+    RichBlocks(blocks, revealed, onReveal, formats.stamp, open, onMention)
 }
 
 /** Rich text blocks as drawn (a message's body, a caption, a quote's text). */
@@ -417,9 +421,10 @@ internal fun RichBlocks(
     onReveal: () -> Unit,
     formatTime: (Long) -> String,
     open: (String) -> Unit,
+    onMention: ((AppTarget, String) -> Unit)? = null,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        for (block in blocks) RichBlockLine(block, revealed, onReveal, formatTime, onLink = open)
+        for (block in blocks) RichBlockLine(block, revealed, onReveal, formatTime, onLink = open, onMention = onMention)
     }
 }
 
@@ -430,9 +435,10 @@ private fun RichBlockLine(
     onReveal: () -> Unit,
     formatTime: (Long) -> String,
     onLink: (String) -> Unit,
+    onMention: ((AppTarget, String) -> Unit)?,
 ) {
     if (block.quoteDepth == 0) {
-        BlockContent(block, revealed, onReveal, formatTime, onLink)
+        BlockContent(block, revealed, onReveal, formatTime, onLink, onMention)
         return
     }
     val bar = MaterialTheme.colorScheme.outlineVariant
@@ -442,7 +448,7 @@ private fun RichBlockLine(
             Box(Modifier.width(3.dp).fillMaxHeight().background(bar))
             Spacer(Modifier.width(8.dp))
         }
-        Box(modifier = Modifier.weight(1f)) { BlockContent(block, revealed, onReveal, formatTime, onLink) }
+        Box(modifier = Modifier.weight(1f)) { BlockContent(block, revealed, onReveal, formatTime, onLink, onMention) }
     }
 }
 
@@ -453,9 +459,10 @@ private fun BlockContent(
     onReveal: () -> Unit,
     formatTime: (Long) -> String,
     onLink: (String) -> Unit,
+    onMention: ((AppTarget, String) -> Unit)?,
 ) {
     val styles = MaterialTheme.typography
-    val text = annotated(block.runs, revealed, onReveal, formatTime, onLink)
+    val text = annotated(block.runs, revealed, onReveal, formatTime, onLink, onMention)
     // A hidden spoiler is read out as its label, never as its text.
     val spoilerLabel = str(R.string.mobile_room_spoiler)
     val hidden = !revealed && block.runs.any { it.spoiler }
@@ -508,7 +515,10 @@ private fun BlockKindContent(block: RichBlock, text: AnnotatedString, styles: Ty
     }
 }
 
-/** The runs of a block as one styled text: links open through [onLink], a hidden spoiler reveals. */
+/**
+ * The runs of a block as one styled text: links open through [onLink], mentions through
+ * [onMention] (where given: a message's body), a hidden spoiler reveals.
+ */
 @Composable
 private fun annotated(
     runs: List<RichRun>,
@@ -516,10 +526,11 @@ private fun annotated(
     onReveal: () -> Unit,
     formatTime: (Long) -> String,
     onLink: (String) -> Unit,
+    onMention: ((AppTarget, String) -> Unit)?,
 ): AnnotatedString {
     val colors = MaterialTheme.colorScheme
     val spoilerLabel = str(R.string.mobile_room_spoiler)
-    return remember(runs, revealed, colors, formatTime) {
+    return remember(runs, revealed, colors, formatTime, onMention != null) {
         buildAnnotatedString {
             for (run in runs) {
                 val hidden = run.spoiler && !revealed
@@ -544,6 +555,7 @@ private fun annotated(
                     },
                 )
                 val link = run.link
+                val target = run.target?.takeIf { onMention != null }
                 val shown = run.timestampMs?.let(formatTime) ?: run.text
                 when {
                     hidden -> withLink(LinkAnnotation.Clickable(spoilerLabel) { onReveal() }) {
@@ -555,6 +567,9 @@ private fun annotated(
                             TextLinkStyles(SpanStyle(color = colors.primary, textDecoration = TextDecoration.Underline)),
                         ) { onLink(link) },
                     ) { withStyle(style) { append(shown) } }
+                    target != null -> withLink(LinkAnnotation.Clickable(shown) { onMention?.invoke(target, shown) }) {
+                        withStyle(style) { append(shown) }
+                    }
                     else -> withStyle(style) { append(shown) }
                 }
             }
