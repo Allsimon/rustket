@@ -23,7 +23,7 @@ pub struct Ran {
     pub command: String,
     pub rid: String,
     pub tmid: Option<String>,
-    pub result: Res<serde_json::Value>,
+    pub result: Res<()>,
 }
 
 /// The request a composer hands to the controller (`Effect::UiKit`) to run

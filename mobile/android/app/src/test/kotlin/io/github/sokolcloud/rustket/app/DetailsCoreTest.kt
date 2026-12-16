@@ -15,6 +15,7 @@ import io.github.sokolcloud.rustket.ffi.RoomClosedReason
 import io.github.sokolcloud.rustket.ffi.RoomObserver
 import io.github.sokolcloud.rustket.ffi.Rustket
 import io.github.sokolcloud.rustket.ffi.SearchPage
+import io.github.sokolcloud.rustket.ffi.SendAvailability
 import io.github.sokolcloud.rustket.waitUntil
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -275,6 +276,45 @@ class DetailsCoreTest {
         // The room is still the user's: a later end from elsewhere is said as ever.
         room("A").observer!!.onClosed(RoomClosedReason.GONE)
         waitUntil("said gone") { core.messages.value.any { it.text == text("mobile.room.closed_gone") } }
+    }
+
+    /** Sends `/leave` from [s]'s composer; the facade says it is a command, [answer] is its run. */
+    private fun command(s: RoomSession, fake: FakeRoom, answer: suspend (String) -> Unit) {
+        fake.sendAnswer = { throw FfiException.Refused(Refusal.COMMAND_NOT_SENT) }
+        fake.commandAnswer = answer
+        s.composer.type("/leave")
+        s.send(s.composer, SendAvailability.ALLOWED)
+    }
+
+    @Test
+    fun aRoomEndedByItsOwnCommandSaysNothingInEitherOrder() = runBlocking<Unit> {
+        val id = signedIn()
+        for ((rid, before) in listOf("A" to true, "B" to false)) {
+            core.openTarget(id, AppTarget.Room(rid), rid)
+            val s = onScreen(id, rid)
+            val fake = room(rid)
+            // `/leave`: the facade ends the room's handles before or just after the command's `Ok`.
+            command(s, fake) { if (before) fake.observer!!.onClosed(RoomClosedReason.GONE) }
+            waitUntil("ran") { "command answered:/leave" in fake.calls }
+            if (!before) fake.observer!!.onClosed(RoomClosedReason.GONE)
+            core.nav.await("$rid closed") { it.room == null }
+            // A window in which the end would be said.
+            delay(300)
+            assertEquals(0, said(text("mobile.room.closed_gone")))
+        }
+    }
+
+    @Test
+    fun aFailedCommandLetsALaterEndBeSaid() = runBlocking<Unit> {
+        val id = signedIn()
+        core.openTarget(id, AppTarget.Room("A"), "A")
+        val s = onScreen(id, "A")
+        val fake = room("A")
+        command(s, fake) { throw FfiException.Refused(Refusal.NOT_ALLOWED) }
+        s.composer.state.await("refused") { !it.sending && it.error != null }
+        // Someone else removes the user: said as ever.
+        fake.observer!!.onClosed(RoomClosedReason.GONE)
+        waitUntil("said gone") { said(text("mobile.room.closed_gone")) == 1 }
     }
 
     @Test

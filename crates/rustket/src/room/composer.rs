@@ -68,12 +68,6 @@ type PendingItem = (
 
 /// Delay before a changed text is stored as the draft.
 const DRAFT_DELAY: Duration = Duration::from_millis(800);
-/// Delay before an autocomplete query goes to the server.
-const QUERY_DELAY: Duration = Duration::from_millis(250);
-/// Room members are refetched after this long (also after a failure).
-const MEMBERS_TTL: Duration = Duration::from_secs(300);
-/// Room members fetched for `@` completion.
-const MEMBERS_COUNT: u64 = 100;
 /// The editor grows up to about ten lines, then scrolls.
 const MAX_EDITOR_HEIGHT: f32 = 204.0;
 

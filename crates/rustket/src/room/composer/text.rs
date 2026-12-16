@@ -4,8 +4,10 @@
 
 use std::ops::Range;
 
+use rustket_core::compose::clamp;
+pub use rustket_core::compose::suggest::{Trigger, TriggerKind, complete, trigger_at};
 pub use rustket_core::compose::{
-    close_code_block, parse_slash, permalink, too_long, too_many_bytes, with_quotes,
+    Edited, close_code_block, parse_slash, permalink, too_long, too_many_bytes, with_quotes,
 };
 
 /// Formatting toolbar actions (Rocket.Chat markdown, as the web client's
@@ -42,14 +44,6 @@ impl Format {
             Self::CodeBlock | Self::Link | Self::Quote => return None,
         })
     }
-}
-
-/// Result of an edit: the new text and the new selection (`start == end` for a
-/// plain cursor).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Edited {
-    pub text: String,
-    pub selection: Range<usize>,
 }
 
 /// Applies `fmt` around `sel` (a cursor when empty). Inline formats toggle:
@@ -182,104 +176,6 @@ pub fn insert_word(text: &str, sel: Range<usize>, word: &str) -> Edited {
         " "
     };
     insert(text, sel, &format!("{lead}{word} "))
-}
-
-fn clamp(text: &str, sel: Range<usize>) -> Range<usize> {
-    let fix = |mut i: usize| {
-        i = i.min(text.len());
-        while !text.is_char_boundary(i) {
-            i -= 1;
-        }
-        i
-    };
-    let (a, b) = (fix(sel.start), fix(sel.end));
-    a.min(b)..a.max(b)
-}
-
-/// What an autocomplete popup completes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TriggerKind {
-    User,
-    Room,
-    Emoji,
-    Command,
-    /// `!` canned responses (omnichannel rooms, `crate::omnichannel::canned`).
-    Canned,
-}
-
-/// The token being completed: `text[start..end]` is the whole token (with
-/// its trigger character), `query` the part after the trigger character.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Trigger {
-    pub kind: TriggerKind,
-    pub start: usize,
-    pub end: usize,
-    pub query: String,
-}
-
-/// Minimum query length for `:` emoji completion (as the web client).
-pub const EMOJI_MIN_QUERY: usize = 2;
-
-/// The autocomplete trigger for a cursor at `cursor`: the word before the
-/// cursor starting with `@`, `#`, `:` (≥ 2 characters, not yet closed) or a
-/// `/` at the very start of the message.
-pub fn trigger_at(text: &str, cursor: usize) -> Option<Trigger> {
-    let cursor = clamp(text, cursor..cursor).start;
-    let before = &text[..cursor];
-    let start = before
-        .char_indices()
-        .rev()
-        .find(|(_, c)| c.is_whitespace())
-        .map_or(0, |(i, c)| i + c.len_utf8());
-    let token = &before[start..];
-    let mut chars = token.chars();
-    let first = chars.next()?;
-    let query: String = chars.collect();
-    let kind = match first {
-        '@' => TriggerKind::User,
-        '#' => TriggerKind::Room,
-        ':' if query.chars().count() >= EMOJI_MIN_QUERY
-            && !query.contains(':')
-            && query
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '+')) =>
-        {
-            TriggerKind::Emoji
-        }
-        '/' if start == 0 && !query.contains('/') => TriggerKind::Command,
-        '!' => TriggerKind::Canned,
-        _ => return None,
-    };
-    if kind == TriggerKind::User && query.contains('@') {
-        return None;
-    }
-    // The token extends to the end of the word after the cursor.
-    let rest = &text[cursor..];
-    let end = cursor
-        + rest
-            .char_indices()
-            .find(|(_, c)| c.is_whitespace())
-            .map_or(rest.len(), |(i, _)| i);
-    Some(Trigger {
-        kind,
-        start,
-        end,
-        query,
-    })
-}
-
-/// Replaces the trigger token with `replacement` plus a space (unless one
-/// follows already); the cursor ends after the space.
-pub fn complete(text: &str, trigger: &Trigger, replacement: &str) -> Edited {
-    let range = clamp(text, trigger.start..trigger.end);
-    let after = &text[range.end..];
-    let space = if after.starts_with(' ') { "" } else { " " };
-    let new = format!("{}{replacement}{space}{after}", &text[..range.start]);
-    let cursor = range.start + replacement.len() + 1;
-    Edited {
-        text: new,
-        selection: cursor..cursor,
-    }
 }
 
 /// The byte range of `selected` in `text` that contains (or touches) `cursor`
@@ -428,50 +324,6 @@ mod tests {
         let e = insert_word("ab", 1..1, ":x:");
         assert_eq!(e.text, "a :x: b");
         assert_eq!(e.selection, 6..6);
-    }
-
-    #[test]
-    fn triggers() {
-        let t = trigger_at("hello @al", 9).unwrap();
-        assert_eq!(
-            (t.kind, t.start, t.end, t.query.as_str()),
-            (TriggerKind::User, 6, 9, "al")
-        );
-        let t = trigger_at("@", 1).unwrap();
-        assert_eq!((t.kind, t.query.as_str()), (TriggerKind::User, ""));
-        assert_eq!(trigger_at("#gen", 4).unwrap().kind, TriggerKind::Room);
-        assert_eq!(trigger_at("x :sm", 5).unwrap().kind, TriggerKind::Emoji);
-        assert!(trigger_at("x :s", 4).is_none(), "emoji needs 2 chars");
-        assert!(trigger_at(":smile: ", 8).is_none());
-        assert!(trigger_at(":smile:", 7).is_none(), "closed emoji");
-        assert!(trigger_at("12:30", 5).is_none());
-        assert_eq!(trigger_at("/gi", 3).unwrap().kind, TriggerKind::Command);
-        assert!(
-            trigger_at("a /gi", 5).is_none(),
-            "commands only at the start"
-        );
-        assert!(trigger_at("mail me@host", 12).is_none());
-        assert!(trigger_at("hello ", 6).is_none());
-        // Cursor in the middle of a word: the token extends to its end.
-        let t = trigger_at("@alice rest", 3).unwrap();
-        assert_eq!((t.end, t.query.as_str()), (6, "al"));
-        // Multi-byte text before the trigger.
-        let t = trigger_at("привет @бо", "привет @бо".len()).unwrap();
-        assert_eq!(t.query, "бо");
-    }
-
-    #[test]
-    fn completion_replaces_token() {
-        let t = trigger_at("hi @al", 6).unwrap();
-        let e = complete("hi @al", &t, "@alice");
-        assert_eq!(e.text, "hi @alice ");
-        assert_eq!(e.selection, 10..10);
-        let t = trigger_at("hi @al there", 5).unwrap();
-        let e = complete("hi @al there", &t, "@alice");
-        assert_eq!(e.text, "hi @alice there");
-        assert_eq!(e.selection, 10..10);
-        let t = trigger_at(":thu", 4).unwrap();
-        assert_eq!(complete(":thu", &t, ":thumbsup:").text, ":thumbsup: ");
     }
 
     #[test]

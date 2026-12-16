@@ -38,7 +38,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -106,7 +105,7 @@ fun UserCardHost(core: AppCore) {
     val m = model ?: return
     val config = LocalConfiguration.current
     val full = CardRules.fullHeight(config.orientation == Configuration.ORIENTATION_LANDSCAPE, LocalDensity.current.fontScale)
-    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = full)
+    val sheet = rememberSheetState(skipPartiallyExpanded = full)
     ModalBottomSheet(onDismissRequest = { core.closeCard() }, sheetState = sheet) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 16.dp)) {
             Text(

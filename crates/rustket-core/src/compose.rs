@@ -1,11 +1,38 @@
 //! What a typed message text becomes when it is sent: the composer's rules
 //! shared by the desktop and the mobile facade (slash commands, unclosed code
-//! blocks, the length limit, quote links and message permalinks).
+//! blocks, the length limit, quote links and message permalinks), and what
+//! it suggests while the user types ([`suggest`]).
+
+pub mod suggest;
+
+use std::ops::Range;
 
 use rocketchat::ServerUrl;
 use rocketchat::models::RoomType;
 
 use crate::Workspace;
+
+/// Result of an edit: the new text and the new selection (`start == end` for a
+/// plain cursor).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edited {
+    pub text: String,
+    pub selection: Range<usize>,
+}
+
+/// `sel` inside `text`, both ends moved back to a character boundary and
+/// put in order.
+pub fn clamp(text: &str, sel: Range<usize>) -> Range<usize> {
+    let fix = |mut i: usize| {
+        i = i.min(text.len());
+        while !text.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    };
+    let (a, b) = (fix(sel.start), fix(sel.end));
+    a.min(b)..a.max(b)
+}
 
 /// `/name params` → `(name, params)` (params trimmed), as the web client's
 /// `^/([^\s]+)(.*)` parse.

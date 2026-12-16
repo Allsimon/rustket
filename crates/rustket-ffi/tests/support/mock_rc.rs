@@ -36,6 +36,9 @@
 //!   [`MockRc::method_result`] or `null`. [`MockRc::push`] and
 //!   [`MockRc::stream`] send frames to every live DDP socket.
 //! - **Faults**: [`MockRc::kill`] drops the live DDP sockets;
+//!   [`MockRc::close`] closes the listening port (no new connection can be
+//!   made, the live sockets stay); [`Reply::cut`] closes a REST connection
+//!   once its request is read;
 //!   [`MockRc::refuse`] drops every new connection (REST and DDP: the server is
 //!   unreachable); [`MockRc::refuse_websocket`] answers the WebSocket with a
 //!   404 (a proxy that passes only REST); [`MockRc::stall`] accepts new DDP sockets and never reads
@@ -116,6 +119,8 @@ pub struct Reply {
     pub body: String,
     /// Keep the connection open and never answer.
     pub hang: bool,
+    /// Close the connection once the request is read, without an answer.
+    pub cut: bool,
     /// Answer only once this gate opens.
     pub gate: Option<Gate>,
     /// Send no `content-length`: the body ends when the connection closes.
@@ -140,6 +145,7 @@ impl Reply {
             headers: vec![("content-type".into(), content_type.into())],
             body: body.into(),
             hang: false,
+            cut: false,
             gate: None,
             unsized_body: false,
             body_gate: None,
@@ -169,6 +175,15 @@ impl Reply {
     pub fn hang() -> Self {
         Self {
             hang: true,
+            ..Self::raw(200, "text/plain", "")
+        }
+    }
+
+    /// The request is read (and logged), then the connection closes with no
+    /// answer: the request reached the server, its outcome is not known.
+    pub fn cut() -> Self {
+        Self {
+            cut: true,
             ..Self::raw(200, "text/plain", "")
         }
     }
@@ -290,6 +305,8 @@ enum Ctl {
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
+    /// [`MockRc::close`]: the listening socket goes.
+    close: tokio::sync::Notify,
 }
 
 impl Shared {
@@ -344,6 +361,7 @@ impl MockRc {
                 unread: HashMap::new(),
             }),
             changed: Condvar::new(),
+            close: tokio::sync::Notify::new(),
         });
         let tls = cert.is_some();
         let (port_tx, port_rx) = std::sync::mpsc::channel();
@@ -359,7 +377,19 @@ impl MockRc {
                     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                     port_tx.send(listener.local_addr().unwrap().port()).unwrap();
                     let acceptor = cert.map(|(c, k)| tls_acceptor(c, k));
-                    while let Ok((stream, _)) = listener.accept().await {
+                    loop {
+                        let stream = tokio::select! {
+                            r = listener.accept() => match r {
+                                Ok((stream, _)) => stream,
+                                Err(_) => return,
+                            },
+                            () = server.close.notified() => {
+                                // New connections are refused by the system;
+                                // the live ones (the DDP sockets) go on.
+                                drop(listener);
+                                return std::future::pending().await;
+                            }
+                        };
                         let server = server.clone();
                         let acceptor = acceptor.clone();
                         tokio::spawn(async move {
@@ -584,6 +614,12 @@ impl MockRc {
         }
     }
 
+    /// Closes the listening port for good: a new connection (REST or DDP)
+    /// cannot be made, the live DDP sockets stay.
+    pub fn close(&self) {
+        self.shared.close.notify_one();
+    }
+
     /// While on, every new connection is dropped at once.
     pub fn refuse(&self, on: bool) {
         self.shared.lock().refuse = on;
@@ -780,6 +816,9 @@ async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(server: &Arc<Shared>, mut
     server.changed.notify_all();
     if let Some(gate) = &reply.gate {
         gate.wait().await;
+    }
+    if reply.cut {
+        return;
     }
     if reply.hang {
         // Held until the client gives up.

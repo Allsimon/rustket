@@ -391,7 +391,7 @@ fun RoomSheetHost(core: AppCore) {
     val s = sheet ?: return
     val state by s.model.state.collectAsStateWithLifecycle()
     var asking by rememberSaveable(s.key) { mutableStateOf<RoomAction?>(null) }
-    ModalBottomSheet(onDismissRequest = core::closeRoomSheet) {
+    ModalBottomSheet(onDismissRequest = core::closeRoomSheet, sheetState = rememberSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 8.dp)) {
             Text(
                 s.name,
@@ -493,7 +493,7 @@ private fun FilesPlayer(core: AppCore, room: OpenRoom) {
     val track = sound?.track?.takeIf { it.place == MediaPlace(room, null, files = true) } ?: return
     val media = remember(core, room) { MediaContext(core, MediaPlace(room, null, files = true)) }
     val ref = remember(track) { FileRef(track.serverId, track.url, track.name) }
-    ModalBottomSheet(onDismissRequest = { audio.stopWhere { it == track } }) {
+    ModalBottomSheet(onDismissRequest = { audio.stopWhere { it == track } }, sheetState = rememberSheetState(skipPartiallyExpanded = true)) {
         Box(Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp)) {
             FileCard(
                 Shown.FileCard(track.url, track.name, CardKind.AUDIO, null, AttachmentRules.extension(track.name), null),

@@ -145,9 +145,9 @@ class RoomReplyTest {
         c.addQuote(quote("q1"))
         refuse.complete(Unit)
         val refused = c.state.await("refused") { !it.sending && it.error != null }
-        // The text stays in the field, with the sentence for a command.
+        // The text stays in the field, with the sentence for a command with quotes.
         assertEquals("/leave now", refused.text)
-        assertEquals(text("mobile.refusal.command_not_sent"), refused.error)
+        assertEquals(text("mobile.composer.command_with_quotes"), refused.error)
         assertEquals(listOf("q1", "q3"), refused.quotes.map { it.id })
         // A quote of a message the room no longer shows: its own sentence, the quotes stay.
         c.type("again")

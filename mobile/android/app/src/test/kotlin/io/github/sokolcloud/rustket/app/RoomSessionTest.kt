@@ -22,6 +22,7 @@ import io.github.sokolcloud.rustket.ffi.RoomObserver
 import io.github.sokolcloud.rustket.ffi.RoomReading
 import io.github.sokolcloud.rustket.ffi.SearchPage
 import io.github.sokolcloud.rustket.ffi.SendAvailability
+import io.github.sokolcloud.rustket.ffi.Suggestions
 import io.github.sokolcloud.rustket.ffi.ThreadFilter
 import io.github.sokolcloud.rustket.ffi.ThreadListObserver
 import io.github.sokolcloud.rustket.ffi.TimelineSnapshot
@@ -355,6 +356,25 @@ class FakeRoom : RoomHandle {
         calls += "delete:$id"
         check()
         deleteAnswer(id)
+    }
+
+    /** What `suggest` answers (each call, by its text, cursor and pass). */
+    var suggestAnswer: suspend (text: String, cursor: Int, askServer: Boolean) -> Suggestions? = { _, _, _ -> null }
+
+    override suspend fun suggest(text: String, cursor: Int, askServer: Boolean): Suggestions? {
+        calls += "suggest:$text|$cursor|$askServer"
+        check()
+        return suggestAnswer(text, cursor, askServer)
+    }
+
+    /** What `run_command` does before it answers (each call). */
+    var commandAnswer: suspend (String) -> Unit = {}
+
+    override suspend fun runCommand(text: String) {
+        calls += "command:$text"
+        check()
+        commandAnswer(text)
+        calls += "command answered:$text"
     }
 }
 

@@ -386,3 +386,8 @@ room_panel.role_leader
 room_panel.role_admin
 room_panel.role_bot
 room_panel.cancel
+
+# Input helpers: the list of suggestions above the composer and the commands' own texts
+# (the server's i18n keys of Rocket.Chat's commands, `Suggestion.hint_key`/`subtitle_key`).
+room_composer.ac.*
+room_composer.cmd.*

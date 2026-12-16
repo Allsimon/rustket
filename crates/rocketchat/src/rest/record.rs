@@ -1192,6 +1192,25 @@ macro_rules! slots_tuple {
     };
 }
 
+/// No slot: only the envelope's scalars are read (an answer whose records
+/// nobody uses).
+impl Slots for () {
+    fn find(&self, _key: &str) -> Option<usize> {
+        None
+    }
+
+    fn reset(&mut self) {}
+
+    fn read<'de, A: MapAccess<'de>>(
+        &mut self,
+        _i: usize,
+        map: &mut A,
+        _kept: &mut Kept,
+    ) -> std::result::Result<(), A::Error> {
+        map.next_value::<IgnoredAny>().map(drop)
+    }
+}
+
 slots_tuple!(0 A);
 slots_tuple!(0 A, 1 B);
 slots_tuple!(0 A, 1 B, 2 C);

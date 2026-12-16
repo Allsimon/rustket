@@ -1216,3 +1216,52 @@ async fn short_error_bodies_keep_their_errors() {
         other => panic!("{other:?}"),
     }
 }
+
+/// `commands.run`: what the command answers is not kept, so an answer past
+/// the 64 MiB a whole body may have is accepted; `success: false` and an
+/// error status are the same errors as before.
+#[tokio::test]
+async fn commands_run_keeps_nothing_of_its_answer() {
+    let zeros = (65 << 20) / 2;
+    let mut big = String::with_capacity(zeros * 2 + 64);
+    big.push_str(r#"{"result":["#);
+    for _ in 0..zeros {
+        big.push_str("0,");
+    }
+    big.push_str(r#"0],"success":true}"#);
+    let big = Arc::new(json_ok(&big));
+    let (pa, _) = serve(move |req| {
+        let params = req.rsplit("\r\n\r\n").next().unwrap_or_default();
+        Some(if params.contains(r#""params":"big""#) {
+            big.to_string()
+        } else if params.contains(r#""params":"refused""#) {
+            json_ok(r#"{"success":false,"error":"no [error-x]","errorType":"error-x"}"#)
+        } else {
+            http_response(
+                "400 Bad Request",
+                &[("Content-Type", "application/json")],
+                r#"{"success":false,"error":"The command provided does not exist (or is disabled)."}"#,
+            )
+        })
+    })
+    .await;
+    let c = client(&format!("http://127.0.0.1:{pa}"));
+    c.commands_run("shrug", "big", "r1", None, Some("t1"))
+        .await
+        .unwrap();
+    let e = c
+        .commands_run("shrug", "refused", "r1", None, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Api { status: 200, .. }), "{e:?}");
+    assert_eq!(e.api_error_code(), Some("error-x"));
+    let e = c
+        .commands_run("nope", "x", "r1", None, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Api { status: 400, .. }), "{e:?}");
+    assert_eq!(
+        e.api_error_code(),
+        Some("The command provided does not exist (or is disabled).")
+    );
+}

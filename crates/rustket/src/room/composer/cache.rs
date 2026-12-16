@@ -8,16 +8,11 @@ use std::time::{Duration, Instant};
 
 use rocketchat::models::{SlashCommand, UserSummary};
 use rustket_core::ServerId;
+use rustket_core::compose::suggest::{
+    COMMANDS_RETRY, COMMANDS_TTL, MEMBERS_MAX_ROOMS, MEMBERS_TTL,
+};
 
-use super::MEMBERS_TTL;
 use crate::error::Res;
-
-/// At most this many rooms keep cached members.
-const MEMBERS_MAX_ROOMS: usize = 64;
-/// `commands.list` is refetched after this long.
-const COMMANDS_TTL: Duration = Duration::from_secs(600);
-/// After a failed `commands.list`, wait this long before asking again.
-const COMMANDS_RETRY: Duration = Duration::from_secs(15);
 
 type MemberCache = HashMap<(String, String), (Instant, Arc<Vec<UserSummary>>)>;
 

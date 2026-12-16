@@ -36,12 +36,14 @@ use super::Account;
 use super::actor::{Actor, Cmd, Done, Reply};
 use super::reading;
 
+mod commands;
 mod details;
 mod links;
 mod lists;
 mod reveal;
 mod room_actions;
 mod search;
+mod suggest;
 mod targets;
 mod threads;
 mod uploads;
@@ -167,6 +169,13 @@ pub(crate) enum RoomCmd {
     /// `Room.details`, `members`, `message_list`, `files` and
     /// `Account.user_card` (`details`).
     Details(details::DetailsCmd),
+    /// `Room.suggest` (`suggest`). No `Debug`: the query is the user's.
+    Suggest {
+        handle: u64,
+        asked: crate::dto::suggest::Asked,
+        ask_server: bool,
+        reply: Reply<Option<crate::dto::suggest::Suggestions>>,
+    },
     /// `Room.reveal`. No `Debug`: the id is the caller's.
     Reveal {
         handle: u64,
@@ -251,6 +260,12 @@ pub(crate) enum RoomCmd {
     TestWait {
         wait: Duration,
     },
+    /// `Room.run_command` (`commands`). No `Debug`: the text is the user's.
+    RunCommand {
+        handle: u64,
+        text: String,
+        reply: Reply<()>,
+    },
     /// `Room.set_favorite`, `hide`, `leave` (`room_actions`).
     Action {
         handle: u64,
@@ -313,6 +328,10 @@ pub(crate) enum RoomDone {
     Search(search::SearchDone),
     /// A request of `details` ended.
     Details(Box<details::DetailsDone>),
+    /// A load or a query of `suggest` ended.
+    Suggest(Box<suggest::SuggestDone>),
+    /// The request of a `Room.run_command` ended (`commands`).
+    Command(commands::CommandDone),
     /// Row (e)'s grace period of an open room ended ([`Grace`]).
     GraceOver {
         epoch: u64,
@@ -445,6 +464,10 @@ pub(super) struct RoomsState {
     stamps: u64,
     /// The running `Room.reveal` seeks (`reveal`).
     reveals: reveal::Reveals,
+    /// The lists `Room.suggest` keeps and the calls waiting (`suggest`).
+    suggest: suggest::Suggest,
+    /// The slash commands running and waiting, by room (`commands`).
+    commands: commands::Commands,
 }
 
 /// What a handle number names.
@@ -773,6 +796,17 @@ pub(super) fn handle(actor: &mut Actor, cmd: RoomCmd) {
             reply,
         } => search::start(actor, handle, &text, offset, reply),
         RoomCmd::Details(cmd) => details::handle(actor, cmd),
+        RoomCmd::Suggest {
+            handle,
+            asked,
+            ask_server,
+            reply,
+        } => suggest::start(actor, handle, asked, ask_server, reply),
+        RoomCmd::RunCommand {
+            handle,
+            text,
+            reply,
+        } => commands::start(actor, handle, text, reply),
         RoomCmd::Reveal {
             handle,
             id,
@@ -859,6 +893,8 @@ pub(super) fn done(actor: &mut Actor, done: RoomDone) {
         RoomDone::Action(done) => room_actions::done(actor, done),
         RoomDone::Search(done) => search::done(actor, done),
         RoomDone::Details(done) => details::done(actor, *done),
+        RoomDone::Suggest(done) => suggest::done(actor, *done),
+        RoomDone::Command(done) => commands::done(actor, done),
         RoomDone::Resolved {
             epoch,
             handle,
@@ -1164,11 +1200,15 @@ fn room_filled(actor: &mut Actor, b: &RoomBefore) {
 /// again. What was reported before counts no more (rule B), and every open
 /// room catches up ([`start_catch_up`]). A creation or a join waiting for
 /// its subscription answers its read's error (`targets::suspended`); a room
-/// action waiting for its change applies it (`room_actions::suspended`).
+/// action waiting for its change applies it (`room_actions::suspended`); a
+/// suggestion waiting for a load answers `NotConnected` (`suggest::suspended`),
+/// and so does a slash command not sent yet (`commands::suspended`).
 pub(super) fn drop_watches(actor: &mut Actor) {
     // No session brings a subscription now.
     targets::suspended(actor);
     room_actions::suspended(actor);
+    suggest::suspended(actor);
+    commands::suspended(actor);
     start_catch_up(actor);
     threads::suspended(actor);
     for rid in open_rids(actor) {
@@ -1205,6 +1245,8 @@ pub(super) fn workspace_replaced(actor: &mut Actor) {
     uploads::clear(actor);
     targets::workspace_replaced(actor);
     room_actions::workspace_replaced(actor);
+    suggest::workspace_replaced(actor);
+    commands::workspace_replaced(actor);
     reveal::end_all(actor, &FfiError::NotSignedIn);
     // A dropped reply would reach its caller as `AccountStopped`.
     for (_, o) in std::mem::take(&mut actor.rooms.opening) {

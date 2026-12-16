@@ -5,6 +5,7 @@ import io.github.sokolcloud.rustket.ffi.ErrorKind
 import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.MessageRow
+import io.github.sokolcloud.rustket.ffi.Refusal
 import io.github.sokolcloud.rustket.ffi.SendAvailability
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -47,9 +48,29 @@ object SendText {
                 else -> text("mobile.composer.quote_unavailable")
             }
             ErrorKind.UnknownRoom -> text("mobile.room.closed_gone")
-            is ErrorKind.Refused -> ErrorText.refusal(kind.refusal, send)
+            // A command is not run with quotes: removing them is what lets it run.
+            is ErrorKind.Refused ->
+                if (kind.refusal == Refusal.COMMAND_NOT_SENT && quoting) text("mobile.composer.command_with_quotes") else ErrorText.refusal(kind.refusal, send)
             else -> ErrorText.room(error)
         }
+
+    /**
+     * Why a command that `send` left to `run_command` did not end with `Ok` ([e] its error): the
+     * text comes back with this. Nothing sent (not connected, a closed room or a released
+     * handle: the call never started) says so; a failure that may have come after the server
+     * ran it (also a sign-out or the account's end while it ran) says it may have run.
+     */
+    fun commandFailure(e: Exception, send: SendAvailability?): LocalizedText = when (e) {
+        is FfiException.RateLimited, is FfiException.Network, is FfiException.Timeout, is FfiException.Server,
+        is FfiException.NotSignedIn, is FfiException.AccountStopped,
+        -> text("mobile.composer.command_may_have_run")
+        is FfiException.NotConnected -> text("mobile.composer.command_not_connected")
+        // The text's checks passed at `send`: the server refused the parameters.
+        is FfiException.InvalidArgument -> text("mobile.composer.command_bad_params")
+        is FfiException.UnknownRoom -> text("room_timeline.not_sent")
+        is FfiException -> failure(e, send)
+        else -> text("room_timeline.not_sent")
+    }
 
     fun failure(
         e: FfiException,

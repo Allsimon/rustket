@@ -5,11 +5,14 @@
 
 use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Alignment, Element, Length};
-use rocketchat::models::{RoomSummary, RoomType, SlashCommand, UserStatus, UserSummary};
+use rocketchat::models::RoomType;
 use rust_i18n::t;
-use rustket_core::Workspace;
+pub use rustket_core::compose::suggest::{
+    GROUP_PREVIEW, Item, MAX_ITEMS, group_footer, match_commands, match_emoji, match_rooms,
+    match_users, remote_rooms, remote_users, wants_remote,
+};
+use rustket_core::compose::suggest::{is_command_text_key, merge_items};
 use rustket_core::emoji::ResolvedEmoji;
-use rustket_core::permissions;
 use rustket_core::room_list::Avatar;
 use rustket_ui::theme::{SPACE_1, SPACE_2, TEXT_CAPTION, TEXT_SMALL};
 use rustket_ui::widget::{AvatarShape, avatar, ellipsis, emoji_text, give_way};
@@ -17,76 +20,6 @@ use rustket_ui::{Icon, icon, style};
 
 use super::text::{Trigger, TriggerKind};
 use crate::room::ViewCtx;
-
-/// Maximum entries in the popup.
-pub const MAX_ITEMS: usize = 10;
-/// Mention groups offered at most.
-const MAX_GROUP_ITEMS: usize = 3;
-/// Members named in a group's row.
-const GROUP_PREVIEW: usize = 3;
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Item {
-    User {
-        username: String,
-        name: Option<String>,
-        status: UserStatus,
-    },
-    /// `@all` / `@here`.
-    Special(&'static str),
-    Room {
-        name: String,
-        t: RoomType,
-    },
-    Emoji {
-        key: String,
-        matched: String,
-        emoji: ResolvedEmoji,
-    },
-    Command {
-        command: String,
-        params: Option<String>,
-        description: Option<String>,
-    },
-    /// An omnichannel canned response (`!shortcut`); replaced by its text.
-    Canned {
-        shortcut: String,
-        text: String,
-    },
-    /// A mention group of the account (`@backend`), expanded when sent.
-    Group {
-        name: String,
-        members: Vec<String>,
-    },
-    /// "Manage mention groups…" (`create`: "Create a mention group…"):
-    /// opens the Settings, inserts nothing. Always the last entry.
-    ManageGroups {
-        create: bool,
-    },
-}
-
-impl Item {
-    /// Text that replaces the trigger token.
-    pub fn replacement(&self) -> String {
-        match self {
-            Self::User { username, .. } => format!("@{username}"),
-            Self::Special(s) => format!("@{s}"),
-            Self::Room { name, .. } => format!("#{name}"),
-            Self::Emoji { key, .. } => key.clone(),
-            Self::Command { command, .. } => format!("/{command}"),
-            Self::Canned { text, .. } => text.clone(),
-            Self::Group { name, .. } => format!("@{name}"),
-            Self::ManageGroups { .. } => String::new(),
-        }
-    }
-
-    fn identity(&self) -> String {
-        match self {
-            Self::ManageGroups { .. } => "\u{1}manage-groups".to_owned(),
-            _ => self.replacement().to_lowercase(),
-        }
-    }
-}
 
 /// The open popup.
 #[derive(Debug, Clone)]
@@ -128,230 +61,12 @@ impl Popup {
     /// already listed, keeping the selection on the same entry if possible.
     pub fn set_items(&mut self, local: Vec<Item>) {
         let keep = self.current().map(Item::identity);
-        let mut items = local;
-        let footer = items
-            .last()
-            .is_some_and(|i| matches!(i, Item::ManageGroups { .. }))
-            .then(|| items.pop())
-            .flatten();
-        for r in &self.remote {
-            if !items.iter().any(|i| i.identity() == r.identity()) {
-                items.push(r.clone());
-            }
-        }
-        items.truncate(MAX_ITEMS - usize::from(footer.is_some()));
-        items.extend(footer);
+        let items = merge_items(local, &self.remote);
         self.selected = keep
             .and_then(|k| items.iter().position(|i| i.identity() == k))
             .unwrap_or(0);
         self.items = items;
     }
-}
-
-/// Lowercase match rank of `query` in `hay`: 0 prefix, 1 word prefix,
-/// 2 substring.
-fn rank(hay: &str, query: &str) -> Option<u8> {
-    if query.is_empty() {
-        return Some(0);
-    }
-    let h = hay.to_lowercase();
-    if h.starts_with(query) {
-        Some(0)
-    } else if h
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|w| w.starts_with(query))
-    {
-        Some(1)
-    } else if h.contains(query) {
-        Some(2)
-    } else {
-        None
-    }
-}
-
-/// `@` candidates: `@all`/`@here` (when permitted), the account's mention
-/// groups by name prefix (not one a member's username equals: the user
-/// wins) and room members by username or name; the current user is left
-/// out.
-pub fn match_users(ws: &Workspace, rid: &str, members: &[UserSummary], query: &str) -> Vec<Item> {
-    let q = query.to_lowercase();
-    let mut out = Vec::new();
-    for (special, allowed) in [
-        ("all", permissions::can_mention_all(ws, rid)),
-        ("here", permissions::can_mention_here(ws, rid)),
-    ] {
-        if allowed && special.starts_with(&q) {
-            out.push(Item::Special(special));
-        }
-    }
-    let groups = ws
-        .mention_groups()
-        .matching(&q)
-        .filter(|g| {
-            !members
-                .iter()
-                .any(|m| m.username.as_deref() == Some(g.name.as_str()))
-        })
-        .take(MAX_GROUP_ITEMS)
-        .map(|g| Item::Group {
-            name: g.name.clone(),
-            members: g.members.clone(),
-        });
-    out.extend(groups);
-    let me = ws.username();
-    let mut ranked: Vec<(u8, usize, Item)> = members
-        .iter()
-        .enumerate()
-        .filter_map(|(i, m)| {
-            let username = m.username.as_deref()?;
-            if Some(username) == me {
-                return None;
-            }
-            let r = rank(username, &q)
-                .into_iter()
-                .chain(m.name.as_deref().and_then(|n| rank(n, &q)))
-                .min()?;
-            let status = ws
-                .presence()
-                .get(&m.id)
-                .map(|p| p.status)
-                .or(m.status)
-                .unwrap_or_default();
-            Some((
-                r,
-                i,
-                Item::User {
-                    username: username.to_owned(),
-                    name: m.name.clone(),
-                    status,
-                },
-            ))
-        })
-        .collect();
-    ranked.sort_by_key(|(r, i, _)| (*r, *i));
-    out.extend(ranked.into_iter().map(|(_, _, it)| it));
-    out.truncate(MAX_ITEMS);
-    out
-}
-
-/// The popup's last row for an `@` query: "Manage mention groups…" when a
-/// group is listed, "Create a mention group…" for a bare `@` while the
-/// account has none.
-pub fn group_footer(ws: &Workspace, query: &str, items: &[Item]) -> Option<Item> {
-    if items.iter().any(|i| matches!(i, Item::Group { .. })) {
-        Some(Item::ManageGroups { create: false })
-    } else if query.is_empty() && ws.mention_groups().is_empty() {
-        Some(Item::ManageGroups { create: true })
-    } else {
-        None
-    }
-}
-
-/// Server users (`users.autocomplete`) as items.
-pub fn remote_users(ws: &Workspace, list: Vec<UserSummary>) -> Vec<Item> {
-    let me = ws.username();
-    list.into_iter()
-        .filter_map(|u| {
-            let username = u.username?;
-            (Some(username.as_str()) != me).then_some(Item::User {
-                username,
-                name: u.name,
-                status: u.status.unwrap_or_default(),
-            })
-        })
-        .collect()
-}
-
-/// `#` candidates among the workspace's channels and private groups.
-pub fn match_rooms(ws: &Workspace, query: &str) -> Vec<Item> {
-    let q = query.to_lowercase();
-    let mut ranked: Vec<(u8, String, RoomType)> = ws
-        .rooms()
-        .values()
-        .filter(|e| matches!(e.room_type(), RoomType::Channel | RoomType::Private))
-        .filter(|e| !e.is_discussion() && !e.is_service_room())
-        .filter_map(|e| {
-            let name = e.name();
-            if name.is_empty() {
-                return None;
-            }
-            rank(name, &q).map(|r| (r, name.to_owned(), e.room_type()))
-        })
-        .collect();
-    ranked.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-    ranked
-        .into_iter()
-        .take(MAX_ITEMS)
-        .map(|(_, name, t)| Item::Room { name, t })
-        .collect()
-}
-
-/// Server rooms (`rooms.autocomplete.channelAndPrivate`) as items.
-pub fn remote_rooms(list: Vec<RoomSummary>) -> Vec<Item> {
-    list.into_iter()
-        .filter_map(|r| {
-            Some(Item::Room {
-                name: r.name?,
-                t: r.t,
-            })
-        })
-        .collect()
-}
-
-/// `:` candidates from the emoji tables (custom emoji included).
-pub fn match_emoji(ws: &Workspace, query: &str) -> Vec<Item> {
-    ws.emoji()
-        .search(query, MAX_ITEMS)
-        .into_iter()
-        .map(|m| Item::Emoji {
-            key: m.key,
-            matched: m.matched,
-            emoji: m.emoji,
-        })
-        .collect()
-}
-
-/// `/` candidates by command prefix, limited to commands the user may run in
-/// room `rid` (the web client's `hasAtLeastOnePermission(command.permission)`).
-pub fn match_commands(
-    ws: &Workspace,
-    rid: &str,
-    commands: &[SlashCommand],
-    query: &str,
-) -> Vec<Item> {
-    let q = query.to_lowercase();
-    let mut list: Vec<&SlashCommand> = commands
-        .iter()
-        .filter(|c| c.command.to_lowercase().starts_with(&q))
-        .filter(|c| may_run(ws, rid, c))
-        .collect();
-    list.sort_by(|a, b| a.command.cmp(&b.command));
-    list.into_iter()
-        .take(MAX_ITEMS)
-        .map(|c| Item::Command {
-            command: c.command.clone(),
-            params: c.params.clone().filter(|p| !p.is_empty()),
-            description: c.description.clone().filter(|d| !d.is_empty()),
-        })
-        .collect()
-}
-
-/// Whether the kind asks the server too.
-pub fn wants_remote(kind: TriggerKind) -> bool {
-    matches!(kind, TriggerKind::User | TriggerKind::Room)
-}
-
-/// Whether the user holds one of the command's permissions. Permissions not
-/// loaded yet do not hide anything (the server checks again on run).
-fn may_run(ws: &Workspace, rid: &str, c: &SlashCommand) -> bool {
-    let perms: Vec<&str> = match &c.permission {
-        Some(serde_json::Value::String(p)) => vec![p.as_str()],
-        Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).collect(),
-        _ => Vec::new(),
-    };
-    perms.is_empty()
-        || perms.iter().all(|p| ws.permission_roles(p).is_none())
-        || permissions::has_any_permission(ws, &perms, Some(rid))
 }
 
 /// Command descriptions/params are mostly i18n keys of the server
@@ -364,10 +79,7 @@ fn command_text(s: &str) -> Option<String> {
     if !translated.is_empty() {
         return Some(translated);
     }
-    let looks_like_key =
-        !s.contains(' ') && (s.contains('_') || s.chars().all(char::is_alphanumeric));
-    let is_hint = s.starts_with('#') || s.starts_with('@');
-    (is_hint || !looks_like_key).then(|| s.to_owned())
+    (!is_command_text_key(s)).then(|| s.to_owned())
 }
 
 pub fn view<'a, M: Clone + 'a>(
@@ -601,73 +313,8 @@ pub(crate) use tests::overflow_shot;
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use rocketchat::models::{Permission, User};
-    use rustket_core::Change;
-    use rustket_core::sync::InitialData;
-
-    fn member(id: &str, username: &str, name: &str) -> UserSummary {
-        UserSummary {
-            id: id.into(),
-            username: Some(username.into()),
-            name: Some(name.into()),
-            ..Default::default()
-        }
-    }
-
-    fn ws_with(roles: &[&str]) -> Workspace {
-        let mut ws = Workspace::new();
-        ws.apply_initial(InitialData {
-            me: User {
-                id: "me".into(),
-                username: Some("me".into()),
-                roles: Some(roles.iter().map(|r| (*r).to_owned()).collect()),
-                ..Default::default()
-            },
-            ..Default::default()
-        });
-        for p in [
-            permissions::ids::MENTION_ALL,
-            permissions::ids::MENTION_HERE,
-        ] {
-            ws.apply_permission(
-                Change::Updated,
-                Permission {
-                    id: p.into(),
-                    roles: vec!["admin".into()],
-                    updated_at: None,
-                },
-            );
-        }
-        ws
-    }
-
-    #[test]
-    fn users_rank_prefix_then_word_then_substring() {
-        let ws = ws_with(&["user"]);
-        let members = vec![
-            member("1", "zed", "Bob Alpha"),
-            member("2", "alice", "Alice A"),
-            member("3", "malina", "M"),
-            member("4", "me", "Me"),
-        ];
-        let items = match_users(&ws, "r", &members, "al");
-        let names: Vec<String> = items.iter().map(Item::replacement).collect();
-        assert_eq!(names, ["@alice", "@zed", "@malina"]);
-        // Empty query lists everyone except me, no @all without permission.
-        let all = match_users(&ws, "r", &members, "");
-        assert_eq!(all.len(), 3);
-    }
-
-    #[test]
-    fn all_and_here_need_permissions() {
-        let ws = ws_with(&["admin"]);
-        let items = match_users(&ws, "r", &[], "");
-        assert_eq!(items, [Item::Special("all"), Item::Special("here")]);
-        let items = match_users(&ws, "r", &[], "he");
-        assert_eq!(items, [Item::Special("here")]);
-        let ws = ws_with(&["user"]);
-        assert!(match_users(&ws, "r", &[], "a").is_empty());
-    }
+    use rocketchat::models::{SlashCommand, UserStatus};
+    use rustket_core::Workspace;
 
     #[test]
     fn remote_items_merge_without_duplicates() {
@@ -693,48 +340,6 @@ mod tests {
         assert_eq!(p.current().unwrap().replacement(), "@ann");
         p.move_selection(-1);
         assert_eq!(p.current().unwrap().replacement(), "@all");
-    }
-
-    fn with_groups(ws: &mut Workspace, groups: &[(&str, &[&str])]) {
-        use rustket_core::mention_groups::{MentionGroupBlob, MentionGroupEdit};
-        let mut b = MentionGroupBlob::default();
-        for (i, (name, members)) in groups.iter().enumerate() {
-            let e = MentionGroupEdit::Upsert {
-                id: format!("g{i}"),
-                name: (*name).into(),
-                members: members.iter().map(|m| (*m).to_owned()).collect(),
-            };
-            b.edit(&MentionGroupBlob::default(), &e, 1, "dev").unwrap();
-        }
-        ws.set_mention_group_overlay(b);
-    }
-
-    #[test]
-    fn groups_come_after_all_and_before_members() {
-        let mut ws = ws_with(&["admin"]);
-        with_groups(
-            &mut ws,
-            &[("alpha", &["bob"]), ("allies", &["carol"]), ("zed", &["x"])],
-        );
-        let members = vec![member("1", "albert", "Al"), member("2", "zed", "Zed")];
-        let items = match_users(&ws, "r", &members, "al");
-        let names: Vec<String> = items.iter().map(Item::replacement).collect();
-        assert_eq!(names, ["@all", "@allies", "@alpha", "@albert"]);
-        assert_eq!(
-            group_footer(&ws, "al", &items),
-            Some(Item::ManageGroups { create: false })
-        );
-        // A member with the group's name: the user wins.
-        let items = match_users(&ws, "r", &members, "ze");
-        assert!(!items.iter().any(|i| matches!(i, Item::Group { .. })));
-        assert_eq!(group_footer(&ws, "ze", &items), None);
-        // No groups: a bare `@` offers to create one.
-        let ws = ws_with(&["user"]);
-        assert_eq!(
-            group_footer(&ws, "", &[]),
-            Some(Item::ManageGroups { create: true })
-        );
-        assert_eq!(group_footer(&ws, "a", &[]), None);
     }
 
     #[test]
@@ -793,13 +398,6 @@ mod tests {
         assert_eq!(command_text("Some_Unknown_Key"), None);
         assert_eq!(command_text("#channel"), Some("#channel".into()));
         assert_eq!(command_text("Invite a user"), Some("Invite a user".into()));
-    }
-
-    #[test]
-    fn emoji_items() {
-        let ws = Workspace::new();
-        let items = match_emoji(&ws, "thumbsu");
-        assert!(matches!(&items[0], Item::Emoji { key, .. } if key == ":thumbsup:"));
     }
 
     struct ViewFx {

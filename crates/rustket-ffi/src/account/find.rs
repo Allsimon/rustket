@@ -137,6 +137,12 @@ impl FindState {
     pub(super) fn signed_out(&self) -> watch::Receiver<u64> {
         self.signed_out.subscribe()
     }
+
+    /// Changes at the next suspension, and ends with the actor: a read that
+    /// must stop then (`Room.suggest`'s query) waits on it.
+    pub(super) fn suspended_watch(&self) -> watch::Receiver<u64> {
+        self.suspended.subscribe()
+    }
 }
 
 pub(super) fn handle(actor: &mut Actor, cmd: FindCmd) {

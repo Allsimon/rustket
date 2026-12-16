@@ -616,7 +616,11 @@ fn switch_turned_off_stops_search_and_locate() {
 /// card and the three room actions answer `CleartextNotAllowed` and send
 /// nothing. Seen to catch: the check of `details::checks` removed, the one
 /// of `room_actions::step` and the card's (the reviewer's mutants M24, M46,
-/// M47).
+/// M47). `Room.suggest` too: with `ask_server` refused, without it the
+/// account's own answer with nothing loaded (`pending` false: the server
+/// cannot be asked); seen to catch the checks of `suggest::client` and
+/// `suggest::asking_client` removed (the members' load and the query went
+/// out).
 #[cfg(unix)]
 #[test]
 fn switch_turned_off_stops_the_room_details() {
@@ -674,6 +678,27 @@ fn switch_turned_off_stops_the_room_details() {
     refused(set_favorite(&room, true), "set_favorite");
     refused(hide(&room), "hide");
     refused(leave(&room), "leave");
+    let r = room.clone();
+    let asked = call(
+        "suggest",
+        async move { r.suggest("@b".into(), 2, true).await },
+    );
+    refused(asked.map(|_| ()), "suggest");
+    let r = room.clone();
+    refused(
+        call("run_command", async move {
+            r.run_command("/topic x".into()).await
+        }),
+        "run_command",
+    );
+    let r = room.clone();
+    let local = call(
+        "suggest",
+        async move { r.suggest("@b".into(), 2, false).await },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!local.pending);
     let sent: Vec<String> = mock.requests()[before..]
         .iter()
         .map(|r| r.path.clone())

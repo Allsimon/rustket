@@ -1,5 +1,6 @@
 package io.github.sokolcloud.rustket.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.scrollBy
@@ -63,6 +64,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -110,6 +112,7 @@ import io.github.sokolcloud.rustket.app.RowRules
 import io.github.sokolcloud.rustket.app.Screen
 import io.github.sokolcloud.rustket.app.ScrollTarget
 import io.github.sokolcloud.rustket.app.SendText
+import io.github.sokolcloud.rustket.app.SuggestRules
 import io.github.sokolcloud.rustket.app.TimelineItem
 import io.github.sokolcloud.rustket.app.TimelineView
 import io.github.sokolcloud.rustket.app.TopState
@@ -273,7 +276,7 @@ private fun Room(
         }
         Typing(snapshot?.typing?.let { tr(it) })
         if (snapshot != null) {
-            ComposerArea(session.composer, session, snapshot.header, onAttach = { attachOpen = true })
+            ComposerArea(session.composer, session, snapshot.header, core.clock, onAttach = { attachOpen = true })
         }
     }
     if (attachOpen) AttachSheet(attach) { attachOpen = false }
@@ -645,7 +648,7 @@ private fun TopLine(item: TimelineItem.Top, messages: Int, offerMore: Boolean, o
  * the room or a refused send never loses it.
  */
 @Composable
-private fun ComposerArea(composer: Composer, session: RoomSession, header: RoomHeader, onAttach: () -> Unit) {
+private fun ComposerArea(composer: Composer, session: RoomSession, header: RoomHeader, clock: () -> Long, onAttach: () -> Unit) {
     // A room the user has not joined: the join bar in place of the composer, until the header says joined.
     val joinBusy by session.joining.busy.collectAsStateWithLifecycle()
     val joinError by session.joining.error.collectAsStateWithLifecycle()
@@ -689,8 +692,26 @@ private fun ComposerArea(composer: Composer, session: RoomSession, header: RoomH
     // A low window with the keyboard up: the box goes into the field's row, so that it never
     // takes the field's place.
     val alsoSend = session.thread != null && editing == null
-    val alsoInline = alsoSend && ThreadRules.alsoSendInline(windowDp, keyboard = WindowInsets.ime.getBottom(density) > 0)
+    val imeBottom = WindowInsets.ime.getBottom(density)
+    val alsoInline = alsoSend && ThreadRules.alsoSendInline(windowDp, keyboard = imeBottom > 0)
+    // The suggestions follow the field as it is on screen: its text, its cursor, its focus.
+    val suggester = session.suggester
+    var focused by remember { mutableStateOf(false) }
+    SideEffect { suggester.field(value.text, value.selection.start, value.selection.end, focused, base) }
+    DisposableEffect(suggester) { onDispose { suggester.gone() } }
+    val asked by suggester.list.collectAsStateWithLifecycle()
+    val suggestions = SuggestRules.shown(asked, state)
+    // Back hides the list first (the keyboard, when up, takes the Back before it).
+    BackHandler(enabled = suggestions != null) { suggester.dismiss() }
     Column(modifier = Modifier.fillMaxWidth()) {
+        SuggestPopup(suggestions, session.key.serverId, clock) { item ->
+            if (suggestions != null) {
+                suggester.pick(item, suggestions)?.let { edit ->
+                    val cursor = edit.cursor.toInt()
+                    value = TextFieldValue(edit.text, TextRange(cursor))
+                }
+            }
+        }
         if (alsoSend && !alsoInline) AlsoSendLine(session)
         state.error?.let { Box(Modifier.padding(horizontal = 16.dp)) { ErrorLine(tr(it)) } }
         if (state.lookingUp) {
@@ -734,7 +755,7 @@ private fun ComposerArea(composer: Composer, session: RoomSession, header: RoomH
                     unfocusedIndicatorColor = Color.Transparent,
                 ),
                 shape = MaterialTheme.shapes.large,
-                modifier = Modifier.weight(1f).focusRequester(focus),
+                modifier = Modifier.weight(1f).focusRequester(focus).onFocusChanged { focused = it.isFocused },
             )
             Spacer(Modifier.width(4.dp))
             if (editing == null) {
