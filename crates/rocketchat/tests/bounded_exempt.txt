@@ -187,6 +187,7 @@ crates/rustket-core/src/config.rs: UiPrefs  LOCAL  UI preferences in Rustket's c
 crates/rustket-core/src/notify.rs: IncomingNotification  BUILT  built in the desktop's notifications (desktop/notifications) from the bounded DesktopNotification; the derive is read by tests only
 crates/rustket-core/src/notify.rs: NotificationMessage  BUILT  part of IncomingNotification, built in code
 crates/rustket-core/src/notify.rs: NotificationPayload  BUILT  part of IncomingNotification, built in code
+crates/rustket-core/src/room_admin.rs: Invite  SERVER  findOrCreateInvite: the invite's id, URL and counts the server makes
 crates/rustket-core/src/quiet.rs: StatusExpiry  LOCAL  a status expiry in Rustket's config
 crates/rustket-core/src/quiet.rs: StatusHold  LOCAL  a held status in Rustket's config
 crates/rustket-core/src/quiet.rs: WorkingHours  LOCAL  working hours in Rustket's config
@@ -194,7 +195,6 @@ crates/rustket-core/src/sidebar_layout.rs: KeptThread  LOCAL  a kept thread in R
 crates/rustket-core/src/sidebar_layout.rs: SectionId  LOCAL  a sidebar section id in Rustket's config
 crates/rustket-core/src/sidebar_layout.rs: SidebarGroup  LOCAL  a user-defined sidebar section in Rustket's config
 crates/rustket-core/src/word_filter.rs: HiddenWords  LOCAL  the user's hidden words in Rustket's config
-crates/rustket/src/room/panel/api.rs: Invite  SERVER  findOrCreateInvite: the invite's id, URL and counts the server makes
 crates/rustket/src/screens/account/api.rs: PersonalToken  SELF  users.getPersonalAccessTokens: the user's own tokens
 crates/rustket/src/screens/account/api.rs: TotpSetup  SELF  2fa:enable: the user's own TOTP secret
 crates/rustket/src/screens/account/security.rs: DeviceSession  SELF  sessions/list: the user's own login sessions
@@ -279,11 +279,11 @@ crates/rocketchat/src/models/misc.rs: History::from  1  TRANSPORT  the serde pat
 crates/rocketchat/src/models/misc.rs: SyncMessages::from  2  TRANSPORT  the serde path of SyncMessages: every element goes through Message's gate; the REST reads use record::sync_from
 crates/rocketchat/src/models/mod.rs: UpdatedSince::from  2  TRANSPORT  the serde path of UpdatedSince: every element goes through its type's Deserialize (the gate where it has a profile); the REST reads use the record helpers
 crates/rustket-core/src/create_room.rs: create  1  SELF  teams.create: reads only team.roomId of the team the user just created
+crates/rustket-core/src/room_admin.rs: run_call  1  SERVER  the answer of a room action is discarded (`let _: Value`)
+crates/rustket-core/src/room_admin.rs: invite_users  1  GAP  channels.invite / groups.invite answer a whole room record (member-set name, topic, announcement and its last message) read whole into a Value, then dropped
+crates/rustket-core/src/room_admin.rs: find_or_create_invite  1  SERVER  findOrCreateInvite: the invite's id, URL, counts and dates the server makes
 crates/rustket/src/app/components.rs: App::idle_presence  1  SERVER  the DDP method UserPresence:away / :online (Session::call): its answer, a flag or nothing, is dropped; only an error is logged
 crates/rustket/src/omnichannel/glue.rs: AgentSignOut::revoke  1  SERVER  the DDP method logout (Session::call): it answers nothing; only whether it failed is kept
-crates/rustket/src/room/panel/api.rs: run_call  1  SERVER  the answer of a room action is discarded (`let _: Value`)
-crates/rustket/src/room/panel/api.rs: invite_users  1  GAP  channels.invite / groups.invite answer a whole room record (member-set name, topic, announcement and its last message) read whole into a Value, then dropped
-crates/rustket/src/room/panel/api.rs: find_or_create_invite  1  SERVER  findOrCreateInvite: the invite's id, URL, counts and dates the server makes
 crates/rustket/src/screens/account/api.rs: password_policy  1  ADMIN  pw.getPolicy: the password policy administrators set
 crates/rustket/src/screens/account/api.rs: update_own_basic_info  1  SELF  users.updateOwnBasicInfo: the user's own record, read as User (its Deserialize is the USER gate)
 crates/rustket/src/screens/account/api.rs: username_available  1  SERVER  users.checkUsernameAvailability: one boolean

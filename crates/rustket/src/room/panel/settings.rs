@@ -3,16 +3,15 @@
 
 use iced::widget::{column, scrollable, text, text_editor, toggler};
 use iced::{Element, Length};
-use rocketchat::models::RoomType;
 use rust_i18n::t;
-use rustket_core::permissions::{self, ids};
+use rustket_core::room_admin;
 use rustket_core::workspace::{Changes, Workspace};
 use rustket_ui::icon::Icon;
 use rustket_ui::style;
 use rustket_ui::theme::{SPACE_1, SPACE_3, SPACE_4, TEXT_BODY, TEXT_CAPTION, font_medium};
 use rustket_ui::widget::{BannerKind, above, banner, primary_button, secondary_button, text_field};
 
-use super::api::{self, RoomSettings};
+use super::api::RoomSettings;
 use super::common;
 use crate::error::Res;
 use crate::room::{Action, Effect, UpdateCtx, ViewCtx};
@@ -45,75 +44,9 @@ pub enum Msg {
     Saved(Res<()>),
 }
 
-/// What the current user may change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Allowed {
-    pub edit: bool,
-    pub change_type: bool,
-    pub read_only: bool,
-    pub react_when_read_only: bool,
-    pub archive: bool,
-    pub unarchive: bool,
-}
+pub use rustket_core::room_admin::{Allowed, settings_offered as offered};
 
-impl Allowed {
-    /// The web client's `useEditRoomPermissions` with the channel/group
-    /// directives (`allowRoomSettingChange`): only channels and private
-    /// groups have these settings (omnichannel rooms have their own form);
-    /// broadcast rooms keep read-only on.
-    pub fn compute(ws: &Workspace, rid: &str) -> Self {
-        let Some(entry) = ws.room(rid) else {
-            return Self::default();
-        };
-        let t = entry.room_type();
-        if !matches!(t, RoomType::Channel | RoomType::Private) {
-            return Self::default();
-        }
-        let edit = permissions::can_edit_room(ws, rid);
-        let room = entry.room.as_ref();
-        let broadcast = room.and_then(|r| r.broadcast) == Some(true);
-        let is_admin = ws.me().is_some_and(|m| m.has_role("admin"));
-        let is_default = room.and_then(|r| r.default) == Some(true);
-        // A team's child room changes type with the team permissions in the
-        // team's main room.
-        let (create_c, create_p) = if rustket_core::teams::is_child_room(ws, rid) {
-            let main = rustket_core::teams::team_of(ws, rid).and_then(|(_, m)| m);
-            (
-                permissions::has_permission(ws, "create-team-channel", main.as_deref()),
-                permissions::has_permission(ws, "create-team-group", main.as_deref()),
-            )
-        } else {
-            (
-                permissions::can_create_channel(ws),
-                permissions::can_create_group(ws),
-            )
-        };
-        let change_type = (!is_default || is_admin)
-            && ((t == RoomType::Private && create_c) || (t == RoomType::Channel && create_p));
-        Self {
-            edit,
-            change_type: edit && change_type,
-            read_only: edit
-                && !broadcast
-                && permissions::has_permission(ws, "set-readonly", Some(rid)),
-            react_when_read_only: edit
-                && !broadcast
-                && permissions::has_permission(ws, "set-react-when-readonly", Some(rid)),
-            archive: permissions::has_permission(ws, ids::ARCHIVE_ROOM, Some(rid)),
-            unarchive: permissions::has_permission(ws, ids::UNARCHIVE_ROOM, Some(rid)),
-        }
-    }
-}
-
-/// Whether the room has the channel settings form at all (web
-/// `useChannelSettingsRoomAction`: groups `channel` and `group`).
-pub fn offered(ws: &Workspace, rid: &str) -> bool {
-    ws.room(rid)
-        .is_some_and(|e| matches!(e.room_type(), RoomType::Channel | RoomType::Private))
-        && permissions::can_edit_room(ws, rid)
-}
-
-/// Whether `field` of the form holds a text the gate cut ([`api::Locked`]).
+/// Whether `field` of the form holds a text the gate cut ([`super::api::Locked`]).
 fn is_locked(form: &RoomSettings, field: Field) -> bool {
     let l = form.locked;
     match field {
@@ -160,10 +93,7 @@ pub struct Settings {
 
 impl Settings {
     fn load(&mut self, ws: &Workspace, rid: &str) {
-        let s = ws
-            .room(rid)
-            .and_then(|e| e.room.as_ref())
-            .map(|r| RoomSettings::from_room(r, ws.settings().allow_special_chars_in_room_names()));
+        let s = room_admin::room_settings(ws, rid);
         if let Some(f) = &s {
             self.announcement = text_editor::Content::with_text(&f.announcement);
             self.description = text_editor::Content::with_text(&f.description);
@@ -237,11 +167,7 @@ impl Settings {
                 if self.saving {
                     return Action::none();
                 }
-                let free_form = ctx.workspace.settings().allow_special_chars_in_room_names()
-                    || ctx
-                        .workspace
-                        .room(ctx.rid)
-                        .is_some_and(|e| e.is_discussion());
+                let free_form = room_admin::free_form_name(ctx.workspace, ctx.rid);
                 if let Some(key) = form.validate(free_form) {
                     self.name_error = Some(t!(key).into_owned());
                     return Action::none();
@@ -256,15 +182,7 @@ impl Settings {
                 self.error = None;
                 let rid = ctx.rid.to_owned();
                 Action::task(ctx.rest_task(
-                    move |rest| async move {
-                        if let Some(body) = payload {
-                            api::save_room_settings(rest.clone(), body).await?;
-                        }
-                        if let Some(a) = archive {
-                            api::set_archived(rest, rid, a).await?;
-                        }
-                        Ok(())
-                    },
+                    move |rest| room_admin::save_settings(rest, rid, payload, archive),
                     Msg::Saved,
                 ))
             }

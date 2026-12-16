@@ -6,10 +6,9 @@ use iced::{Alignment, Element, Length};
 use rocketchat::models::{RoomType, User};
 use rocketchat::rest::UserLookup;
 use rust_i18n::t;
-use rustket_core::own_state::{self, OwnState};
-use rustket_core::permissions::{self, ids};
-use rustket_core::room_details;
+use rustket_core::permissions;
 use rustket_core::workspace::{Changes, Workspace};
+use rustket_core::{room_admin, room_details};
 use rustket_ui::icon::Icon;
 use rustket_ui::style;
 use rustket_ui::theme::{
@@ -85,87 +84,7 @@ pub enum RolesState {
     Failed(String),
 }
 
-/// The web client's `getUserIsMuted`, with a third answer: `Unknown` when
-/// the gate cut a list the user is not in the kept tail of (design D10).
-pub fn mute_state(ws: &Workspace, rid: &str, username: &str) -> OwnState {
-    let Some(room) = ws.room(rid).and_then(|e| e.room.as_ref()) else {
-        return OwnState::No;
-    };
-    let muted = own_state::muted(room, Some(username));
-    if room.ro != Some(true) {
-        return muted;
-    }
-    let unmuted = own_state::unmuted(room, Some(username));
-    if permissions::has_permission(ws, ids::POST_READONLY, Some(rid)) {
-        // Muted when in `muted` and not in `unmuted`.
-        return match (unmuted, muted) {
-            (OwnState::Yes, _) | (_, OwnState::No) => OwnState::No,
-            (OwnState::No, m) => m,
-            (OwnState::Unknown, _) => OwnState::Unknown,
-        };
-    }
-    // Read-only: muted unless in `unmuted`.
-    match unmuted {
-        OwnState::Yes => OwnState::No,
-        OwnState::No => OwnState::Yes,
-        OwnState::Unknown => OwnState::Unknown,
-    }
-}
-
-pub fn is_ignored(ws: &Workspace, rid: &str, uid: &str) -> bool {
-    ws.subscription(rid)
-        .and_then(|s| s.ignored.as_ref())
-        .is_some_and(|l| l.iter().any(|u| u == uid))
-}
-
-/// Moderation actions offered for `user` in `rid` (the web client's
-/// `useUserInfoActions` rules: channels and groups only). Role actions need
-/// the user's room roles (`None`: not loaded).
-pub fn available_actions(
-    ws: &Workspace,
-    rid: &str,
-    uid: &str,
-    username: &str,
-    room_roles: Option<&[String]>,
-) -> Vec<UserAction> {
-    let Some(entry) = ws.room(rid) else {
-        return Vec::new();
-    };
-    if !matches!(entry.room_type(), RoomType::Channel | RoomType::Private) {
-        return Vec::new();
-    }
-    let me = ws.user_id() == Some(uid);
-    let mut out = Vec::new();
-    if let Some(room_roles) = room_roles {
-        let has_role = |r: &str| room_roles.iter().any(|x| x == r);
-        for (role, perm) in [
-            (Role::Owner, ids::SET_OWNER),
-            (Role::Moderator, ids::SET_MODERATOR),
-            (Role::Leader, ids::SET_LEADER),
-        ] {
-            if permissions::has_permission(ws, perm, Some(rid)) {
-                out.push(UserAction::SetRole(role, !has_role(role.id())));
-            }
-        }
-    }
-    if !me && permissions::can_mute_users(ws, rid) {
-        // Unknown: both (the server refuses what it must).
-        let state = mute_state(ws, rid, username);
-        if state.may_be_out() {
-            out.push(UserAction::Mute(true));
-        }
-        if state.may_be_in() {
-            out.push(UserAction::Mute(false));
-        }
-    }
-    if !me && permissions::can_remove_users(ws, rid) {
-        out.push(UserAction::Remove);
-    }
-    if !me && entry.sub.is_some() {
-        out.push(UserAction::Ignore(!is_ignored(ws, rid, uid)));
-    }
-    out
-}
+pub use rustket_core::room_admin::{available_actions, is_ignored, mute_state};
 
 /// Whether Block/Unblock is offered for `uid` in `rid` (the other member
 /// of this 1:1 DM), and if so whether they are blocked now.
@@ -644,24 +563,14 @@ impl UserInfo {
         let Some(user) = &self.user else {
             return Action::none();
         };
-        let Some(entry) = ctx.workspace.room(ctx.rid) else {
+        let Some(call) =
+            room_admin::member_action_call(ctx.workspace, ctx.rid, &a, &user.id, &self.username)
+        else {
             return Action::none();
         };
         if self.busy {
             return Action::none();
         }
-        let team = entry
-            .is_team()
-            .then(|| entry.room.as_ref().and_then(|r| r.team_id.clone()))
-            .flatten();
-        let call = api::user_action_call(
-            &a,
-            entry.room_type(),
-            ctx.rid,
-            team.as_deref(),
-            &user.id,
-            &self.username,
-        );
         self.busy = true;
         Action::task(ctx.rest_task(
             move |rest| api::run_call(rest, call),
@@ -896,6 +805,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use rocketchat::models::{Permission, Subscription};
+    use rustket_core::permissions::ids;
     use rustket_core::workspace::Change;
     use serde_json::json;
 
@@ -933,86 +843,6 @@ mod tests {
             );
         }
         ws
-    }
-
-    #[test]
-    fn owner_gets_all_actions() {
-        let ws = ws(&["owner"], "c");
-        let a = available_actions(&ws, "r", "u-bob", "bob", Some(&["moderator".into()]));
-        assert_eq!(
-            a,
-            vec![
-                UserAction::SetRole(Role::Owner, true),
-                UserAction::SetRole(Role::Moderator, false),
-                UserAction::SetRole(Role::Leader, true),
-                UserAction::Mute(false),
-                UserAction::Remove,
-                UserAction::Ignore(true),
-            ]
-        );
-        let a = available_actions(&ws, "r", "ign", "x", Some(&[]));
-        assert!(a.contains(&UserAction::Ignore(false)));
-        assert!(a.contains(&UserAction::Mute(true)));
-    }
-
-    /// A `muted` list the gate cut to its tail without the user: the state
-    /// is unknown, so both Mute and Unmute are offered (the server refuses
-    /// what it must). The same for a read-only room's `unmuted` list.
-    #[test]
-    fn member_mute_unknown_offers_both() {
-        let mut ws = ws(&["owner"], "c");
-        let mut room = ws.room("r").unwrap().room.clone().unwrap();
-        room.bounded.muted_total = Some(6000);
-        ws.apply_room(Change::Updated, room.clone());
-        let mutes = |ws: &Workspace, username: &str| -> Vec<UserAction> {
-            available_actions(ws, "r", "u-x", username, Some(&[]))
-                .into_iter()
-                .filter(|a| matches!(a, UserAction::Mute(_)))
-                .collect()
-        };
-        assert_eq!(
-            mutes(&ws, "carol"),
-            [UserAction::Mute(true), UserAction::Mute(false)]
-        );
-        assert_eq!(mutes(&ws, "bob"), [UserAction::Mute(false)], "in the tail");
-        room.ro = Some(true);
-        room.unmuted = Some(vec!["dan".into()]);
-        room.bounded.unmuted_total = Some(6000);
-        ws.apply_room(Change::Updated, room.clone());
-        assert_eq!(
-            mutes(&ws, "carol"),
-            [UserAction::Mute(true), UserAction::Mute(false)]
-        );
-        assert_eq!(mutes(&ws, "dan"), [UserAction::Mute(true)], "unmuted");
-        // Whole lists: today's answers.
-        room.bounded = Default::default();
-        ws.apply_room(Change::Updated, room);
-        assert_eq!(mutes(&ws, "carol"), [UserAction::Mute(false)], "read-only");
-        assert_eq!(mutes(&ws, "dan"), [UserAction::Mute(true)]);
-    }
-
-    #[test]
-    fn plain_member_only_ignores_and_never_self() {
-        let ws = ws(&[], "p");
-        assert_eq!(
-            available_actions(&ws, "r", "u-bob", "bob", Some(&[])),
-            vec![UserAction::Ignore(true)]
-        );
-        assert!(available_actions(&ws, "r", "me", "me", Some(&[])).is_empty());
-    }
-
-    #[test]
-    fn role_actions_wait_for_roles() {
-        let ws = ws(&["owner"], "c");
-        let a = available_actions(&ws, "r", "u-bob", "bob", None);
-        assert!(!a.iter().any(|a| matches!(a, UserAction::SetRole(..))));
-        assert!(a.contains(&UserAction::Remove));
-    }
-
-    #[test]
-    fn no_actions_in_dms() {
-        let ws = ws(&["owner"], "d");
-        assert!(available_actions(&ws, "r", "u-bob", "bob", Some(&[])).is_empty());
     }
 
     #[test]
