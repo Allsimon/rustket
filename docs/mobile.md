@@ -499,7 +499,7 @@ the notice.
 | `ConfirmAccount { confirmation }` | A Token link, or a SAML link with a token the server made, names an account that may not be the user's | Asks "sign in as …?", then `Account.confirm_account(id, accept)`; a SAML link's two-factor prompt may come first |
 | `LoginCancelled { server_id }` | A second account link for one browser login: someone else may be sending links | The browser login ended |
 | `AuthError { server_id, reason }` | The login page reported an error; the browser login goes on | Quotes `reason` (the sender's text: one line, cut after 120 characters) inside its own message |
-| `OpenRoom { server_id, rid, path }` | A room of a configured server | Resolves the identifiers against the account's rooms; shows the room's own name |
+| `OpenRoom { server_id, rid, path, message_id }` | A room of a configured server; `message_id` is the message its path names (`msg`, at most 64 bytes) | Resolves the identifiers against the account's rooms; shows the room's own name; with a `message_id` goes on with `Room.locate` and `Room.reveal` |
 | `OfferAddServer { url }` | A server that is not configured | Asks, then probes |
 | `OtherOrigin { server_id, url }` | A configured host under another scheme or port | Warns; never adds it |
 | `Unsupported` | An invite | |
@@ -739,8 +739,9 @@ the notice.
     id when its link is a permalink of this server (its address or
     `Site_Url`). It names a message of this server in any room (a forward,
     or whatever a member put into a quote), possibly one the user cannot see
-    or none: until a later call finds a message's room, a host scrolls to it
-    only when it is a row of the open timeline. Its own attachments follow
+    or none: on a tap the host asks `Room.quote_target(row, message_id)`
+    for its room first (Searching a room and showing a message). Its own
+    attachments follow
     it one level deeper; its text leaves out its own quote links as a
     message's does.
   - `Card { title, link, author, text }`: an integration's card, or a
@@ -1882,7 +1883,11 @@ desktop's paced search view) is not in the facade yet.
   sender, with its avatar address and `is_me`), `text` (the message's text
   as plain text on one line, markup not rendered, at most 1,000
   characters with `…` when cut; empty for a file alone and for an encrypted
-  message), `files` (the count of attached files) and `edited`. System
+  message; the blank-labelled links to its own quotes that a quoting
+  message starts with are left out by the timeline's rule, so a message
+  that is only quotes has an empty text; a thread list row's and a `tshow`
+  row's one-line text leave them out the same way), `files` (the count of
+  attached files) and `edited`. System
   messages, messages the timeline does not show (a type the server's or the
   room's settings hide, `command` messages), messages of another room and
   ids or thread ids longer than 255 bytes are left out, and a page holds at
@@ -2016,6 +2021,229 @@ desktop's paced search view) is not in the facade yet.
   steps when its thread is not known; a search hit already carries
   `thread_id` and `ts_ms` and needs no `locate`. The link and the id reach
   no error text; `LinkTarget` has no `Debug`.
+- A quote's tap: `Room.quote_target(message_id, quoted_message_id) ->
+  Option<LinkTarget>` on the handle whose timeline shows the row
+  `message_id` (on a thread's handle also its parent's row) answers where
+  the row's quote of `quoted_message_id` (its `AttachmentContent::Quote`
+  `message_id`, found as the row's attachments nest) leads: the quote's
+  own link resolved by `link_target`'s rule (the same function). With an
+  answer open it as a link's target (`open_target`, `locate`, `reveal`);
+  `None` (the row or the quote not there, a link that is no message link
+  of this server, or one into this very room) means: show the message in
+  this room (`locate`, then `reveal` on the right handle). It answers from
+  the account's workspace: no request, nothing in a snapshot changes.
+  Refused: `InvalidArgument` for an empty id or one over 255 bytes,
+  `UnknownRoom` after `detach`.
+- A `rocketchat://room` link (`Rustket.handle_url`) answers
+  `LinkOutcome::OpenRoom { server_id, rid, path, message_id }`;
+  `message_id` is the message its path names (the core's
+  `deeplink::message_id_from_path`: a `msg` parameter of at most 64
+  bytes), `None` without one. With one, once the room is open go on as for
+  a link's target (`locate`, then `reveal`). It decides nothing about
+  signing in.
+
+#### Room details
+
+What a room is, who is in it, its pinned, starred and mentioning messages,
+its files, and who a person is: the desktop's room panels
+(`crates/rustket/src/room/panel/`: `info.rs`, `members.rs`, `messages.rs`,
+`files.rs`, `user_info.rs`) without their widgets. Their rules and REST
+helpers are the core's `rustket_core::room_details`; the facade's part is
+`crates/rustket-ffi/src/account/rooms/details.rs`, records in
+`dto/details.rs`; favouriting, hiding and leaving a room are
+`account/rooms/room_actions.rs`. Inviting, removing and muting members,
+roles, editing a room and deleting it are a later slice.
+
+- `Room.details() -> RoomDetails`: from what the account holds, no
+  request, so it answers at once, also offline. `rid`; `name` (as the room
+  list shows it, real or user names as configured, one line of at most
+  300 characters); `room_name` (the server's own name, for a direct
+  message the partner's user name, empty when longer than 255 bytes; not
+  for display); `kind` (`RoomKind`, with `Team { private }` and
+  `Discussion`); `avatar_url` (same-origin, `fetch_asset`); `topic`,
+  `announcement`, `description` (plain text that keeps its line breaks,
+  markup not rendered, at most 2,000 characters each with `…` when cut,
+  `None` when empty); `member_count` (the server's `usersCount`, when it
+  sent one); the marks `read_only`, `archived`, `encrypted`, `broadcast`;
+  `joined` (false for a preview); `favorite`; `dm_username` (the partner of
+  a one-to-one direct message, for `user_card(UserRef.Username …)`); `actions: RoomActions
+  { favorite, hide, leave }`, whether each is offered now by the desktop's
+  rule (`room_action_allowed`: a member, favourites not turned off by
+  `Favorite_Rooms`; leaving a channel or private group with `leave-c` or
+  `leave-p`; never in a direct message, which is hidden instead). A
+  preview answers what the account holds of it, the actions all false; a
+  room the account has not loaded yet (opened from a link) answers its id
+  as its name. On a thread's handle it answers for the thread's room.
+  `UnknownRoom` after `detach`.
+- When it changes: every change of what `details` answers (the room's
+  record or the user's subscription changed elsewhere: a new topic,
+  announcement or description, a favourite set from another client, a
+  member joining or leaving and so the count, the room archived or made
+  read-only, a role or permission that changes an action) publishes the
+  handle's timeline with a new `RoomHeader.details_digest`, a digest of the
+  answer `details` would give, also when nothing else of the header
+  changed. So a details screen listens to the room handle's `on_timeline`
+  and calls `details` again when `details_digest` differs from the one it
+  showed; it never reads anything into the number.
+- `Room.members(MembersQuery { text, online_only, offset }) -> MembersPage
+  { rows, total, next_offset }`: one page of `rooms.membersOrderedByRole`
+  (owners, then moderators, then the others; in a direct message
+  `im.members`), 25 a page as the desktop's list. `text` filters by user
+  name and name on the server (trimmed; empty for all; at most 256
+  characters, refused `InvalidArgument` before anything reads it);
+  `online_only` asks only the members online now. A row (`MemberRow`):
+  `user_id`, `username` (exact, at most 255 bytes), `name` (as the timeline
+  names people: the real name when the account uses real names, else the
+  user name; one line of at most 300 characters), `avatar_url`
+  (`/avatar/<username>`), `status` (the presence the account knows, else
+  the row's, else offline) and `roles` (the member's room roles the
+  desktop's row shows: `owner`, `moderator`, `leader`, from the same
+  answer, no second request). A member without a user name or with an id
+  or user name longer than 255 bytes is left out. `total` is the server's
+  count of the members that match.
+- `Room.message_list(kind, offset) -> SearchPage`: `MessageListKind
+  { Pinned, Starred, Mentions }`, one page of `chat.getPinnedMessages`,
+  `chat.getStarredMessages` (the user's own stars in this room) or
+  `chat.getMentionedMessages`, 25 a page, newest first. The answer is the
+  same `SearchPage` of `SearchHit`s as `Room.search`, built by the same
+  function, with the same bounds and left-out messages and `next_offset`
+  counted the same way: list them and show one with `reveal` exactly as a
+  search hit (Searching a room and showing a message, above). It works in
+  an encrypted room too; an encrypted message's hit has no text.
+- `Room.files(FilesQuery { kind, text, offset }) -> FilesPage { rows,
+  next_offset }`: one page of `channels.files`, `groups.files` or
+  `im.files`, newest first, 25 a page; `kind` (`FileKind { All, Images,
+  Videos, Audio, Texts, Other }`) is the desktop's type groups (`Other` is
+  the server's `application` group: documents, archives); `text` filters by
+  name (at most 256 characters). A row (`FileRow`): `file_id`, `name` (one
+  line of at most 300 characters), `mime` (when a plain type), `size`,
+  `url`, `uploaded_ms`, `uploader` (an `Author` as the timeline names
+  people), `shape` (`FileShape { Image, Audio, Video, Other }`, by the file's
+  type, the rule by which the server gives a message's attachment its
+  picture, sound or video fields) and `encrypted`. `url` is the file's
+  address on this server with no credentials (absolute, made from a path
+  of at most 8 KiB, so up to 8 KiB longer than the server's address);
+  empty when the server gave none of its own or the file is an end-to-end
+  encrypted upload, which this version cannot open (show a placeholder).
+  Open a file as the desktop's files list does: it saves it
+  (`Account.download(url, name, max_bytes, listener)`, then the host opens
+  or shares the saved file); a picture may be shown first with
+  `Account.fetch_asset(url)` (up to 8 MiB).
+- `Account.user_card(who, rid) -> UserCard`: `users.info` of the user and,
+  with `rid` (a room of the account), their roles in that room
+  (`channels.roles`, `groups.roles`; none asked in a direct message), the
+  two requests at the same time (a failed `users.info` ends the call at
+  once and drops the other). `who` is a `UserRef`: `Id { user_id }` from a
+  member's row (`MemberRow.user_id`) and from a message's author
+  (`Author.user_id`, exact, where the author's `username` is cut for
+  showing), asked by `userId`; `Username { username }` from a mention and
+  from a direct room's partner (`RoomDetails.dm_username`), asked by
+  `username`. The card: `user_id`, `username`, `name`
+  (the real name, else the user name, as the desktop's card), `avatar_url`,
+  `status` and `status_text` (the presence the account knows, else the
+  record's; the text one line of at most 300 characters), `roles` (the
+  user's server roles the desktop shows, all but `user`: role ids such as
+  `admin`, `bot` or a custom role's name, for the host's own labels),
+  `room_roles` (`owner`, `moderator`, `leader`, …; `None` when no room was
+  named or the room's roles could not be had: the card still shows, as on
+  the desktop), `bio` (plain text with its line breaks, at most 1,000
+  characters), `utc_offset_min` (the host shows the local time),
+  `is_me`, `direct_rid` (the account's one-to-one room with this user,
+  hidden ones too: open it with `open_target(Room …)`) and `can_message`
+  (not the user's own card, and the room exists or the user may create
+  direct messages: open it with `open_target(User { username })`). Lists
+  of roles hold at most 32 ids of at most 255 bytes. Refused with nothing
+  asked: `InvalidArgument` for an empty user name or id or one longer than
+  255 bytes, or such a `rid`; `UnknownRoom` for a `rid` the account does
+  not have. `Refused { UnknownUser }` for a user the server does not know
+  or show (its "User not found."), for an answer about another user, and
+  (asked by id) for a record without a user name of at most 255 bytes.
+- All four requests are reads, as `Room.search`: they change nothing, run
+  through the account's one client (signed in, the cleartext rule;
+  `NotConnected` without a client: a cleartext server no longer allowed,
+  an account signed in while its server was refused; a suspension keeps
+  the client, so they run while suspended), and the actor builds the answer
+  against the account's state when it arrives (names, presence, the
+  user's rooms). Cancelling the call (Kotlin) stops the request; a
+  sign-out stops it and answers `NotSignedIn` at once, the account's end
+  `AccountStopped`. On a thread's handle the lists are the thread's
+  room's. The server's answers: `Refused { NotAllowed }` where it does not
+  let the user see the members or read the room (a broadcast room's
+  members without `view-broadcast-member-list` is a 403, a room the user
+  may not read a 404 or a bare failure); `RateLimited` with its wait; the
+  rest as for the other actions (`FfiError::of_action`), never the
+  server's text. Each page holds at most 25 rows whatever the server
+  sent; `next_offset` is set when the server filled the page and counts
+  the rows left out too. Filter texts, names, bios and status texts reach
+  no log line and no error text; the commands carry no `Debug`, and
+  `RoomDetails` and `UserCard` show lengths, not texts, in theirs.
+- `Room.set_favorite(on)`, `Room.hide()`, `Room.leave()`: the desktop's
+  room actions (`rooms.favorite`, `rooms.hide`, `rooms.leave` through the
+  core's `RoomAction::run`), offered when `RoomDetails.actions` says so
+  (the rule above). A confirmation before hiding or leaving is the host's,
+  as on the desktop. They are writes: actor commands that run to their end
+  whatever the caller does (Kotlin's cancellation stops only the wait; the
+  action ends and the state shows it). Each answers `Ok` only after the
+  state that shows it was published: `set_favorite` once the room list's
+  row carries the new `favorite` (and `details` answers it); `hide` once
+  the room is out of the room list (unless a newer copy came meanwhile,
+  below); `leave` once it is out of the room list and every open handle
+  of the room ended (`on_closed(Gone)` is queued before the reply; the
+  handles answer `UnknownRoom` from then on).
+  The server's change of the user's subscription comes on the session's
+  stream, before or after its answer; the call answers once both are in.
+  When the change has not arrived 5 seconds after the server's answer (a
+  stream that lags or reconnects), or the app is suspended (no session
+  brings it), the account applies what the server confirmed to its own
+  copy of the subscription, but only when that copy is still the one the
+  request started from, and answers; the server's next copy replaces it.
+  When a newer copy came meanwhile (another client changed the room again,
+  a reconnect's sync), that copy stays as it is and the call answers `Ok`
+  all the same: the server confirmed the action, and what the list shows
+  is the server's later word. Setting the favourite the room has already,
+  and hiding a hidden room, answer `Ok` with no request. On a thread's
+  handle they act on the thread's room.
+- What an open handle does afterwards is what it does when the same
+  happens from another client: after `hide` the handle stays open and its
+  timeline goes on (the room is only out of the list); a new message in the
+  room brings the room back to the room list by itself (the server opens
+  the subscription again and its stream says so), and so does
+  `Account.open_target(Room …)` (`rooms.open`). After `leave` every handle
+  of the room ends with `on_closed(Gone)`, as when the user leaves from
+  another client or is removed.
+- One action of a room at a time: a second call while one runs (its
+  request or its wait for the change) is answered with it when it is the
+  same action and no other call waits behind it (one request); otherwise
+  it waits and runs after the calls before it, in the order they were
+  made (on, off, on ends favourited), checked again at its turn (its
+  handle, its rule, the state): a call whose room is gone by then (left
+  by a `leave` before it, or from elsewhere) answers `UnknownRoom` with
+  nothing asked. A sign-out answers every call
+  `NotSignedIn` at once and the account's end `AccountStopped`; a request
+  already sent still reaches the server, and a later sign-in shows its
+  result.
+- Refused with nothing asked: `UnknownRoom` after `detach`;
+  `NotSignedIn`; `Refused { NotAllowed }` where `RoomDetails.actions` does
+  not offer it (a preview, `Favorite_Rooms` off, no `leave-c`/`leave-p`, a
+  direct message's `leave`); `CleartextNotAllowed`; `NotConnected` without
+  a client (as for the reads above). The server's refusals, by their code, never its text: `Refused
+  { LastOwner }` for the room's last owner leaving
+  (`error-you-are-last-owner`: name another owner first); `Refused
+  { NotAllowed }` without the permission, for an archived room
+  (`error-room-archived`), a favourite of a room the user is not in
+  (`error-invalid-subscription`) and `rooms.hide`'s 401 `unauthorized`;
+  `UnknownRoom` for a room that no longer exists (`error-room-not-found`,
+  `error-invalid-room`), also for a favourite of a room the user left
+  meanwhile; `RateLimited` with its wait and the others as for the other
+  actions. Two answers say the action holds already and count as done:
+  `rooms.hide`'s `error-room-already-hidden` and `rooms.leave`'s
+  `error-user-not-in-room`: the server changed nothing, so no change will
+  come, and the account applies them at once (as at the bound, to the copy
+  the request started from) and answers after the publish that follows
+  (the room out of the list unless a newer copy came meanwhile, as at the
+  bound). After `RateLimited`, `Network`,
+  `Timeout` or `Server` the action may have reached the server all the
+  same: the room list shows it when it did (as for `create_room`).
 
 #### Refusals
 
@@ -2047,6 +2275,8 @@ that would hide one. `Refusal`, with the sentence each wants:
 | `NameTaken` | `create_room`: a room of that name exists, possibly archived (`error-duplicate-channel-name`, `error-archived-duplicate-name`) | "This name is taken." |
 | `NameInvalid` | `create_room`: the server's name rules refuse the name (checked first by the facade, then `error-invalid-room-name`) | "This name cannot be used." |
 | `WrongJoinCode` | `Room.join`: the room asks for a code and it was missing or wrong (`error-code-required`, `error-code-invalid`) | "The code is wrong." (keep the field, ask again) |
+| `UnknownUser` | `Account.user_card`: the server knows no user of that name or does not show them ("User not found.") | "This user was not found." |
+| `LastOwner` | `Room.leave`: the user is the room's last owner (`error-you-are-last-owner`) | "You are the last owner of this room. Name another owner before leaving it." |
 | `Other` | any other refusal of the server (a code without a kind of its own); `open_target`: a user name nobody has | "The server refused this." |
 
 Where it applies: the errors of a send (`Delivery::Failed`), of an upload
@@ -2679,6 +2909,91 @@ The writes:
     a room whose newest messages are all hidden stays empty. Loops of a
     host that page (a jump to the first unread, a quote) go on after a
     `true` without waiting for the list to move.
+14. New call `Room.quote_target(message_id, quoted_message_id) ->
+    LinkTarget?` (Kotlin `room.quoteTarget(id, quotedId)`, Swift
+    `quoteTarget(messageId:quotedMessageId:)`), async, on the handle that
+    shows the row. A quote's tap asks it first: with an answer open the
+    target as a link's (item 11); without one locate the message in this
+    room (item 12).
+15. `LinkOutcome.OpenRoom` gains `message_id` (Kotlin `messageId`): with
+    one, once the room is open, go on with `locate` and `reveal` as for a
+    link's target (item 11).
+16. `SearchHit.text` (also of `Room.message_list`) no longer starts with
+    the address of a quoted message: the leading quote links are left out
+    as in the timeline; a message that is only quotes has an empty text.
+    A thread list row's and a `tshow` row's text change the same way.
+
+#### Changes for hosts in the details slice
+
+1. New calls on a room's handle, all async (Room details, above):
+   `Room.details() -> RoomDetails` (Kotlin `room.details()`, Swift
+   `details()`), `Room.members(query) -> MembersPage`,
+   `Room.message_list(kind, offset) -> SearchPage` (Kotlin
+   `room.messageList(kind, offset.toUInt())`), `Room.files(query) ->
+   FilesPage`; on the account `Account.user_card(who, rid) -> UserCard`
+   (Kotlin `account.userCard(who, rid)`, Swift `userCard(who:rid:)`), `who`
+   a `UserRef` (Kotlin `UserRef.Id(userId)` or
+   `UserRef.Username(username)`).
+2. New records and enums: `RoomDetails`, `RoomActions`, `MembersQuery`,
+   `MembersPage`, `MemberRow`, `MessageListKind`, `FilesQuery`,
+   `FilesPage`, `FileRow`, `FileKind`, `FileShape`, `UserCard`, `UserRef`.
+3. `RoomHeader` has a new field `details_digest` (Kotlin `detailsDigest`):
+   the Android app's `RoomFixtures.kt` and every other `RoomHeader` it
+   builds must pass it (0 will do in a fixture). `Refusal` has a new kind
+   `UnknownUser`: give it its own sentence (`mobile.refusal.unknown_user`,
+   "This user was not found.") in the exhaustive `when`.
+4. The Android app must add: a details screen opened from the room's top
+   bar (the avatar, name, kind and marks, the topic, announcement and
+   description with their line breaks, the member count, entries to the
+   lists below, the actions `RoomActions` offers, which the writes of this
+   slice carry out); it calls `details()` when it opens and again when the
+   room handle's `on_timeline` brings another `header.details_digest`.
+5. The members: a list with a search field (debounce the typing, as for
+   search) and an "online only" switch, paging by `next_offset` at the end
+   of the list (never by the number of rows), the row's name, `@username`,
+   presence dot and role chips (`owner`, `moderator`, `leader` with the
+   host's own labels), "Showing n of `total`"; a tap opens the user's
+   card. `Refused { NotAllowed }`: "You are not allowed to see the
+   members of this room."
+6. The three message lists (pinned, starred, mentions): as the search's hit
+   list, and a hit opens as a search hit does (`reveal` on the room's
+   handle, or in its thread when `thread_id` is set).
+7. The files: the type chips (`FileKind`), a name filter, the row's name,
+   size, uploader and time, an icon by `shape`; a tap saves the file with
+   `Account.download(url, name, …)` and offers to open or share it (a
+   picture may be shown first with `fetch_asset(url)`); a row with an
+   empty `url` (an encrypted upload) cannot be opened: say so.
+8. A user's card, from a member row or a message's avatar or author name
+   (by id: `UserRef.Id(row.userId)`, `UserRef.Id(author.userId)`), or a
+   mention or a direct room's partner (by name: `UserRef.Username(…)`),
+   with the room's `rid` when opened from a room: the
+   avatar, name, `@username`, presence and status text, the role chips
+   (`room_roles` first, then `roles`), the bio, the local time from
+   `utc_offset_min`, and "Message" when `can_message` (`open_target(Room
+   { rid: direct_rid })` when it is set, else `open_target(User
+   { username })`). `Refused { UnknownUser }`: say the user was not found.
+9. All four requests are cancelled with their coroutine; `RateLimited`:
+   say so and offer the call again after `retry_after_ms`.
+10. New calls on a room's handle for the actions the details screen offers
+    (`RoomDetails.actions`): `Room.set_favorite(on)` (Kotlin
+    `room.setFavorite(on)`, Swift `setFavorite(on:)`), `Room.hide()`,
+    `Room.leave()`. Show only the actions offered; ask for a confirmation
+    before Hide and Leave, as the desktop does (Leave as a dangerous
+    action). Keep a busy mark on the action until the call returns (a call
+    waits up to about 5 seconds after the server's answer for the room
+    list to show it); cancelling the coroutine does not undo the action.
+    Calls on one room run in the order they were made (quick taps on the
+    star end as the last tap asked); one whose room is gone by its turn
+    answers `UnknownRoom`.
+    After `leave` the room's screens close by their `on_closed(Gone)`;
+    after `hide` the room's screen may stay open (go back to the room list
+    as the desktop does) and the room comes back to the list by itself
+    with its next message.
+11. `Refusal` has a new kind `LastOwner`: give it its own sentence
+    (`mobile.refusal.last_owner`, "You are the last owner of this room. Name
+    another owner before leaving it.") in the exhaustive `when`. After
+    `RateLimited`, `Network`, `Timeout` or `Server` say the action may not
+    have happened and let the room list tell (no automatic retry).
 
 #### Signing out and removing a server
 
@@ -3145,6 +3460,8 @@ request log, pushed stream events, killed sockets, a frozen reader):
 | `links.rs` | `Account.link_target` and `Room.locate` (the search slice): permalinks on the server's address and on `Site_Url` of a room the account has (by name, by id, a `direct` path of a known room) and of a channel or group it does not have (by name, percent-decoded), with no request; `None` for a `direct` path of an unknown room, a foreign host, a host that only starts like the server's, no or an empty `msg`, another path kind, a `rocketchat://` link, an empty text and a link over 8 KiB (8 KiB read), before the first sign-in and after a sign-out; `locate` of a room's message (time, no thread, the request's `msgId`), of a thread reply on the room's and on the thread's handle, of the thread's parent, of a reply also sent to the room (its thread); an empty `tmid` and the message's own id as no thread; a group name over 255 bytes answering `None` (255 read); `MessageGone` for another room's message, a missing one, a removed one, an answer about another message and one the server refuses (without its text), `RateLimited` with its wait; ids empty or over 255 bytes refused with no request, `UnknownRoom` after `detach`, a signed-out account; a Kotlin cancellation of a held request and the next call answered; no link or id in a log line or an error |
 | `reveal.rs` | `Room.reveal` (the search slice), each history page held behind the mock's gate: a loaded message shown at once with no request; the first of 120 messages found on the third page, the pages asked one at a time and the row in the snapshot at the answer; `ts_ms` reached without the message (at once, and after one page); no more history without `ts_ms`; the cap (2,000 messages: 20 pages, then nothing more asked); pages that show nothing (3,000 thread replies) waited for without counting toward the 20, and a message behind 40 such pages shown; the bound of 100 requests in all on a room and on a thread (hidden replies); the thread's own cap of 20 pages, a failed thread page ending the seek; a loaded message the timeline does not show `NotLoaded`; a time equal to the oldest loaded message's reached with no page; a thread's parent whose fetch is in flight waited for (`Shown`; `NotLoaded` when it fails); a seek through an endless history of thread replies (ended at 100 requests, its chain at 200 pages, nothing more asked), a seek started in the middle of a chain going over the chain's end and on a thread that repeats a page (20 pages of its own); a failed page ending it with its error and a retry; a newer reveal answering the running one `Cancelled` (and no further page); a `load_older` during a seek (answered `false`, one request a page); `detach` of one of two handles, a sign-out and a suspension during a seek; a Kotlin cancellation asking no further page; a reveal before the first page waiting for it (a live message older than the page's window not taken for loaded), a removed message `Gone`; a thread handle (the parent by the thread's id, a reply two pages back) and a reply that is no row of the room; ids empty or over 255 bytes refused without echo, and `UnknownRoom` after `detach` |
 | `search.rs` | `Room.search` (the search slice): a page of the dev server's answer (`tests/fixtures/f7b/chat_search.json`) as hits (the request's text trimmed, its room, offset and count; a thread reply's `thread_id`; markup not rendered; the author as the timeline names it), the second page by `next_offset` and the end, a blank text with no request, a text over 256 characters refused before any request (256 pass), a hostile answer (10,000 hits, a megabyte of text, an id and a thread id over 255 bytes, a hit of another room, system and `command` messages, an empty `tmid`: 25 hits, none of these but the last as no thread, one line of at most 1,000 characters), the count of files and the edited mark, `next_offset` counting the hits left out, an encrypted message's hit without text, the refusals with no request (an encrypted room, a thread's handle, after `detach`), the server's refusals (its bare failure and a 403 as `NotAllowed`, a bad pattern in both forms as `InvalidArgument` without its text, a rate limit with its wait), a Kotlin cancellation of a request that never answers (the client closes it), a sign-out answering a search in flight at once, a held page answered when it arrives, no search text or hit text in a log line, an error or a page's `Debug` |
+| `details.rs` | The details slice's reads: `Room.details` with no request (a channel's names, kind, avatar, texts with their line breaks, count, marks and actions; a direct message's partner; a broadcast room; a thread's handle; `detach`), `leave` not offered without `leave-c`, a new topic, a favourite set elsewhere and a member count each publishing the timeline with a new `details_digest` and answered by `details`, hostile room texts (a megabyte, bidi and control characters: at most 2,000 characters); `Room.members` from the dev server's answer (`tests/fixtures/f8/`: the request, the owner's role, names by the real-names preference, `filter`, `status`, `offset`, `im.members` in a direct message) and a hostile one (10,000 members, a megabyte of name, long ids and user names, no user name, 42 roles: 25 rows, roles only the three), the refusals (a text over 256 characters with no request, a 403, a 404, a bare failure, a rate limit, `detach`); the three message lists from the dev server's answers equal to `Room.search`'s page of the same answer, 25 hits of 31 with the next offset; `Room.files` from the dev server's answer (every field of the row, `typeGroup`, `name`, `groups.files` in a private group) and a hostile one (10,000 files, a megabyte of name, a long id, another server's address, an address over 8 KiB, an encrypted upload); `Account.user_card` from the dev server's answers (bob in a channel with its roles, alice's own card, jonas's direct room and server roles, no roles asked in a direct message or without a room, an unknown user, an answer about another user, an unknown room and bad arguments with no request, the room's roles failing) and a hostile one (a megabyte of bio, of status text and of name, 10,000 roles, 10,000 role holders); a Kotlin cancellation of each of the four requests (the client closes it); a sign-out answering two reads in flight at once; no filter, name, bio or status text in a log line, an error or a `Debug` |
+| `room_actions.rs` | The details slice's writes, each server answer held behind the mock's gate where the order matters: `set_favorite` answering after the stream's change when the server answered first and after the server's answer when the change came first (one request; the row and `details` read when the call returns), the mark the room has with no request; `hide` out of the room list with its handle still open and its timeline going on, a hidden room with no request; `leave` out of the list with both handles of the room ended `Gone`; a change that never arrives applied by the account after the wait; the refusals with no request (no `leave-c`, a direct message, `Favorite_Rooms` off, `detach`) and the server's (the dev server's answers in `tests/fixtures/f8/`: the last owner, a favourite of a room the user is not in; a 401, a rate limit, a 500 without its text) with nothing changed, `error-room-already-hidden` and `error-user-not-in-room` counted as done; two favourites at once sharing one request and a hide waiting behind them; a Kotlin cancellation that does not stop the action; a suspension while the request runs and while the call waits for its change (applied at once), a sign-out while one call waits for its change and another's request runs (`NotSignedIn` at once); a thread's handle acting on its room |
 | `mock_rc_session.rs` | The mock against a real `rocketchat` session |
 | `log_sink.rs` | `set_log_sink` under the real global dispatcher |
 
@@ -3186,7 +3503,15 @@ whom the server's rate limit lets through) shown by `Room.reveal` from a
 fresh handle of alice's, with and without its time, in a private group
 named `f7-…`, the link `Room.message_link` makes for a message alice posted
 recognised by `Account.link_target` and placed by `Room.locate` (its time,
-no thread) in a private group named `f7-…`,
+no thread) in a private group named `f7-…`, the details, members, pinned
+list and files of a private group alice makes with bob (a file alice sent
+found and downloaded by its row's address) and the cards of bob and of
+alice with their roles in it (named `f8-…`, deleted afterwards),
+`Room.set_favorite`, `hide` and `leave` on two private groups named
+`f8-…` (deleted afterwards): one alice makes (favoured and unfavoured,
+refused `LastOwner` for her leave, hidden with its handle left open), one
+`admin` makes with alice as a member (left: out of her room list, her
+handle ended `Gone`),
 the probe, and an OAuth browser login through Keycloak
 (`RUSTKET_TEST_KEYCLOAK`; that test skips itself when the server has no
 `keycloak` service or Keycloak does not answer, also with
@@ -3977,6 +4302,26 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
   account's end stop every upload (Sending files, above).
 
 ## Open items and unverified points
+
+- Details slice: the Android and iOS apps use none of it yet. The room's
+  topic, announcement and description, and a user's bio, cross as plain
+  text with their line breaks: rendering them as rich text (links,
+  mentions, emoji, as the desktop renders them as messages) is a later
+  step. The user's e-mail addresses and nickname, which the desktop's card
+  shows, and the card's moderation actions (mute, set roles, remove,
+  block, report) are not in the card. The room roles of a card come from
+  `channels.roles`/`groups.roles`, read one holder at a time (`RoomRole`,
+  profile `ROOM_ROLE`); only the one user's role ids are kept.
+  The room actions answer `Ok` once the state shows them, at the latest 5
+  seconds after the server's answer, when the account applies what the
+  server confirmed to its own copy of the subscription when that copy is
+  still the one the request started from; the server's next copy
+  replaces it. When a newer copy came meanwhile, it stays and the call
+  answers `Ok`: if that copy was older than the server's own change and
+  the change itself never comes, the list shows the older state until the
+  server changes the subscription again or the next sync brings its copy.
+  The bound is not configurable by
+  a host.
 
 - Third-party notices: the iOS app has none yet. Nothing checks that
   `packaging/licenses/rust-std.txt` matches the toolchain of a build, of the

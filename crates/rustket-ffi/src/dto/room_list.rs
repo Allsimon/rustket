@@ -254,7 +254,7 @@ pub struct RoomRow {
 }
 
 /// What kind of room a row is (the host draws its icon).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum RoomKind {
     Channel,
     Private,

@@ -1,0 +1,14 @@
+{
+ "user": {
+  "_id": "SLiu9igvh94B9T9Xu",
+  "username": "bob",
+  "name": "Bob",
+  "type": "user",
+  "status": "offline",
+  "active": true,
+  "statusText": "",
+  "utcOffset": 7,
+  "canViewAllInfo": false
+ },
+ "success": true
+}

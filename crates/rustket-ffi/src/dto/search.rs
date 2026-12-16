@@ -6,13 +6,15 @@
 //! to show the message (its id, its time, its thread). Its text is the
 //! user's data: [`SearchHit`]'s `Debug` leaves it out.
 
+use std::cell::OnceCell;
 use std::fmt;
 
 use rocketchat::ServerUrl;
-use rocketchat::models::Message;
+use rocketchat::models::{Message, md};
 use rustket_core::Workspace;
 
 use super::find::RoomTarget;
+use super::rich::{is_quote_link, quote_links_of, without_quote_lines};
 use super::text::{MAX_ID_LEN, MAX_LINE, label};
 use super::timeline::{Author, author_of, shown_filter, ts_ms};
 
@@ -151,7 +153,7 @@ fn hit(ws: &Workspace, url: &ServerUrl, m: &Message, real_names: bool) -> Search
     let text = if m.is_encrypted() {
         String::new()
     } else {
-        label(&m.plain_text_prefix(SOURCE_CHARS), MAX_LINE)
+        label(&one_line_source(m, SOURCE_CHARS), MAX_LINE)
     };
     let files = match &m.files {
         Some(f) if !f.is_empty() => f.len(),
@@ -168,6 +170,30 @@ fn hit(ws: &Workspace, url: &ServerUrl, m: &Message, real_names: bool) -> Search
         files: u32::try_from(files).unwrap_or(u32::MAX),
         edited: m.is_edited(),
     }
+}
+
+/// The first `max_chars` characters of `m`'s plain text, read only as far
+/// as they go, without the quote links the timeline
+/// leaves out of its text (`rich::is_quote_link`: a blank-labelled link to
+/// one of the message's quotes). Without a usable tree, the raw text's
+/// first `max_chars` characters without their leading `[ ](link)` lines
+/// (`rich::without_quote_lines`).
+pub(crate) fn one_line_source(m: &Message, max_chars: usize) -> String {
+    if !matches!(&m.md, Some(md) if !md.is_empty()) {
+        let read = match m.msg.char_indices().nth(max_chars) {
+            Some((cut, _)) => &m.msg[..cut],
+            None => &m.msg,
+        };
+        return without_quote_lines(read).to_owned();
+    }
+    let attachments = m.attachments.as_deref().unwrap_or_default();
+    let links = OnceCell::new();
+    let skip = |src: &str, label: &[md::Inline]| {
+        is_quote_link(src, label, || {
+            links.get_or_init(|| quote_links_of(attachments))
+        })
+    };
+    m.plain_text_prefix_without(max_chars, &skip)
 }
 
 /// The next page's offset after a page asked at `offset` for which the

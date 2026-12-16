@@ -405,3 +405,102 @@ fn an_encrypted_hit_has_no_text() {
     assert_eq!(page.hits[0].message_id, "e1");
     assert_eq!(page.hits[0].text, "");
 }
+
+/// The quote links a quoting message starts with (`[ ](permalink)` of one
+/// of its quotes, as the timeline leaves them out of its text) are not in
+/// a hit's text: a quote before "hello" gives "hello", a message that is
+/// only quotes gives an empty text; a link with a label, and a blank-labelled
+/// link to no quote of the message (in front or not), stay. The same for
+/// `Room.message_list`, built by the same function.
+#[test]
+fn quote_links_are_left_out_of_the_text() {
+    if proxied() {
+        return;
+    }
+    let (s, route, room, _obs) = setup_search("search-quote-links", MAIN);
+    let base = s.mock.url();
+    let quote = format!("{base}/channel/x?msg=abc");
+    let other = format!("{base}/channel/x?msg=zzz");
+    let link = |src: &str, label: &str| {
+        json!({"type": "LINK", "value": {"src": {"type": "PLAIN_TEXT", "value": src},
+                                          "label": [{"type": "PLAIN_TEXT", "value": label}]}})
+    };
+    let plain = |t: &str| json!({"type": "PLAIN_TEXT", "value": t});
+    let para = |v: Vec<serde_json::Value>| json!({"type": "PARAGRAPH", "value": v});
+    let quoting = |id: &str, md: Vec<serde_json::Value>| {
+        let mut m = message(MAIN, id, T0, ("u-bob", "bob"), "raw");
+        m["md"] = json!(md);
+        m["attachments"] =
+            json!([{"message_link": quote, "text": "quoted", "author_name": "carol"}]);
+        m
+    };
+    route.push(page_of(vec![
+        quoting(
+            "q-hello",
+            vec![para(vec![link(&quote, " ")]), para(vec![plain("hello")])],
+        ),
+        quoting("q-only", vec![para(vec![link(&quote, " ")])]),
+        quoting(
+            "q-label",
+            vec![para(vec![link(&quote, "see"), plain(" hello")])],
+        ),
+        quoting(
+            "q-later",
+            vec![para(vec![plain("hello "), link(&other, " ")])],
+        ),
+        quoting(
+            "q-front",
+            vec![para(vec![link(&other, " "), plain(" hello")])],
+        ),
+    ]));
+    let page = search(&room, "x", 0).unwrap();
+    let text = |id: &str| {
+        page.hits
+            .iter()
+            .find(|h| h.message_id == id)
+            .unwrap()
+            .text
+            .clone()
+    };
+    assert_eq!(text("q-hello"), "hello");
+    assert_eq!(text("q-only"), "");
+    assert_eq!(text("q-label"), "see hello");
+    assert_eq!(text("q-later"), format!("hello {other}"));
+    assert_eq!(text("q-front"), format!("{other} hello"));
+}
+
+/// A message without a tree (an older server, a bot): its raw text loses
+/// its leading `[ ](link)` lines by the timeline's rule for the raw text; a
+/// link not in front stays.
+#[test]
+fn quote_lines_are_left_out_of_a_text_without_a_tree() {
+    if proxied() {
+        return;
+    }
+    let (s, route, room, _obs) = setup_search("search-quote-lines", MAIN);
+    let base = s.mock.url();
+    let quote = format!("{base}/channel/x?msg=abc");
+    let raw = |id: &str, text: &str| {
+        let mut m = message(MAIN, id, T0, ("u-bob", "bob"), text);
+        m["attachments"] =
+            json!([{"message_link": quote, "text": "quoted", "author_name": "carol"}]);
+        m
+    };
+    route.push(page_of(vec![
+        raw("r-hello", &format!("[ ]({quote})\nhello")),
+        raw("r-only", &format!("[ ]({quote})\n")),
+        raw("r-later", &format!("hello [ ]({quote})\n")),
+    ]));
+    let page = search(&room, "x", 0).unwrap();
+    let text = |id: &str| {
+        page.hits
+            .iter()
+            .find(|h| h.message_id == id)
+            .unwrap()
+            .text
+            .clone()
+    };
+    assert_eq!(text("r-hello"), "hello");
+    assert_eq!(text("r-only"), "");
+    assert_eq!(text("r-later"), format!("hello [ ]({quote})"));
+}

@@ -2689,6 +2689,26 @@ pub static READ_RECEIPT: Profile = Profile {
     pruned: None,
 };
 
+/// `RoomRole` (`channels.roles` / `groups.roles`): a holder of room roles.
+/// Its name and user name are member-set; an over-long id empties the
+/// reference.
+pub static ROOM_ROLE_TABLE: Table = Table {
+    name: "ROOM_ROLE",
+    model: "RoomRole",
+    rules: &[
+        r("u", "u", Class::Object(&USER_REF), 0, Slot::Req),
+        r("roles", "roles", Class::List(&ROLES), 0, Slot::Lenient),
+    ],
+};
+
+pub static ROOM_ROLE: Profile = Profile {
+    name: "ROOM_ROLE",
+    table: &ROOM_ROLE_TABLE,
+    budget: 16 << 10,
+    shares: &[],
+    pruned: None,
+};
+
 /// Participants of a joinable call kept (the server sends at most 2).
 pub const MAX_JOINABLE_PARTICIPANTS: usize = 8;
 

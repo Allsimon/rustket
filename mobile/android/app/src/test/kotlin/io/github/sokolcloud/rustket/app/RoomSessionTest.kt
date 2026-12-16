@@ -5,6 +5,13 @@ import io.github.sokolcloud.rustket.ffi.Delivery
 import io.github.sokolcloud.rustket.ffi.ErrorInfo
 import io.github.sokolcloud.rustket.ffi.ErrorKind
 import io.github.sokolcloud.rustket.ffi.FfiException
+import io.github.sokolcloud.rustket.ffi.FilesPage
+import io.github.sokolcloud.rustket.ffi.FilesQuery
+import io.github.sokolcloud.rustket.ffi.LinkTarget
+import io.github.sokolcloud.rustket.ffi.MembersPage
+import io.github.sokolcloud.rustket.ffi.MembersQuery
+import io.github.sokolcloud.rustket.ffi.MessageListKind
+import io.github.sokolcloud.rustket.ffi.RoomDetails
 import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.MessageAction
 import io.github.sokolcloud.rustket.ffi.MessagePlace
@@ -181,6 +188,72 @@ class FakeRoom : RoomHandle {
         calls += "join:" + (if (code == null) "-" else "code")
         check()
         joinAnswer(code)
+    }
+
+    /** What `details` answers (each call; may throw or wait); every call is recorded as "details". */
+    var detailsAnswer: suspend () -> RoomDetails = { roomDetails() }
+
+    override suspend fun details(): RoomDetails {
+        calls += "details"
+        check()
+        return detailsAnswer()
+    }
+
+    /** What `message_list` answers; every call is recorded as "list:<kind>|<offset>". */
+    var listAnswer: suspend (MessageListKind, UInt) -> SearchPage = { _, _ -> SearchPage(emptyList(), null) }
+
+    override suspend fun messageList(kind: MessageListKind, offset: UInt): SearchPage {
+        calls += "list:$kind|$offset"
+        check()
+        return listAnswer(kind, offset)
+    }
+
+    /** What `files` answers; every call is recorded as "files:<kind>|<offset>" (never the text). */
+    var filesAnswer: suspend (FilesQuery) -> FilesPage = { FilesPage(emptyList(), null) }
+
+    override suspend fun files(query: FilesQuery): FilesPage {
+        calls += "files:${query.kind}|${query.offset}"
+        check()
+        return filesAnswer(query)
+    }
+
+    /** What `members` answers; every call is recorded as "members:<offset>". */
+    var membersAnswer: suspend (MembersQuery) -> MembersPage = { MembersPage(emptyList(), 0u, null) }
+
+    override suspend fun members(query: MembersQuery): MembersPage {
+        calls += "members:${query.offset}"
+        check()
+        return membersAnswer(query)
+    }
+
+    /** What the room's actions do (each call; may throw or wait); recorded as "favorite:<on>", "hide", "leave". */
+    var actionAnswer: suspend (String) -> Unit = {}
+
+    override suspend fun setFavorite(on: Boolean) {
+        calls += "favorite:$on"
+        check()
+        actionAnswer("favorite:$on")
+    }
+
+    override suspend fun hide() {
+        calls += "hide"
+        check()
+        actionAnswer("hide")
+    }
+
+    override suspend fun leave() {
+        calls += "leave"
+        check()
+        actionAnswer("leave")
+    }
+
+    /** What `quote_target` answers; every call is recorded as "quote target:<id>|<quoted>". */
+    var quoteTargetAnswer: suspend (String, String) -> LinkTarget? = { _, _ -> null }
+
+    override suspend fun quoteTarget(id: String, quotedId: String): LinkTarget? {
+        calls += "quote target:$id|$quotedId"
+        check()
+        return quoteTargetAnswer(id, quotedId)
     }
 
     override fun detach() {

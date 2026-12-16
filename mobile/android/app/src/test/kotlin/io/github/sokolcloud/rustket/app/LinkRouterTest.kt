@@ -48,11 +48,19 @@ class LinkRouterTest {
 
     @Test
     fun aRoomLinkSelectsTheAccountAndIsKept() {
-        val r = route(LinkOutcome.OpenRoom("s1", "R1", "channel/general"))
+        val r = route(LinkOutcome.OpenRoom("s1", "R1", "channel/general", null))
         assertEquals("s1", r.select)
         assertEquals(RoomRequest("s1", "R1", "channel/general"), r.room)
         // The room itself opens once the list has it; nothing to tell before.
         assertNull(r.message)
+    }
+
+    @Test
+    fun aRoomLinksMessageGoesWithItsRequest() {
+        val r = route(LinkOutcome.OpenRoom("s1", "R1", null, "M1"))
+        assertEquals(RoomRequest("s1", "R1", null, messageId = "M1"), r.room)
+        // Never the link's values in a log line.
+        assertFalse(r.room.toString().contains("M1") || r.room.toString().contains("R1"))
     }
 
     @Test

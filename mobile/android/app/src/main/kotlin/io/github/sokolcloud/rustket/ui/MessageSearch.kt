@@ -64,8 +64,9 @@ import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.KindIcon
 import io.github.sokolcloud.rustket.app.MessageSearch
 import io.github.sokolcloud.rustket.app.MessageSearchRules
-import io.github.sokolcloud.rustket.app.MessageSearchState
 import io.github.sokolcloud.rustket.app.OpenRoom
+import io.github.sokolcloud.rustket.app.PagedState
+import io.github.sokolcloud.rustket.app.Pager
 import io.github.sokolcloud.rustket.app.RoomScreenState
 import io.github.sokolcloud.rustket.app.Screen
 import io.github.sokolcloud.rustket.app.SearchFooter
@@ -166,6 +167,15 @@ private fun MessageSearchField(m: MessageSearch) {
 fun MessageSearchScreen(core: AppCore, entry: AccountEntry, screen: Screen.Search, padding: PaddingValues) {
     val model by core.messageSearch.collectAsStateWithLifecycle()
     val m = model?.takeIf { it.key == screen.room } ?: return
+    HitsList(core, entry, m, str(R.string.room_panel_no_results), padding) { hit -> core.openSearchHit(screen.room, hit) }
+}
+
+/**
+ * The hits of [m] (the room's search, or one of its message lists): pages loaded when the end is
+ * reached, the hint, [nothing] or a failure in their place; a tap shows a hit where it lives ([open]).
+ */
+@Composable
+fun HitsList(core: AppCore, entry: AccountEntry, m: MessageSearch, nothing: String, padding: PaddingValues, open: (SearchHit) -> Unit) {
     val state by m.state.collectAsStateWithLifecycle()
     // The place is kept by the model (a rotation, the return from a hit); the list's state lives in this composition.
     val listState = remember(m) { LazyListState(m.position.first, m.position.second) }
@@ -179,17 +189,7 @@ fun MessageSearchScreen(core: AppCore, entry: AccountEntry, screen: Screen.Searc
             m.topShown = state.query
         }
     }
-    // The end reached by the list on screen: the next page, once per reach (the model asks each
-    // offset once). Judged on a layout of the hits shown, never on one from before they came. What
-    // is emitted is what to ask (the text's query and its next offset), so that a page that added
-    // no hit still leads to the next one.
-    LaunchedEffect(m, listState) {
-        snapshotFlow {
-            val info = listState.layoutInfo
-            val s = state
-            if (MessageSearchRules.reached(s, info.visibleItemsInfo.lastOrNull()?.index, info.totalItemsCount)) s.query to s.nextOffset else null
-        }.filterNotNull().distinctUntilChanged().collect { m.reachedEnd() }
-    }
+    PagingEffect(m, listState)
     val formats = rememberRoomFormats()
     LazyColumn(
         state = listState,
@@ -200,21 +200,41 @@ fun MessageSearchScreen(core: AppCore, entry: AccountEntry, screen: Screen.Searc
             .imePadding(),
     ) {
         items(state.hits, key = { it.messageId }) { hit ->
-            HitRow(entry.serverId, hit, formats, core.clock) { core.openSearchHit(screen.room, hit) }
+            HitRow(entry.serverId, hit, formats, core.clock) { open(hit) }
         }
         // Not keyed: a list that holds only this line keeps no place on it.
-        item { HitsEnd(m, state) }
+        item { PagedEnd(m, state, nothing) }
     }
 }
 
+/**
+ * The end reached by [listState] (the rows of [m], then one end line): the next page, once per
+ * reach (the model asks each offset once). Judged on a layout of the rows shown, never on one
+ * from before they came. What is emitted is what to ask (the query and its next offset), so that
+ * a page that added no row still leads to the next one.
+ */
 @Composable
-private fun HitsEnd(m: MessageSearch, state: MessageSearchState) {
+fun <T> PagingEffect(m: Pager<T>, listState: LazyListState) {
+    // The collected state, read inside the snapshot: a change of the list's state runs it again, as a layout does.
+    val state = m.state.collectAsStateWithLifecycle()
+    LaunchedEffect(m, listState) {
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val s = state.value
+            if (MessageSearchRules.reached(s, info.visibleItemsInfo.lastOrNull()?.index, info.totalItemsCount)) s.query to s.nextOffset else null
+        }.filterNotNull().distinctUntilChanged().collect { m.reachedEnd() }
+    }
+}
+
+/** The line after a paged list's rows: the hint, progress, [nothing], a failure with Retry. */
+@Composable
+fun <T> PagedEnd(m: Pager<T>, state: PagedState<T>, nothing: String) {
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     when (MessageSearchRules.footer(state)) {
         SearchFooter.HINT -> QuietLine(str(R.string.room_panel_search_hint))
         SearchFooter.LOADING -> LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
         SearchFooter.MORE -> FindAsking()
-        SearchFooter.NOTHING -> QuietLine(str(R.string.room_panel_no_results))
+        SearchFooter.NOTHING -> QuietLine(nothing)
         SearchFooter.FAILED -> {
             val e = state.error ?: return
             Column(

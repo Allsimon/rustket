@@ -22,7 +22,7 @@ use rustket_ui::widget::{
     ellipsis, icon_button_with, popover, popover_menu, presence_dot,
 };
 
-use super::panel::common::{self, RoomAction};
+use super::panel::common::{self, RoomAction, RoomActionView};
 use super::{Action, Effect, UpdateCtx, ViewCtx, panel};
 use crate::error::Res;
 

@@ -1345,6 +1345,7 @@ impl RoomMenu {
         };
         let mut v: Vec<MenuEntry<Message>> = Vec::new();
         if let Some(fav) = self.favorite {
+            use crate::room::panel::common::RoomActionView as _;
             let a = crate::room::panel::common::RoomAction::Favorite(!fav);
             v.push(
                 MenuItem::new(a.label(), act(RoomAct::Favorite(!fav)))

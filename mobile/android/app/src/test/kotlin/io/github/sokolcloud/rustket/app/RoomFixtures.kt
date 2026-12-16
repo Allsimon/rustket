@@ -13,6 +13,8 @@ import io.github.sokolcloud.rustket.ffi.MessageBody
 import io.github.sokolcloud.rustket.ffi.MessageRow
 import io.github.sokolcloud.rustket.ffi.ReactionStub
 import io.github.sokolcloud.rustket.ffi.RichText
+import io.github.sokolcloud.rustket.ffi.RoomActions
+import io.github.sokolcloud.rustket.ffi.RoomDetails
 import io.github.sokolcloud.rustket.ffi.RoomHeader
 import io.github.sokolcloud.rustket.ffi.RoomKind
 import io.github.sokolcloud.rustket.ffi.RoomReading
@@ -95,9 +97,10 @@ fun header(
     uploadMaxBytes: ULong? = null,
     join: JoinOffer? = null,
     canReact: Boolean = true,
+    detailsDigest: ULong = 0u,
 ) = RoomHeader(
     "room", RoomKind.Channel, "https://chat.example.com/avatar/room/R", null, send, canReact, null, threads, threadsUnread, unreadThreads,
-    upload, uploadMaxBytes, join,
+    upload, uploadMaxBytes, join, detailsDigest,
 )
 
 fun timeline(
@@ -114,3 +117,24 @@ fun timeline(
     thread: ThreadInfo? = null,
     unreadThreads: List<String> = emptyList(),
 ) = TimelineSnapshot("R", epoch, 1u, header(send, unreadThreads), rows.toList(), more, loading, loaded, error, divider, null, reading, firstUnread, thread)
+
+fun roomDetails(
+    name: String = "room",
+    kind: RoomKind = RoomKind.Channel,
+    roomName: String = name,
+    topic: String? = null,
+    announcement: String? = null,
+    description: String? = null,
+    memberCount: ULong? = 3u,
+    readOnly: Boolean = false,
+    archived: Boolean = false,
+    encrypted: Boolean = false,
+    broadcast: Boolean = false,
+    joined: Boolean = true,
+    favorite: Boolean = false,
+    dmUsername: String? = null,
+    actions: RoomActions = RoomActions(favorite = true, hide = true, leave = true),
+) = RoomDetails(
+    "R", name, roomName, kind, "https://chat.example.com/avatar/room/R", topic, announcement, description, memberCount,
+    readOnly, archived, encrypted, broadcast, joined, favorite, dmUsername, actions,
+)

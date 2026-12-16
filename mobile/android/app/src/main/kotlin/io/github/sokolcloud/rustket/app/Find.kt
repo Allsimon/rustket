@@ -29,12 +29,13 @@ sealed interface FoundLine {
     /** The title shown (and the "Opening…" screen's). */
     val title: String
 
-    /** A person without a direct room in the list: [name] is the full name when the server gives one. */
+    /** A person without a direct room in the list: [name] is the full name when the server gives one; [userId] their card's. */
     data class Person(
         val username: String,
         val name: String?,
         val avatarUrl: String,
         val status: PresenceStatus?,
+        val userId: String = "",
     ) : FoundLine {
         override val key: String get() = "p:$username"
         override val target: AppTarget get() = AppTarget.User(username)
@@ -104,7 +105,7 @@ object FindRules {
         return FindSections(people, rooms, mine)
     }
 
-    fun person(p: FoundPerson) = FoundLine.Person(p.user.username, p.user.name, p.user.avatarUrl, p.user.status)
+    fun person(p: FoundPerson) = FoundLine.Person(p.user.username, p.user.name, p.user.avatarUrl, p.user.status, p.user.userId)
 
     fun room(r: FoundRoom) = FoundLine.Room(r.rid, r.kind, r.title, r.avatarUrl, r.joined, r.hidden, r.archived)
 

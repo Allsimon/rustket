@@ -37,7 +37,10 @@ import io.github.sokolcloud.rustket.app.LinkGate
 import io.github.sokolcloud.rustket.app.NewKind
 import io.github.sokolcloud.rustket.app.OpenNew
 import io.github.sokolcloud.rustket.app.OpenRoom
+import io.github.sokolcloud.rustket.app.OpenPanels
 import io.github.sokolcloud.rustket.app.OpenSearch
+import io.github.sokolcloud.rustket.app.PanelKind
+import io.github.sokolcloud.rustket.app.SavedLayer
 import io.github.sokolcloud.rustket.app.OpenThread
 import io.github.sokolcloud.rustket.app.OpenThreadList
 import io.github.sokolcloud.rustket.app.QuoteDraft
@@ -113,6 +116,17 @@ class MainActivity : ComponentActivity() {
         outState.putString(KEY_ACCOUNT, nav.accountScreen)
         // The rooms under it (opened from inside one another), the oldest first: their ids.
         if (nav.room != null && nav.below.isNotEmpty()) outState.putStringArray(KEY_BELOW, nav.below.map { it.rid }.toTypedArray())
+        // What was over each of them: the screens of its details by kind, its search and its text.
+        nav.below.forEachIndexed { i, room ->
+            val layer = nav.layers.firstOrNull { it.room == room } ?: return@forEachIndexed
+            layer.panels?.let { putPanels(outState, "$KEY_BELOW.$i.", it) }
+            layer.search?.let { search ->
+                outState.putBoolean("$KEY_BELOW.$i.$SEARCH_FRONT", search.front)
+                outState.putString("$KEY_BELOW.$i.$SEARCH_TEXT", layer.searchText.orEmpty())
+            }
+        }
+        // The screens of the room's details over it, by kind.
+        nav.panels?.let { putPanels(outState, "nav.", it) }
         // The thread over the room: the message it was opened by, and the thread's own id.
         outState.putString(KEY_THREAD, nav.thread?.id)
         outState.putString(KEY_THREAD_TMID, nav.thread?.tmid)
@@ -153,6 +167,24 @@ class MainActivity : ComponentActivity() {
             putQuotes(outState, THREAD, core.threadQuotes(t))
             putEdit(outState, THREAD, core.threadEdit(t))
         }
+    }
+
+    private fun putPanels(outState: Bundle, prefix: String, panels: OpenPanels) {
+        outState.putStringArray("$prefix$PANELS", panels.kinds.map { it.name }.toTypedArray())
+        outState.putBoolean("$prefix$PANELS_FRONT", panels.front)
+    }
+
+    private fun readPanels(state: Bundle, prefix: String, room: OpenRoom): OpenPanels? {
+        val kinds = state.getStringArray("$prefix$PANELS")?.mapNotNull { k -> PanelKind.entries.firstOrNull { it.name == k } }.orEmpty()
+        if (kinds.isEmpty()) return null
+        return OpenPanels(room.serverId, room.rid, kinds, state.getBoolean("$prefix$PANELS_FRONT", true))
+    }
+
+    private fun readLayers(state: Bundle, server: String, below: List<String>): List<SavedLayer> = below.mapIndexedNotNull { i, rid ->
+        val room = OpenRoom(server, rid)
+        val panels = readPanels(state, "$KEY_BELOW.$i.", room)
+        val search = if (state.containsKey("$KEY_BELOW.$i.$SEARCH_FRONT")) OpenSearch(server, rid, state.getBoolean("$KEY_BELOW.$i.$SEARCH_FRONT")) else null
+        if (panels == null && search == null) null else SavedLayer(room, panels, search, state.getString("$KEY_BELOW.$i.$SEARCH_TEXT"))
     }
 
     private fun putQuotes(outState: Bundle, prefix: String, all: List<QuoteDraft>) {
@@ -209,6 +241,8 @@ class MainActivity : ComponentActivity() {
                 null
             },
             searchText = state.getString(KEY_SEARCH_TEXT),
+            panels = if (server != null && rid != null) readPanels(state, "nav.", OpenRoom(server, rid)) else null,
+            layers = if (server != null && rid != null) readLayers(state, server, state.getStringArray(KEY_BELOW).orEmpty().toList()) else emptyList(),
         )
     }
 
@@ -339,6 +373,11 @@ private const val KEY_ACCOUNT = "nav.account"
 private const val KEY_BELOW = "nav.below"
 private const val KEY_SEARCH_FRONT = "nav.search.front"
 private const val KEY_SEARCH_TEXT = "nav.search.text"
+// Under "nav." for the room on screen, "nav.below.<i>." for a room under it.
+private const val PANELS = "panels"
+private const val PANELS_FRONT = "panels.front"
+private const val SEARCH_FRONT = "search.front"
+private const val SEARCH_TEXT = "search.text"
 private const val KEY_THREAD = "nav.thread"
 private const val KEY_THREAD_TMID = "nav.thread.tmid"
 private const val KEY_THREAD_LIST = "nav.thread_list"

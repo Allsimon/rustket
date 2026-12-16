@@ -170,6 +170,67 @@ pub(crate) fn label(s: &str, max_chars: usize) -> String {
     out
 }
 
+/// `s` as plain text that keeps its line breaks (a room's description, a
+/// user's bio): bidi and other control characters removed, each line's runs
+/// of white space collapsed to one space and trimmed, empty lines between
+/// lines kept as one, none at the ends; at most `max_chars` characters (the
+/// line breaks counted), the last of them `…` when it was cut. It reads at
+/// most `16 * max_chars` bytes of `s`, as [`label`]; what lies past that
+/// counts as cut.
+pub(crate) fn paragraphs(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let read = max_chars.saturating_mul(16);
+    let mut cut = s.len() > read;
+    let head = if cut { cut_at(s, read) } else { s };
+    let mut out = String::new();
+    let mut count = 0;
+    // Line ends since the last line that showed something.
+    let mut breaks = 0usize;
+    'lines: for line in head.split('\n') {
+        let mut shown = false;
+        for word in line.split_whitespace() {
+            let mut chars = word
+                .chars()
+                .filter(|c| !is_bidi_control(*c) && !c.is_control())
+                .peekable();
+            if chars.peek().is_none() {
+                continue;
+            }
+            let sep = match (out.is_empty(), shown, breaks) {
+                (true, _, _) => "",
+                (false, true, _) => " ",
+                (false, false, 0 | 1) => "\n",
+                (false, false, _) => "\n\n",
+            };
+            shown = true;
+            for c in sep.chars().chain(chars) {
+                if count == max_chars {
+                    cut = true;
+                    break 'lines;
+                }
+                out.push(c);
+                count += 1;
+            }
+        }
+        if shown {
+            breaks = 1;
+        } else if !out.is_empty() {
+            breaks += 1;
+        }
+    }
+    if cut && !out.is_empty() {
+        if count == max_chars {
+            out.pop();
+        }
+        let kept = out.trim_end().len();
+        out.truncate(kept);
+        out.push('…');
+    }
+    out
+}
+
 /// `s` cut to at most `max` bytes, at a character boundary.
 pub(crate) fn cut_at(s: &str, max: usize) -> &str {
     if s.len() <= max {
@@ -338,5 +399,23 @@ mod tests {
                 text: LocalizedText::new("rooms.favorites")
             }
         );
+    }
+
+    #[test]
+    fn paragraphs_keep_their_line_breaks_and_are_bounded() {
+        assert_eq!(
+            paragraphs("  one\u{202E}  two \r\n\n\n\tthree\u{7}\nfour  \n\n", 100),
+            "one two\n\nthree\nfour"
+        );
+        assert_eq!(paragraphs(" \n\u{2066} \n", 100), "");
+        assert_eq!(paragraphs("abcdef", 4), "abc…");
+        // A line break at the cut is not left before the `…`.
+        assert_eq!(paragraphs("abc\ndef", 5), "abc…");
+        let huge = "word ".repeat(1 << 20);
+        let p = paragraphs(&huge, 2000);
+        assert_eq!(p.chars().count(), 2000);
+        assert!(p.ends_with('…'));
+        // White space alone past what it reads is nothing shown.
+        assert_eq!(paragraphs(&" ".repeat(1 << 20), 10), "");
     }
 }

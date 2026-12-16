@@ -3,56 +3,16 @@
 
 pub use rocketchat::models::FileItem;
 pub use rocketchat::models::admin::CustomSound;
-use rocketchat::models::{
-    Message, Paginated, Room, RoomType, Subscription, UserRef, UserSummary, lenient,
-};
-use rocketchat::rest::{Query, RoomMembersOptions};
+use rocketchat::models::{Message, Paginated, Room, RoomType, Subscription, lenient};
+use rocketchat::rest::Query;
 use rocketchat::{RcDate, RestClient, Result};
+pub use rustket_core::room_details::{
+    FILE_TYPES, MessageList, PAGE, RoomRole, files, members, message_list, prefix, room_roles,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// Page size of every list in the panel.
-pub const PAGE: u64 = 25;
-
-/// Type-specific endpoint prefix (`channels`, `groups`, `im`).
-pub fn prefix(t: RoomType) -> &'static str {
-    match t {
-        RoomType::Private => "groups",
-        RoomType::Direct => "im",
-        _ => "channels",
-    }
-}
-
 // ---- lists ---------------------------------------------------------------
-
-/// `rooms.membersOrderedByRole` (owners, moderators, then the rest) rejects
-/// direct rooms, which use `im.members` (the web's `useMembersList`). The
-/// online filter is `status=online` only, like the web.
-pub async fn members(
-    rest: RestClient,
-    t: RoomType,
-    rid: String,
-    filter: String,
-    online_only: bool,
-    offset: u64,
-) -> Result<Paginated<UserSummary>> {
-    let filter = filter.trim();
-    let opts = RoomMembersOptions {
-        offset: Some(offset),
-        count: Some(PAGE),
-        filter: (!filter.is_empty()).then(|| filter.to_owned()),
-        status: if online_only {
-            vec!["online".into()]
-        } else {
-            Vec::new()
-        },
-    };
-    if t == RoomType::Direct {
-        rest.im_members(&rid, &opts).await
-    } else {
-        rest.room_members(&rid, &opts).await
-    }
-}
 
 /// Filter of `chat.getThreadsList`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -93,27 +53,6 @@ pub async fn threads(
     .await
 }
 
-/// Which message list (`chat.get*Messages`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MessageList {
-    Pinned,
-    Starred,
-    Mentions,
-}
-
-pub async fn message_list(
-    rest: RestClient,
-    rid: String,
-    which: MessageList,
-    offset: u64,
-) -> Result<Paginated<Message>> {
-    match which {
-        MessageList::Pinned => rest.get_pinned(&rid, offset, PAGE).await,
-        MessageList::Starred => rest.get_starred(&rid, offset, PAGE).await,
-        MessageList::Mentions => rest.get_mentioned(&rid, offset, PAGE).await,
-    }
-}
-
 /// `chat.search` has no total: a full page means there may be more.
 pub async fn search(
     rest: RestClient,
@@ -144,37 +83,6 @@ fn search_page(page: Paginated<Message>, offset: u64) -> Paginated<Message> {
         dropped: page.dropped,
         items: page.items,
     }
-}
-
-/// `typeGroup` filter values of the files list (`None` = all).
-pub const FILE_TYPES: [Option<&str>; 6] = [
-    None,
-    Some("image"),
-    Some("video"),
-    Some("audio"),
-    Some("text"),
-    Some("application"),
-];
-
-/// `channels.files` / `groups.files` / `im.files`.
-pub async fn files(
-    rest: RestClient,
-    t: RoomType,
-    rid: String,
-    type_group: Option<&'static str>,
-    name: String,
-    offset: u64,
-) -> Result<Paginated<FileItem>> {
-    let name = name.trim();
-    rest.room_files(
-        t,
-        &rid,
-        type_group,
-        (!name.is_empty()).then_some(name),
-        offset,
-        PAGE,
-    )
-    .await
 }
 
 // ---- notification preferences ----------------------------------------------
@@ -495,29 +403,6 @@ pub async fn set_archived(rest: RestClient, rid: String, archived: bool) -> Resu
 }
 
 // ---- members / user actions --------------------------------------------------------
-
-/// A room role holder (`channels.roles` / `groups.roles`).
-#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
-#[serde(default)]
-pub struct RoomRole {
-    pub u: UserRef,
-    pub roles: Vec<String>,
-}
-
-pub async fn room_roles(rest: RestClient, t: RoomType, rid: String) -> Result<Vec<RoomRole>> {
-    if t == RoomType::Direct {
-        return Ok(Vec::new());
-    }
-    let mut v: Value = rest
-        .get(
-            &format!("{}.roles", prefix(t)),
-            &Query::new().push("roomId", &rid),
-        )
-        .await?;
-    Ok(lenient::vec_from_value(
-        v.get_mut("roles").map(Value::take).unwrap_or_default(),
-    ))
-}
 
 /// A room role a member can be given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -881,43 +766,6 @@ mod tests {
                 "GET /api/v1/custom-sounds.list?count=100&offset=0 HTTP/1.1",
             ]
         );
-    }
-
-    /// Members and files are read one record at a time: a member or a file
-    /// past the element cap is left out of its page alone (a whole-body
-    /// read keeps it), and the page keeps the server's numbers.
-    #[tokio::test]
-    async fn panel_lists_read_one_record_at_a_time() {
-        let pad = "p".repeat(20_000);
-        let user = |id: &str| json!({"_id": id, "username": id, "name": id, "status": "online"});
-        let mut heavy = user("heavy");
-        heavy["pad"] = json!(pad);
-        let m = json!({"members": [user("u1"), heavy, user("u3")],
-                       "count": 3, "offset": 0, "total": 7, "success": true})
-        .to_string();
-        let file = |id: &str| json!({"_id": id, "name": format!("{id}.txt"), "size": 3});
-        let mut heavy = file("heavy");
-        heavy["pad"] = json!(pad);
-        let f = json!({"files": [file("f1"), heavy, json!(5), file("f4")],
-                       "count": 4, "offset": 0, "total": 9, "success": true})
-        .to_string();
-        let (rest, server) = serve(vec![m.clone(), m, f]).await;
-        for t in [RoomType::Channel, RoomType::Direct] {
-            let p = members(rest.clone(), t, "R".into(), String::new(), false, 0)
-                .await
-                .unwrap();
-            let ids: Vec<&str> = p.items.iter().map(|u| u.id.as_str()).collect();
-            assert_eq!(ids, ["u1", "u3"], "{t:?}");
-            assert_eq!((p.raw_len, p.refused, p.total), (3, 1, 7));
-        }
-        let p = files(rest, RoomType::Channel, "R".into(), None, String::new(), 0)
-            .await
-            .unwrap();
-        let ids: Vec<&str> = p.items.iter().map(|f| f.id.as_str()).collect();
-        assert_eq!(ids, ["f1", "f4"]);
-        assert_eq!((p.raw_len, p.refused, p.dropped), (4, 1, 1));
-        assert!(p.has_more());
-        server.await.unwrap();
     }
 
     #[test]

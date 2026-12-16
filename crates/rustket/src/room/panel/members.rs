@@ -3,9 +3,10 @@
 
 use iced::widget::{column, container, row, scrollable, text};
 use iced::{Alignment, Element, Length};
-use rocketchat::models::{Paginated, RoomType, UserStatus, UserSummary};
+use rocketchat::models::{Paginated, RoomType, UserSummary};
 use rust_i18n::t;
 use rustket_core::permissions;
+use rustket_core::room_details;
 use rustket_ui::icon::Icon;
 use rustket_ui::style;
 use rustket_ui::theme::{SPACE_1, SPACE_2, SPACE_3, SPACE_4, TEXT_BODY, TEXT_CAPTION, font_medium};
@@ -174,12 +175,7 @@ impl Members {
                 for u in &self.list.items {
                     let username = u.username.clone().unwrap_or_default();
                     let name = common::user_display(ws, use_real, &username, u.name.as_deref());
-                    let status = ws
-                        .presence()
-                        .get(&u.id)
-                        .map(|p| p.status)
-                        .or(u.status)
-                        .unwrap_or(UserStatus::Offline);
+                    let status = room_details::user_status(ws, &u.id, u.status);
                     let mut line = row![
                         common::user_avatar(ctx, &username, &name, 32.0),
                         column![
@@ -198,7 +194,7 @@ impl Members {
                     .spacing(SPACE_3)
                     .align_y(Alignment::Center);
                     for r in u.roles.iter().flatten() {
-                        if matches!(r.as_str(), "owner" | "moderator" | "leader") {
+                        if room_details::member_row_role(r) {
                             line = line.push(chip(common::role_label(r), ChipKind::Primary));
                         }
                     }

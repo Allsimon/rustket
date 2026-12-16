@@ -6,6 +6,7 @@ import io.github.sokolcloud.rustket.await
 import io.github.sokolcloud.rustket.ffi.Account
 import io.github.sokolcloud.rustket.ffi.AccountPhase
 import io.github.sokolcloud.rustket.ffi.FfiException
+import io.github.sokolcloud.rustket.ffi.LinkTarget
 import io.github.sokolcloud.rustket.ffi.MessagePlace
 import io.github.sokolcloud.rustket.ffi.NameCheck
 import io.github.sokolcloud.rustket.ffi.NewRoom
@@ -314,5 +315,73 @@ class ShowCoreTest {
         job.join()
         assertTrue(fake.calls.none { it.startsWith("reveal:") })
         assertNull(core.nav.value.room)
+    }
+
+    @Test
+    fun aQuoteOfAnotherRoomsMessageOpensThatRoomAndShowsItThere() = runBlocking<Unit> {
+        val id = signedIn()
+        core.openTarget(id, AppTarget.Room("A"), "A")
+        val a = onScreen(id, "A")
+        val fake = room("A")
+        fake.publish(timeline(message("m", 5)))
+        a.view.await("view") { it.messages == 1 }
+        // The facade says where the quoted message lives: room B.
+        val gate = CompletableDeferred<LinkTarget?>()
+        fake.quoteTargetAnswer = { _, _ -> gate.await() }
+        room("B").locateAnswer = { MessagePlace(null, 7) }
+        val job = core.showQuote(a, "m", "q")
+        waitUntil("asked the row's handle") { "quote target:m|q" in fake.calls }
+        gate.complete(LinkTarget(RoomTarget.Room("B"), "q"))
+        val b = onScreen(id, "B")
+        job.join()
+        b.scroll.await("scrolled to") { it != null }
+        waitUntil("revealed") { "reveal:q|7" in room("B").calls }
+        assertEquals(listOf("locate:q", "reveal:q|7"), room("B").calls.filter { it.startsWith("locate:") || it.startsWith("reveal:") })
+        // Over A: Back returns there; A was never asked to locate the quote.
+        assertEquals(listOf(RoomLayer(OpenRoom(id, "A"))), core.nav.value.below)
+        assertTrue(fake.calls.none { it.startsWith("locate:") })
+    }
+
+    @Test
+    fun aQuoteWithoutATargetIsLookedForInItsRoomWithItsOwnSentence() = runBlocking<Unit> {
+        val id = signedIn()
+        core.openTarget(id, AppTarget.Room("A"), "A")
+        val a = onScreen(id, "A")
+        val fake = room("A")
+        fake.publish(timeline(message("m", 5), message("q", 4)))
+        a.view.await("view") { it.messages == 2 }
+        fake.locateAnswer = { MessagePlace(null, 4) }
+        core.showQuote(a, "m", "q").join()
+        a.scroll.await("scrolled to") { it != null }
+        waitUntil("revealed") { "reveal:q|4" in fake.calls }
+        assertEquals(listOf("quote target:m|q", "locate:q", "reveal:q|4"), fake.calls.filter { it.startsWith("quote target:") || it.startsWith("locate:") || it.startsWith("reveal:") })
+        // Not found here: the quote's own sentence (the target's case says the link's).
+        fake.locateAnswer = { throw FfiException.Refused(Refusal.MESSAGE_GONE) }
+        core.showQuote(a, "m", "z").join()
+        assertTrue(core.messages.value.any { it.text == text("mobile.show.quote_not_found") })
+        assertEquals(OpenRoom(id, "A"), core.nav.value.room)
+    }
+
+    @Test
+    fun aRoomLinksMessageIsShownOnceItsRoomIsOpen() = runBlocking<Unit> {
+        val id = signedIn()
+        core.openTarget(id, AppTarget.Room("A"), "A")
+        onScreen(id, "A")
+        val gate = CompletableDeferred<MessagePlace>()
+        room("B").locateAnswer = { gate.await() }
+        // A rocketchat://room link whose room the list lacks, naming message x.
+        core.openLinkTarget(id, AppTarget.Room("B"), "x")
+        val b = onScreen(id, "B")
+        // A link replaces what was over the list.
+        assertTrue(core.nav.value.below.isEmpty())
+        waitUntil("located") { "locate:x" in room("B").calls }
+        gate.complete(MessagePlace(null, 9))
+        b.scroll.await("scrolled to") { it != null }
+        waitUntil("revealed") { "reveal:x|9" in room("B").calls }
+        assertEquals(listOf("reveal:x|9"), room("B").calls.filter { it.startsWith("reveal:") })
+        // Without a message: the room only.
+        core.openLinkTarget(id, AppTarget.Room("C"), null)
+        onScreen(id, "C")
+        assertTrue(room("C").calls.none { it.startsWith("locate:") || it.startsWith("reveal:") })
     }
 }

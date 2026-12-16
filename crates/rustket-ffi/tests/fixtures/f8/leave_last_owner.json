@@ -1,0 +1,1 @@
+{"success":false,"error":"You are the last owner. Please set new owner before leaving the room. [error-you-are-last-owner]","errorType":"error-you-are-last-owner","details":{"method":"leaveRoom"}}

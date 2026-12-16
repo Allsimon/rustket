@@ -1,0 +1,36 @@
+{
+ "members": [
+  {
+   "_id": "Er3h8XYKahaopbSA7",
+   "username": "alice",
+   "name": "Alice",
+   "_updatedAt": "2026-12-15T17:13:26.365Z",
+   "status": "offline",
+   "subscription": {
+    "_id": "6b217536c303b7948fab7815",
+    "ts": "2026-12-15T17:13:26.358Z",
+    "roles": [
+     "owner"
+    ]
+   },
+   "roles": [
+    "owner"
+   ]
+  },
+  {
+   "_id": "SLiu9igvh94B9T9Xu",
+   "username": "bob",
+   "name": "Bob",
+   "_updatedAt": "2026-12-15T17:13:26.365Z",
+   "status": "offline",
+   "subscription": {
+    "_id": "6b217536c303b7948fab7816",
+    "ts": "2026-12-15T17:13:26.358Z"
+   }
+  }
+ ],
+ "count": 2,
+ "offset": 0,
+ "total": 2,
+ "success": true
+}

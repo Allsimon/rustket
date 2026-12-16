@@ -610,3 +610,75 @@ fn switch_turned_off_stops_search_and_locate() {
     );
     room.detach();
 }
+
+/// The calls of the room details: with the switch turned off while a
+/// session elsewhere runs, the three reads that ask the server, the user's
+/// card and the three room actions answer `CleartextNotAllowed` and send
+/// nothing. Seen to catch: the check of `details::checks` removed, the one
+/// of `room_actions::step` and the card's (the reviewer's mutants M24, M46,
+/// M47).
+#[cfg(unix)]
+#[test]
+fn switch_turned_off_stops_the_room_details() {
+    use serde_json::json;
+    use support::details::*;
+    use support::rooms::{MAIN, RoomRec, RoomsMock, T0, first_page, iso, open};
+
+    if proxied() || any_proxy() {
+        return;
+    }
+    let mock = MockRc::start();
+    let _rooms = RoomsMock::install(&mock);
+    let list: Vec<serde_json::Value> = ["leave-c", "leave-p", "view-c-room", "view-d-room"]
+        .into_iter()
+        .map(|id| json!({"_id": id, "roles": ["admin", "user"], "_updatedAt": iso(T0)}))
+        .collect();
+    mock.route(
+        "GET",
+        "/api/v1/permissions.listAll",
+        Reply::json(200, json!({"update": list, "remove": [], "success": true})),
+    );
+    let routes = DetailsRoutes::install(&mock);
+    let _actions = ActionRoutes::install(&mock);
+    let rk = start(&dirs("ct-details"));
+    rk.set_allow_cleartext(true);
+    let account = rk
+        .add_server(probe(&rk, elsewhere(&mock)).unwrap())
+        .unwrap();
+    let rec = Recorder::new();
+    account.set_observer(Some(rec.clone()));
+    sign_in(&account, &rec);
+    let obs = RoomRec::new();
+    let room = open(&account, MAIN, &obs).unwrap();
+    obs.wait_timeline("the first page", first_page);
+    routes.members.push(page("members", Vec::new()));
+    assert!(members(&room, "", false, 0).is_ok());
+    rk.set_allow_cleartext(false);
+    let before = mock.requests().len();
+    let refused = |r: Result<(), FfiError>, what: &str| {
+        assert!(
+            matches!(r, Err(FfiError::CleartextNotAllowed { .. })),
+            "{what}: {r:?}"
+        );
+    };
+    refused(members(&room, "", false, 0).map(|_| ()), "members");
+    refused(
+        files(&room, rustket_ffi::FileKind::All, "", 0).map(|_| ()),
+        "files",
+    );
+    refused(
+        message_list(&room, rustket_ffi::MessageListKind::Pinned, 0).map(|_| ()),
+        "message_list",
+    );
+    refused(user_card(&account, "bob", None).map(|_| ()), "user_card");
+    refused(set_favorite(&room, true), "set_favorite");
+    refused(hide(&room), "hide");
+    refused(leave(&room), "leave");
+    let sent: Vec<String> = mock.requests()[before..]
+        .iter()
+        .map(|r| r.path.clone())
+        .filter(|p| !p.contains("subscriptions.read"))
+        .collect();
+    assert!(sent.is_empty(), "{sent:?}");
+    room.detach();
+}

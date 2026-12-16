@@ -85,7 +85,8 @@ internal fun DownloadRing(s: DownloadState.Running, label: String, modifier: Mod
 /**
  * A file card that downloads, opens and plays ([FileCardView]). A long press is the message's
  * ([onLongPress], its menu: reply, react, delete), as anywhere else on the row; the file's own
- * menu (Save to phone, Share, Open with) is on the three-dot button.
+ * menu (Save to phone, Share, Open with) is on the three-dot button, unless [menu] is false (a
+ * card on a sheet: what the menu says would be under it).
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -95,6 +96,7 @@ internal fun FileCard(
     media: MediaContext,
     onLongPress: (() -> Unit)? = null,
     longPressLabel: String? = null,
+    menu: Boolean = true,
 ) {
     val core = media.core
     val actor = rememberFileActor(core, ref, play = if (f.kind == FileKind.VIDEO) {
@@ -167,7 +169,7 @@ internal fun FileCard(
                     }
                     FileLines(f, below, error = failure != null && !player, maxLines = if (player) 1 else 3)
                 }
-                FileMenuButton(actor)
+                if (menu) FileMenuButton(actor)
             }
             // The seek row's place is there from the start (disabled until the sound is ready),
             // so that nothing moves under the finger when a sound starts.

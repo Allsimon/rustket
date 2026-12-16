@@ -240,6 +240,9 @@ class StartCoreTest {
             c1.launch()
             c1.lifecycle.state.await("started") { it == StartState.Started }
             c1.probe(s.url).use { c1.addServer(it) }
+            // The process ends in the background: the suspension writes the config, which a
+            // change only queues for the writer.
+            first.suspend()
             c1.accounts.value.single().serverId
         } finally {
             first.close()

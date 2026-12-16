@@ -1,0 +1,45 @@
+{
+ "messages": [
+  {
+   "_id": "DTxhRCY8BTrz97KRu",
+   "rid": "6b217536c303b7948fab7814",
+   "msg": "pin me",
+   "ts": "2026-12-15T17:13:26.468Z",
+   "u": {
+    "_id": "Er3h8XYKahaopbSA7",
+    "username": "alice",
+    "name": "Alice"
+   },
+   "_updatedAt": "2026-12-15T17:13:26.545Z",
+   "md": [
+    {
+     "type": "PARAGRAPH",
+     "value": [
+      {
+       "type": "PLAIN_TEXT",
+       "value": "pin me"
+      }
+     ]
+    }
+   ],
+   "mentions": [],
+   "channels": [],
+   "urls": [],
+   "pinned": true,
+   "pinnedAt": "2026-12-15T17:13:26.516Z",
+   "pinnedBy": {
+    "_id": "Er3h8XYKahaopbSA7",
+    "username": "alice"
+   },
+   "starred": [
+    {
+     "_id": "Er3h8XYKahaopbSA7"
+    }
+   ]
+  }
+ ],
+ "count": 1,
+ "offset": 0,
+ "total": 1,
+ "success": true
+}

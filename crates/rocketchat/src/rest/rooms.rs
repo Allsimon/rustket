@@ -8,8 +8,8 @@ use super::{Query, RestClient};
 use crate::RcDate;
 use crate::error::{Error, Result};
 use crate::models::{
-    BINDING_PREFERENCE, FileItem, Paginated, RecoveryRefusal, Room, RoomType, ServiceBinding,
-    ServiceFields, ServiceRecovery, Subscription, UpdatedSince, UserSummary,
+    BINDING_PREFERENCE, FileItem, Paginated, RecoveryRefusal, Room, RoomRole, RoomType,
+    ServiceBinding, ServiceFields, ServiceRecovery, Subscription, UpdatedSince, UserSummary,
 };
 
 /// First server version with `POST im.blockUser`.
@@ -442,6 +442,19 @@ impl RestClient {
             .opt("typeGroup", type_group)
             .push("onlyConfirmed", true);
         self.get_list(&format!("{prefix}.files"), &q, "files").await
+    }
+
+    /// The holders of room roles of `rid` (`channels.roles` / `groups.roles`;
+    /// a direct message has none), read one record at a time under
+    /// `bound::ROOM_ROLE`; a holder that is not an object is skipped.
+    pub async fn room_roles(&self, room_type: RoomType, rid: &str) -> Result<Vec<RoomRole>> {
+        let prefix = match room_type {
+            RoomType::Private => "groups",
+            _ => "channels",
+        };
+        let q = Query::new().push("roomId", rid);
+        self.items(self.get_request(&format!("{prefix}.roles"), &q), "roles")
+            .await
     }
 
     /// Number of members of `rid` with one of `status` (`rooms.membersOrderedByRole`

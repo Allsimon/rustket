@@ -327,10 +327,12 @@ async fn handle(app: &Arc<AppShared>, url: &str) -> Routed {
             rid,
             path,
         } => {
+            let message_id = path.as_deref().and_then(deeplink::message_id_from_path);
             return Ok(LinkOutcome::OpenRoom {
                 server_id: server_id.as_str().to_owned(),
                 rid,
                 path,
+                message_id,
             })
             .into();
         }

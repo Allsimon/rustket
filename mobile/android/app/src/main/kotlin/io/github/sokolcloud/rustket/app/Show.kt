@@ -65,6 +65,23 @@ object RevealPlace {
      * list, less when the row would not fit under that, none for a row taller than the list.
      */
     fun gapAbove(viewport: Int, rowSize: Int): Int = minOf(viewport / 4, maxOf(0, viewport - rowSize))
+
+    /**
+     * Where the top of the row shown goes, in pixels below the list's top ([viewport] high): the
+     * gap above it ([gapAbove]), which shrinks as far as needed to show the row's whole height
+     * ([rowSize]), to none for a row as tall as the list or taller, so that the row's start is
+     * always on screen. The unread divider right above the row ([dividerSize], 0 without one)
+     * is part of that gap: it is drawn in it whole when the row still fits under it, never below
+     * the row's start.
+     */
+    fun rowTop(viewport: Int, rowSize: Int, dividerSize: Int): Int =
+        maxOf(0, minOf(maxOf(viewport / 4, dividerSize), viewport - rowSize))
+
+    /**
+     * How far the list scrolls (in the direction of older rows) to bring a row whose top is
+     * [currentTop] pixels below the list's top to [rowTop]: negative moves it up.
+     */
+    fun scroll(viewport: Int, currentTop: Int, rowSize: Int, dividerSize: Int): Int = rowTop(viewport, rowSize, dividerSize) - currentTop
 }
 
 /**
@@ -160,6 +177,28 @@ class ShowChain(private val steps: ShowSteps, private val log: (String) -> Unit)
         // The user went elsewhere meanwhile: nothing more.
         if (steps.onScreen() != room) return
         steps.reveal(room, at.threadId, messageId, at.tsMs)
+    }
+
+    /**
+     * A tap on a quote of a row of [room] ([quotedId]: the quoted message): [target] (`Room.quote_target`
+     * on the handle that shows the row) says first where the message lives when that is not this
+     * room; with an answer it is shown as a tapped link's message (the room opened over the one on
+     * screen), without one in this room ([ShowText.locate]'s quote sentence when it is not there).
+     */
+    suspend fun quote(room: OpenRoom, quotedId: String, target: suspend () -> LinkTarget?) {
+        val found = try {
+            target()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FfiException) {
+            log("show: quote target failed: ${e.javaClass.simpleName}")
+            null
+        }
+        if (found != null) {
+            run(ShowRoom.Target(room.serverId, found.target.app()), found.messageId)
+        } else {
+            run(ShowRoom.Id(room), quotedId, quote = true)
+        }
     }
 
     /** The room of [where] on screen: the one there already, or opened over it. */

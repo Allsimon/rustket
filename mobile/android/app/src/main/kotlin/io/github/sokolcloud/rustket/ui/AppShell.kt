@@ -121,6 +121,7 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
             screen is Screen.ThreadList -> roomState(core, entry, screen.rid)
             // The search's bar names its room.
             screen is Screen.Search -> roomState(core, entry, screen.rid)
+            screen is Screen.Panel -> roomState(core, entry, screen.rid)
             else -> null
         }
 
@@ -139,7 +140,7 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
                             screen !is Screen.AddServer && screen !is Screen.Room && screen !is Screen.Thread &&
                                 screen !is Screen.Opening && screen !is Screen.Directory && screen !is Screen.New &&
                                 screen !is Screen.ThreadList && screen !is Screen.Viewer && screen !is Screen.Video &&
-                                screen !is Screen.Search
+                                screen !is Screen.Search && screen !is Screen.Panel
                         }
                         WorkspaceMenu(core, title, accounts, entry, removable, onRemove = { removing = it.serverId })
                     } else {
@@ -176,6 +177,7 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
                         title = { ThreadListTitle(roomState) },
                     )
                     screen is Screen.Search -> MessageSearchBar(core, screen, roomState)
+                    screen is Screen.Panel -> PanelBar(core, screen)
                     screen is Screen.Opening -> TopAppBar(
                         navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
                         title = { Text(screen.opening.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -238,6 +240,11 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
         }
         val prefs by core.prefs.collectAsStateWithLifecycle()
         val shownPrefs = prefs
+        // The room list's sheet of a room's actions; it closes when the list leaves the screen.
+        if (screen is Screen.Home) RoomSheetHost(core)
+        LaunchedEffect(screen is Screen.Home) { if (screen !is Screen.Home) core.closeRoomSheet() }
+        // A user's card, over the screen it was opened from (a change of the navigation closes it).
+        UserCardHost(core)
         if (prefsOpen && shownPrefs != null && screen is Screen.Home) {
             PrefsSheet(shownPrefs, onChange = core::setPrefs, onDismiss = { prefsOpen = false })
         }
@@ -366,6 +373,7 @@ private fun Body(
         is Screen.Thread -> screen.serverId
         is Screen.ThreadList -> screen.serverId
         is Screen.Search -> screen.serverId
+        is Screen.Panel -> screen.serverId
         is Screen.Account -> screen.serverId
         is Screen.Notices -> screen.serverId
         is Screen.Viewer -> screen.media.serverId
@@ -422,6 +430,7 @@ private fun Screens(
         }
         is Screen.ThreadList -> if (roomState != null && entry != null) ThreadListScreen(core, entry, screen, roomState, padding)
         is Screen.Search -> if (entry != null) MessageSearchScreen(core, entry, screen, padding)
+        is Screen.Panel -> if (entry != null) PanelScreen(core, entry, screen, padding)
         is Screen.Account -> if (entry != null && timed != null) {
             AccountScreen(core, entry, timed, onRemove = { onRemove(entry.serverId) }, scroll = accountScroll, padding = padding)
         }

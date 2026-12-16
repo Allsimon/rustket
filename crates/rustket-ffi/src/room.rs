@@ -10,11 +10,14 @@ use std::sync::{Arc, OnceLock};
 use tokio::sync::oneshot;
 
 use crate::account::actions::ActCmd;
-use crate::account::rooms::RoomCmd;
+use crate::account::rooms::{DetailsCmd, RoomCmd};
 use crate::account::{AccountShared, Cmd, Reply};
 use crate::dto::actions::{MessageAction, WhoReacted};
+use crate::dto::details::{
+    FilesPage, FilesQuery, MembersPage, MembersQuery, MessageListKind, RoomDetails,
+};
 use crate::dto::room_list::RoomKind;
-use crate::dto::search::{MessagePlace, Reveal, SearchPage};
+use crate::dto::search::{LinkTarget, MessagePlace, Reveal, SearchPage};
 use crate::dto::thread_list::ThreadFilter;
 use crate::dto::timeline::{
     RoomClosedReason, RoomHeader, SendAvailability, SendOptions, TimelineSnapshot,
@@ -169,6 +172,21 @@ impl Room {
         runtime::run(async move { rx.await.map_err(|_| FfiError::AccountStopped)? }).await
     }
 
+    /// Sends a room action (`account::rooms::room_actions`) and waits for its
+    /// reply; the action runs on when the caller stops waiting.
+    async fn room_action(
+        &self,
+        action: rustket_core::room_details::RoomAction,
+    ) -> Result<(), FfiError> {
+        let handle = self.handle;
+        self.ask(|reply| RoomCmd::Action {
+            handle,
+            action,
+            reply,
+        })
+        .await
+    }
+
     /// Sends an action on a message ([`ActCmd`]) and waits for its reply.
     async fn act<T: Send + 'static>(
         &self,
@@ -208,6 +226,7 @@ impl Room {
                 upload: UploadAvailability::Blocked,
                 upload_max_bytes: None,
                 join: None,
+                details_digest: 0,
             },
             rows: Vec::new(),
             has_more_before: false,
@@ -803,6 +822,179 @@ impl Room {
         .await
     }
 
+    /// What the room is, as the desktop's room info shows it: its names,
+    /// kind, avatar, topic, announcement and description, member count,
+    /// marks, the favourite mark and the room actions offered now. From what
+    /// the account holds: no request, so it answers at once (also offline).
+    /// On a thread's handle it answers for the thread's room. Read it again
+    /// when the handle's `on_timeline` brings a header whose
+    /// `details_digest` changed (a topic changed elsewhere, a favourite set
+    /// from another client, a member joined). Refused: `UnknownRoom` after
+    /// `detach`. Its texts reach no log line and no `Debug` output.
+    pub async fn details(&self) -> Result<RoomDetails, FfiError> {
+        let handle = self.handle;
+        self.ask(|reply| RoomCmd::Details(DetailsCmd::Details { handle, reply }))
+            .await
+    }
+
+    /// One page of the room's members (`rooms.membersOrderedByRole`, in a
+    /// direct message `im.members`, as the desktop's member list): at most
+    /// 25 from `query.offset`, owners and moderators first; ask the next
+    /// page with the answer's `next_offset`. `query.text` filters by user
+    /// name and name on the server (trimmed; empty for all; debounce
+    /// typing). Open a member's card with `Account.user_card(UserRef::Id {
+    /// user_id }, rid)`. A read: it changes nothing, and cancelling the call (Kotlin)
+    /// stops the request; a sign-out stops it too and answers `NotSignedIn`
+    /// at once. On a thread's handle it lists the thread's room. Refused,
+    /// with nothing asked: `InvalidArgument` for a text longer than 256
+    /// characters (before anything reads it); `UnknownRoom` after `detach`;
+    /// `NotSignedIn`; `NotConnected` without a client (a cleartext server no
+    /// longer allowed, an account signed in while its server was refused;
+    /// a suspension keeps the client); `CleartextNotAllowed`. The server's answers: `Refused { NotAllowed }`
+    /// where it does not let the user see the members (a broadcast room
+    /// without `view-broadcast-member-list`, a room the user may not read);
+    /// `RateLimited` with its wait; the others as for the other actions.
+    /// The text and the names never reach a log line or an error.
+    pub async fn members(&self, query: MembersQuery) -> Result<MembersPage, FfiError> {
+        if crate::dto::find::too_long(&query.text) {
+            return Err(FfiError::invalid_argument(
+                "the text is longer than 256 characters",
+            ));
+        }
+        let handle = self.handle;
+        self.ask(|reply| {
+            RoomCmd::Details(DetailsCmd::Members {
+                handle,
+                query,
+                reply,
+            })
+        })
+        .await
+    }
+
+    /// One page of the room's pinned messages, the messages the user
+    /// starred in it, or the ones that mention the user
+    /// (`chat.getPinnedMessages`, `getStarredMessages`,
+    /// `getMentionedMessages`, as the desktop's panels): at most 25 from
+    /// `offset` (0 for the first), newest first, as the same `SearchPage`
+    /// and `SearchHit`s as `Room.search` (the same bounds and left-out
+    /// messages; `next_offset` counted the same way): list and show them
+    /// the same way (`Room.reveal`). A read as `members` (cancellable, a
+    /// sign-out answers `NotSignedIn` at once, the thread handle's room).
+    /// Refused: `UnknownRoom` after `detach`; `NotSignedIn`;
+    /// `NotConnected`; `CleartextNotAllowed`; the server's answers as for
+    /// `members` (`Refused { NotAllowed }` where it does not let the user
+    /// read the room). An encrypted message's hit has no text.
+    pub async fn message_list(
+        &self,
+        kind: MessageListKind,
+        offset: u32,
+    ) -> Result<SearchPage, FfiError> {
+        let handle = self.handle;
+        self.ask(|reply| {
+            RoomCmd::Details(DetailsCmd::List {
+                handle,
+                kind,
+                offset,
+                reply,
+            })
+        })
+        .await
+    }
+
+    /// One page of the files uploaded to the room (`channels.files`,
+    /// `groups.files`, `im.files`, as the desktop's files list): at most 25
+    /// from `query.offset`, newest first, of one type group
+    /// (`query.kind`) and whose name contains `query.text` (trimmed; empty
+    /// for all). Open a file as the desktop does: `Account.download(url,
+    /// name, …)` saves it (then the host opens or shares it), and a picture
+    /// may be shown with `Account.fetch_asset(url)` (up to 8 MiB). A read as
+    /// `members`, with the same refusals (`InvalidArgument` for a text
+    /// longer than 256 characters).
+    pub async fn files(&self, query: FilesQuery) -> Result<FilesPage, FfiError> {
+        if crate::dto::find::too_long(&query.text) {
+            return Err(FfiError::invalid_argument(
+                "the text is longer than 256 characters",
+            ));
+        }
+        let handle = self.handle;
+        self.ask(|reply| {
+            RoomCmd::Details(DetailsCmd::Files {
+                handle,
+                query,
+                reply,
+            })
+        })
+        .await
+    }
+
+    /// Marks the room as a favourite of the user, or unmarks it
+    /// (`rooms.favorite`), when `RoomDetails.actions.favorite` offers it.
+    /// When this returns `Ok`, the published room list's row and `details`
+    /// show the new mark. Setting the mark the room has already does
+    /// nothing. On a thread's handle it acts on the thread's room.
+    ///
+    /// The server's change of the user's subscription usually arrives
+    /// within moments of its answer: the call answers once both are in.
+    /// When the change has not arrived 5 seconds after the server's answer,
+    /// or the app is suspended, the account applies what the server
+    /// confirmed to its copy of the subscription when that copy is still
+    /// the one the request started from, and answers; the server's next
+    /// copy replaces it. When a newer copy came meanwhile, it stays and the
+    /// call answers `Ok`. One action of a room at a time: a call while one
+    /// runs is answered with it when it is the same action and no other
+    /// call waits behind it, and otherwise runs after the calls before it,
+    /// in their order (`UnknownRoom` when the room is gone by its turn).
+    /// Cancelling the call (Kotlin) does not stop the action: it ends, and
+    /// the state shows it.
+    ///
+    /// Refused, with nothing asked: `UnknownRoom` after `detach`;
+    /// `NotSignedIn`; `Refused { NotAllowed }` where `actions.favorite` is
+    /// false (a preview, favourites turned off by the server);
+    /// `CleartextNotAllowed`; `NotConnected` without a client. The server's
+    /// refusals by their code: `Refused { NotAllowed }` (no permission, an
+    /// archived room, the user no longer in it), `UnknownRoom` (the room no
+    /// longer exists, also when the user left it meanwhile), the others as
+    /// for the other actions, never the server's text. After `RateLimited`,
+    /// `Network`, `Timeout` or `Server` the action may have reached the
+    /// server all the same: the room list shows it when it did.
+    pub async fn set_favorite(&self, on: bool) -> Result<(), FfiError> {
+        self.room_action(rustket_core::room_details::RoomAction::Favorite(on))
+            .await
+    }
+
+    /// Hides the room from the room list (`rooms.hide`) when
+    /// `RoomDetails.actions.hide` offers it (a room the user is in). When
+    /// this returns `Ok`, the room is out of the published room list. The
+    /// handle stays open, as when the room is hidden from another client:
+    /// its timeline goes on; a new message in the room brings it back to
+    /// the room list by itself (the server opens it again), and so does
+    /// `Account.open_target(Room …)`. Hiding a hidden room does nothing.
+    /// Ask the user to confirm first, as the desktop does. The wait for the
+    /// change, a second call, cancellation and the refusals as for
+    /// `set_favorite`.
+    pub async fn hide(&self) -> Result<(), FfiError> {
+        self.room_action(rustket_core::room_details::RoomAction::Hide)
+            .await
+    }
+
+    /// Leaves the room (`rooms.leave`) when `RoomDetails.actions.leave`
+    /// offers it (a channel or private group the user is in, with the
+    /// permission `leave-c` or `leave-p`; never a direct message: hide it).
+    /// When this returns `Ok`, the room is out of the published room list,
+    /// and every open handle of it, this one included, has ended as when
+    /// the user leaves from another client or is removed: its calls answer
+    /// `UnknownRoom`, and its `on_closed(Gone)` was queued before this
+    /// returned (it may reach the observer's thread just after). Ask the user to confirm first, as the desktop does.
+    /// Refused also with `Refused { LastOwner }`: the user is the room's
+    /// last owner and must name another owner first (the server's
+    /// `error-you-are-last-owner`). The wait for the change, a second call,
+    /// cancellation and the other refusals as for `set_favorite`.
+    pub async fn leave(&self) -> Result<(), FfiError> {
+        self.room_action(rustket_core::room_details::RoomAction::Leave)
+            .await
+    }
+
     /// Shows message `message_id` (sent at `ts_ms`, Unix milliseconds, when
     /// known) in this handle's timeline, paging back as the desktop's jump
     /// to a message does: a search hit, a quoted message, a link to a
@@ -842,6 +1034,39 @@ impl Room {
             handle,
             id: message_id,
             ts_ms,
+            reply,
+        })
+        .await
+    }
+
+    /// Where the quote of message `quoted_message_id` in the row
+    /// `message_id` of this handle's timeline leads, when it quotes a message
+    /// of another room: the room to open and the message (`LinkTarget`, as
+    /// `Account.link_target` answers the quote's own link: open the target,
+    /// then `locate` and `reveal` there). `None` when the row or the quote
+    /// is not there (the quote's id is `AttachmentContent::Quote.message_id`,
+    /// found as the row's attachments nest), its link is no message link of
+    /// this server, or it names this room: show the message in this room
+    /// then (`locate`, `reveal`). Answered from what the account holds: no
+    /// request, nothing changes. Refused: `InvalidArgument` for an empty id
+    /// or one longer than 255 bytes; `UnknownRoom` after `detach`. The ids
+    /// and the link reach no log line and no error text.
+    pub async fn quote_target(
+        &self,
+        message_id: String,
+        quoted_message_id: String,
+    ) -> Result<Option<LinkTarget>, FfiError> {
+        let bad = |s: &str| s.is_empty() || s.len() > crate::dto::text::MAX_ID_LEN;
+        if bad(&message_id) || bad(&quoted_message_id) {
+            return Err(FfiError::invalid_argument(
+                "a message id is empty or longer than 255 bytes",
+            ));
+        }
+        let handle = self.handle;
+        self.ask(|reply| RoomCmd::QuoteTarget {
+            handle,
+            message_id,
+            quoted: quoted_message_id,
             reply,
         })
         .await

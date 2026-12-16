@@ -15,8 +15,9 @@
 use rustket_core::deeplink;
 
 use super::*;
+use crate::dto::attachment::{self, AttachmentContext};
 use crate::dto::find::RoomTarget;
-use crate::dto::rich::MAX_URL_LEN;
+use crate::dto::rich::{MAX_URL_LEN, RichContext};
 use crate::dto::search::{LinkTarget, MessagePlace};
 
 /// `Account.link_target(url)`: the room and message a permalink of this
@@ -46,6 +47,61 @@ pub(super) fn link_target(actor: &Actor, url: &str) -> Option<LinkTarget> {
         None => return None,
     };
     Some(LinkTarget { target, message_id })
+}
+
+/// `Room.quote_target` on handle `handle`: the room and message the quote
+/// of `quoted` in the row `message_id` of the handle's timeline names (on a
+/// thread's handle also its parent's row), resolved from the quote's own
+/// link by [`link_target`]. `None` when the row or the quote is not there,
+/// the link is no message link of this server, or it names this room.
+pub(super) fn quote_target(
+    actor: &Actor,
+    handle: u64,
+    message_id: &str,
+    quoted: &str,
+) -> Result<Option<LinkTarget>, FfiError> {
+    let (rid, kind) = handle_of(actor, handle)?;
+    let own = match &kind {
+        HandleKind::Room => actor.ws.timeline(&rid),
+        HandleKind::Thread(tmid) => actor.ws.thread(tmid),
+    };
+    let item = own
+        .and_then(|t| t.get(message_id))
+        .map(|i| &i.message)
+        .or_else(|| match &kind {
+            // The parent row the thread's snapshot shows, then the room's.
+            HandleKind::Thread(tmid) if tmid == message_id => {
+                own.and_then(|t| t.parent()).or_else(|| {
+                    actor
+                        .ws
+                        .timeline(&rid)
+                        .and_then(|t| t.get(message_id))
+                        .map(|i| &i.message)
+                })
+            }
+            _ => None,
+        });
+    let Some(m) = item else {
+        return Ok(None);
+    };
+    if !crate::dto::timeline::shows_text(m) {
+        return Ok(None);
+    }
+    let cx = AttachmentContext {
+        url: &actor.url,
+        site: actor.ws.settings().str("Site_Url"),
+        // Names do not matter here: no text is built.
+        rich: RichContext {
+            emoji: actor.ws.emoji(),
+            url: &actor.url,
+            real_names: false,
+        },
+    };
+    let Some(link) = attachment::quote_link(m, &cx, quoted) else {
+        return Ok(None);
+    };
+    Ok(link_target(actor, link)
+        .filter(|t| !matches!(&t.target, RoomTarget::Room { rid: r } if *r == rid)))
 }
 
 /// What the actor answers `Room.locate`.

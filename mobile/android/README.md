@@ -209,7 +209,9 @@ directory, i.e. `sdk.dir` or `ANDROID_HOME` and `ndkVersion`, unless it is alrea
   restores), `ShowCoreTest` (`AppCore` over the REST stub with `open_target` answered by fakes:
   the session of a room under another kept and the same after Back, each room leaving the stack
   detached once, the oldest dropped, a room of the stack to the front without a second open, a
-  quote's message located and revealed, a link's room opened over the room and Back to it),
+  quote's message located and revealed, a link's room opened over the room and Back to it, a
+quote of another room's message opened where `quote_target` says, a quote without a target in
+its own room, a `rocketchat://room` link's message shown once its room is open),
   `MessageSearchTest` (a room's search: no call for a blank text, which answer belongs to which
   text, the cancelled call of an older text, the keyboard's action, the field's limit, paging by
   `next_offset` once per reach, nothing found, each failure's sentence and its Retry, a rate
@@ -218,7 +220,42 @@ directory, i.e. `sdk.dir` or `ANDROID_HOME` and `ndkVersion`, unless it is alrea
   it and Back to it, a thread's hit over the search, the search leaving with its room, what a
   process death keeps), `SearchCoreTest` (`AppCore` over the REST stub with the room on a fake
   handle: the search asked of the room's handle, a hit revealed at its time without `locate`, Back
-  to the same search with its text, hits and place, closing it cancelling its call).
+  to the same search with its text, hits and place, closing it cancelling its call),
+  `PanelNavTest` (the details over the room and the screens over them, Back through them, a list's
+  message with the list behind it, a search or a thread list over the details, a room over a
+  list and Back to it, a room's search and screens under another room, a picture over the files
+  only, a list's hit after a search's returning to the list, a sound of the files kept only while
+  they are, what a process death keeps), `RoomDetailsTest` (a read per new digest and none for
+  the same digest twice, a failed read and its Retry, the entries, actions, marks and kind by
+  record, an action once per tap and done only after the facade, the confirmations, each
+  failure's sentence and the unknown outcome, the sheet's failure in itself until it closes, an
+  action that outlives its screen and runs once per room, the texts' links, no text in the
+  state), `PanelListsTest` (a message list asked at once and paged as the search, its title and
+  empty sentence, a refusal; the files by type and name, an older answer ignored, paging once per
+  reach (reached again while a page is asked), a tap by shape, a row without an address and why,
+  a thumbnail only for a small picture),
+  `DetailsCoreTest` (`AppCore` over the REST stub with rooms on fake handles: the details read on
+  the room's handle and again for a new digest only, hide and leave closing the room's screens
+  after the facade answered, one's own leave not said as "no longer available" and said as left
+  in either order of the room's end and the answer, a later removal said, a hide that goes on
+  when the details are left, a refused leave, a list's message and Back to the same list, a list's
+  call ended with its screen, a list and the files restored behind their room asking only in
+  front, the details' place kept under an entry, a search under another room back as it was, the
+  room list's sheet on a handle of its own detached once, opened again by Retry, a failure said in
+  it, the saved state), `PeopleTest` (the local
+  time from the offset, also with minutes and across midnight, and when the clock moves on; a
+  card's "Message" (the direct room, by user name, none on one's own card or when the user cannot
+  write), its role chips (the room's first), the sheet's full height; which card is asked by id and
+  which by user name; a card loading, shown, failed with Retry, a rate limit's wait, an unknown
+  user without Retry, closed with its call cancelled; the members asked at once with their total,
+  paged once per reach, "online only" and a text replacing the rows with an older call cancelled,
+  `NotAllowed`, asked only in front and again on a pull; when a screen over a room is in front),
+  `PeopleCoreTest` (`AppCore` over the REST stub: the members on the room's handle and a member's
+  card whose "Message" opens the direct room over them, Back to the same list; a new direct room by
+  user name; one's own card; a `@user` mention opening the card and a room's mention the room; a
+  card closed by any change of the navigation and by another card, its call cancelled; a direct
+  room's partner on its details, "Message" showing that room, the card ended with the details; a
+  directory person's card without a room and Back to the directory).
 - `LiveFlowTest` walks the app's path through `AccountFlows` and `RoomFlows` against the dev
   server: alice signs in, a private room made over REST appears, a message is sent and one from
   bob arrives, older pages, read, `use {}`/`detach()`, `onClosed`, suspend and resume, sign-out,
@@ -302,8 +339,10 @@ except once when the list comes back to the front with the search's text (a room
 was left: `ScreenRules.listInFront`, `FindSearch.again`; its rows stay until the answer). A
 text over 256 characters is not asked. The text is never logged.
 
-A found row, a directory row, a tapped `@user` or `#room` mention (`MentionRules`; `@all`,
-`@here` and the user's own name open nothing, and no tap opens a direct room with oneself) and a
+A found row, a directory row (a tap; a long press on a person opens their card), a tapped
+`#room` mention, the "Message" of a user's card (a tapped `@user` mention opens the person's card,
+Room details; `MentionRules`: `@all`, `@here` and the user's own name open nothing, and no tap
+opens a direct room with oneself) and a
 `rocketchat://room` link or notification whose room the list lacks (by its id, or a channel's or
 group's path by name, as the desktop: `RoomRequestRules.target`) open through
 `Account.open_target` (`app/Targets`: `AppTarget`, `TargetSession`). The room screen then starts
@@ -389,8 +428,8 @@ state does not, nor does the direct message's screen (the room list shows). A fo
 before its account is back gets its model once the account is there, and its name is checked
 once the account is signed in again.
 
-Not there yet: searching all rooms at once, teams and discussions, encrypted rooms, room details (members,
-leave, favourite, notifications), and a user's profile card.
+Not there yet: searching all rooms at once, teams and discussions, encrypted rooms, and a room's
+notification preferences.
 
 ## Showing a message
 
@@ -411,8 +450,10 @@ A room or thread screen asked to show a message (`RoomSession.show`) calls `Room
 handle; meanwhile a loading line runs at the top and the screen stays usable. Only on `Shown` the
 list goes to the row, once (a rotation does not scroll again), and marks it with a tint that fades
 after three seconds; TalkBack reads the row once, without moving its focus. The row is put a
-quarter of the list's height below its top (less for a taller row), so that what precedes it is in
-view (`RevealPlace`). `NotLoaded` ("Couldn't find the message in the history") and `Gone` ("The
+quarter of the list's height below its top, so that what precedes it is in view; for a taller row
+the gap shrinks as far as the whole row needs, to none, and the row's start is always on screen,
+also for a row taller than the list. The unread divider right above the row is part of that gap
+(`RevealPlace.rowTop`: from the list's height, the row's and the divider's). `NotLoaded` ("Couldn't find the message in the history") and `Gone` ("The
 message was deleted.") are a notice; `Cancelled`, `UnknownRoom` and `NotConnected` say nothing;
 another error its sentence, with Retry (the same reveal again) for the network's, a time-out's and
 the server's (`UserAction.Show`). A newer
@@ -423,11 +464,15 @@ A tap on a link in a message, a thread or an attachment's text asks `Account.lin
 (`AppCore.tapLink`): a link to a message of the server runs the chain (a link to a message of the
 room on screen opens no second room screen), any other link goes to the browser as before. A
 second tap on the same link while its target, room and place are being answered starts nothing.
-A tap on a quote runs the chain in the room on screen with the quote's message id (`locate` finds
-its thread and time; the quote's record names no room, so a quote of another room's message
-answers `MessageGone`, which a quote tells as "This message is in another conversation or was
-deleted"). A `rocketchat://room` link opens its room only: its record has no message
-id (the app does not parse the link's path).
+A tap on a quote asks `Room.quote_target` first, on the handle that shows the quoting row (the
+room's or the thread's; `AppCore.showQuote`, `ShowChain.quote`): with an answer the quoted message
+is shown as a tapped link's (its room opened over the one on screen, Back returns), without one
+the chain runs in the room on screen with the quote's message id (`locate` finds its thread and
+time; a message it does not find is told as "This message is in another conversation or was
+deleted"). A `rocketchat://room` link that names a message (`LinkOutcome.OpenRoom.message_id`,
+carried by `RoomRequest.messageId`) opens its room as before, then shows the message there through
+the chain (`locate`, then the thread or the reveal); a room the list lacks is opened by
+`open_target` first (`AppCore.openLinkTarget`). The app does not parse the link's path.
 
 Rooms opened from inside one another form a stack (`NavState.below`, `ScreenRules`): a room
 opened from a mention or a link goes over the room it was tapped in (with that room's thread or
@@ -440,8 +485,12 @@ replace that place: `RoomSession.listMemory`); each ends, and its handle is deta
 room leaves the stack. A sign-out that closes them all says so once. At most eight rooms, the
 oldest dropped first; a room already on it comes to the front. A room opened from the list, its
 search, the directory, "new", a `rocketchat://` link or a notice replaces what was over the list,
-as before. After a process death the stack's rooms are restored by id (`SavedNav.below`), never a
-preview: a preview on screen gives way to the room under it.
+as before. A room's layer carries the screens over it (`RoomLayer.search`, `.panels`): its search
+with its text, hits and place, its details and the lists, files or members over them; Back returns
+to them as they were (the same models, kept while their room is on the stack). After a process
+death the stack's rooms are restored by id (`SavedNav.below`, `layers`), never a
+preview: a preview on screen gives way to the room under it (bringing its search and screens).
+The saved state keeps kinds and ids only, and a search's text.
 
 The room's list asks for older messages when its top is reached, once per oldest row
 (`PagingTrigger`). The facade may answer `load_older` `true` with nothing older shown (it stops a
@@ -487,6 +536,97 @@ the search was in front (`SavedNav.search`, `searchText`); its hits are asked ag
 search is in front. The text and
 the hits' texts are never logged (a failure logs its class only) and no hit reaches the saved
 state.
+
+## Room details
+
+A tap on the room's title (avatar and name, one target "Room details") opens the room's details
+over its screen (`NavState.panels`, `Screen.Panel`; `app/Panels`, `app/RoomDetails`;
+`ui/RoomDetails`): the avatar and name large (not the room's own name: the facade keeps it for
+matching links, not for display), the kind and the marks (read-only, archived, encrypted, broadcast) as chips, the member count, and the topic,
+announcement and description under their headings, selectable, their addresses tappable through
+`AppCore.tapLink`. A one-to-one DM shows its partner's card instead of the room's texts (`ui/People`).
+The record is `Room.details()` on the room's handle, read when the screen opens and again for each
+new `RoomHeader.details_digest` (`RoomDetailsModel`); a failed read says why, with Retry. The
+details keep their place (the model's `position`): Back from an entry returns to them as they were.
+
+Entries, as the desktop's: Members (not in a 1:1 DM), Pinned, Starred, Mentions (not in a direct
+message, of two or more), Files, and Threads and Search where the top bar has them; a preview has
+them too. Each opens over the details (a stack of kinds, `OpenPanels.kinds`); Back returns through
+them. Opening the details from the title replaces what was left behind the room (a search's or a
+list's hit shown), so that Back from a hit always returns to the screen it was opened from. Every
+list over the details (the message lists, the files, the members) asks only once it is in front
+(`PanelRules.frontKey`: one restored after a process death behind its room waits). Pinned, Starred and Mentions are one screen
+(`MessageList`: `Room.message_list`, the kind in its title) that shares the search's rows and
+paging (`Pager`, `ui/MessageSearch` `HitsList`): asked at once, paged by `next_offset` once per
+reach, "Nothing here yet" (the desktop's per-kind sentences), Retry on a failure; a tap shows the
+message as a search hit does, with the list behind the room and Back to it as it was. Files
+(`RoomFiles`: `Room.files`): type chips (All, Images, Videos, Audio, Texts, Other) that scroll
+sideways and a name field (after the search's pause, at most 256 characters), each replacing the
+rows (the field is not in the saved state: after a process death it is empty, as the list). A row
+has a thumbnail for a picture of at most 512 KiB (`FilesRules.MAX_THUMBNAIL_BYTES`: the facade
+gives no smaller preview of a listed file, so the list loads the picture's own file, and a page of
+large photos would cost tens of megabytes), else an icon by shape, its name, size, date and
+uploader. A tap does what the same file's card does in the timeline (`FilesRules.tap`: the viewer,
+the video's screen, open); a sound plays in the timeline's own player (its card: play, pause, the
+position) on a sheet over the files, which stops it when it closes; leaving the files stops it too
+(`MediaPlace.files`). A long press offers Save and Share; a row with an empty `url` is disabled
+and says why: "Encrypted file" (`FileRow.encrypted`) or "This file cannot be opened here".
+
+Actions, shown only as `RoomDetails.actions` offers them: "Favorites" as a switch row (on or off
+as the record says, read out with its state, and as busy while it runs), Hide and Leave (in the
+error colour), these two after a confirmation with the room's name in the desktop's sentences.
+Each runs once per tap, and one at a time per room whichever screen started it
+(`RoomActionGate`: busy while it runs; a second tap does nothing), and nothing is shown as done
+before the facade answers: a favourite's switch follows the record read again, a hide or a leave
+closes the room's screens and shows the list (or the room under it on the stack; one's own leave
+is not said as "no longer available", in either order of the room's end and the answer, and a
+later removal is). An action runs in the app's scope: it ends and does what follows (the screens
+closed, its sentence) also when the user left the screen meanwhile, but not once its account was
+signed out. A refusal is said in a notice (the last owner, not allowed); a network, time-out,
+server or rate-limit failure says the action may have happened and to look at the list. A long
+press on a room-list row opens a sheet with the same actions: it opens a handle of its own for
+that room (`Account.open_room`, `SheetHandle`: asked again by Retry when it could not be opened)
+and reads its `details()`, since a row cannot say whether leaving is allowed (the last owner, a
+DM, an omnichannel room); the handle is detached when the sheet closes (once an action on it has
+ended). The sheet covers the notices: an action's failure is a line in the sheet, above its
+actions, while it is open, and a notice once it was closed. The texts, names and addresses
+are never logged or saved.
+
+The members (`app/People` `Members`, a `Pager` of `Room.members`; `ui/People` `MembersScreen`), over
+the details: a search field (after the search's pause, at most 256 characters) and an "Online only"
+chip, each replacing the rows (a newer query cancels the call under way; an answer is only shown
+under the text and filter it was asked for), the total in the title ("Members (128)", the server's
+count of the members that match), and rows with the avatar and its presence mark, the name,
+`@username` and the room's roles as small chips; paged by `next_offset` once per reach;
+`NotAllowed` says "You cannot see the members of this room". The list is asked only while it is
+in front (`PanelRules.frontKey`: one restored behind a search waits); its own line shows the
+loading (a pull shows no second indicator). It is a snapshot of the
+moment: presence and roles are what the facade answered when it was asked, nothing is polled; a
+pull on the list asks it again (as does opening it anew).
+
+A user's card (`UserCardModel`, `CardRules`; `ui/People` `UserCardHost`): `Account.user_card`,
+asked by id from a member's row, a message's author (a tap on the avatar or the name, in the room
+and in a thread, a 48 dp target; the long press stays the message's menu) and a person's row of
+the directory or of the room list's search (a long press; a tap still opens the direct message), by user name from a tapped `@user` mention and
+a direct room's partner, with the room's id when opened from a room (for the user's roles there).
+It shows as a bottom sheet over the screen it was opened from (to its full height in landscape and
+at a large font scale), and any change of the navigation closes it, its call cancelled; it is
+not kept across a process death. A one-to-one DM's details show the partner's card in place of
+the room's texts (`AppCore.partnerCard`, kept while the details are on the navigation). The card:
+progress, then the avatar with presence, the name, `@username`, the presence with the status text,
+the roles as chips (the room's first: owner, moderator, leader, then the server's: admin, bot, a
+custom role by its id), "Local time 14:05" from `utc_offset_min`, computed by the app
+(`CardRules.localTime`, the device's 12 or 24 hours) and moved on each minute while it is shown,
+and the bio. "Message" where `can_message` and not one's own card (`CardAction`): the user's
+direct room (`direct_rid`, also a hidden one) or a new one by user name through `open_target`,
+opened over what is on screen, so that Back returns to the members or the details as they were (the
+direct room on screen itself shows in front of its details). A failure says why with Retry
+(after a rate limit's wait); `UnknownUser` says "This user does not exist or is deactivated"
+without Retry. A card is a snapshot too: reopen it for the current presence. No name, bio, status
+text or search text is logged or saved.
+
+Not there yet: inviting, removing and muting members, changing roles, editing or deleting a room,
+a room's notification preferences, blocking (ignoring) and reporting a user.
 
 ## Pictures and files
 
@@ -667,7 +807,9 @@ the app strips no EXIF (the server's setting does).
   quote with author, time, text and its own attachments, tappable when it names a message (shown
   where it lives: Showing a message); an integration's card and a link preview with their link through the safe path; a
   removed file as one quiet line. The top bar's search opens the room's message search (Searching
-  a room). Reactions show custom emoji as pictures (an empty place of the
+  a room), its title the room's details (Room details: `app/RoomDetails`, `app/Panels`,
+  `app/People`; `ui/RoomDetails`, `ui/People`), and a tap on a message's author or a `@user`
+  mention the person's card. Reactions show custom emoji as pictures (an empty place of the
   picture's size while it loads) and "+N" for the ones
   not listed (`more_reactions`). What the core's size bounds cut is said in a dimmed line
   (`RowTexts.textCut` under the body, `RowTexts.hidden` after the attachments), and a copy of a

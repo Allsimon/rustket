@@ -199,6 +199,15 @@ pub enum Refusal {
     /// wrong (`Room.join`; the server's `error-code-required`,
     /// `error-code-invalid`). Sentence: "The code is wrong."
     WrongJoinCode,
+    /// The server knows no user of that name, or does not show them
+    /// (`Account.user_card`; the server's "User not found."). Sentence:
+    /// "This user was not found."
+    UnknownUser,
+    /// The user is the room's last owner and cannot leave it before naming
+    /// another owner (`Room.leave`; the server's
+    /// `error-you-are-last-owner`). Sentence: "You are the last owner of
+    /// this room. Name another owner before leaving it."
+    LastOwner,
     /// Another refusal of the server, without a kind of its own.
     Other,
 }
@@ -565,6 +574,7 @@ fn refusal_of(code: Option<&str>) -> Refusal {
         "error-duplicate-channel-name" | "error-archived-duplicate-name" => Refusal::NameTaken,
         "error-invalid-room-name" => Refusal::NameInvalid,
         "error-code-required" | "error-code-invalid" => Refusal::WrongJoinCode,
+        "error-you-are-last-owner" => Refusal::LastOwner,
         // A workspace that requires encrypted private groups: this version
         // creates none.
         "error-encrypted-private-rooms-enforced" => Refusal::NotAllowed,
@@ -1101,6 +1111,10 @@ mod tests {
             (
                 r#"{"success":false,"error":"Code required [error-code-required]","errorType":"error-code-required"}"#,
                 Refusal::WrongJoinCode,
+            ),
+            (
+                r#"{"success":false,"error":"You are the last owner of secret plans. [error-you-are-last-owner]","errorType":"error-you-are-last-owner","details":{"method":"leaveRoom"}}"#,
+                Refusal::LastOwner,
             ),
         ] {
             let mapped = FfiError::of_action(&E::from_response(400, None, body.as_bytes()));

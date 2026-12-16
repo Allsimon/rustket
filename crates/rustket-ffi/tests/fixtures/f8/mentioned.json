@@ -1,0 +1,48 @@
+{
+ "messages": [
+  {
+   "_id": "bgYwzpGtmkpnyoSTo",
+   "rid": "6b217536c303b7948fab7814",
+   "msg": "hi @alice",
+   "ts": "2026-12-15T17:13:26.557Z",
+   "u": {
+    "_id": "SLiu9igvh94B9T9Xu",
+    "username": "bob",
+    "name": "Bob"
+   },
+   "_updatedAt": "2026-12-15T17:13:26.562Z",
+   "md": [
+    {
+     "type": "PARAGRAPH",
+     "value": [
+      {
+       "type": "PLAIN_TEXT",
+       "value": "hi "
+      },
+      {
+       "type": "MENTION_USER",
+       "value": {
+        "type": "PLAIN_TEXT",
+        "value": "alice"
+       }
+      }
+     ]
+    }
+   ],
+   "mentions": [
+    {
+     "_id": "Er3h8XYKahaopbSA7",
+     "username": "alice",
+     "name": "Alice",
+     "type": "user"
+    }
+   ],
+   "channels": [],
+   "urls": []
+  }
+ ],
+ "count": 1,
+ "offset": 0,
+ "total": 1,
+ "success": true
+}

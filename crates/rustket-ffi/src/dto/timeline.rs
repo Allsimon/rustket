@@ -176,6 +176,13 @@ pub struct RoomHeader {
     /// `None` otherwise, and always on a thread handle (join on the room's
     /// handle).
     pub join: Option<JoinOffer>,
+    /// Changes whenever `Room.details` would answer differently (a digest
+    /// of its answer: the name, kind and avatar, the topic, announcement and
+    /// description, the member count, the marks, the favourite, the actions
+    /// offered). The header is published when it changes, so `on_timeline`
+    /// is the callback that tells a details screen to read `Room.details`
+    /// again. Compare it, never read anything into its value.
+    pub details_digest: u64,
 }
 
 /// How a previewed room may be joined (`RoomHeader.join`).
@@ -593,7 +600,7 @@ fn excerpt(parent: &Message) -> String {
         return String::new();
     }
     label(
-        &parent.plain_text_prefix(EXCERPT_SOURCE_CHARS),
+        &super::search::one_line_source(parent, EXCERPT_SOURCE_CHARS),
         EXCERPT_CHARS,
     )
 }
@@ -929,6 +936,11 @@ pub(crate) fn header(
             code_required: permissions::needs_join_code(ws, rid),
         }
     });
+    let details_digest = {
+        let mut h = DefaultHasher::new();
+        super::details::details(ws, url, rid, real_names).hash(&mut h);
+        h.finish()
+    };
     let Some(entry) = ws.room(rid) else {
         // Not synced yet (a room opened from a link).
         return RoomHeader {
@@ -952,6 +964,7 @@ pub(crate) fn header(
             upload,
             upload_max_bytes,
             join,
+            details_digest,
         };
     };
     // Drawn as the room-list row is (`room_list::item`), without the row's
@@ -998,13 +1011,14 @@ pub(crate) fn header(
         upload,
         upload_max_bytes,
         join,
+        details_digest,
     }
 }
 
 /// The DM partner the room list names and draws a direct room by: the
 /// first other user name of the room, else of the subscription's name (the
 /// core's `room_list::other_participants`, which it does not export).
-fn dm_partner<'e>(ws: &Workspace, e: &'e RoomEntry) -> Option<&'e str> {
+pub(crate) fn dm_partner<'e>(ws: &Workspace, e: &'e RoomEntry) -> Option<&'e str> {
     let me = ws.username().unwrap_or_default();
     let listed = e
         .room
@@ -1171,7 +1185,7 @@ impl RowContext<'_> {
 /// Whether `m`'s body is its text ([`MessageBody::Rich`]): not removed,
 /// a system message, undecrypted or an encrypted stub (`shown::is_stub`).
 /// Only such a message shows attachments.
-fn shows_text(m: &Message) -> bool {
+pub(crate) fn shows_text(m: &Message) -> bool {
     m.t.as_deref() != Some("rm")
         && !m.is_system()
         && !(m.is_encrypted() && (!shown::is_decrypted(m) || shown::is_stub(m)))
@@ -1637,6 +1651,26 @@ mod tests {
         TextValue::Text { value: v.into() }
     }
 
+    /// A `tshow` row's excerpt of a parent that quotes a message starts
+    /// without the quote's link, as a search hit does.
+    #[test]
+    fn excerpts_leave_quote_links_out() {
+        let link = "https://chat.example.com/channel/x?msg=abc";
+        let parent = msg(
+            "p",
+            0,
+            "bob",
+            json!({
+                "msg": format!("[ ]({link}) hello"),
+                "md": [{"type": "PARAGRAPH", "value": [
+                    {"type": "LINK", "value": {"src": {"type": "PLAIN_TEXT", "value": link},
+                                               "label": [{"type": "PLAIN_TEXT", "value": " "}]}},
+                    {"type": "PLAIN_TEXT", "value": " hello"}]}],
+                "attachments": [{"message_link": link, "text": "quoted"}],
+            }),
+        );
+        assert_eq!(excerpt(&parent), "hello");
+    }
     #[test]
     fn rows_by_message_kind() {
         let mut ws = open();
@@ -2305,6 +2339,7 @@ mod tests {
         assert_eq!(
             s.header,
             RoomHeader {
+                details_digest: s.header.details_digest,
                 name: "general".into(),
                 kind: RoomKind::Channel,
                 avatar_url: "https://chat.example.com/avatar/room/r?size=128".into(),
@@ -2423,9 +2458,11 @@ mod tests {
         // A room not synced yet (opened from a link): its id, as a channel.
         let mut ws = workspace(None, None);
         ws.open_room("r");
+        let header = snap(&ws).header;
         assert_eq!(
-            snap(&ws).header,
+            header,
             RoomHeader {
+                details_digest: header.details_digest,
                 name: "r".into(),
                 kind: RoomKind::Channel,
                 avatar_url: "https://chat.example.com/avatar/room/r?size=128".into(),
