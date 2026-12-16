@@ -373,6 +373,23 @@ fn the_list_is_loaded_on_demand_and_again_after_a_failure() {
     room.detach();
 }
 
+/// A command whose list cannot be loaded for want of a connection was not
+/// sent: `NotConnected`, not the unknown outcome of a failed run (the
+/// list's ten minutes are over, or it was never loaded, and the device is
+/// offline).
+#[test]
+fn a_list_that_cannot_be_loaded_offline_is_not_connected() {
+    if proxied() {
+        return;
+    }
+    let (s, _routes) = setup_commands("cmd-list-offline");
+    let room = open(&s.account, MAIN, &RoomRec::new()).unwrap();
+    s.mock.close();
+    assert_eq!(run(&room, "/shrug"), Err(FfiError::NotConnected));
+    assert_eq!(posted(&s.mock, RUN_PATH), 0);
+    room.detach();
+}
+
 /// The server's refusals by their code, never its text; the parameters
 /// and the server's text reach no log line.
 #[test]
@@ -542,5 +559,28 @@ fn a_suspension_ends_the_calls_not_sent() {
     assert_eq!(running.recv_timeout(WAIT), Ok(Ok(())));
     assert_eq!(run(&room, "/shrug later"), Err(FfiError::NotConnected));
     assert_eq!(posted(&s.mock, RUN_PATH), 1);
+    room.detach();
+}
+
+/// What a transport failure says about the command: a connection that
+/// could not be made sent nothing (`NotConnected`: the mock's port closed,
+/// the session's socket open); an answer cut after the server read the
+/// request leaves the outcome unknown (`Network`).
+#[test]
+fn a_connection_never_made_is_not_connected_and_a_cut_answer_is_network() {
+    if proxied() {
+        return;
+    }
+    let (s, routes) = setup_commands("cmd-transport");
+    let room = open(&s.account, MAIN, &RoomRec::new()).unwrap();
+    // The list is kept: the next calls go straight to `commands.run`.
+    assert_eq!(run(&room, "/shrug warm"), Ok(()));
+    routes.run.push(Reply::cut());
+    let got = run(&room, "/shrug cut");
+    assert!(matches!(got, Err(FfiError::Network { .. })), "{got:?}");
+    assert_eq!(posted(&s.mock, RUN_PATH), 2);
+    s.mock.close();
+    assert_eq!(run(&room, "/shrug unsent"), Err(FfiError::NotConnected));
+    assert_eq!(posted(&s.mock, RUN_PATH), 2);
     room.detach();
 }

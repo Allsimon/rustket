@@ -293,10 +293,15 @@ pub(super) fn done(actor: &mut Actor, done: CommandDone) {
 }
 
 /// The error of a failed `commands.run`, by the server's code (never its
-/// text, which may repeat the parameters).
+/// text, which may repeat the parameters). A connection that could not be
+/// made sent nothing: `NotConnected`, the command did not run. Any other
+/// transport failure (a timeout, also one while connecting, or a failure
+/// after the request was written) leaves the outcome unknown: `Network` or
+/// `Timeout`, as before.
 fn failure(e: &rocketchat::Error) -> FfiError {
     let refused = |refusal| FfiError::Refused { refusal };
     match e {
+        rocketchat::Error::Http(h) if h.is_connect() && !h.is_timeout() => FfiError::NotConnected,
         rocketchat::Error::Api { status, .. } if *status < 500 => {
             match e.api_error_code().map(str::trim) {
                 Some(UNKNOWN) => refused(Refusal::UnknownCommand),
@@ -312,9 +317,20 @@ fn failure(e: &rocketchat::Error) -> FfiError {
     }
 }
 
+/// What a waiting command is told when the list could not be loaded.
+/// Nothing of the command was sent, so a transport failure of that load is
+/// `NotConnected`, never the unknown outcome (`Network`, `Timeout`) of a
+/// failed `commands.run`.
+fn not_sent(e: &FfiError) -> FfiError {
+    match e {
+        FfiError::Network { .. } | FfiError::Timeout => FfiError::NotConnected,
+        other => other.clone(),
+    }
+}
+
 /// The load of the server's commands ended (`suggest`): the calls waiting
 /// for it take their turn, or (it failed) the first of each room gets its
-/// error.
+/// error ([`not_sent`]).
 pub(super) fn list_loaded(actor: &mut Actor, outcome: Result<(), FfiError>) {
     let waiting: Vec<String> = actor
         .rooms
@@ -333,7 +349,7 @@ pub(super) fn list_loaded(actor: &mut Actor, outcome: Result<(), FfiError>) {
                 .get_mut(&rid)
                 .and_then(|l| l.queue.pop_front())
         {
-            answer(actor, call.reply, Err(e.clone()));
+            answer(actor, call.reply, Err(not_sent(e)));
         }
         advance(actor, &rid);
     }
@@ -448,6 +464,33 @@ mod tests {
             assert_eq!(got, want);
             assert!(!format!("{got} {got:?}").contains("secret"));
         }
+    }
+
+    /// A connection that could not be made (a closed port) sent nothing:
+    /// `NotConnected` (an answer cut after the request was read is in
+    /// `tests/commands.rs`).
+    #[test]
+    fn a_connection_never_made_is_not_connected() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let e = rt
+            .block_on(
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .unwrap()
+                    .post(format!("http://127.0.0.1:{port}/api/v1/commands.run"))
+                    .send(),
+            )
+            .unwrap_err();
+        assert!(e.is_connect() && !e.is_timeout());
+        assert_eq!(failure(&rocketchat::Error::from(e)), FfiError::NotConnected);
     }
 
     fn cmd(name: &str, client_only: bool, app: bool) -> SlashCommand {

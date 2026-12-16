@@ -2442,10 +2442,16 @@ is `crates/rustket-ffi/src/account/rooms/commands.rs`.
   `error-room-not-found` and `error-invalid-room` are `UnknownRoom`;
   `error-you-are-last-owner` (`/leave`) is `Refused { LastOwner }`; the
   others as for the other actions (`FfiError::of_action`: a 4xx with a code
-  of no kind of its own is `Refused { Other }`, a 5xx `Server`). After
-  `RateLimited`, `Network`, `Timeout` or `Server` the command may have run
-  all the same: say so, and let the timeline and the room tell (no
-  automatic retry).
+  of no kind of its own is `Refused { Other }`, a 5xx `Server`). A
+  connection to the server that could not be made (refused, unreachable,
+  a name not resolved: nothing of the request was sent) is `NotConnected`,
+  as the checks before it: the command did not run, the user may send it
+  again. The same when the list of commands could not be loaded for a
+  transport failure or a timeout (the call waits for that list; the
+  command was not sent). After `RateLimited`, `Network` (any other transport failure,
+  also one after the request was written), `Timeout` (also while
+  connecting) or `Server` the command may have run all the same: say so,
+  and let the timeline and the room tell (no automatic retry).
 - A write, run to its end in the account's actor: the request runs in a
   task of its own, also when the caller stops waiting (Kotlin), and is not
   stopped by a sign-out. One command of a room at a time: a call while one
@@ -3259,8 +3265,10 @@ The writes:
    the message had no quotes, call `run_command` with the same text; keep
    the text in the field (and the send button busy) until it answers, clear
    it on `Ok`, show the refusal's sentence and keep the text otherwise.
-   After `RateLimited`, `Network`, `Timeout` or `Server` say that the
-   command may have run (no automatic retry). Do not cancel the call when
+   `NotConnected` means nothing was sent (also a connection that could not
+   be made): say so and keep the text. After `RateLimited`, `Network`,
+   `Timeout` or `Server` say that the command may have run (no automatic
+   retry). Do not cancel the call when
    the user types on: it runs anyway. Run the call in a scope that outlives
    the screen (as an upload), not in the composer's own: a cancelled
    coroutine leaves the text in the field while the command still runs, so
