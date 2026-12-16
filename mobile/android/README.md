@@ -177,7 +177,7 @@ directory, i.e. `sdk.dir` or `ANDROID_HOME` and `ndkVersion`, unless it is alrea
   remove, send in order with the text on the first file, a refusal kept, a refusal of the text, the
   sheet ending during a send, a copy deleted when its row leaves a room's list, the strip's
   buttons), `RoomReplyTest` (the quote bar's state, what a send passes on, each refusal's
-  sentence, a tap on a quote), `MessageActionsTest` (the menu from an action list, its wait and
+  sentence), `MessageActionsTest` (the menu from an action list, its wait and
   `MessageGone`, a chip's tap, the quick row and the picker, who reacted, the editing state and each
   outcome of a save, the draft and reply kept aside, the leave question, delete, the link and the
   clipboard's confirmation), `FindTest` (the search's sections and lines, which answer belongs
@@ -196,7 +196,29 @@ directory, i.e. `sdk.dir` or `ANDROID_HOME` and `ndkVersion`, unless it is alrea
   (`AppCore`'s wiring over the REST stub with `open_target` and `create_room` answered by fakes:
   the handle an open answered is the room session's, joins through it and is detached once; an
   answer after the screen was left is closed; a created room opens by its id; Start opens once;
-  a mention's tap and the user's own name; a form restored before its account comes back).
+  a mention's tap and the user's own name; a form restored before its account comes back),
+  `ShowTest` (a screen's `reveal` request: running, `Shown` scrolled to once and marked until the
+  mark ends, announced once, `NotLoaded`, `Gone`, the silent endings and another error, a newer
+  request replacing an older one whose late answer is ignored, the session's end; the chain of
+  steps in each branch: the room on screen or another, with and without `locate`, a thread, a
+  failure at each step and where the user is left, `MessageGone`; a link's tap: with a target, to
+  the browser, a second tap while the first is answered; "Load older messages" after a `true`
+  that showed nothing, and the app's paging going on after a `true` at once), `RoomStackTest`
+  (rooms opened from inside one another: Back to where the user was, the list replacing them, at
+  most eight, a room of the stack to the front, a room the facade closed, what a process death
+  restores), `ShowCoreTest` (`AppCore` over the REST stub with `open_target` answered by fakes:
+  the session of a room under another kept and the same after Back, each room leaving the stack
+  detached once, the oldest dropped, a room of the stack to the front without a second open, a
+  quote's message located and revealed, a link's room opened over the room and Back to it),
+  `MessageSearchTest` (a room's search: no call for a blank text, which answer belongs to which
+  text, the cancelled call of an older text, the keyboard's action, the field's limit, paging by
+  `next_offset` once per reach, nothing found, each failure's sentence and its Retry, a rate
+  limit's wait without a call of its own, a restored text, the rows' marks, no text in the state's
+  `toString`), `SearchNavTest` (the search over its room, a hit of the room with the search behind
+  it and Back to it, a thread's hit over the search, the search leaving with its room, what a
+  process death keeps), `SearchCoreTest` (`AppCore` over the REST stub with the room on a fake
+  handle: the search asked of the room's handle, a hit revealed at its time without `locate`, Back
+  to the same search with its text, hits and place, closing it cancelling its call).
 - `LiveFlowTest` walks the app's path through `AccountFlows` and `RoomFlows` against the dev
   server: alice signs in, a private room made over REST appears, a message is sent and one from
   bob arrives, older pages, read, `use {}`/`detach()`, `onClosed`, suspend and resume, sign-out,
@@ -295,7 +317,8 @@ handle the facade returns names the room (`Room.rid`); the room's `RoomSession` 
 (`OpenedHandle`) instead of opening the room again, so the screen does not wait for the room
 list and shows a room the list lacks (`RoomScreenRules.state` with `fromTarget`). A handle
 nobody took (the screen left while it opened) is detached; leaving while the call runs cancels
-it. Back from the room returns to the list, its search or the directory as they were. A rotation
+it. Back from the room returns to the list, its search or the directory as they were; a room
+opened from inside another room (a mention, a link) goes over it instead (Showing a message). A rotation
 keeps the open; after a process death an open under way and a preview are not restored (the room
 list shows), a room of the account is restored as before (`AppCore.savedNav`).
 
@@ -366,10 +389,104 @@ state does not, nor does the direct message's screen (the room list shows). A fo
 before its account is back gets its model once the account is there, and its name is checked
 once the account is signed in again.
 
-Not there yet: message search, teams and discussions, encrypted rooms, room details (members,
-leave, favourite, notifications), a user's profile card, and a message's `https` permalink in
-the app (it opens in the browser: the facade does not say which link is a permalink of the
-server).
+Not there yet: searching all rooms at once, teams and discussions, encrypted rooms, room details (members,
+leave, favourite, notifications), and a user's profile card.
+
+## Showing a message
+
+A message is shown where it lives (`app/Show`: `ShowChain`, `ShowRules`, `LinkTaps`,
+`LoadMoreRules`; `AppCore.showMessage`). The chain takes a room (the one on screen, one by id, or
+a link's target), the message's id and what is known of its place (a search hit's thread and
+time): it opens the room over the one on screen when it is another (through `open_target`; a room
+already on the stack comes to the front instead), asks `Room.locate` when the place is not known,
+then opens the thread over the room when the message is a reply (Back returns to the room) and
+asks the thread's screen to show it, else the room's screen (a thread or the thread list over the
+room gives way). A step that fails ends the chain with its sentence and leaves the user on the
+last screen that opened: the "Opening…" screen says why a room did not open, `MessageGone` from
+`locate` says "The message was not found: it was deleted or you cannot see it". Leaving the room
+ends the chain; a newer one replaces it. The app looks into no address: which link is a
+message's link, where a message lives and whether it is shown are the facade's answers.
+
+A room or thread screen asked to show a message (`RoomSession.show`) calls `Room.reveal` on its
+handle; meanwhile a loading line runs at the top and the screen stays usable. Only on `Shown` the
+list goes to the row, once (a rotation does not scroll again), and marks it with a tint that fades
+after three seconds; TalkBack reads the row once, without moving its focus. The row is put a
+quarter of the list's height below its top (less for a taller row), so that what precedes it is in
+view (`RevealPlace`). `NotLoaded` ("Couldn't find the message in the history") and `Gone` ("The
+message was deleted.") are a notice; `Cancelled`, `UnknownRoom` and `NotConnected` say nothing;
+another error its sentence, with Retry (the same reveal again) for the network's, a time-out's and
+the server's (`UserAction.Show`). A newer
+request replaces a running one and the older one's late answer is ignored. The request lives with
+the room's session: it survives a rotation, not a process death.
+
+A tap on a link in a message, a thread or an attachment's text asks `Account.link_target` first
+(`AppCore.tapLink`): a link to a message of the server runs the chain (a link to a message of the
+room on screen opens no second room screen), any other link goes to the browser as before. A
+second tap on the same link while its target, room and place are being answered starts nothing.
+A tap on a quote runs the chain in the room on screen with the quote's message id (`locate` finds
+its thread and time; the quote's record names no room, so a quote of another room's message
+answers `MessageGone`, which a quote tells as "This message is in another conversation or was
+deleted"). A `rocketchat://room` link opens its room only: its record has no message
+id (the app does not parse the link's path).
+
+Rooms opened from inside one another form a stack (`NavState.below`, `ScreenRules`): a room
+opened from a mention or a link goes over the room it was tapped in (with that room's thread or
+thread list), and Back returns there as it was. The sessions of the rooms under it stay open and
+hidden (`AppCore` keeps them: their place, a preview's handle), so that Back needs no second open;
+what a room started stops when it goes under (a reveal, the jump to the first unread, a reply's
+paging, a scroll not done: `RoomSession.hidden`), and its list starts again from its kept place
+(the room screen is composed once per room, and a frame drawn with another room's view does not
+replace that place: `RoomSession.listMemory`); each ends, and its handle is detached, when its
+room leaves the stack. A sign-out that closes them all says so once. At most eight rooms, the
+oldest dropped first; a room already on it comes to the front. A room opened from the list, its
+search, the directory, "new", a `rocketchat://` link or a notice replaces what was over the list,
+as before. After a process death the stack's rooms are restored by id (`SavedNav.below`), never a
+preview: a preview on screen gives way to the room under it.
+
+The room's list asks for older messages when its top is reached, once per oldest row
+(`PagingTrigger`). The facade may answer `load_older` `true` with nothing older shown (it stops a
+long run of pages that show nothing): then, while older messages remain and no page loads, the
+top of the list offers "Load older messages", which asks again on a tap (`RoomSession.stalled`,
+`LoadMoreRules`). The app's own paging (the jump to the first unread, a thread opened at a reply,
+a send that quotes a message not loaded) goes on after a `true` at once and ends by
+`has_more_before`.
+
+## Searching a room
+
+The room's top bar has "Search messages" (`SearchMessagesAction`; also in a preview, not in a
+thread). It opens the search of that room over its screen (`NavState.search`, `Screen.Search`;
+`app/MessageSearch`: `MessageSearch`, `MessageSearchRules`; `ui/MessageSearch`): the field in the
+top bar, focused with the keyboard up when the search opens empty (not when it comes back with a
+text), with a clear button, and the room's name under it; Back closes the search; a notification,
+a notice's "open" or a `rocketchat://` link for its room shows the room. The text is asked with `Room.search` on the room's handle after the desktop's pause for
+its search panel (350 ms), or at once with the keyboard's search action; a blank text asks
+nothing and shows the desktop's hint ("Type to search messages in this room"), and the field
+takes at most 256 characters (the facade's limit), so a longer text is never sent. A new text
+drops the hits shown and cancels the running call's coroutine; an answer is only shown under the
+text it was asked for. Pages are asked at the page's `next_offset` when the list reaches its
+end, once per reach, with a progress row (never by the count of hits: the server's page may lose
+messages the facade leaves out); a hit a further page repeats is shown once; "No messages found"
+for an empty answer with nothing more. A hit shows the author's avatar and name, its time (with
+the date when it is not today), its one-line text on at most three lines, and its marks: the
+files' count (the only content of a file alone), "(edited)", "Replied in a thread". A failure of
+the first page is a sentence in the list's place, of a further page a row after the hits:
+`Refused { Encrypted }` the desktop's "Encrypted content cannot be searched", `Refused
+{ NotAllowed }` "You cannot search the messages of this room", `InvalidArgument` "This search
+could not be run. Check the pattern." (the text stays), these three without Retry (a changed text
+asks again); `RateLimited` its sentence with Retry, which takes a tap only after
+`retry_after_ms`; the other errors their sentence with Retry. Nothing is asked again by itself.
+
+A tap on a hit shows its message through the chain of Showing a message with the hit's thread
+and time (`AppCore.openSearchHit`, no `locate`): a hit of the room's own timeline shows the room
+with the search behind it (`OpenSearch.front` false), a thread's reply opens its thread over the
+search. Back from the room or the thread returns to the search with its text, hits and place as
+they were (the same model; the room's search button also brings it back). The search's state
+survives a rotation and goes when the search is closed or its room leaves the screen (another
+room opened over it, the list). After a process death only the text is restored, with whether
+the search was in front (`SavedNav.search`, `searchText`); its hits are asked again, once the
+search is in front. The text and
+the hits' texts are never logged (a failure logs its class only) and no hit reaches the saved
+state.
 
 ## Pictures and files
 
@@ -547,9 +664,10 @@ the app strips no EXIF (the server's setting does).
   a tap retries (an answer that cannot be shown, too large for the facade or not a picture, shows
   the file there instead, without a retry), and a tap on a picture opens the viewer (Pictures and
   files); a file card with its kind's mark, name, size in the user's units and extension; a
-  quote with author, time, text and its own attachments, tappable (to the quoted message) only when
-  that message is a row of the open timeline; an integration's card and a link preview with their link through the safe path; a
-  removed file as one quiet line. Reactions show custom emoji as pictures (an empty place of the
+  quote with author, time, text and its own attachments, tappable when it names a message (shown
+  where it lives: Showing a message); an integration's card and a link preview with their link through the safe path; a
+  removed file as one quiet line. The top bar's search opens the room's message search (Searching
+  a room). Reactions show custom emoji as pictures (an empty place of the
   picture's size while it loads) and "+N" for the ones
   not listed (`more_reactions`). What the core's size bounds cut is said in a dimmed line
   (`RowTexts.textCut` under the body, `RowTexts.hidden` after the attachments), and a copy of a

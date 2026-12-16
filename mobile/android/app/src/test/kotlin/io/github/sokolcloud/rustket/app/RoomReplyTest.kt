@@ -179,26 +179,6 @@ class RoomReplyTest {
     }
 
     @Test
-    fun aTapOnAQuoteGoesOnlyToARowOfTheOpenTimeline() = runBlocking<Unit> {
-        val s = opened()
-        room.publish(timeline(message("a", 1), message("b", 2)))
-        val view = s.view.await("view") { it.messages == 2 }
-        assertEquals("a", QuoteRules.target("a", view))
-        assertNull("another room's or an unloaded message", QuoteRules.target("zzz", view))
-        assertNull(QuoteRules.target(null, view))
-        // Not a separator's or the top's key that happens to match.
-        assertNull(QuoteRules.target("top", view))
-        s.goToQuoted("zzz")
-        assertNull("nothing happens", s.scroll.value)
-        s.goToQuoted("a")
-        val request = s.scroll.await("asked") { it != null }!!
-        assertEquals(ScrollTarget.Row("a", newViewing = true), request.target)
-        // Reached: the row is marked for a moment, as a jump marks it.
-        s.scrolled(request)
-        assertEquals("a", s.highlight.value)
-    }
-
-    @Test
     fun eachRefusalKindHasItsOwnSentence() {
         val sentences = Refusal.entries.map { ErrorText.refusal(it, null) }
         assertEquals(sentences.size, sentences.toSet().size)

@@ -37,6 +37,7 @@ import io.github.sokolcloud.rustket.app.LinkGate
 import io.github.sokolcloud.rustket.app.NewKind
 import io.github.sokolcloud.rustket.app.OpenNew
 import io.github.sokolcloud.rustket.app.OpenRoom
+import io.github.sokolcloud.rustket.app.OpenSearch
 import io.github.sokolcloud.rustket.app.OpenThread
 import io.github.sokolcloud.rustket.app.OpenThreadList
 import io.github.sokolcloud.rustket.app.QuoteDraft
@@ -110,6 +111,8 @@ class MainActivity : ComponentActivity() {
         outState.putString(KEY_ROOM_SERVER, nav.room?.serverId)
         outState.putString(KEY_ROOM, nav.room?.rid)
         outState.putString(KEY_ACCOUNT, nav.accountScreen)
+        // The rooms under it (opened from inside one another), the oldest first: their ids.
+        if (nav.room != null && nav.below.isNotEmpty()) outState.putStringArray(KEY_BELOW, nav.below.map { it.rid }.toTypedArray())
         // The thread over the room: the message it was opened by, and the thread's own id.
         outState.putString(KEY_THREAD, nav.thread?.id)
         outState.putString(KEY_THREAD_TMID, nav.thread?.tmid)
@@ -118,6 +121,12 @@ class MainActivity : ComponentActivity() {
         nav.listQuery?.let { q ->
             outState.putString(KEY_THREAD_LIST_FILTER, q.filter.name)
             outState.putString(KEY_THREAD_LIST_TEXT, q.text)
+        }
+        // The search over the room: whether it is in front and its text (never a hit: they are
+        // asked again).
+        nav.search?.let { search ->
+            outState.putBoolean(KEY_SEARCH_FRONT, search.front)
+            outState.putString(KEY_SEARCH_TEXT, nav.searchText.orEmpty())
         }
         // The one piece of user text kept: an unsent draft (losing it is worse), up to a size
         // the saved state can carry; the core keeps drafts in memory only.
@@ -193,6 +202,13 @@ class MainActivity : ComponentActivity() {
             ),
             create = readCreate(state),
             form = readForm(state),
+            below = if (server != null && rid != null) state.getStringArray(KEY_BELOW).orEmpty().map { OpenRoom(server, it) } else emptyList(),
+            search = if (server != null && rid != null && state.containsKey(KEY_SEARCH_FRONT)) {
+                OpenSearch(server, rid, state.getBoolean(KEY_SEARCH_FRONT))
+            } else {
+                null
+            },
+            searchText = state.getString(KEY_SEARCH_TEXT),
         )
     }
 
@@ -320,6 +336,9 @@ private const val KEY_SELECTED = "nav.selected"
 private const val KEY_ROOM_SERVER = "nav.room.server"
 private const val KEY_ROOM = "nav.room.rid"
 private const val KEY_ACCOUNT = "nav.account"
+private const val KEY_BELOW = "nav.below"
+private const val KEY_SEARCH_FRONT = "nav.search.front"
+private const val KEY_SEARCH_TEXT = "nav.search.text"
 private const val KEY_THREAD = "nav.thread"
 private const val KEY_THREAD_TMID = "nav.thread.tmid"
 private const val KEY_THREAD_LIST = "nav.thread_list"

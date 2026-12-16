@@ -91,6 +91,7 @@
     <string name="directory_teams">Teams</string>
     <string name="directory_title">Directory</string>
     <string name="directory_users">Users</string>
+    <string name="e2e_search_hint">Encrypted content cannot be searched</string>
     <string name="errors_certificate">The certificate of %1$s is not trusted.</string>
     <string name="errors_login_blocked">Too many failed attempts. Try again later.</string>
     <string name="errors_network">The server is unreachable.</string>
@@ -257,6 +258,7 @@
     <string name="mobile_room_closed_gone">The room is no longer available: it was deleted, or you are no longer a member.</string>
     <string name="mobile_room_closed_signed_out">The room was closed because you were signed out.</string>
     <string name="mobile_room_image_failed">The picture did not load. Tap to try again.</string>
+    <string name="mobile_room_load_older">Load older messages</string>
     <string name="mobile_room_more_reactions">+%1$s</string>
     <string name="mobile_room_no_app_for_link">No app can open this link.</string>
     <string name="mobile_room_open_failed">Couldn\'t open the room: %1$s</string>
@@ -278,6 +280,12 @@
     <string name="mobile_room_mark_thread">Unread messages in threads</string>
     <string name="mobile_room_mark_unread">Unread messages</string>
     <string name="mobile_rooms_view_title">Room list display</string>
+    <plurals name="mobile_search_files">
+        <item quantity="one">%1$d file</item>
+        <item quantity="other">%1$d files</item>
+    </plurals>
+    <string name="mobile_search_invalid">This search could not be run. Check the pattern.</string>
+    <string name="mobile_search_not_allowed">You cannot search the messages of this room.</string>
     <string name="mobile_send_files_only_first">At most %1$s files at a time: the others were not taken.</string>
     <string name="mobile_send_files_preparing">Preparing…</string>
     <string name="mobile_send_files_read_failed">This file could not be read.</string>
@@ -287,6 +295,9 @@
     <string name="mobile_settings_read_rule_on_open">When I open them</string>
     <string name="mobile_settings_read_rule_on_seen">When I have seen the first unread message (like Rocket.Chat)</string>
     <string name="mobile_settings_read_rule_scope">For every workspace on this device</string>
+    <string name="mobile_show_gone">The message was deleted.</string>
+    <string name="mobile_show_not_found">The message was not found: it was deleted or you cannot see it.</string>
+    <string name="mobile_show_quote_not_found">This message is in another conversation or was deleted.</string>
     <string name="mobile_sync_idle">Up to date</string>
     <string name="mobile_text">%1$s</string>
     <string name="mobile_thread_closed_gone">This thread no longer exists.</string>
@@ -366,6 +377,7 @@
     <string name="room_composer_upload_empty">The file is empty.</string>
     <string name="room_composer_upload_message_hint">Optional message with the file</string>
     <string name="room_composer_upload_too_large">The file is too large (at most %1$s).</string>
+    <string name="room_header_search">Search messages</string>
     <string name="room_header_threads">Threads</string>
     <string name="room_panel_all">All</string>
     <string name="room_panel_encrypted">Encrypted</string>
@@ -375,10 +387,13 @@
     </plurals>
     <string name="room_panel_following">Following</string>
     <string name="room_panel_last_reply">last %1$s</string>
+    <string name="room_panel_no_results">No messages found</string>
     <string name="room_panel_no_threads">No threads</string>
     <string name="room_panel_replies">Replies: %1$s</string>
     <string name="room_panel_retry">Retry</string>
     <string name="room_panel_role_user">User</string>
+    <string name="room_panel_search_hint">Type to search messages in this room</string>
+    <string name="room_panel_search_placeholder">Search in this room</string>
     <string name="room_panel_search_threads">Search threads</string>
     <string name="room_panel_size_b">B</string>
     <string name="room_panel_size_gb">GB</string>
@@ -501,6 +516,7 @@
     <string name="room_timeline_in_thread">Replied in a thread</string>
     <string name="room_timeline_in_thread_of">Replied in a thread: %1$s</string>
     <string name="room_timeline_jump_first_unread">Jump to first unread</string>
+    <string name="room_timeline_jump_not_loaded">Couldn\'t find the message in the history</string>
     <string name="room_timeline_jump_to_latest">Jump to latest</string>
     <string name="room_timeline_last_reply">Last reply %1$s</string>
     <string name="room_timeline_link_copied">Link copied</string>

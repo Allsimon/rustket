@@ -557,3 +557,56 @@ fn loopback_download_follows_no_redirect_elsewhere() {
     assert_eq!(asset.bytes, b"ELSEWHERE");
     assert_eq!(other.requests_to("GET", "/x.png").len(), 1);
 }
+
+/// The switch turned off while a session elsewhere runs: `Room.search` and
+/// `Room.locate` (of a message that is not loaded) answer
+/// `CleartextNotAllowed` and send nothing. Seen to catch: the check of
+/// `rooms::search` removed (the search went out; the reviewer's mutant S20)
+/// and the one of `links::locate_step` (the message was fetched; L11).
+#[cfg(unix)]
+#[test]
+fn switch_turned_off_stops_search_and_locate() {
+    use support::rooms::{MAIN, RoomRec, RoomsMock, ThreadRoutes, first_page, mid, open};
+    use support::search::{captured_page, install, search, searches};
+
+    if proxied() || any_proxy() {
+        return;
+    }
+    let mock = MockRc::start();
+    let rooms = RoomsMock::install(&mock);
+    let _threads = ThreadRoutes::install(&mock, &rooms);
+    let route = install(&mock);
+    let rk = start(&dirs("ct-search"));
+    rk.set_allow_cleartext(true);
+    let account = rk
+        .add_server(probe(&rk, elsewhere(&mock)).unwrap())
+        .unwrap();
+    let rec = Recorder::new();
+    account.set_observer(Some(rec.clone()));
+    sign_in(&account, &rec);
+    let obs = RoomRec::new();
+    let room = open(&account, MAIN, &obs).unwrap();
+    obs.wait_timeline("the first page", first_page);
+    route.push(captured_page(MAIN));
+    assert!(search(&room, "zebra", 0).is_ok());
+    rk.set_allow_cleartext(false);
+    let sent = searches(&mock).len();
+    let s = search(&room, "zebra", 0);
+    assert!(
+        matches!(s, Err(FfiError::CleartextNotAllowed { .. })),
+        "{s:?}"
+    );
+    assert_eq!(searches(&mock).len(), sent);
+    // MAIN's first page holds its messages 70 to 119.
+    let (r, id) = (room.clone(), mid(MAIN, 3));
+    let l = call("locate", async move { r.locate(id).await });
+    assert!(
+        matches!(l, Err(FfiError::CleartextNotAllowed { .. })),
+        "{l:?}"
+    );
+    assert!(
+        mock.requests_to("GET", "/api/v1/chat.getMessage")
+            .is_empty()
+    );
+    room.detach();
+}

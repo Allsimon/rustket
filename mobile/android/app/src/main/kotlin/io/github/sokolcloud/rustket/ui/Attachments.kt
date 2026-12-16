@@ -64,7 +64,6 @@ import io.github.sokolcloud.rustket.app.FileSizes
 import io.github.sokolcloud.rustket.app.KindIcon
 import io.github.sokolcloud.rustket.app.PictureKind
 import io.github.sokolcloud.rustket.app.PictureLoader
-import io.github.sokolcloud.rustket.app.QuoteRules
 import io.github.sokolcloud.rustket.app.RichBlock
 import io.github.sokolcloud.rustket.app.Shown
 
@@ -75,10 +74,8 @@ class AttachmentContext(
     val revealed: Boolean,
     val onReveal: () -> Unit,
     val open: (String) -> Unit,
-    /** A tap on a quote of this message id ([io.github.sokolcloud.rustket.app.RoomSession.goToQuoted]). */
+    /** A tap on a quote of this message id: the message is shown where it lives ([io.github.sokolcloud.rustket.app.AppCore.showMessage]). */
     val goToQuoted: (String) -> Unit,
-    /** Whether a quote of this message id has somewhere to go: a row of the timeline drawn ([QuoteRules.target]). */
-    val canGoTo: (String) -> Boolean,
     /** The app's clock (elapsed time), for avatars that wait to be asked again. */
     val clock: () -> Long,
     /** The row's long-press (its menu), so that a tappable part does not swallow it; null: none. */
@@ -369,15 +366,13 @@ private fun Barred(modifier: Modifier = Modifier, content: @Composable () -> Uni
 }
 
 /**
- * A quoted message: who wrote it and when, its text, its own attachments. A tap goes to the
- * quoted message when it is a row of the timeline drawn ([AttachmentContext.canGoTo]);
- * otherwise the quote is not tappable and its long-press is the row's.
+ * A quoted message: who wrote it and when, its text, its own attachments. A tap shows the quoted
+ * message where it lives (the facade finds it: its room, its thread, older pages); a quote that
+ * names no message of this server is not tappable and its long-press is the row's.
  */
 @Composable
 private fun QuoteView(q: Shown.Quote, children: List<AttachmentNode>, cx: AttachmentContext) {
-    // Not tappable (no ripple, no TalkBack action) when the tap would go nowhere; the session
-    // checks again at the tap, since the list may have changed since this frame.
-    val id = q.messageId?.takeIf(cx.canGoTo)
+    val id = q.messageId
     val jumpLabel = str(R.string.room_render_jump_to_message)
     val tap = if (id != null) {
         Modifier.tap(cx, jumpLabel) { cx.goToQuoted(id) }

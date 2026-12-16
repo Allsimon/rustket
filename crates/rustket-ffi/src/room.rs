@@ -14,6 +14,7 @@ use crate::account::rooms::RoomCmd;
 use crate::account::{AccountShared, Cmd, Reply};
 use crate::dto::actions::{MessageAction, WhoReacted};
 use crate::dto::room_list::RoomKind;
+use crate::dto::search::{MessagePlace, Reveal, SearchPage};
 use crate::dto::thread_list::ThreadFilter;
 use crate::dto::timeline::{
     RoomClosedReason, RoomHeader, SendAvailability, SendOptions, TimelineSnapshot,
@@ -329,7 +330,11 @@ impl Room {
     }
 
     /// Loads the next older page of history. `true` once a page was loaded
-    /// and published (pages of hidden thread replies are skipped); `false`
+    /// and published; pages that show nothing (hidden thread replies or
+    /// system messages) are skipped, at most 200 in a row, after which it
+    /// answers `true` with nothing new shown and `has_more_before` as the
+    /// server says (call again to go on); on a thread handle a page that
+    /// added no reply also answers `true`. `false`
     /// when the start of the room was reached or a page is loading already.
     /// A failed page is returned as the error and also shown as the
     /// timeline's `history_error`; calling again retries it. Offline, the
@@ -756,6 +761,132 @@ impl Room {
         })
         .await?;
         Ok(list)
+    }
+
+    /// Searches the room's messages (the server's `chat.search`, as the
+    /// desktop's search panel): one page of at most 25 hits from `offset`
+    /// (0 for the first), in the server's order (newest first unless the
+    /// text asks otherwise); ask the next page with the answer's
+    /// `next_offset`. The text is trimmed and passed as typed: the server
+    /// reads its own search syntax (words, `/regex/`, `from:user`,
+    /// `mention:user`, `has:star`, `is:pinned`, `before:dd/mm/yyyy`,
+    /// `order:asc` and more). A
+    /// blank text answers an empty page and asks the server nothing. A read:
+    /// it changes nothing, and cancelling the call (Kotlin) stops the
+    /// request; a sign-out stops it too and answers `NotSignedIn` at once.
+    /// The server allows about 10 searches a minute per user: wait for a
+    /// pause in the typing before calling it. A hit of a thread reply is
+    /// shown on a handle of that thread (see `SearchHit`). Refused, with
+    /// nothing asked: `InvalidArgument` for a text longer than 256
+    /// characters (before anything reads it) and on a thread's handle (the
+    /// search is the room's); `Refused { Encrypted }` in an encrypted room
+    /// (the server holds only ciphertext); `UnknownRoom` after `detach`;
+    /// `NotSignedIn`; `NotConnected` without a client;
+    /// `CleartextNotAllowed`. The server's answers: `Refused { NotAllowed }`
+    /// where it does not let the user read the room; `InvalidArgument` for
+    /// a pattern it cannot run (never with its text); `RateLimited` with
+    /// its wait; the others as for the other actions. The text and the
+    /// hits' texts never reach a log line or an error.
+    pub async fn search(&self, text: String, offset: u32) -> Result<SearchPage, FfiError> {
+        if crate::dto::find::too_long(&text) {
+            return Err(FfiError::invalid_argument(
+                "the text is longer than 256 characters",
+            ));
+        }
+        let handle = self.handle;
+        self.ask(|reply| RoomCmd::Search {
+            handle,
+            text,
+            offset,
+            reply,
+        })
+        .await
+    }
+
+    /// Shows message `message_id` (sent at `ts_ms`, Unix milliseconds, when
+    /// known) in this handle's timeline, paging back as the desktop's jump
+    /// to a message does: a search hit, a quoted message, a link to a
+    /// message, the first unread (`TimelineSnapshot.first_unread_id`). A
+    /// thread reply is shown on a handle of its thread (the room's timeline
+    /// holds it only when it was also sent to the room); on a thread handle
+    /// the thread's id shows its parent. `Shown` once the message is a row
+    /// of the timeline this handle published before the answer: scroll to
+    /// it and mark it. Already loaded, it answers at once; otherwise it
+    /// waits for the first page, then loads older pages (the ones
+    /// `load_older` loads, one at a time, shared with a `load_older` made
+    /// meanwhile) until the message is loaded, and answers `NotLoaded` when
+    /// the oldest loaded message is older than `ts_ms` without it, when the
+    /// start of the room or thread was reached, or after 20 pages it asked
+    /// for itself (as the desktop: a page that follows by itself because the
+    /// one before showed nothing, a `load_older` and a reload's first page
+    /// are waited for and do not count; after 100 requests for the room or
+    /// thread in all it stops waiting); `Gone` when the timeline holds it as
+    /// removed. On a thread handle, the parent's fetch in flight is waited
+    /// for. A failed page ends it with that error
+    /// (also shown as `history_error`). A newer `reveal` on the same handle
+    /// ends a running one with `Cancelled`. Cancelling the call (Kotlin)
+    /// lets the page in flight finish and asks for no further page.
+    /// `UnknownRoom` after `detach` or once the room or thread ended;
+    /// `NotSignedIn` after a sign-out; `NotConnected` without a client or
+    /// when another page would be needed while the app is suspended;
+    /// `InvalidArgument` for an empty id or one longer than 255 bytes. The
+    /// id reaches no log line and no error text.
+    pub async fn reveal(&self, message_id: String, ts_ms: Option<i64>) -> Result<Reveal, FfiError> {
+        if message_id.is_empty() || message_id.len() > crate::dto::text::MAX_ID_LEN {
+            return Err(FfiError::invalid_argument(
+                "the message id is empty or longer than 255 bytes",
+            ));
+        }
+        let handle = self.handle;
+        self.ask(|reply| RoomCmd::Reveal {
+            handle,
+            id: message_id,
+            ts_ms,
+            reply,
+        })
+        .await
+    }
+
+    /// Where message `message_id` of this room is shown, for `reveal`: the
+    /// thread it is a reply of (`thread_id`: reveal it on a handle of that
+    /// thread, as the desktop shows a reply in its thread also when it was
+    /// sent to the room as well; `None`: on the room's handle) and its time
+    /// (`ts_ms`). For a link to a message (`Account.link_target`) or a quote
+    /// whose thread is not known; a search hit carries both already. A
+    /// message the room's loaded timeline holds is answered from it;
+    /// otherwise one request (`chat.getMessage`, the server allows about 10
+    /// a minute). A read: it changes nothing, and cancelling the call
+    /// (Kotlin) stops the request. The same answer on a thread's handle as on its room's.
+    /// Refused: `InvalidArgument` for an empty id or one longer than 255
+    /// bytes (nothing sent); `UnknownRoom` after `detach`; `NotSignedIn`;
+    /// `NotConnected` without a client;
+    /// `CleartextNotAllowed`; `Refused { MessageGone }` for a message of
+    /// another room, a missing or removed one, one the user may not read or
+    /// an answer about another message
+    /// (never with the server's text); `RateLimited` with its wait; the
+    /// others as for the other actions. The id reaches no log line and no
+    /// error text.
+    pub async fn locate(&self, message_id: String) -> Result<MessagePlace, FfiError> {
+        if message_id.is_empty() || message_id.len() > crate::dto::text::MAX_ID_LEN {
+            return Err(FfiError::invalid_argument(
+                "the message id is empty or longer than 255 bytes",
+            ));
+        }
+        use crate::account::rooms::{LocateStep, located};
+        let (handle, id) = (self.handle, message_id.clone());
+        match self
+            .ask(|reply| RoomCmd::Locate { handle, id, reply })
+            .await?
+        {
+            LocateStep::Answer(place) => Ok(place),
+            LocateStep::Ask(rid, rest) => {
+                runtime::run(async move {
+                    let found = rest.get_message(&message_id).await;
+                    located(&rid, &message_id, found)
+                })
+                .await
+            }
+        }
     }
 
     /// Ends this handle; idempotent. No callback starts afterwards, also

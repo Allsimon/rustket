@@ -154,6 +154,7 @@ sidebar.rc_unread
 room_timeline.loading
 room_timeline.loading_older
 room_timeline.history_failed
+room_timeline.jump_not_loaded
 room_timeline.start_of_conversation
 room_timeline.empty_title
 room_timeline.today
@@ -329,3 +330,9 @@ create_room.broadcast
 create_room.broadcast_help
 create_room.not_allowed
 create_room.create
+# Searching a room's messages (search slice).
+room_header.search
+room_panel.search_placeholder
+room_panel.search_hint
+room_panel.no_results
+e2e.search_hint

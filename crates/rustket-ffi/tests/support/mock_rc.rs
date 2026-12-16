@@ -24,7 +24,9 @@
 //!   (`error_not_logged_in.json`) and DDP a 403, as Rocket.Chat 8.9 does.
 //!   [`MockRc::accept_token`] revokes the token (the server logged it out).
 //! - **Held replies**: [`Reply::held`] keeps a reply back until its [`Gate`]
-//!   opens (the request is logged at once).
+//!   opens (the request is logged at once); [`Reply::hang`] never answers,
+//!   and [`MockRc::abandoned`] counts those whose client closed the
+//!   connection.
 //! - **Public settings** come from a map ([`MockRc::set_setting`]), filtered by
 //!   the `_id` query like the server does.
 //! - **DDP**: `connect` → `connected`; the resume `login` → user [`UID`] (see
@@ -254,6 +256,8 @@ struct State {
     /// The user [`TOKEN`] belongs to ([`UID`] unless [`MockRc::set_user`]).
     uid: String,
     requests: Vec<Request>,
+    /// Requests answered [`Reply::hang`] whose connection the client closed.
+    abandoned: usize,
     /// `(connection index, client frame)`; a `{"msg": "closed"}` entry when a
     /// socket ended.
     frames: Vec<(usize, Value)>,
@@ -330,6 +334,7 @@ impl MockRc {
                 token_ok: true,
                 uid: UID.to_owned(),
                 requests: Vec::new(),
+                abandoned: 0,
                 frames: Vec::new(),
                 conns: Vec::new(),
                 freeze_after: None,
@@ -615,6 +620,12 @@ impl MockRc {
         self.shared.lock().requests.clone()
     }
 
+    /// Requests answered [`Reply::hang`] whose client gave up (closed the
+    /// connection) so far.
+    pub fn abandoned(&self) -> usize {
+        self.shared.lock().abandoned
+    }
+
     pub fn requests_to(&self, method: &str, path: &str) -> Vec<Request> {
         self.requests()
             .into_iter()
@@ -774,6 +785,8 @@ async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(server: &Arc<Shared>, mut
         // Held until the client gives up.
         let mut buf = [0u8; 64];
         while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {}
+        server.lock().abandoned += 1;
+        server.changed.notify_all();
         return;
     }
     let mut out = format!(

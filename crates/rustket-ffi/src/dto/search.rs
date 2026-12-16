@@ -1,0 +1,193 @@
+//! Searching the messages of one room (`Room.search`, the server's
+//! `chat.search`): a page of small hit records, not timeline rows.
+//!
+//! A hit carries what a host lists (the author, the time, the text on one
+//! line, the count of files, the edited mark) and what `Room.reveal` needs
+//! to show the message (its id, its time, its thread). Its text is the
+//! user's data: [`SearchHit`]'s `Debug` leaves it out.
+
+use std::fmt;
+
+use rocketchat::ServerUrl;
+use rocketchat::models::Message;
+use rustket_core::Workspace;
+
+use super::find::RoomTarget;
+use super::text::{MAX_ID_LEN, MAX_LINE, label};
+use super::timeline::{Author, author_of, shown_filter, ts_ms};
+
+/// Hits a page asks for and holds at most (the desktop's panel pages by 25).
+pub(crate) const SEARCH_PAGE: u32 = 25;
+
+/// Characters of a message's flattened text a hit's line is made from.
+const SOURCE_CHARS: usize = 16 * MAX_LINE;
+
+/// One page of `Room.search`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SearchPage {
+    /// At most 25, in the server's order (newest first unless the text
+    /// asks otherwise). Fewer than the
+    /// server sent when some were left out (system messages, messages the
+    /// timeline does not show, ids longer than 255 bytes, messages of
+    /// another room).
+    pub hits: Vec<SearchHit>,
+    /// The `offset` of the next page: set when the server filled this page
+    /// (there may be more), `None` at the end. Count from it, never from
+    /// the number of hits (left-out messages count).
+    pub next_offset: Option<u32>,
+}
+
+/// A message a search found. Show it with `Room.reveal(message_id, ts_ms)`:
+/// on the room's handle when `thread_id` is `None`, otherwise on a handle of
+/// that thread (`Account.open_thread(rid, thread_id)`).
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SearchHit {
+    /// At most 255 bytes.
+    pub message_id: String,
+    /// The thread the message is a reply of (at most 255 bytes); `None` for
+    /// a message of the room's own timeline.
+    pub thread_id: Option<String>,
+    /// The message's time (Unix milliseconds).
+    pub ts_ms: i64,
+    /// As the timeline names the sender.
+    pub author: Author,
+    /// The message's text as plain text on one line (markup not rendered,
+    /// white space collapsed, bidi controls removed), at most 1,000
+    /// characters (a cut one ends with `…`). Empty for a message without
+    /// text (a file alone) or one that is encrypted.
+    pub text: String,
+    /// The count of files attached to the message.
+    pub files: u32,
+    /// The message was edited.
+    pub edited: bool,
+}
+
+/// Never the text: it is the user's message.
+impl fmt::Debug for SearchHit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SearchHit")
+            .field("message_id", &self.message_id)
+            .field("thread_id", &self.thread_id)
+            .field("ts_ms", &self.ts_ms)
+            .field("text_chars", &self.text.chars().count())
+            .field("files", &self.files)
+            .field("edited", &self.edited)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How `Room.reveal` ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum Reveal {
+    /// The message is a row of the handle's timeline (for a thread's parent
+    /// on a thread handle: its `ThreadInfo.parent`), published before the
+    /// answer: scroll to it and mark it.
+    Shown,
+    /// The message could not be loaded: it is older than what 20 pages
+    /// brought, the room's start was reached without it, it was not where
+    /// its time says (deleted, or a thread reply shown only in its thread),
+    /// or it is loaded but not shown (a hidden system message).
+    NotLoaded,
+    /// The timeline holds the message as removed (`MessageBody::Removed`,
+    /// when the server keeps removed messages): it was deleted. Its row may
+    /// be on screen.
+    Gone,
+}
+
+/// What `Account.link_target` found a link to name: a message of this
+/// account's server. No `Debug`: the room's name is the user's.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LinkTarget {
+    /// The room to open with `Account.open_target`: `RoomTarget::Room` for a
+    /// room of the account, `RoomTarget::Name` for a channel or private
+    /// group it does not have (it opens as a preview when the server lets
+    /// the user see it).
+    pub target: RoomTarget,
+    /// The linked message (at most 64 bytes): ask `Room.locate` where it is
+    /// shown, then `Room.reveal` it.
+    pub message_id: String,
+}
+
+/// Where `Room.locate` found a message shown.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MessagePlace {
+    /// The thread the message is a reply of (at most 255 bytes): reveal it
+    /// on a handle of that thread (`Account.open_thread(rid, thread_id)`),
+    /// also when it was sent to the room as well. `None`: reveal it on the
+    /// room's handle.
+    pub thread_id: Option<String>,
+    /// The message's time (Unix milliseconds), for `Room.reveal`'s `ts_ms`.
+    pub ts_ms: i64,
+}
+
+/// The hits of room `rid` among `messages` (a `chat.search` answer): at most
+/// [`SEARCH_PAGE`], each built once; system messages, messages the timeline
+/// would not show, messages of another room and ids longer than
+/// [`MAX_ID_LEN`] are left out. Each kept hit reads at most
+/// [`SOURCE_CHARS`] of its text; a message left out is not read.
+pub(crate) fn hits(
+    ws: &Workspace,
+    url: &ServerUrl,
+    rid: &str,
+    messages: &[Message],
+    real_names: bool,
+) -> Vec<SearchHit> {
+    let shown = shown_filter(ws, rid);
+    messages
+        .iter()
+        .filter(|m| {
+            m.rid == rid
+                && !m.is_system()
+                && m.tmid.as_ref().is_none_or(|t| t.len() <= MAX_ID_LEN)
+                // `shown` tests the ids' lengths first.
+                && shown(m)
+        })
+        .take(SEARCH_PAGE as usize)
+        .map(|m| hit(ws, url, m, real_names))
+        .collect()
+}
+
+fn hit(ws: &Workspace, url: &ServerUrl, m: &Message, real_names: bool) -> SearchHit {
+    let text = if m.is_encrypted() {
+        String::new()
+    } else {
+        label(&m.plain_text_prefix(SOURCE_CHARS), MAX_LINE)
+    };
+    let files = match &m.files {
+        Some(f) if !f.is_empty() => f.len(),
+        _ => usize::from(m.file.is_some()),
+    };
+    SearchHit {
+        message_id: m.id.clone(),
+        // An empty `tmid`, or the message's own id, is no thread (as
+        // `Room.locate`).
+        thread_id: m.tmid.clone().filter(|t| !t.is_empty() && *t != m.id),
+        ts_ms: ts_ms(m),
+        author: author_of(m, ws, url, real_names),
+        text,
+        files: u32::try_from(files).unwrap_or(u32::MAX),
+        edited: m.is_edited(),
+    }
+}
+
+/// The next page's offset after a page asked at `offset` for which the
+/// server sent `sent` messages: only when it filled the page, and never
+/// further than a page on.
+pub(crate) fn next_offset(offset: u32, sent: usize) -> Option<u32> {
+    (sent >= SEARCH_PAGE as usize)
+        .then(|| offset.checked_add(SEARCH_PAGE))
+        .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_next_offset_needs_a_full_page() {
+        assert_eq!(next_offset(0, 24), None);
+        assert_eq!(next_offset(0, 25), Some(25));
+        assert_eq!(next_offset(25, 10_000), Some(50));
+        assert_eq!(next_offset(u32::MAX - 3, 25), None);
+    }
+}

@@ -36,7 +36,10 @@ use super::Account;
 use super::actor::{Actor, Cmd, Done, Reply};
 use super::reading;
 
+mod links;
 mod lists;
+mod reveal;
+mod search;
 mod targets;
 mod threads;
 mod uploads;
@@ -48,6 +51,7 @@ use crate::error::{ErrorInfo, Refusal};
 use crate::room::{Room, RoomObserver, RoomShared};
 use crate::thread_list::ListShared;
 use crate::{FfiError, runtime};
+pub(crate) use links::{LocateStep, located};
 pub(crate) use targets::JoinCode;
 pub(super) use threads::HandleKind;
 use threads::{OpenThread, Opening};
@@ -149,6 +153,31 @@ pub(crate) enum RoomCmd {
         handle: u64,
         threads: bool,
         reply: Reply<()>,
+    },
+    /// `Room.search`. No `Debug`: the text is the user's.
+    Search {
+        handle: u64,
+        text: String,
+        offset: u32,
+        reply: Reply<crate::dto::search::SearchPage>,
+    },
+    /// `Room.reveal`. No `Debug`: the id is the caller's.
+    Reveal {
+        handle: u64,
+        id: String,
+        ts_ms: Option<i64>,
+        reply: Reply<crate::dto::search::Reveal>,
+    },
+    /// `Account.link_target`. No `Debug`: the link is the user's.
+    LinkTarget {
+        url: String,
+        reply: Reply<Option<crate::dto::search::LinkTarget>>,
+    },
+    /// `Room.locate`. No `Debug`: the id is the caller's.
+    Locate {
+        handle: u64,
+        id: String,
+        reply: Reply<links::LocateStep>,
     },
     /// The account's REST client, for `fetch_asset`.
     Rest {
@@ -254,6 +283,8 @@ pub(crate) enum RoomDone {
     Upload(uploads::UpDone),
     /// A write of `targets` came back.
     Target(targets::TargetDone),
+    /// The request of a `Room.search` ended (`search`).
+    Search(search::SearchDone),
     /// Row (e)'s grace period of an open room ended ([`Grace`]).
     GraceOver {
         epoch: u64,
@@ -382,6 +413,8 @@ pub(super) struct RoomsState {
     /// Orders the thread read rule's states, first pages and questions
     /// (`threads::stamp`).
     stamps: u64,
+    /// The running `Room.reveal` seeks (`reveal`).
+    reveals: reveal::Reveals,
 }
 
 /// What a handle number names.
@@ -461,6 +494,9 @@ struct OpenRoom {
     /// requested: a page requested before a sync started may miss what a
     /// catch-up missed ([`sync_filled`]).
     page_at: Option<u64>,
+    /// History pages asked in a row by a page that showed nothing
+    /// ([`PAGES_BY_THEMSELVES`]).
+    chain: u32,
     read: ReadState,
 }
 
@@ -694,6 +730,24 @@ pub(super) fn handle(actor: &mut Actor, cmd: RoomCmd) {
             }
             actor.rooms.clock += advance;
         }
+        RoomCmd::Search {
+            handle,
+            text,
+            offset,
+            reply,
+        } => search::start(actor, handle, &text, offset, reply),
+        RoomCmd::Reveal {
+            handle,
+            id,
+            ts_ms,
+            reply,
+        } => reveal::start(actor, handle, id, ts_ms, reply),
+        RoomCmd::LinkTarget { url, reply } => {
+            let _ = reply.send(Ok(links::link_target(actor, &url)));
+        }
+        RoomCmd::Locate { handle, id, reply } => {
+            let _ = reply.send(links::locate_step(actor, handle, &id));
+        }
         RoomCmd::Rest { reply } => {
             let r = asset_client(actor);
             answer(actor, reply, r);
@@ -756,6 +810,7 @@ pub(super) fn done(actor: &mut Actor, done: RoomDone) {
         RoomDone::Act(done) => super::actions::done(actor, done),
         RoomDone::Upload(done) => uploads::done(actor, done),
         RoomDone::Target(done) => targets::done(actor, done),
+        RoomDone::Search(done) => search::done(actor, done),
         RoomDone::Resolved {
             epoch,
             handle,
@@ -1099,6 +1154,7 @@ pub(super) fn workspace_replaced(actor: &mut Actor) {
     actor.rooms.failed.clear();
     uploads::clear(actor);
     targets::workspace_replaced(actor);
+    reveal::end_all(actor, &FfiError::NotSignedIn);
     // A dropped reply would reach its caller as `AccountStopped`.
     for (_, o) in std::mem::take(&mut actor.rooms.opening) {
         answer(actor, o.reply, Err(FfiError::NotSignedIn));
@@ -1155,6 +1211,7 @@ pub(super) fn after_changes(actor: &mut Actor, changes: &Changes) {
         prune_failed(actor);
     }
     targets::check_waits(actor);
+    reveal::step(actor);
     publish(actor);
     uploads::publish(actor);
 }
@@ -1405,6 +1462,15 @@ fn watched(actor: &mut Actor, generation: u64, rid: &str, result: rocketchat::Re
 
 // --- history ----------------------------------------------------------------
 
+/// Pages that follow one another by themselves, in a row, because the one
+/// before showed nothing (hidden thread replies or system messages): at
+/// most this many, then the chain ends as a page that loaded something
+/// does, and the next `load_older` or seek starts a new one. 200 pages are
+/// about 10,000 hidden messages in a row, more than honest rooms hold (a
+/// long run of thread replies, join messages after a bulk add of users):
+/// a bound against a history that never ends, not a pace.
+pub(super) const PAGES_BY_THEMSELVES: u32 = 200;
+
 #[derive(PartialEq, Eq)]
 enum PageStart {
     Started,
@@ -1413,8 +1479,15 @@ enum PageStart {
     NoRest,
 }
 
-/// Requests the next older page of `rid` on the account's REST client.
+/// Requests the next older page of `rid` on the account's REST client; a
+/// new chain of pages asked by themselves starts with it.
 fn start_page(actor: &mut Actor, rid: &str) -> PageStart {
+    start_page_as(actor, rid, false)
+}
+
+/// [`start_page`]; `by_itself`: asked because the page before showed
+/// nothing (one more of its chain).
+fn start_page_as(actor: &mut Actor, rid: &str, by_itself: bool) -> PageStart {
     let Some(rest) = actor.rest.clone() else {
         return PageStart::NoRest;
     };
@@ -1422,9 +1495,17 @@ fn start_page(actor: &mut Actor, rid: &str) -> PageStart {
     let Some((mut cursor, ticket)) = actor.ws.begin_load_older_ticket(rid) else {
         return PageStart::Nothing;
     };
-    if first && let Some(room) = actor.rooms.rooms.get_mut(rid) {
-        room.page_at = Some(actor.rooms.syncs);
+    if let Some(room) = actor.rooms.rooms.get_mut(rid) {
+        if first {
+            room.page_at = Some(actor.rooms.syncs);
+        }
+        room.chain = if by_itself {
+            room.chain.saturating_add(1)
+        } else {
+            0
+        };
     }
+    reveal::count(actor, rid, None);
     let (tx, epoch, rid) = (actor.done_tx.clone(), actor.epoch, rid.to_owned());
     tokio::spawn(async move {
         let result = cursor.next_page(&rest).await;
@@ -1532,16 +1613,19 @@ fn page_done(
         for w in waiters {
             answer(actor, w, Err(e.clone()));
         }
+        reveal::fail(actor, rid, None, &e);
         return;
     }
     // A page that shows nothing new (thread replies, hidden system
-    // messages): the next one at once.
+    // messages): the next one at once, up to the end of the chain.
     let empty = shown_after <= shown_before
         && actor
             .ws
             .timeline(rid)
             .is_some_and(|t| t.pagination.has_more_before);
-    if empty && start_page(actor, rid) == PageStart::Started {
+    let chain = actor.rooms.rooms.get(rid).map_or(0, |r| r.chain);
+    if empty && chain < PAGES_BY_THEMSELVES && start_page_as(actor, rid, true) == PageStart::Started
+    {
         return;
     }
     let waiters = actor

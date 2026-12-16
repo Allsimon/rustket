@@ -2,7 +2,11 @@ package io.github.sokolcloud.rustket.ui
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import android.text.format.DateFormat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -37,6 +41,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.Typography
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,11 +49,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onLongClick
@@ -101,6 +108,7 @@ import io.github.sokolcloud.rustket.app.RichRules
 import io.github.sokolcloud.rustket.app.RichRun
 import io.github.sokolcloud.rustket.app.RoomSession
 import io.github.sokolcloud.rustket.app.RowTexts
+import io.github.sokolcloud.rustket.app.ShowRoom
 import io.github.sokolcloud.rustket.app.TimelineItem
 import io.github.sokolcloud.rustket.app.text
 import io.github.sokolcloud.rustket.ffi.Delivery
@@ -192,8 +200,6 @@ fun MessageLine(
     epoch: ULong,
     formats: RoomFormats,
     highlighted: Boolean = false,
-    /** Whether a quote of a message id has a row to go to ([AttachmentContext.canGoTo]). */
-    canGoTo: (String) -> Boolean = { false },
     /** The room lets the user react (`RoomHeader.can_react`). */
     canReact: Boolean = false,
     /** Reactions of this row whose call has not answered. */
@@ -227,9 +233,23 @@ fun MessageLine(
                 }
             }
     }
-    val opener = rememberLinkOpener(core)
-    val mark = if (highlighted) Modifier.background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)) else Modifier
-    Box(modifier = Modifier.fillMaxWidth().then(mark)) {
+    val openLink = rememberMessageLinks(core, serverId)
+    // The row a message was shown at (a link, a quote, a search): a tint that fades.
+    val markAlpha by animateFloatAsState(if (highlighted) 0.16f else 0f, animationSpec = tween(MARK_FADE_MS), label = "mark")
+    val markColor = MaterialTheme.colorScheme.primary
+    // TalkBack reads the marked row once (not again after a rotation); the focus stays where it is.
+    val view = LocalView.current
+    LaunchedEffect(highlighted, row.id) {
+        if (highlighted && session.takeAnnouncement(row.id)) {
+            val said = when (val body = row.body) {
+                is MessageBody.System -> resolver.resolve(body.text)
+                else -> model.body.orEmpty().joinToString(" ") { b -> b.runs.joinToString("") { it.text } }
+            }
+            @Suppress("DEPRECATION")
+            view.announceForAccessibility(listOf(authorName(row), said).filter { it.isNotBlank() }.joinToString(": "))
+        }
+    }
+    Box(modifier = Modifier.fillMaxWidth().drawBehind { if (markAlpha > 0f) drawRect(markColor.copy(alpha = markAlpha)) }) {
         val body = row.body
         if (body is MessageBody.System) {
             SystemLine(resolver.resolve(body.text), formats.time(row.tsMs), longPress)
@@ -255,8 +275,9 @@ fun MessageLine(
                         }
                     }
                     if (!item.grouped) Header(row, formats)
-                    Body(row, model.body, revealed, { revealed = true }, formats, opener::open) { target, label ->
-                        core.openTarget(serverId, target, label)
+                    // A mention opens its room over this one: Back returns here.
+                    Body(row, model.body, revealed, { revealed = true }, formats, openLink) { target, label ->
+                        core.openTarget(serverId, target, label, over = true)
                     }
                     RowTexts.textCut(row.body)?.let { Note(tr(it)) }
                     if (item.grouped && (row.edited || pending)) Marks(row)
@@ -268,9 +289,8 @@ fun MessageLine(
                                 formats,
                                 revealed,
                                 { revealed = true },
-                                opener::open,
-                                session::goToQuoted,
-                                canGoTo,
+                                openLink,
+                                { id -> core.showMessage(ShowRoom.Id(session.key), id, quote = true) },
                                 core.clock,
                                 onLongPress = openMenu,
                                 longPressLabel = menuLabel.takeIf { openMenu != null },
@@ -291,6 +311,22 @@ fun MessageLine(
         }
     }
 }
+
+/**
+ * A tap on a link of a message of [serverId]: a link to a message of the server shows it in the
+ * app ([AppCore.tapLink]); any other opens in another app as [rememberLinkOpener] does.
+ */
+@Composable
+fun rememberMessageLinks(core: AppCore, serverId: String): (String) -> Unit {
+    val opener = rememberLinkOpener(core)
+    return remember(core, serverId, opener) {
+        val main = Handler(Looper.getMainLooper())
+        val tap: (String) -> Unit = { url -> core.tapLink(serverId, url) { main.post { opener.open(url) } } }
+        tap
+    }
+}
+
+private const val MARK_FADE_MS = 600
 
 /** Opens a link of the app's (a room's links, the privacy policy) in another app, or says there is none. */
 @Composable

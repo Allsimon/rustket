@@ -91,6 +91,7 @@
     <string name="directory_teams">团队</string>
     <string name="directory_title">目录</string>
     <string name="directory_users">用户</string>
+    <string name="e2e_search_hint">无法搜索加密内容</string>
     <string name="errors_certificate">%1$s 的证书不受信任。</string>
     <string name="errors_login_blocked">失败次数过多，请稍后再试。</string>
     <string name="errors_network">无法访问服务器。</string>
@@ -253,6 +254,7 @@
     <string name="mobile_room_closed_gone">该聊天室已不可用：它已被删除，或你已不再是成员。</string>
     <string name="mobile_room_closed_signed_out">由于你已退出登录，聊天室已关闭。</string>
     <string name="mobile_room_image_failed">图片未能加载。轻触重试。</string>
+    <string name="mobile_room_load_older">加载更早的消息</string>
     <string name="mobile_room_more_reactions">+%1$s</string>
     <string name="mobile_room_no_app_for_link">没有可以打开此链接的应用。</string>
     <string name="mobile_room_open_failed">无法打开聊天室：%1$s</string>
@@ -274,6 +276,11 @@
     <string name="mobile_room_mark_thread">讨论串中有未读消息</string>
     <string name="mobile_room_mark_unread">有未读消息</string>
     <string name="mobile_rooms_view_title">聊天室列表显示方式</string>
+    <plurals name="mobile_search_files">
+        <item quantity="other">%1$d 个文件</item>
+    </plurals>
+    <string name="mobile_search_invalid">无法执行此搜索。请检查搜索模式。</string>
+    <string name="mobile_search_not_allowed">你无法搜索此聊天室中的消息。</string>
     <string name="mobile_send_files_only_first">一次最多 %1$s 个文件：其余文件未被选取。</string>
     <string name="mobile_send_files_preparing">正在准备…</string>
     <string name="mobile_send_files_read_failed">无法读取此文件。</string>
@@ -283,6 +290,9 @@
     <string name="mobile_settings_read_rule_on_open">打开时</string>
     <string name="mobile_settings_read_rule_on_seen">看到第一条未读消息时（与 Rocket.Chat 相同）</string>
     <string name="mobile_settings_read_rule_scope">适用于此设备上的所有工作区</string>
+    <string name="mobile_show_gone">该消息已被删除。</string>
+    <string name="mobile_show_not_found">未找到该消息：它已被删除，或你无权查看。</string>
+    <string name="mobile_show_quote_not_found">此消息位于其他对话中，或已被删除。</string>
     <string name="mobile_sync_idle">已是最新</string>
     <string name="mobile_text">%1$s</string>
     <string name="mobile_thread_closed_gone">此讨论串已不存在。</string>
@@ -361,6 +371,7 @@
     <string name="room_composer_upload_empty">文件为空。</string>
     <string name="room_composer_upload_message_hint">随文件发送的消息（可选）</string>
     <string name="room_composer_upload_too_large">文件过大（最大 %1$s）。</string>
+    <string name="room_header_search">搜索消息</string>
     <string name="room_header_threads">讨论串</string>
     <string name="room_panel_all">全部</string>
     <string name="room_panel_encrypted">已加密</string>
@@ -369,10 +380,13 @@
     </plurals>
     <string name="room_panel_following">已关注</string>
     <string name="room_panel_last_reply">最后回复 %1$s</string>
+    <string name="room_panel_no_results">未找到消息</string>
     <string name="room_panel_no_threads">没有讨论串</string>
     <string name="room_panel_replies">回复：%1$s</string>
     <string name="room_panel_retry">重试</string>
     <string name="room_panel_role_user">用户</string>
+    <string name="room_panel_search_hint">输入内容以搜索此聊天室中的消息</string>
+    <string name="room_panel_search_placeholder">在此聊天室中搜索</string>
     <string name="room_panel_search_threads">搜索讨论串</string>
     <string name="room_panel_size_b">B</string>
     <string name="room_panel_size_gb">GB</string>
@@ -493,6 +507,7 @@
     <string name="room_timeline_in_thread">已在讨论串中回复</string>
     <string name="room_timeline_in_thread_of">已在讨论串中回复：%1$s</string>
     <string name="room_timeline_jump_first_unread">跳到第一条未读</string>
+    <string name="room_timeline_jump_not_loaded">在历史记录中找不到该消息</string>
     <string name="room_timeline_jump_to_latest">跳到最新</string>
     <string name="room_timeline_last_reply">最后回复 %1$s</string>
     <string name="room_timeline_link_copied">链接已复制</string>

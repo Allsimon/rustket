@@ -1,0 +1,203 @@
+package io.github.sokolcloud.rustket.app
+
+import io.github.sokolcloud.rustket.HostLibrary
+import io.github.sokolcloud.rustket.RestStub
+import io.github.sokolcloud.rustket.await
+import io.github.sokolcloud.rustket.ffi.Account
+import io.github.sokolcloud.rustket.ffi.AccountPhase
+import io.github.sokolcloud.rustket.ffi.FfiException
+import io.github.sokolcloud.rustket.ffi.NameCheck
+import io.github.sokolcloud.rustket.ffi.NewRoom
+import io.github.sokolcloud.rustket.ffi.Reveal
+import io.github.sokolcloud.rustket.ffi.RoomObserver
+import io.github.sokolcloud.rustket.ffi.Rustket
+import io.github.sokolcloud.rustket.ffi.SearchPage
+import io.github.sokolcloud.rustket.waitUntil
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+/**
+ * [AppCore]'s search of a room's messages over a real `Rustket` and the REST stub, with the room
+ * opened through `open_target` on a fake handle: the search asks the room's handle, a hit of the
+ * room is revealed there with its time (no `locate`), Back returns to the same search as it was,
+ * closing it ends it, the saved state holds its text and no hit.
+ */
+class SearchCoreTest {
+    private val stubs = CopyOnWriteArrayList<RestStub>()
+    private val rustkets = CopyOnWriteArrayList<Rustket>()
+    private val rooms = ConcurrentHashMap<String, FakeRoom>()
+    private lateinit var core: AppCore
+
+    private val calls = object : StartCalls {
+        override suspend fun openTarget(account: Account, target: AppTarget, observer: RoomObserver): RoomHandle {
+            val rid = (target as? AppTarget.Room)?.rid ?: throw FfiException.UnknownRoom()
+            return room(rid).also { it.observer = observer }
+        }
+
+        override suspend fun createRoom(account: Account, room: NewRoom): String = throw AssertionError("no create")
+
+        override suspend fun checkRoomName(account: Account, name: String): NameCheck = throw AssertionError("no check")
+    }
+
+    private fun room(rid: String): FakeRoom = rooms.getOrPut(rid) { FakeRoom().apply { roomId = rid } }
+
+    @Before
+    fun assume() {
+        HostLibrary.assume()
+        HostLibrary.assumeNoProxyFor127()
+    }
+
+    @After
+    fun stop() {
+        try {
+            rustkets.forEach { it.close() }
+        } finally {
+            stubs.forEach { it.close() }
+        }
+    }
+
+    private suspend fun signedIn(): String {
+        val s = RestStub().apply {
+            route("POST", "/api/v1/login", RestStub.Reply.fixture(200, "login_success.json"))
+            route("POST", "/api/v1/logout", RestStub.Reply.json(200, """{"status":"success","data":{}}"""))
+        }.also { stubs += it }
+        val r = Rustket.withMemorySecrets(HostLibrary.tempDirs()).also { rustkets += it }
+        core = AppCore(
+            r,
+            debug = false,
+            clock = { System.nanoTime() / 1_000_000 },
+            log = {},
+            searchPauseMs = 20,
+            messageSearchPauseMs = 20,
+            startCalls = calls,
+        )
+        core.launch()
+        core.lifecycle.state.await("started") { it == StartState.Started }
+        core.probe(s.url).use { core.addServer(it) }
+        val entry = core.accounts.value.single()
+        entry.timed.await("options") { it.snapshot.phase is AccountPhase.SignedOut && it.snapshot.login?.options != null }
+        core.loginPassword(entry.serverId, "alice", "alicepass")
+        entry.timed.await("signed in") { it.snapshot.phase == AccountPhase.SignedIn }
+        return entry.serverId
+    }
+
+    private suspend fun onScreen(id: String, rid: String): RoomSession {
+        core.nav.await("room $rid") { it.room == OpenRoom(id, rid) && it.opening == null }
+        val s = core.session.await("its session") { it?.key == OpenRoom(id, rid) }!!
+        s.phase.await("open") { it == RoomPhase.Open }
+        return s
+    }
+
+    private fun screen(): Screen = ScreenRules.decide(StartState.Started, core.nav.value, core.accounts.value.map { it.serverId }, AccountPhase.SignedIn, false)
+
+    @Test
+    fun aHitOfTheRoomIsRevealedThereAndBackReturnsToTheSameSearch() = runBlocking<Unit> {
+        val id = signedIn()
+        val key = OpenRoom(id, "A")
+        core.openTarget(id, AppTarget.Room("A"), "A")
+        val a = onScreen(id, "A")
+        val fake = room("A")
+        fake.publish(timeline(message("m", 5), message("n", 6)))
+        a.view.await("view") { it.messages == 2 }
+        val gate = CompletableDeferred<Unit>()
+        fake.searchAnswer = { t, o ->
+            gate.await()
+            SearchPage(listOf(hit("m", text = "secret body of $t")), null.takeIf { o > 0u })
+        }
+        core.openMessageSearch(key)
+        val m = core.messageSearch.await("the search") { it?.key == key }!!
+        assertEquals(Screen.Search(id, "A"), screen())
+        m.type("hello")
+        waitUntil("asked the room's handle") { "search:hello|0" in fake.calls }
+        gate.complete(Unit)
+        m.state.await("hits") { it.loaded && it.hits.size == 1 }
+        m.position = 0 to 7
+
+        // A hit of the room: the room shows, its message is revealed at the hit's time.
+        fake.revealAnswer = { _, _ -> Reveal.SHOWN }
+        core.openSearchHit(key, m.state.value.hits.single()).join()
+        assertEquals(Screen.Room(id, "A"), screen())
+        assertEquals(OpenSearch(id, "A", front = false), core.nav.value.search)
+        val request = a.scroll.await("scrolled to") { it != null }!!
+        assertEquals(ScrollTarget.Row("m", newViewing = true), request.target)
+        assertEquals(listOf("reveal:m|1000"), fake.calls.filter { it.startsWith("reveal:") || it.startsWith("locate:") })
+
+        // The saved state: the text, never a hit.
+        val saved = core.savedNav()
+        assertEquals("hello", saved.searchText)
+        assertFalse(saved.toString().contains("secret"))
+
+        // Back: the same search, its text, hits and place as they were, nothing asked again.
+        core.back(Screen.Room(id, "A"))
+        assertEquals(Screen.Search(id, "A"), screen())
+        assertSame(m, core.messageSearch.value)
+        assertEquals("hello", m.state.value.text)
+        assertEquals(listOf("m"), m.state.value.hits.map { it.messageId })
+        assertEquals(0 to 7, m.position)
+        assertEquals(1, fake.calls.count { it.startsWith("search:") })
+
+        // Back closes it: the search ends, the room shows.
+        core.back(Screen.Search(id, "A"))
+        core.messageSearch.await("ended") { it == null }
+        assertEquals(Screen.Room(id, "A"), screen())
+        assertNull(core.nav.value.search)
+        // Opened again: a new, empty search.
+        core.openMessageSearch(key)
+        val again = core.messageSearch.await("a new search") { it?.key == key }!!
+        assertTrue(again !== m)
+        assertEquals("", again.state.value.text)
+    }
+
+    @Test
+    fun theRoomTappedInTheListClosesItsSearch() = runBlocking<Unit> {
+        val id = signedIn()
+        val key = OpenRoom(id, "A")
+        core.openTarget(id, AppTarget.Room("A"), "A")
+        onScreen(id, "A")
+        core.openMessageSearch(key)
+        core.messageSearch.await("the search") { it?.key == key }
+        assertEquals(Screen.Search(id, "A"), screen())
+        core.openRoom(id, row("A"))
+        core.messageSearch.await("ended") { it == null }
+        assertNull(core.nav.value.search)
+        assertEquals(Screen.Room(id, "A"), screen())
+    }
+
+    @Test
+    fun closingTheSearchCancelsItsRunningCall() = runBlocking<Unit> {
+        val id = signedIn()
+        val key = OpenRoom(id, "A")
+        core.openTarget(id, AppTarget.Room("A"), "A")
+        onScreen(id, "A")
+        core.openMessageSearch(key)
+        val m = core.messageSearch.await("the search") { it?.key == key }!!
+        val gate = CompletableDeferred<SearchPage>()
+        val cancelled = CompletableDeferred<Unit>()
+        room("A").searchAnswer = { _, _ ->
+            try {
+                gate.await()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                cancelled.complete(Unit)
+                throw e
+            }
+        }
+        m.type("x")
+        waitUntil("asked") { "search:x|0" in room("A").calls }
+        // Back from the search: it ends, and its running call with it.
+        core.back(Screen.Search(id, "A"))
+        core.messageSearch.await("ended") { it == null }
+        kotlinx.coroutines.withTimeout(10_000) { cancelled.await() }
+        gate.complete(SearchPage(listOf(hit("late")), null))
+        assertFalse(m.state.value.loaded)
+    }
+}

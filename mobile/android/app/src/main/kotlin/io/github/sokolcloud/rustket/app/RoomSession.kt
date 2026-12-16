@@ -8,11 +8,14 @@ import io.github.sokolcloud.rustket.ffi.ErrorKind
 import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.MessageAction
+import io.github.sokolcloud.rustket.ffi.MessagePlace
 import io.github.sokolcloud.rustket.ffi.MessageRow
+import io.github.sokolcloud.rustket.ffi.Reveal
 import io.github.sokolcloud.rustket.ffi.Room
 import io.github.sokolcloud.rustket.ffi.RoomClosedReason
 import io.github.sokolcloud.rustket.ffi.RoomObserver
 import io.github.sokolcloud.rustket.ffi.RoomReading
+import io.github.sokolcloud.rustket.ffi.SearchPage
 import io.github.sokolcloud.rustket.ffi.SendAvailability
 import io.github.sokolcloud.rustket.ffi.SendOptions
 import io.github.sokolcloud.rustket.ffi.ThreadFilter
@@ -25,6 +28,7 @@ import java.io.IOException
 import java.time.ZoneId
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
@@ -113,6 +117,21 @@ interface RoomHandle {
     /** Joins the previewed room (`Room.join`), with the join code when the room asks for one. */
     suspend fun join(code: String?)
 
+    /** Brings message [id] into this handle's timeline (`Room.reveal`): `Shown` once it is a published row. */
+    suspend fun reveal(id: String, tsMs: Long?): Reveal
+
+    /**
+     * The timeline as the facade last published it (`Room.snapshot`): a page `load_older`
+     * answered `true` for is in it, while the observer may get it a moment later.
+     */
+    fun snapshot(): TimelineSnapshot
+
+    /** Where message [id] is shown: its thread, if any, and its time (`Room.locate`). */
+    suspend fun locate(id: String): MessagePlace
+
+    /** A page of the room's search for [text] from [offset] (`Room.search`, a room's handle only). */
+    suspend fun search(text: String, offset: UInt): SearchPage
+
     /** Ends the handle: no callback starts afterwards; releases the object. */
     fun detach()
 }
@@ -170,6 +189,14 @@ class FfiRoomHandle(private val room: Room) : RoomHandle {
     override fun rid(): String = room.rid()
 
     override suspend fun join(code: String?) = room.join(code)
+
+    override suspend fun reveal(id: String, tsMs: Long?): Reveal = room.reveal(id, tsMs)
+
+    override fun snapshot(): TimelineSnapshot = room.snapshot()
+
+    override suspend fun locate(id: String): MessagePlace = room.locate(id)
+
+    override suspend fun search(text: String, offset: UInt): SearchPage = room.search(text, offset)
 
     override fun detach() {
         room.detach()
@@ -286,6 +313,8 @@ class RoomSession(
      * session takes it instead of calling [open]; one it never took is detached by [close].
      */
     private val opened: OpenedHandle? = null,
+    /** A notice that offers [UserAction] under its label (a failed reveal's Retry). */
+    private val postAction: (LocalizedText, UserAction, LocalizedText) -> Unit = { t, _, _ -> post(t) },
 ) {
     private val flows = opened?.flows ?: RoomFlows()
     private val lock = Any()
@@ -320,6 +349,15 @@ class RoomSession(
     private val highlightFlow = MutableStateFlow<String?>(null)
     private var jump: Job? = null
     private var highlightJob: Job? = null
+    /** Each mark of a row ([scrolled]) and the last one announced ([takeAnnouncement]). */
+    private var markSeq = 0L
+    private var announced = 0L
+    /** The `reveal` under way ([show]) and its number: a newer one replaces it, and only its answer counts. */
+    private var revealJob: Job? = null
+    private var revealSeq = 0L
+    private val revealingFlow = MutableStateFlow(false)
+    /** The timeline's place a `load_older` answered `true` for without moving it ([LoadMoreRules]). */
+    private val stalledFlow = MutableStateFlow<String?>(null)
     private var seq = 0L
     /**
      * The reply a thread opened at ([ThreadFocus.Row]) while the list has not gone to it: no row
@@ -433,6 +471,16 @@ class RoomSession(
 
     /** The row a jump went to, marked for a moment (as the desktop marks it). */
     val highlight: StateFlow<String?> = highlightFlow.asStateFlow()
+
+    /** A message is being brought into view ([show]): the screen shows a loading line at the top. */
+    val revealing: StateFlow<Boolean> = revealingFlow.asStateFlow()
+
+    /**
+     * The place of the timeline (its epoch and oldest row) where a `load_older` answered `true`
+     * without showing anything older: the top offers "Load older messages" there
+     * ([LoadMoreRules.offer]).
+     */
+    val stalled: StateFlow<String?> = stalledFlow.asStateFlow()
 
     /** Opens the handle; [ready] waits until the room can be opened (its account's list knows it). */
     fun start(ready: suspend () -> Boolean) {
@@ -705,10 +753,17 @@ class RoomSession(
 
     /**
      * What the list of timeline [epoch] keeps between compositions (a rotation, another screen
-     * over the room): plain data that goes with the session; a new timeline starts afresh.
-     * Main thread.
+     * over the room, the room back from under another on the stack): plain data that goes with
+     * the session; a new timeline starts afresh. Asked for an [epoch] that is not this session's
+     * view's (a frame still drawn with the view of the room on screen before), it is a memory of
+     * its own that does not replace the kept one. Main thread.
      */
-    fun listMemory(epoch: ULong): ListMemory = list?.takeIf { it.epoch == epoch } ?: ListMemory(epoch).also { list = it }
+    fun listMemory(epoch: ULong): ListMemory {
+        list?.takeIf { it.epoch == epoch }?.let { return it }
+        val shown = viewFlow.value
+        if (shown.snapshot != null && epoch != shown.epoch) return ListMemory(epoch)
+        return ListMemory(epoch).also { list = it }
+    }
 
     /** The list that reported left the composition (a rotation, leaving the screen, a new timeline). */
     fun layoutGone() = synchronized(lock) {
@@ -754,12 +809,37 @@ class RoomSession(
         if (trigger.shouldLoad(snapshot, topVisible)) loadOlder()
     }
 
-    /** "Retry" under a failed page; also the trigger's call. */
+    /**
+     * `load_older` on [h]. A `true` that left the timeline's oldest row where it was (pages that
+     * showed nothing, which the facade stops after a long run) offers "Load older messages" at
+     * that place ([stalled]); the automatic trigger asks only once per oldest row. Its answer and,
+     * after a `true`, the timeline that answer published (the paging loops judge on it).
+     */
+    private suspend fun older(h: RoomHandle): Pair<Boolean, TimelineSnapshot?> {
+        // The observer's: one copy of the timeline per page (a lag only asks once more).
+        val before = flows.timeline.value
+        if (!h.loadOlder()) return false to null
+        // The facade published the page's state before it answered.
+        val after = published(h)
+        stalledFlow.value = LoadMoreRules.stalled(before, after)
+        return true to after
+    }
+
+    /** The timeline as the facade last published it ([RoomHandle.snapshot]); the observer's when the handle is gone. */
+    private fun published(h: RoomHandle): TimelineSnapshot? = try {
+        h.snapshot()
+    } catch (e: Exception) {
+        // Released meanwhile (the room left).
+        log("snapshot not read: ${e.javaClass.simpleName}")
+        flows.timeline.value
+    }
+
+    /** "Retry" under a failed page, "Load older messages"; also the trigger's call. */
     fun loadOlder() {
         val h = synchronized(lock) { handle.takeUnless { closed } } ?: return
         scope.launch {
             try {
-                h.loadOlder()
+                older(h)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -822,27 +902,29 @@ class RoomSession(
     private suspend fun loadQuoted(h: RoomHandle, ids: List<String>) {
         if (ids.isEmpty()) return
         var pages = 0
+        // After a `true`: the timeline that answer published (the observer may get it later).
+        var next: TimelineSnapshot? = null
         while (true) {
             if (synchronized(lock) { closed }) return
             // A page under way (the list reached its top) first comes in.
-            val snapshot = withTimeoutOrNull(PAGE_WAIT_MS) {
+            val snapshot = next?.takeUnless { it.loadingBefore } ?: withTimeoutOrNull(PAGE_WAIT_MS) {
                 flows.timeline.first { it == null || !it.loadingBefore }
             } ?: return
+            next = null
             if (!QuoteRules.needsOlder(snapshot, ids) || ++pages > JumpRules.MAX_PAGES) return
             // The composer says that the send waits for the pages (cleared by the caller).
             composer.lookingUp(true)
-            val loaded = try {
-                h.loadOlder()
+            val (loaded, after) = try {
+                older(h)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 log("quote: load older failed: ${e.javaClass.simpleName}")
                 return
             }
-            // No page came: the facade says what it quotes as things are.
-            withTimeoutOrNull(if (loaded) PAGE_WAIT_MS else BUSY_WAIT_MS) {
-                flows.timeline.first { it != null && JumpRules.moved(snapshot, it) }
-            } ?: return
+            // `true`: on at once (a page may have shown nothing), judged on what it published; no
+            // page came: the facade says what it quotes as things are.
+            if (loaded) next = after else if (!awaitMoved(snapshot)) return
         }
     }
 
@@ -940,11 +1022,14 @@ class RoomSession(
         if (jump?.isActive == true) return
         jump = scope.launch {
             var pages = 0
+            var next: TimelineSnapshot? = null
             while (true) {
-                // No page in flight, and the first page in (or failed: the jump then shows what there is).
-                val snapshot = flows.timeline.first {
+                // No page in flight, and the first page in (or failed: the jump then shows what
+                // there is); after a `true`, what that answer published.
+                val snapshot = next?.takeUnless { it.loadingBefore } ?: flows.timeline.first {
                     it != null && !it.loadingBefore && (it.firstPageLoaded || it.historyError != null)
                 } ?: return@launch
+                next = null
                 when (val step = JumpRules.next(snapshot)) {
                     is JumpStep.ScrollTo -> {
                         request(ScrollTarget.Row(step.id))
@@ -956,20 +1041,18 @@ class RoomSession(
                     }
                     JumpStep.LoadOlder -> {
                         if (++pages > JumpRules.MAX_PAGES) return@launch
-                        val loaded = try {
-                            h.loadOlder()
+                        val (loaded, after) = try {
+                            older(h)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
                             log("jump: load older failed: ${e.javaClass.simpleName}")
                             return@launch
                         }
-                        // The page's timeline may reach the observer after the call returned;
-                        // `false`: a page was loading already, or the start was reached.
-                        val changed = withTimeoutOrNull(if (loaded) PAGE_WAIT_MS else BUSY_WAIT_MS) {
-                            flows.timeline.first { it != null && JumpRules.moved(snapshot, it) }
-                        }
-                        if (changed == null && !loaded) return@launch
+                        // `true`: on at once, also when the page showed nothing (the loop ends by
+                        // `has_more_before`); `false`: a page was loading already, or the start
+                        // was reached.
+                        if (loaded) next = after else if (!awaitMoved(snapshot)) return@launch
                     }
                 }
             }
@@ -977,12 +1060,92 @@ class RoomSession(
     }
 
     /**
-     * A tap on a quote of message [id]: the list goes to its row when it is a row of the
-     * timeline on screen ([QuoteRules]), as a new viewing, and marks it; otherwise nothing.
+     * Shows message [id] on this handle ([tsMs]: its time, when known; a link has none):
+     * `reveal` pages back until it is a row; on `Shown` the list goes to it once, as a new
+     * viewing, and marks it ([scrolled]); otherwise a notice says why ([ShowRules.after]). The
+     * loading line shows meanwhile ([revealing]) and the screen stays usable. A newer request
+     * replaces this one (the facade answers the older `Cancelled`, and a late answer of it is
+     * ignored); the session's end cancels it. Nothing of it is saved.
      */
-    fun goToQuoted(id: String) {
-        if (QuoteRules.target(id, viewFlow.value) == null) return
-        request(ScrollTarget.Row(id, newViewing = true))
+    fun show(id: String, tsMs: Long?) {
+        val job = synchronized(lock) {
+            if (closed) return
+            revealJob?.cancel()
+            val n = ++revealSeq
+            revealingFlow.value = true
+            scope.launch(start = CoroutineStart.LAZY) { reveal(n, id, tsMs) }.also { job ->
+                revealJob = job
+                job.invokeOnCompletion { synchronized(lock) { if (revealSeq == n) revealingFlow.value = false } }
+            }
+        }
+        job.start()
+    }
+
+    private suspend fun reveal(n: Long, id: String, tsMs: Long?) {
+        phase.first { it != RoomPhase.Opening }
+        val h = synchronized(lock) { handle.takeUnless { closed } } ?: return
+        val outcome = try {
+            ShowRules.Outcome.Answer(h.reveal(id, tsMs))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FfiException) {
+            log("reveal ended: ${e.javaClass.simpleName}")
+            ShowRules.Outcome.Failed(ErrorText.info(e))
+        } catch (e: Exception) {
+            // The handle was released meanwhile (the room left).
+            log("reveal failed: ${e.javaClass.simpleName}")
+            return
+        }
+        synchronized(lock) {
+            // A newer request took over (or the room was left): this answer is not shown.
+            if (closed || n != revealSeq) return
+            when (val step = ShowRules.after(outcome)) {
+                ShowStep.Scroll -> request(ScrollTarget.Row(id, newViewing = true))
+                is ShowStep.Tell -> if (step.retry) {
+                    postAction(step.text, UserAction.Show(key, thread?.tmid, id, tsMs), text("room_panel.retry"))
+                } else {
+                    post(step.text)
+                }
+                ShowStep.Quiet -> Unit
+            }
+        }
+    }
+
+    /**
+     * Where message [id] is shown (`Room.locate` on this handle, once it is open): its thread, if
+     * any, and its time. Runs in the caller's coroutine (cancelling it stops the request); throws
+     * the facade's error, `UnknownRoom` when the handle will not be open.
+     */
+    suspend fun locate(id: String): MessagePlace {
+        phase.first { it != RoomPhase.Opening }
+        val h = synchronized(lock) { handle.takeUnless { closed } } ?: throw FfiException.UnknownRoom()
+        return h.locate(id)
+    }
+
+    /**
+     * Whether the mark of row [id] is to be announced (TalkBack reads the row once): true once
+     * per mark, not again after a rotation. Main thread.
+     */
+    fun takeAnnouncement(id: String): Boolean = synchronized(lock) {
+        if (highlightFlow.value != id || announced == markSeq) return@synchronized false
+        announced = markSeq
+        true
+    }
+
+    /**
+     * The room went under another one on the stack: what it started stops (a reveal, the jump to
+     * the first unread, a reply's focus paging), a scroll not done yet is dropped and the loading
+     * line goes, so that Back shows the room as the user left it.
+     */
+    fun hidden() = synchronized(lock) {
+        revealJob?.cancel()
+        revealJob = null
+        // A late answer of the reveal is not shown.
+        revealSeq++
+        revealingFlow.value = false
+        jump?.cancel()
+        endFocus(restart = true)
+        scrollFlow.value = null
     }
 
     /** The user scrolls: a jump still paging stops. */
@@ -1005,6 +1168,7 @@ class RoomSession(
         val target = request.target as? ScrollTarget.Row ?: return
         if (!reached) return
         highlightJob?.cancel()
+        synchronized(lock) { markSeq++ }
         highlightFlow.value = target.id
         highlightJob = scope.launch {
             delay(HIGHLIGHT_MS)
@@ -1014,6 +1178,13 @@ class RoomSession(
 
     /** Opens thread [tmid] of this room by its message [id] ("Reply in thread", a summary, "Replied in a thread", the button). */
     fun openThread(id: String, tmid: String, focus: ThreadFocus) = onOpenThread(id, tmid, focus)
+
+    /** A page of the room's search (`Room.search`), once the handle is open; `UnknownRoom` after it closed. */
+    suspend fun search(text: String, offset: UInt): SearchPage {
+        phase.first { it != RoomPhase.Opening }
+        val h = synchronized(lock) { handle.takeUnless { closed } } ?: throw FfiException.UnknownRoom()
+        return h.search(text, offset)
+    }
 
     /**
      * What opens the room's thread lists, once the room's handle is open (a room's session
@@ -1065,10 +1236,12 @@ class RoomSession(
     /** Pages until reply [id] is a row and asks the list to go there; false when it ends without. */
     private suspend fun pageTo(h: RoomHandle, id: String): Boolean {
         var pages = 0
+        var next: TimelineSnapshot? = null
         while (true) {
-            val snapshot = flows.timeline.first {
+            val snapshot = next?.takeUnless { it.loadingBefore } ?: flows.timeline.first {
                 it != null && !it.loadingBefore && (it.firstPageLoaded || it.historyError != null)
             } ?: return false
+            next = null
             if (snapshot.rows.any { it.id == id }) {
                 return synchronized(lock) {
                     if (closed || focusRow != id) return@synchronized false
@@ -1079,20 +1252,22 @@ class RoomSession(
                 }
             }
             if (snapshot.historyError != null || !snapshot.hasMoreBefore || ++pages > JumpRules.MAX_PAGES) return false
-            val loaded = try {
-                h.loadOlder()
+            val (loaded, after) = try {
+                older(h)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 log("focus: load older failed: ${e.javaClass.simpleName}")
                 return false
             }
-            val changed = withTimeoutOrNull(if (loaded) PAGE_WAIT_MS else BUSY_WAIT_MS) {
-                flows.timeline.first { it != null && JumpRules.moved(snapshot, it) }
-            }
-            if (changed == null && !loaded) return false
+            // `true`: on at once, also when the page showed nothing, judged on what it published.
+            if (loaded) next = after else if (!awaitMoved(snapshot)) return false
         }
     }
+
+    /** After a `load_older` that answered `false`: whether the timeline moved from [before] within a short wait (a page that was already loading). */
+    private suspend fun awaitMoved(before: TimelineSnapshot): Boolean =
+        withTimeoutOrNull(BUSY_WAIT_MS) { flows.timeline.first { it != null && JumpRules.moved(before, it) } } != null
 
     /**
      * Under [lock]: a reply's focus ends; [restart]: without a jump of the list (the reply not
@@ -1139,7 +1314,7 @@ class RoomSession(
     private companion object {
         const val PAGE_WAIT_MS = 10_000L
         const val BUSY_WAIT_MS = 2_000L
-        const val HIGHLIGHT_MS = 2_000L
+        const val HIGHLIGHT_MS = 3_000L
         const val DRAFT_PAUSE_MS = 500L
     }
 }

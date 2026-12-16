@@ -2481,12 +2481,16 @@ fn older_page_is_not_a_read() {
 
 /// A failed question spaces the next one as an answer does (a newer reply
 /// from someone else after a failure does not ask at once: a rate limit
-/// would otherwise cost one request per reply).
+/// would otherwise cost one request per reply). The newer reply comes after
+/// the actor took the failure (its log line), not only after the request
+/// was made: taken after the reply, the failure would hold the question
+/// back for that reply too.
 #[test]
 fn failed_question_spaces_the_next() {
     if proxied() {
         return;
     }
+    let logs = logs();
     let (s, t) = rule_setup("t-g-fail-spacing");
     add_thread(&s, "p1", 2, T0 + 200_000);
     let (th, obs) = shown_thread(&s, "p1");
@@ -2497,6 +2501,7 @@ fn failed_question_spaces_the_next() {
     t.page_fail.store(1, Ordering::SeqCst);
     advance(&s, &th, GRACE + Duration::from_secs(1));
     wait_until("the failed question", || first_pages(&s, "p1") == 2);
+    wait_log(&logs, &s.account.server_id(), "thread question failed");
     barrier(&th);
     bob_reply(&s, "p1", "p1-new", T0 + 301_000);
     obs.wait_timeline("the newer reply", |t| row(t, "p1-new").is_some());
@@ -2860,4 +2865,203 @@ fn first_page_below_a_live_report_is_not_waited_for() {
     });
     wait_until("the mark", || reads(&s).len() == 1);
     no_more_marks(&s, &th, 1);
+}
+
+// --- pages that show nothing ------------------------------------------------
+
+/// The thread of THREADS' message 0 answered by a server that ignores
+/// `offset`: every page the same 50 replies, with a total that says there
+/// is more.
+fn repeating_thread(s: &Setup) -> String {
+    let parent = mid(THREADS, 0);
+    let p = parent.clone();
+    s.mock
+        .route_fn("GET", "/api/v1/chat.getThreadMessages", move |r| {
+            let offset: u64 = r
+                .query_param("offset")
+                .and_then(|c| c.parse().ok())
+                .unwrap_or(0);
+            let ms: Vec<Value> = (10..60)
+                .rev()
+                .map(|i| {
+                    let ts = T0 + i as i64 * 1000;
+                    let mut m = message(THREADS, &mid(THREADS, i), ts, (BOB, "bob"), "t");
+                    m["tmid"] = json!(p);
+                    m
+                })
+                .collect();
+            Reply::json(
+                200,
+                json!({"messages": ms, "count": 50, "offset": offset, "total": 1000,
+                       "success": true}),
+            )
+        });
+    parent
+}
+
+/// A thread whose server repeats one page (the reviewer's probe P7d'): a
+/// page that added no reply the thread did not hold asks nothing by
+/// itself. `load_older` answers `true` after its one request, "more
+/// before" stays as the server's total says, and each further call asks
+/// one page again, never a loop. Seen to catch: a page that added nothing
+/// asking the next by itself (before the fix about 250 identical requests
+/// a second, and the call never answered).
+#[test]
+fn a_thread_page_that_adds_nothing_ends_the_chain() {
+    if proxied() {
+        return;
+    }
+    let (s, _t) = thread_setup("threads-repeating");
+    let parent = repeating_thread(&s);
+    let obs = RoomRec::new();
+    let th = open_thread(&s.account, THREADS, &parent, &obs).unwrap();
+    obs.wait_timeline("the first page", loaded);
+    assert_eq!(thread_pages(&s), 1);
+    assert_eq!(older(&th), Ok(true));
+    assert_eq!(thread_pages(&s), 2);
+    assert!(th.snapshot().has_more_before);
+    std::thread::sleep(QUIET);
+    assert_eq!(thread_pages(&s), 2);
+    assert_eq!(older(&th), Ok(true));
+    assert_eq!(thread_pages(&s), 3);
+}
+
+/// Pages asked by themselves in a row at most (the facade's
+/// `PAGES_BY_THEMSELVES`).
+const CHAIN: usize = 200;
+
+/// Replies the thread does not show (`command` messages) that move the
+/// offset: a `load_older` asks at most 200 pages by themselves after its
+/// own, then answers `true`; the next call starts a new chain. The pages
+/// are generated: the first holds 50 shown replies, each further `offset`
+/// 50 `command` replies of its own, with a total that says there is more.
+/// Seen to catch: no bound on a thread's chain.
+#[test]
+fn thread_pages_that_show_nothing_are_asked_two_hundred_in_a_row() {
+    if proxied() {
+        return;
+    }
+    let (s, _t) = thread_setup("threads-hidden-chain");
+    let parent = mid(THREADS, 0);
+    let p = parent.clone();
+    s.mock
+        .route_fn("GET", "/api/v1/chat.getThreadMessages", move |r| {
+            let offset: i64 = r
+                .query_param("offset")
+                .and_then(|c| c.parse().ok())
+                .unwrap_or(0);
+            let ms: Vec<Value> = (0..50)
+                .map(|i| {
+                    let n = offset + i;
+                    let ts = T0 + 10_000_000 - n;
+                    let mut m = message(THREADS, &format!("f7-c{n:07}"), ts, (BOB, "bob"), "c");
+                    m["tmid"] = json!(p);
+                    if offset > 0 {
+                        m["t"] = json!("command");
+                    }
+                    m
+                })
+                .collect();
+            Reply::json(
+                200,
+                json!({"messages": ms, "count": 50, "offset": offset, "total": 1_000_000,
+                       "success": true}),
+            )
+        });
+    let obs = RoomRec::new();
+    let th = open_thread(&s.account, THREADS, &parent, &obs).unwrap();
+    obs.wait_timeline("the first page", loaded);
+    let first = thread_pages(&s);
+    assert_eq!(older(&th), Ok(true));
+    assert_eq!(thread_pages(&s) - first, CHAIN + 1);
+    assert!(th.snapshot().has_more_before);
+    std::thread::sleep(QUIET);
+    assert_eq!(thread_pages(&s) - first, CHAIN + 1);
+    assert_eq!(older(&th), Ok(true));
+    assert_eq!(thread_pages(&s) - first, 2 * (CHAIN + 1));
+}
+
+/// A loaded reply deleted while an older thread page is out (the
+/// re-checker's probe PD): the core drops that page (the offsets moved)
+/// and the facade asks the same place again by itself, as the desktop
+/// does; `load_older` answers once that page is in. Seen to catch: a
+/// dropped page taken for one that added nothing (2 requests, the oldest
+/// row unchanged).
+#[test]
+fn a_dropped_thread_page_is_asked_again() {
+    if proxied() {
+        return;
+    }
+    let (s, t) = thread_setup("threads-dropped-page");
+    // 50 more replies, older than the store's: the thread holds 100.
+    let parent = mid(THREADS, 0);
+    {
+        let mut h = s.rooms.history.lock().unwrap();
+        let rows = h.get_mut(THREADS).unwrap();
+        for j in 0..50 {
+            let ts = T0 + 100 + j as i64;
+            let mut m = message(THREADS, &format!("f7-r{j:05}"), ts, (BOB, "bob"), "r");
+            m["tmid"] = json!(parent);
+            rows.push((ts, m));
+        }
+    }
+    let obs = RoomRec::new();
+    let th = open_thread(&s.account, THREADS, &parent, &obs).unwrap();
+    let first = obs.wait_timeline("the first page", loaded);
+    let oldest = first.rows.first().map(|r| r.id.clone());
+    assert_eq!(thread_pages(&s), 1);
+    let g = Gate::new();
+    *t.page_gate.lock().unwrap() = Some(g.clone());
+    let call = {
+        let th = th.clone();
+        std::thread::spawn(move || older(&th))
+    };
+    wait_until("the second page", || thread_pages(&s) == 2);
+    // A loaded reply (not the oldest row) is deleted meanwhile.
+    let victim = mid(THREADS, 40);
+    s.mock.stream(
+        "stream-notify-room",
+        &format!("{THREADS}/deleteMessage"),
+        json!([{"_id": victim}]),
+    );
+    obs.wait_timeline("the deletion", |t| !t.rows.iter().any(|r| r.id == victim));
+    g.open();
+    assert_eq!(call.join().unwrap(), Ok(true));
+    assert_eq!(thread_pages(&s), 3);
+    let t = th.snapshot();
+    assert_ne!(t.rows.first().map(|r| r.id.clone()), oldest);
+    assert_eq!(t.rows.len(), 98);
+}
+
+/// The thread's first page dropped by the core (a live reply came in and
+/// was deleted while it was out; the re-checker's probe PE): it is asked
+/// again and the thread's first page is loaded. Seen to catch: a dropped
+/// first page taken for one that added nothing (1 request, no rows).
+#[test]
+fn a_dropped_first_thread_page_is_asked_again() {
+    if proxied() {
+        return;
+    }
+    let (s, t) = thread_setup("threads-dropped-first");
+    let parent = mid(THREADS, 0);
+    let g = Gate::new();
+    *t.page_gate.lock().unwrap() = Some(g.clone());
+    let obs = RoomRec::new();
+    let _th = open_thread(&s.account, THREADS, &parent, &obs).unwrap();
+    wait_until("the first page asked", || thread_pages(&s) == 1);
+    let live = "f7-live1";
+    let mut m = live_message(THREADS, live, T0 + 500_000, "live");
+    m["tmid"] = json!(parent);
+    push_message(&s.mock, m);
+    obs.wait_timeline("the live reply", |t| row(t, live).is_some());
+    s.mock.stream(
+        "stream-notify-room",
+        &format!("{THREADS}/deleteMessage"),
+        json!([{"_id": live}]),
+    );
+    obs.wait_timeline("the deletion", |t| row(t, live).is_none());
+    g.open();
+    let t = obs.wait_timeline("the first page", loaded);
+    assert!(!t.rows.is_empty());
+    assert_eq!(thread_pages(&s), 2);
 }

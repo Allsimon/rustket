@@ -7,10 +7,13 @@ import io.github.sokolcloud.rustket.ffi.ErrorKind
 import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.MessageAction
+import io.github.sokolcloud.rustket.ffi.MessagePlace
+import io.github.sokolcloud.rustket.ffi.Reveal
 import io.github.sokolcloud.rustket.ffi.Refusal
 import io.github.sokolcloud.rustket.ffi.RoomClosedReason
 import io.github.sokolcloud.rustket.ffi.RoomObserver
 import io.github.sokolcloud.rustket.ffi.RoomReading
+import io.github.sokolcloud.rustket.ffi.SearchPage
 import io.github.sokolcloud.rustket.ffi.SendAvailability
 import io.github.sokolcloud.rustket.ffi.ThreadFilter
 import io.github.sokolcloud.rustket.ffi.ThreadListObserver
@@ -43,7 +46,20 @@ class FakeRoom : RoomHandle {
     var retryAnswer: CompletableDeferred<Unit>? = null
     var observer: RoomObserver? = null
 
-    fun publish(t: TimelineSnapshot) = observer!!.onTimeline(t)
+    /** The timeline as last published ([publish]), as `Room.snapshot()` answers. */
+    @Volatile
+    var published: TimelineSnapshot? = null
+
+    /** Publishes [t] as the facade does: `snapshot()` answers it, then the observer gets it. */
+    fun publish(t: TimelineSnapshot) {
+        published = t
+        observer!!.onTimeline(t)
+    }
+
+    override fun snapshot(): TimelineSnapshot {
+        check()
+        return published ?: throw FfiException.UnknownRoom()
+    }
 
     override fun setVisible(visible: Boolean) {
         calls += "visible:$visible"
@@ -169,6 +185,33 @@ class FakeRoom : RoomHandle {
 
     override fun detach() {
         calls += "detach"
+    }
+
+    /** What `reveal` answers (each call; may throw or wait); every call is recorded as "reveal:<id>|<ts or ->". */
+    var revealAnswer: suspend (String, Long?) -> Reveal = { _, _ -> Reveal.SHOWN }
+
+    override suspend fun reveal(id: String, tsMs: Long?): Reveal {
+        calls += "reveal:$id|${tsMs ?: "-"}"
+        check()
+        return revealAnswer(id, tsMs)
+    }
+
+    /** What `locate` answers (each call; may throw or wait); every call is recorded as "locate:<id>". */
+    var locateAnswer: suspend (String) -> MessagePlace = { MessagePlace(null, 1) }
+
+    override suspend fun locate(id: String): MessagePlace {
+        calls += "locate:$id"
+        check()
+        return locateAnswer(id)
+    }
+
+    /** What `search` answers (each call; may throw or wait); every call is recorded as "search:<text>|<offset>". */
+    var searchAnswer: suspend (String, UInt) -> SearchPage = { _, _ -> SearchPage(emptyList(), null) }
+
+    override suspend fun search(text: String, offset: UInt): SearchPage {
+        calls += "search:$text|$offset"
+        check()
+        return searchAnswer(text, offset)
     }
 
     /** What `thread_list` answers (may throw); every call is recorded. */
@@ -512,19 +555,20 @@ class RoomSessionTest {
             timeline(message("mine", 2, me = true), message("u", 3), divider = "u", more = true, reading = RoomReading.OLDER_MESSAGES),
         )
         s.view.await("view") { it.messages == 2 }
-        // The page reaches the observer only after `load_older` returned.
+        // The page is published before `load_older` returns (`snapshot()` has it) and reaches
+        // the observer only afterwards.
         room.older = {
+            val page = timeline(
+                message("o", 1), message("mine", 2, me = true), message("u", 3),
+                divider = "u",
+                more = true,
+                reading = RoomReading.FIRST_UNREAD,
+                firstUnread = "u",
+            )
+            room.published = page
             Thread {
                 Thread.sleep(200)
-                room.publish(
-                    timeline(
-                        message("o", 1), message("mine", 2, me = true), message("u", 3),
-                        divider = "u",
-                        more = true,
-                        reading = RoomReading.FIRST_UNREAD,
-                        firstUnread = "u",
-                    ),
-                )
+                room.observer!!.onTimeline(page)
             }.start()
         }
         s.jumpToFirstUnread()

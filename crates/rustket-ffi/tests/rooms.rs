@@ -1549,3 +1549,163 @@ fn reconnects_of_whole_rooms_ask_once_each_from_where_they_are() {
     assert_eq!(others(&after_live), others(&first));
     assert_eq!(reconnect(), after_live);
 }
+
+// --- pages that show nothing ------------------------------------------------
+
+/// The history requests of room `rid` so far.
+fn history_requests(mock: &MockRc, rid: &str) -> usize {
+    mock.requests_to("GET", "/api/v1/rooms.history")
+        .iter()
+        .filter(|r| r.query_param("roomId").as_deref() == Some(rid))
+        .count()
+}
+
+/// THREADS' history answered as one that never ends and shows nothing:
+/// any page is `count` fresh thread replies older than `previous`.
+fn endless_hidden_history(mock: &MockRc) {
+    let parent = mid(THREADS, 0);
+    mock.route_fn("GET", "/api/v1/rooms.history", move |r| {
+        let count: i64 = r
+            .query_param("count")
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(50);
+        let before: i64 = r
+            .query_param("previous")
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(T0);
+        let ms: Vec<serde_json::Value> = (1..=count)
+            .map(|i| {
+                let ts = before - i;
+                let mut m = message(THREADS, &format!("x{ts}"), ts, (BOB, "bob"), "r");
+                m["tmid"] = json!(parent);
+                m
+            })
+            .collect();
+        Reply::json(200, json!({"messages": ms, "success": true}))
+    });
+}
+
+/// Pages asked by themselves in a row at most (the facade's
+/// `PAGES_BY_THEMSELVES`).
+const CHAIN: usize = 200;
+
+/// A history made only of thread replies (the reviewer's probe P7b): a
+/// `load_older` asks at most 200 pages by themselves after its own, then
+/// answers `true` with "more before" as the server says; the next call
+/// starts a new chain, and nothing is asked in between. Seen to catch: no
+/// bound on the chain (before the fix about 200 requests a second, and the
+/// call never answered).
+#[test]
+fn pages_that_show_nothing_are_asked_two_hundred_in_a_row() {
+    if proxied() {
+        return;
+    }
+    let s = setup("rooms-hidden-chain");
+    let obs = RoomRec::new();
+    let room = open(&s.account, THREADS, &obs).unwrap();
+    obs.wait_timeline("the first page", first_page);
+    let first = history_requests(&s.mock, THREADS);
+    endless_hidden_history(&s.mock);
+    assert_eq!(older(&room), Ok(true));
+    assert_eq!(history_requests(&s.mock, THREADS) - first, CHAIN + 1);
+    let t = obs.wait_timeline("the chain's end", |t| !t.loading_before);
+    assert!(t.has_more_before);
+    // A bounded window in which no further page may start.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(history_requests(&s.mock, THREADS) - first, CHAIN + 1);
+    assert_eq!(older(&room), Ok(true));
+    assert_eq!(history_requests(&s.mock, THREADS) - first, 2 * (CHAIN + 1));
+}
+
+/// The first page of a room whose newest messages show nothing follows the
+/// same rule: 200 more by themselves, then the room waits for the host.
+#[test]
+fn a_first_page_that_shows_nothing() {
+    if proxied() {
+        return;
+    }
+    let s = setup("rooms-hidden-first");
+    endless_hidden_history(&s.mock);
+    let obs = RoomRec::new();
+    let room = open(&s.account, THREADS, &obs).unwrap();
+    let t = obs.wait_timeline("the chain's end", |t| {
+        t.first_page_loaded && !t.loading_before
+    });
+    assert!(t.has_more_before && t.rows.is_empty());
+    assert_eq!(history_requests(&s.mock, THREADS), CHAIN + 1);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(history_requests(&s.mock, THREADS), CHAIN + 1);
+    assert_eq!(older(&room), Ok(true));
+    assert_eq!(history_requests(&s.mock, THREADS), 2 * (CHAIN + 1));
+}
+
+/// `n` thread replies to THREADS' message 0, newer than everything in the
+/// store: the room's newest `n / 50` pages show nothing.
+fn hidden_on_top(s: &Setup, n: usize) {
+    let parent = mid(THREADS, 0);
+    let mut h = s.rooms.history.lock().unwrap();
+    let rows = h.get_mut(THREADS).unwrap();
+    for j in 0..n {
+        let ts = T0 + 200_000 + j as i64;
+        let mut m = message(THREADS, &format!("f7-h{j:05}"), ts, (BOB, "bob"), "r");
+        m["tmid"] = json!(parent);
+        rows.push((ts, m));
+    }
+}
+
+/// A room whose newest 60 pages are thread replies (the re-checker's probe
+/// PA) opens with rows by itself, with the 62 requests it made before the
+/// chain had a bound (the store's newest messages are thread replies too).
+/// Seen to catch: a bound that honest rooms meet (with 20 the room opened
+/// empty).
+#[test]
+fn a_room_under_sixty_hidden_pages_opens_with_rows() {
+    if proxied() {
+        return;
+    }
+    let s = setup("rooms-hidden-sixty");
+    hidden_on_top(&s, 3000);
+    let obs = RoomRec::new();
+    let _room = open(&s.account, THREADS, &obs).unwrap();
+    let t = obs.wait_timeline("the first page", |t| {
+        t.first_page_loaded && !t.loading_before
+    });
+    assert!(!t.rows.is_empty(), "the room opened empty");
+    assert_eq!(history_requests(&s.mock, THREADS), 62);
+}
+
+/// Ten shown messages, then 60 pages of thread replies, then the rest of
+/// the room (the re-checker's probe PA2): one `load_older` passes the run
+/// and brings older rows, with the 61 requests it made before the chain
+/// had a bound. Seen to catch: a bound that honest rooms meet
+/// (with 20 the call answered `true` with the oldest row unchanged).
+#[test]
+fn one_load_older_passes_sixty_hidden_pages() {
+    if proxied() {
+        return;
+    }
+    let s = setup("rooms-hidden-run");
+    hidden_on_top(&s, 3000);
+    {
+        let mut h = s.rooms.history.lock().unwrap();
+        let rows = h.get_mut(THREADS).unwrap();
+        for j in 0..10 {
+            let ts = T0 + 200_000 + 3000 + 1000 + j as i64;
+            rows.push((
+                ts,
+                message(THREADS, &format!("f7-top{j:02}"), ts, (BOB, "bob"), "top"),
+            ));
+        }
+    }
+    let obs = RoomRec::new();
+    let room = open(&s.account, THREADS, &obs).unwrap();
+    let t = obs.wait_timeline("the first page", first_page);
+    assert_eq!(t.rows.len(), 10);
+    let oldest = t.rows.first().map(|r| r.id.clone());
+    let before = history_requests(&s.mock, THREADS);
+    assert_eq!(older(&room), Ok(true));
+    let t = room.snapshot();
+    assert!(t.rows.len() > 10);
+    assert_ne!(t.rows.first().map(|r| r.id.clone()), oldest);
+    assert_eq!(history_requests(&s.mock, THREADS) - before, 61);
+}

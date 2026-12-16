@@ -149,15 +149,13 @@ impl App {
         let Some(s) = self.servers.get(sid) else {
             return self.open_url(url);
         };
-        let mut bases = vec![s.url.join("")];
-        if let Some(site) = s.workspace.settings().str("Site_Url") {
-            bases.push(site.trim().to_owned());
-        }
+        let bases = deeplink::permalink_bases(&s.url, &s.workspace);
         let Some(path) = deeplink::permalink_path(&url, &bases) else {
             return self.open_url(url);
         };
-        let local = deeplink::room_name_from_path(&path)
-            .and_then(|(_, name)| find_room(&s.workspace, &deeplink::percent_decode(name)));
+        let local = deeplink::room_name_from_path(&path).and_then(|(_, name)| {
+            deeplink::find_room(&s.workspace, &deeplink::percent_decode(name))
+        });
         match local {
             Some(rid) => self.open_room_link(sid, Some(rid), Some(path)),
             None => match self.resolve_room_link(sid, &path, Some(url.clone())) {
@@ -396,7 +394,7 @@ impl App {
         }
         let target = rid.filter(|r| s.workspace.room(r).is_some()).or_else(|| {
             let (_, name) = deeplink::room_name_from_path(path.as_deref()?)?;
-            find_room(&s.workspace, &deeplink::percent_decode(name))
+            deeplink::find_room(&s.workspace, &deeplink::percent_decode(name))
         });
         match target {
             Some(rid) => {
@@ -517,15 +515,4 @@ impl App {
             self.handle_effects(sid, rid, action.effects),
         ])
     }
-}
-
-/// Room of a link segment: a room id, or a room name / display name.
-fn find_room(ws: &rustket_core::Workspace, name: &str) -> Option<String> {
-    if ws.room(name).is_some() {
-        return Some(name.to_owned());
-    }
-    ws.rooms()
-        .values()
-        .find(|e| e.name() == name || e.fname() == Some(name))
-        .map(|e| e.rid().to_owned())
 }

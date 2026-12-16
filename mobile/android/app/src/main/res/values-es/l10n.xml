@@ -91,6 +91,7 @@
     <string name="directory_teams">Equipos</string>
     <string name="directory_title">Directorio</string>
     <string name="directory_users">Usuarios</string>
+    <string name="e2e_search_hint">No se puede buscar en el contenido cifrado</string>
     <string name="errors_certificate">El certificado de %1$s no es de confianza.</string>
     <string name="errors_login_blocked">Demasiados intentos fallidos. Inténtalo de nuevo más tarde.</string>
     <string name="errors_network">No se puede acceder al servidor.</string>
@@ -261,6 +262,7 @@
     <string name="mobile_room_closed_gone">La sala ya no está disponible: se eliminó o ya no eres miembro.</string>
     <string name="mobile_room_closed_signed_out">La sala se cerró porque se cerró tu sesión.</string>
     <string name="mobile_room_image_failed">La imagen no se cargó. Toca para volver a intentarlo.</string>
+    <string name="mobile_room_load_older">Cargar mensajes anteriores</string>
     <string name="mobile_room_more_reactions">+%1$s</string>
     <string name="mobile_room_no_app_for_link">Ninguna aplicación puede abrir este enlace.</string>
     <string name="mobile_room_open_failed">No se pudo abrir la sala: %1$s</string>
@@ -282,6 +284,13 @@
     <string name="mobile_room_mark_thread">Mensajes no leídos en hilos</string>
     <string name="mobile_room_mark_unread">Mensajes no leídos</string>
     <string name="mobile_rooms_view_title">Vista de la lista de salas</string>
+    <plurals name="mobile_search_files">
+        <item quantity="one">%1$d archivo</item>
+        <item quantity="many">%1$d archivos</item>
+        <item quantity="other">%1$d archivos</item>
+    </plurals>
+    <string name="mobile_search_invalid">No se pudo realizar esta búsqueda. Revisa el patrón.</string>
+    <string name="mobile_search_not_allowed">No puedes buscar mensajes en esta sala.</string>
     <string name="mobile_send_files_only_first">Como máximo %1$s archivos a la vez: los demás no se tomaron.</string>
     <string name="mobile_send_files_preparing">Preparando…</string>
     <string name="mobile_send_files_read_failed">No se pudo leer este archivo.</string>
@@ -291,6 +300,9 @@
     <string name="mobile_settings_read_rule_on_open">Al abrirlas</string>
     <string name="mobile_settings_read_rule_on_seen">Cuando haya visto el primer mensaje no leído (como en Rocket.Chat)</string>
     <string name="mobile_settings_read_rule_scope">Para todos los espacios de trabajo de este dispositivo</string>
+    <string name="mobile_show_gone">El mensaje fue eliminado.</string>
+    <string name="mobile_show_not_found">No se encontró el mensaje: se eliminó o no puedes verlo.</string>
+    <string name="mobile_show_quote_not_found">Este mensaje está en otra conversación o fue eliminado.</string>
     <string name="mobile_sync_idle">Actualizado</string>
     <string name="mobile_text">%1$s</string>
     <string name="mobile_thread_closed_gone">Este hilo ya no existe.</string>
@@ -371,6 +383,7 @@
     <string name="room_composer_upload_empty">El archivo está vacío.</string>
     <string name="room_composer_upload_message_hint">Mensaje opcional con el archivo</string>
     <string name="room_composer_upload_too_large">El archivo es demasiado grande (máximo %1$s).</string>
+    <string name="room_header_search">Buscar mensajes</string>
     <string name="room_header_threads">Hilos</string>
     <string name="room_panel_all">Todos</string>
     <string name="room_panel_encrypted">Cifrada</string>
@@ -381,10 +394,13 @@
     </plurals>
     <string name="room_panel_following">Siguiendo</string>
     <string name="room_panel_last_reply">última %1$s</string>
+    <string name="room_panel_no_results">No se encontraron mensajes</string>
     <string name="room_panel_no_threads">No hay hilos</string>
     <string name="room_panel_replies">Respuestas: %1$s</string>
     <string name="room_panel_retry">Reintentar</string>
     <string name="room_panel_role_user">Usuario</string>
+    <string name="room_panel_search_hint">Escribe para buscar mensajes en esta sala</string>
+    <string name="room_panel_search_placeholder">Buscar en esta sala</string>
     <string name="room_panel_search_threads">Buscar hilos</string>
     <string name="room_panel_size_b">B</string>
     <string name="room_panel_size_gb">GB</string>
@@ -509,6 +525,7 @@
     <string name="room_timeline_in_thread">Respondió en un hilo</string>
     <string name="room_timeline_in_thread_of">Respondió en un hilo: %1$s</string>
     <string name="room_timeline_jump_first_unread">Ir al primer mensaje sin leer</string>
+    <string name="room_timeline_jump_not_loaded">No se encontró el mensaje en el historial</string>
     <string name="room_timeline_jump_to_latest">Ir a lo más reciente</string>
     <string name="room_timeline_last_reply">Última respuesta %1$s</string>
     <string name="room_timeline_link_copied">Enlace copiado</string>

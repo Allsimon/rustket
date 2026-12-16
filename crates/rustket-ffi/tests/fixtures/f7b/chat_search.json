@@ -1,0 +1,78 @@
+{
+  "messages": [
+    {
+      "_id": "TmWfSKQjRGs4WLgSn",
+      "rid": "6b213cbec303b7948fab6f23",
+      "msg": "zebra in thread",
+      "tmid": "ni2uuNyH9JojXDGaB",
+      "ts": "2026-12-15T13:12:30.395Z",
+      "u": {
+        "_id": "Er3h8XYKahaopbSA7",
+        "username": "alice",
+        "name": "Alice"
+      },
+      "_updatedAt": "2026-12-15T13:12:30.400Z",
+      "md": [
+        {
+          "type": "PARAGRAPH",
+          "value": [
+            {
+              "type": "PLAIN_TEXT",
+              "value": "zebra in thread"
+            }
+          ]
+        }
+      ],
+      "mentions": [],
+      "channels": [],
+      "urls": [],
+      "score": 0.75
+    },
+    {
+      "_id": "ni2uuNyH9JojXDGaB",
+      "rid": "6b213cbec303b7948fab6f23",
+      "msg": "hello **zebra** one",
+      "ts": "2026-12-15T13:12:30.347Z",
+      "u": {
+        "_id": "Er3h8XYKahaopbSA7",
+        "username": "alice",
+        "name": "Alice"
+      },
+      "_updatedAt": "2026-12-15T13:12:30.414Z",
+      "md": [
+        {
+          "type": "PARAGRAPH",
+          "value": [
+            {
+              "type": "PLAIN_TEXT",
+              "value": "hello "
+            },
+            {
+              "type": "BOLD",
+              "value": [
+                {
+                  "type": "PLAIN_TEXT",
+                  "value": "zebra"
+                }
+              ]
+            },
+            {
+              "type": "PLAIN_TEXT",
+              "value": " one"
+            }
+          ]
+        }
+      ],
+      "mentions": [],
+      "channels": [],
+      "urls": [],
+      "replies": [
+        "Er3h8XYKahaopbSA7"
+      ],
+      "tcount": 1,
+      "tlm": "2026-12-15T13:12:30.395Z",
+      "score": 0.6666666666666666
+    }
+  ],
+  "success": true
+}

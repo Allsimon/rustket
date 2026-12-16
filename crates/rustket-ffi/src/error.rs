@@ -153,7 +153,8 @@ pub enum Refusal {
     /// Retry or discard a failed message instead.
     NotSent,
     /// The message is end-to-end encrypted, and this version does not edit
-    /// it or give its link (`edit_source`, `edit`, `message_link`).
+    /// it or give its link (`edit_source`, `edit`, `message_link`); or the
+    /// room is, and the server cannot search it (`Room.search`).
     Encrypted,
     /// The reaction is neither one the message carries nor an emoji this
     /// server knows. Nothing was sent.

@@ -33,6 +33,7 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SmallFloatingActionButton
@@ -47,6 +48,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -96,8 +98,9 @@ import io.github.sokolcloud.rustket.app.OnScreen
 import io.github.sokolcloud.rustket.app.OpenRoom
 import io.github.sokolcloud.rustket.app.QuoteBars
 import io.github.sokolcloud.rustket.app.QuoteDraft
-import io.github.sokolcloud.rustket.app.QuoteRules
+import io.github.sokolcloud.rustket.app.LoadMoreRules
 import io.github.sokolcloud.rustket.app.ReportGate
+import io.github.sokolcloud.rustket.app.RevealPlace
 import io.github.sokolcloud.rustket.app.RoomPhase
 import io.github.sokolcloud.rustket.app.RoomPresence
 import io.github.sokolcloud.rustket.app.RoomScreenState
@@ -141,7 +144,10 @@ fun RoomScreen(
             if (s == null) {
                 ScreenColumn(padding) { Progress(str(R.string.room_timeline_loading)) }
             } else {
-                Room(core, entry, screen, s, state.row, covered, padding)
+                // One composition per room (keys that a process death keeps, for the pickers): a
+                // room back from under another on the stack never starts from a frame of the room
+                // that was on screen (its view, its list memory).
+                key(s.key, s.thread) { Room(core, entry, screen, s, state.row, covered, padding) }
             }
         }
         RoomScreenState.Waiting -> ScreenColumn(padding) { Progress(str(R.string.app_loading_rooms)) }
@@ -170,7 +176,10 @@ fun ThreadScreen(
             if (s == null) {
                 ScreenColumn(padding) { Progress(str(R.string.room_timeline_loading)) }
             } else {
-                Room(core, entry, screen, s, state.row, covered, padding)
+                // One composition per room (keys that a process death keeps, for the pickers): a
+                // room back from under another on the stack never starts from a frame of the room
+                // that was on screen (its view, its list memory).
+                key(s.key, s.thread) { Room(core, entry, screen, s, state.row, covered, padding) }
             }
         }
         RoomScreenState.Waiting -> ScreenColumn(padding) { Progress(str(R.string.app_loading_rooms)) }
@@ -349,9 +358,9 @@ private fun Messages(core: AppCore, serverId: String, session: RoomSession, view
     val highlight by session.highlight.collectAsStateWithLifecycle()
     val busy by session.actions.busy.collectAsStateWithLifecycle()
     val currentView by rememberUpdatedState(view)
-    // A quote is tappable only when its message is a row of the view drawn: one lambda for every
-    // view, which reads the view where a quote asks (only the quotes follow a new view).
-    val canGoTo = remember { { id: String -> QuoteRules.target(id, currentView) != null } }
+    val revealing by session.revealing.collectAsStateWithLifecycle()
+    val loadingOlder = str(R.string.room_timeline_loading_older)
+    val stalled by session.stalled.collectAsStateWithLifecycle()
 
     // The rows of this list are no report about the next one (a rotation, a new timeline).
     DisposableEffect(session, listState) { onDispose { session.layoutGone() } }
@@ -392,7 +401,8 @@ private fun Messages(core: AppCore, serverId: String, session: RoomSession, view
                 val v = withTimeoutOrNull(ROW_WAIT_MS) { snapshotFlow { currentView }.first { it.indexOf(target.id) != null } }
                 if (v != null) {
                     if (target.newViewing) {
-                        jumpTo(session, listState, { currentView }) { scrollToTop(listState, targetIndex(v, target.id)) }
+                        // Some of what precedes the message stays in view above it.
+                        jumpTo(session, listState, { currentView }) { scrollToTop(listState, targetIndex(v, target.id), RevealPlace::gapAbove) }
                     } else {
                         scrollToTop(listState, targetIndex(v, target.id))
                     }
@@ -446,17 +456,30 @@ private fun Messages(core: AppCore, serverId: String, session: RoomSession, view
                         view.epoch,
                         formats,
                         highlighted = item.row.id == highlight,
-                        canGoTo = canGoTo,
                         canReact = canReact,
                         busy = if (busy.isEmpty()) emptySet() else busy.filterTo(HashSet()) { it.id == item.row.id },
                     )
                     is TimelineItem.Day -> DaySeparator(item, formats)
                     is TimelineItem.Divider -> UnreadDivider()
-                    is TimelineItem.Top -> TopLine(item, view.messages, onRetry = session::loadOlder)
+                    is TimelineItem.Top -> TopLine(
+                        item,
+                        view.messages,
+                        offerMore = LoadMoreRules.offer(view.snapshot, stalled),
+                        onRetry = session::loadOlder,
+                    )
                     is TimelineItem.ThreadHead -> ThreadHeadLine(item, onRetry = session::loadOlder)
                     TimelineItem.ThreadDivider -> HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                 }
             }
+        }
+        // A message being brought into view: the loading line at the top; the list stays usable.
+        if (revealing) {
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .semantics { contentDescription = loadingOlder },
+            )
         }
         if (!atBottom) {
             JumpToBottom(newBelow, session.thread != null, Modifier.align(Alignment.BottomEnd).padding(12.dp)) {
@@ -503,14 +526,17 @@ private fun targetIndex(view: TimelineView, id: String): Int {
     return if (view.items.getOrNull(index + 1) is TimelineItem.Divider) index + 1 else index
 }
 
-/** Shows line [index] at the top of the list (laid out from the bottom). */
-private suspend fun scrollToTop(state: LazyListState, index: Int) {
+/**
+ * Shows line [index] at the top of the list (laid out from the bottom), [gap] pixels below it
+ * (of the list's height and the line's size; none by default).
+ */
+private suspend fun scrollToTop(state: LazyListState, index: Int, gap: (viewport: Int, size: Int) -> Int = { _, _ -> 0 }) {
     if (index < 0) return
     state.scrollToItem(index)
     val info = state.layoutInfo
     val item = info.visibleItemsInfo.firstOrNull { it.index == index } ?: return
-    val room = info.viewportEndOffset - (item.offset + item.size)
-    // Backwards (towards the newer rows below), so that the line ends at the top.
+    val room = info.viewportEndOffset - (item.offset + item.size) - gap(info.viewportEndOffset - info.viewportStartOffset, item.size)
+    // Backwards (towards the newer rows below), so that the line ends at the top (or the gap under it).
     if (room > 0) state.scrollBy(-room.toFloat())
 }
 
@@ -548,7 +574,7 @@ private fun ThreadHeadLine(item: TimelineItem.ThreadHead, onRetry: () -> Unit) {
 }
 
 @Composable
-private fun TopLine(item: TimelineItem.Top, messages: Int, onRetry: () -> Unit) {
+private fun TopLine(item: TimelineItem.Top, messages: Int, offerMore: Boolean, onRetry: () -> Unit) {
     val modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)
     // A retry turns the failure into "loading" at the top of the list: kept as tall, so that
     // the rows on screen do not move (the page that comes then is added above them).
@@ -557,7 +583,14 @@ private fun TopLine(item: TimelineItem.Top, messages: Int, onRetry: () -> Unit) 
     val retrying = item.state is TopState.Failed || item.state == TopState.Loading
     SideEffect { if (!retrying && failedHeight != 0) failedHeight = 0 }
     when (val s = item.state) {
-        TopState.More -> Spacer(Modifier.fillMaxWidth().heightIn(min = 24.dp))
+        // A page that showed nothing older: asked again only on a tap (the facade stopped its run).
+        TopState.More -> if (offerMore) {
+            Box(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
+                TextButton(onClick = onRetry) { Text(str(R.string.mobile_room_load_older)) }
+            }
+        } else {
+            Spacer(Modifier.fillMaxWidth().heightIn(min = 24.dp))
+        }
         TopState.Loading -> Box(
             Modifier.fillMaxWidth().heightIn(min = with(density) { failedHeight.toDp() }).then(modifier),
             contentAlignment = Alignment.Center,

@@ -225,9 +225,6 @@ object AttachmentRules {
 }
 
 object QuoteRules {
-    /** Where a tap on a quote of [messageId] goes: that message when it is a row of [view], else nowhere. */
-    fun target(messageId: String?, view: TimelineView): String? = messageId?.takeIf { view.indexOf(it) != null }
-
     /**
      * Whether a send quoting [ids] waits for an older page of [snapshot] first: the facade quotes
      * only rows of the loaded timeline, and a quote kept across leaving the room or a restart may
