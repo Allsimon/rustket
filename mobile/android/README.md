@@ -216,10 +216,28 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   text, the cancelled call of an older text, the keyboard's action, the field's limit, paging by
   `next_offset` once per reach, nothing found, each failure's sentence and its Retry, a rate
   limit's wait without a call of its own, a restored text, the rows' marks, no text in the state's
-  `toString`), `SearchNavTest` (the search over its room, a hit of the room with the search behind
+  `toString`), `SearchAllTest` (the search of every room over a fake handle: the pause and the
+  keyboard's action, a blank field cleared at once, only the newest serial shown and the old
+  lines dimmed meanwhile and until the new text has a group or has ended (also offline), a stale
+  line's own text and no `room_hits` for it, the lines dimmed under a refusal, a serial's first
+  snapshot read once its call answered and never over a newer one, an answer of `room_hits` for a
+  serial no longer shown dropped, a space typed after the word, a late snapshot of an old handle
+  after a reopen, expand, fold
+  and `room_hits` asked again only for a changed count or an empty answer, `NotConnected` asked
+  again once and only once (at once when the account reads online), a text too long, `on_closed`
+  of both kinds (a replaced search said as ended, asking nothing), the handle opened once and
+  detached once (also one the facade ended when the scope ends first), any other exception with
+  Retry or "Search again", one reopen per ask after `UnknownRoom`, nothing asked on a return to the screen or from the background, a restored text
+  asked once, a failed open and its Retry, the progress sentence's pace, no text in a log line),
+  `SearchAllRulesTest` (each phase's and counter's sentence, each stop's, the body by state, the
+  lines and their keys, a group arriving above, the room list's "Search messages" entry, no text
+  in the state's `toString`, the state compared by identity, where the list stands when its lines
+  change, after a fold and when it is made anew), `SearchAllNavTest` (the search over the room list, a room opened
+  from a hit over it and Back to it, its model kept and ended once, the saved state), `SearchNavTest` (the search over its room, a hit of the room with the search behind
   it and Back to it, a thread's hit over the search, the search leaving with its room, what a
   process death keeps), `SearchCoreTest` (`AppCore` over the REST stub with the room on a fake
-  handle: the search asked of the room's handle, a hit revealed at its time without `locate`, Back
+  handle: the search of every room opened with the room list's text and ended by another
+  workspace; the search asked of the room's handle, a hit revealed at its time without `locate`, Back
   to the same search with its text, hits and place, closing it cancelling its call),
   `PanelNavTest` (the details over the room and the screens over them, Back through them, a list's
   message with the list behind it, a search or a thread list over the details, a room over a
@@ -428,7 +446,7 @@ state does not, nor does the direct message's screen (the room list shows). A fo
 before its account is back gets its model once the account is there, and its name is checked
 once the account is signed in again.
 
-Not there yet: searching all rooms at once, teams and discussions, encrypted rooms, and a room's
+Not there yet: teams and discussions, encrypted rooms, and a room's
 notification preferences.
 
 ## Showing a message
@@ -536,6 +554,102 @@ the search was in front (`SavedNav.search`, `searchText`); its hits are asked ag
 search is in front. The text and
 the hits' texts are never logged (a failure logs its class only) and no hit reaches the saved
 state.
+
+## Searching all rooms
+
+While the room list's search field holds a text the facade takes (`FindRules.askable`), a row
+"Search messages" with the text (`SearchItem.Messages`) appears once the filtered list is computed
+for the text (not while its waiting line shows), right after its rows (first when there is none) and
+above every row the server sends later (the own rooms it found, the people and rooms), so that
+nothing lands above it and the room a user opens out of habit keeps its place; a tap opens the search of every
+room of the account over the room list (`NavState.searchAll`, `Screen.SearchAll`; `app/SearchAll`:
+`SearchAll`, `SearchAllRules`, `SearchAllHolder`; `ui/SearchAll`) with that text in its field and
+asked. The field is in the top bar, focused only when the screen opens empty, with a clear button;
+Back leaves the screen, which ends the search.
+
+`SearchAll` lives in `AppCore` (`searchAll`, made by `SearchAllHolder` for the destination), not
+in the composable: the facade's handle (`Account.open_message_search`, imported as
+`FfiMessageSearch` beside the app's own `MessageSearch` of a room) and the last snapshot survive a
+rotation and a room opened from a hit over the screen; the handle is opened when the screen is
+first shown and detached (then released, as a room's handle) when the destination leaves the
+navigation. A failed open (a refusal or any other exception) says why, with Retry; a handle the
+facade ended (`on_closed(Replaced)`, `UnknownRoom`) is opened anew when the screen is next shown
+or the user asks (after `UnknownRoom` once per ask: a second one is a failure with "Search
+again"). After `Replaced` the lines stay, said as an ended search (what it found, the rooms it left,
+"Search again"); "Show all" asks nothing of them. A handle the facade ended is detached by a task of
+its own, or by the model's end when that comes first. `on_closed(SignedOut)` leaves the screen. A change of the field calls `set_query` after 500 ms without a change, at once
+on the keyboard's search action; a blank field clears the screen at once (and ends the running
+search with an empty query, which asks the server nothing). The calls run one at a time, in order;
+only a snapshot whose serial is the one the newest call answered is shown (the first one read with
+`snapshot()` once the call answers, since the observer may have brought it before the serial was
+known; that read never replaces a snapshot the observer brought meanwhile). The lines on screen
+(`SearchAllLines`: the items, the text they were asked with, their serial, whether they are stale)
+stay, dimmed, while a newer text waits for its call and then for as long as its snapshots have no
+group and it has not ended (also offline, where a run can stay at zero rooms); the status, the
+progress and the counters are the newer one's meanwhile. Its first group replaces them, its end
+clears them. A stale line still opens its message, "More in this room" searches the room for the
+lines' own text, and "Show all" / "Show less" do nothing. The lines are dimmed too while a refusal
+is shown (they are not the field's text's). The observer is called on the
+facade's callback thread: it builds the list's lines from the snapshot (`SearchAllRules.items`,
+once per accepted snapshot or expanded group, never per frame) and sets one `StateFlow` that
+Compose collects on the main thread; a newer snapshot replaces it, nothing queues. An exception
+in an observer call is caught and logged by its class only.
+
+Nothing starts a search but the user's typing, the search action, "Search again", the one retry
+after `NotConnected` (at once when the account reads online at the refusal, else when it is next
+online; never more than one for one refusal: a refused retry waits for the user, "Not connected:
+search again once the app is online.") and
+the one ask of a text restored after a process death (`SavedNav.searchAll`, `searchAllText`)
+when the screen is first shown. A rotation, Back from a room and a return from the background ask
+nothing: a search the suspension stopped (`Stopped { NotConnected }`) keeps what it found and
+offers "Search again".
+
+Under the field a status line: a thin progress bar while the search runs (the share of rooms
+asked once their number is known), "Searched N of M rooms" (the desktop's sentence; "Searching…"
+before the rooms are known, with the account's connection while it is not online), "Waiting for
+the server…" (`Waiting`); after `Done` or `Stopped` the found count (not when nothing was found:
+"Nothing found" says it), the stop's reason
+(`Rejected`: "This search could not be run. Check the pattern.", `TooLarge`, `TooMany`: "Too
+many results: narrow the search.", `NotConnected`: interrupted, with "Search again"), then the
+counters that are not zero: rooms that could not be searched, rooms a stop left unasked,
+encrypted rooms and less active rooms that are not searched. The sentences on screen follow every
+snapshot, as the bar does. The first line's semantics are only what is announced
+(`SearchAllStatus.spoken`, `clearAndSetSemantics`): a polite live region whose numbers change at
+most every five seconds while one search runs (`SearchAllRules.progressDue`), so TalkBack does not
+read every room; a focus on the line reads that sentence too (up to five seconds old), and the bar
+above it says the current share. `set_query`'s refusals:
+`NotConnected` "Not connected: the search starts once the app is online.", `InvalidArgument` "The
+search text is too long." (the field takes 256 characters), any other its sentence with "Search
+again".
+
+One lazy column holds the groups in the facade's order: a room's header (its avatar, kind mark
+and name, a heading; a tap shows its newest hit), its five hits (the room search's row), "Show
+all N" when its count is over five, which lists `room_hits(rid, serial)` of the snapshot on screen
+in place ("Show less" folds it; an expanded room is asked again only when its count changes, or
+after an empty answer), "More in this room" when the server's answer was cut (the room opened with
+its own search and the same text), and after the last group "and N more rooms". The lines are
+keyed by the room's id and the hit's id within it (a room or hit the facade repeated is drawn
+once): a group that arrives above the first row on screen does not move it, as the lazy list keeps
+its first visible line by key. The app overrides that in three cases only (`SearchAllPlaces`,
+applied with `requestScrollToItem` before the next layout): a new text's lines show from their top;
+a list at its very top (first line, no offset) stays at the top, so that a group arriving first
+(a newer hit) is seen; "Show less" tapped below the group's header, with the header above the screen,
+brings that header to the top (with the header on screen nothing moves). The place is kept as the
+first visible line's key with its index and offset: a list made anew (a rotation, Back from a room
+while the search ran on) starts at that line, at the index when the line is gone, at the top when
+it was there. A hit's tap passes its room's name, so the "Opening…" screen of a room not in the list
+has its title. A hit opens where
+it lives (`AppCore.openAllHit`, the chain of Showing a message with its thread and time): the room
+over the search, or its thread over the room; Back returns to the results as they were (the same
+model, its place kept). The empty states: the hint with the `from:` and `in:` filters for a blank
+field, "Nothing found" with the desktop's advice when the search ended without a hit.
+
+When the user leaves a room whose group is on screen, the facade drops the group, but the found
+count stays the run's (`hits_total`), so it can say more than the groups list.
+
+The text is the only part of the screen in the saved state; neither it nor a hit reaches a log
+line or a `toString`. Not there: the desktop's filter chips (the text takes the server's syntax),
+a search of encrypted rooms.
 
 ## Room details
 

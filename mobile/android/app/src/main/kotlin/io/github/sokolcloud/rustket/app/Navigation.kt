@@ -114,6 +114,11 @@ data class NavState(
     /** The directory of this server, over its room list. Not saved. */
     val directory: String? = null,
     /**
+     * The search of every room's messages of this server, over its room list; rooms opened from
+     * its hits go over it (Back returns to it). Saved with its text, never its results.
+     */
+    val searchAll: String? = null,
+    /**
      * The "new direct message" screen or the form of a new channel or private group, over the
      * room list of its account. The form is saved with its fields; the direct message's screen
      * is not.
@@ -163,6 +168,9 @@ data class SavedNav(
     val panels: OpenPanels? = null,
     /** What was over the rooms of [below] (their search with its text, their panels); a room without an entry had nothing. */
     val layers: List<SavedLayer> = emptyList(),
+    /** The search of every room ([NavState.searchAll]) and the text in its field; never a result. */
+    val searchAll: String? = null,
+    val searchAllText: String? = null,
 ) {
     companion object {
         /**
@@ -182,6 +190,7 @@ data class SavedNav(
             previews: Set<OpenRoom> = emptySet(),
             searchText: String? = null,
             layerTexts: Map<OpenRoom, String> = emptyMap(),
+            searchAllText: String? = null,
         ): SavedNav {
             val top = nav.room?.takeIf { !preview }
             val under = nav.below.map { it.room }.filter { it !in previews }
@@ -208,6 +217,8 @@ data class SavedNav(
                 if (search != null) searchText else topLayer?.searchText,
                 panels ?: topLayer?.panels,
                 layers.filter { it.room in below },
+                nav.searchAll,
+                searchAllText?.takeIf { nav.searchAll != null },
             )
         }
     }
@@ -238,6 +249,7 @@ data class SavedNav(
                 },
                 search = search?.takeIf { it.room == room },
                 panels = panels?.takeIf { it.room == room && it.kinds.isNotEmpty() },
+                searchAll = searchAll?.takeIf { it == selected },
             ),
         )
     }
@@ -268,6 +280,9 @@ sealed interface Screen {
 
     /** The server's directory of channels, people and teams. */
     data class Directory(val serverId: String) : Screen
+
+    /** The search of every room's messages ([NavState.searchAll]). */
+    data class SearchAll(val serverId: String) : Screen
 
     /** A new direct message, or the form of a new channel or private group. */
     data class New(val serverId: String, val kind: NewKind) : Screen
@@ -449,7 +464,7 @@ object ScreenRules {
     fun listInFront(nav: NavState): String? {
         val id = nav.selected ?: return null
         val covered = nav.addServer != null || nav.diagnostics || nav.accountScreen == id || nav.room?.serverId == id ||
-            nav.opening?.serverId == id || nav.directory == id || nav.create?.serverId == id
+            nav.opening?.serverId == id || nav.directory == id || nav.create?.serverId == id || nav.searchAll == id
         return id.takeUnless { covered }
     }
 
@@ -605,6 +620,7 @@ object ScreenRules {
                     ?: nav.panels?.takeIf { it.front && it.room == nav.room }?.let { Screen.Panel(id, it.rid, it.top) }
                     ?: Screen.Room(id, nav.room.rid)
                 nav.opening?.serverId == id -> Screen.Opening(id, nav.opening)
+                nav.searchAll == id -> Screen.SearchAll(id)
                 nav.directory == id -> Screen.Directory(id)
                 nav.create?.serverId == id -> Screen.New(id, nav.create.kind)
                 else -> Screen.Home(id)
@@ -635,6 +651,7 @@ object ScreenRules {
         is Screen.Search -> nav.copy(search = null)
         is Screen.Opening -> pop(nav) ?: nav.copy(opening = null)
         is Screen.Directory -> nav.copy(directory = null)
+        is Screen.SearchAll -> nav.copy(searchAll = null)
         is Screen.New -> nav.copy(create = null)
         // Back to the thread list or the search it was opened from, or to the room, as it was.
         is Screen.Thread -> nav.copy(thread = null)

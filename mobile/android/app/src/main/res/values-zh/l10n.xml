@@ -301,6 +301,37 @@
     </plurals>
     <string name="mobile_search_invalid">无法执行此搜索。请检查搜索模式。</string>
     <string name="mobile_search_not_allowed">你无法搜索此聊天室中的消息。</string>
+    <string name="mobile_search_all_again">重新搜索</string>
+    <plurals name="mobile_search_all_encrypted">
+        <item quantity="other">%1$d 个加密聊天室未搜索</item>
+    </plurals>
+    <plurals name="mobile_search_all_failed">
+        <item quantity="other">%1$d 个聊天室无法搜索</item>
+    </plurals>
+    <plurals name="mobile_search_all_found">
+        <item quantity="other">找到 %1$d 条消息</item>
+    </plurals>
+    <string name="mobile_search_all_hint">在你的所有聊天室中查找消息。也可以直接输入筛选条件：from:user、in:#room</string>
+    <string name="mobile_search_all_interrupted">搜索已中断：应用在后台运行或处于离线状态。</string>
+    <string name="mobile_search_all_more_in_room">在此聊天室中查看更多</string>
+    <plurals name="mobile_search_all_more_rooms">
+        <item quantity="other">还有 %1$d 个聊天室</item>
+    </plurals>
+    <plurals name="mobile_search_all_not_searched">
+        <item quantity="other">%1$d 个聊天室未搜索</item>
+    </plurals>
+    <string name="mobile_search_all_offline">未连接：应用联网后将开始搜索。</string>
+    <string name="mobile_search_all_offline_manual">未连接：应用联网后请重新搜索。</string>
+    <string name="mobile_search_all_searching">正在搜索…</string>
+    <string name="mobile_search_all_show_all">显示全部（%1$s）</string>
+    <string name="mobile_search_all_show_less">收起</string>
+    <plurals name="mobile_search_all_skipped">
+        <item quantity="other">%1$d 个不太活跃的聊天室未搜索</item>
+    </plurals>
+    <string name="mobile_search_all_too_large">服务器的响应过大，无法加载。请缩小搜索范围。</string>
+    <string name="mobile_search_all_too_long">搜索文本过长。</string>
+    <string name="mobile_search_all_too_many">结果过多：请缩小搜索范围。</string>
+    <string name="mobile_search_all_waiting">正在等待服务器…</string>
     <string name="mobile_send_files_only_first">一次最多 %1$s 个文件：其余文件未被选取。</string>
     <string name="mobile_send_files_preparing">正在准备…</string>
     <string name="mobile_send_files_read_failed">无法读取此文件。</string>
@@ -639,6 +670,11 @@
     <string name="room_timeline_unsupported_media">此处无法播放该类型的文件，请保存后查看</string>
     <string name="room_timeline_yesterday">昨天</string>
     <string name="search_clear">清除</string>
+    <string name="search_hint_title">搜索消息</string>
+    <string name="search_no_results">未找到结果</string>
+    <string name="search_no_results_body">服务器按完整词匹配。请尝试其他词或减少筛选条件。</string>
+    <string name="search_placeholder">在所有聊天室中搜索消息</string>
+    <string name="search_progress">已搜索 %1$s/%2$s 个聊天室</string>
     <string name="settings_group_by_type">按类型分组</string>
     <string name="settings_names">用户显示方式</string>
     <string name="settings_names_real">全名</string>

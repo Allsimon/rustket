@@ -306,6 +306,43 @@
     </plurals>
     <string name="mobile_search_invalid">This search could not be run. Check the pattern.</string>
     <string name="mobile_search_not_allowed">You cannot search the messages of this room.</string>
+    <string name="mobile_search_all_again">Search again</string>
+    <plurals name="mobile_search_all_encrypted">
+        <item quantity="one">%1$d encrypted room is not searched</item>
+        <item quantity="other">%1$d encrypted rooms are not searched</item>
+    </plurals>
+    <plurals name="mobile_search_all_failed">
+        <item quantity="one">%1$d room could not be searched</item>
+        <item quantity="other">%1$d rooms could not be searched</item>
+    </plurals>
+    <plurals name="mobile_search_all_found">
+        <item quantity="one">%1$d message found</item>
+        <item quantity="other">%1$d messages found</item>
+    </plurals>
+    <string name="mobile_search_all_hint">Find a message in all your rooms. You can also type filters: from:user, in:#room</string>
+    <string name="mobile_search_all_interrupted">The search was interrupted: the app was in the background or offline.</string>
+    <string name="mobile_search_all_more_in_room">More in this room</string>
+    <plurals name="mobile_search_all_more_rooms">
+        <item quantity="one">and %1$d more room</item>
+        <item quantity="other">and %1$d more rooms</item>
+    </plurals>
+    <plurals name="mobile_search_all_not_searched">
+        <item quantity="one">%1$d room was not searched</item>
+        <item quantity="other">%1$d rooms were not searched</item>
+    </plurals>
+    <string name="mobile_search_all_offline">Not connected: the search starts once the app is online.</string>
+    <string name="mobile_search_all_offline_manual">Not connected: search again once the app is online.</string>
+    <string name="mobile_search_all_searching">Searching…</string>
+    <string name="mobile_search_all_show_all">Show all %1$s</string>
+    <string name="mobile_search_all_show_less">Show less</string>
+    <plurals name="mobile_search_all_skipped">
+        <item quantity="one">%1$d less active room is not searched</item>
+        <item quantity="other">%1$d less active rooms are not searched</item>
+    </plurals>
+    <string name="mobile_search_all_too_large">An answer of the server was too large to load. Narrow the search.</string>
+    <string name="mobile_search_all_too_long">The search text is too long.</string>
+    <string name="mobile_search_all_too_many">Too many results: narrow the search.</string>
+    <string name="mobile_search_all_waiting">Waiting for the server…</string>
     <string name="mobile_send_files_only_first">At most %1$s files at a time: the others were not taken.</string>
     <string name="mobile_send_files_preparing">Preparing…</string>
     <string name="mobile_send_files_read_failed">This file could not be read.</string>
@@ -650,6 +687,11 @@
     <string name="room_timeline_unsupported_media">This file type can\'t be played here; save it instead</string>
     <string name="room_timeline_yesterday">Yesterday</string>
     <string name="search_clear">Clear</string>
+    <string name="search_hint_title">Search messages</string>
+    <string name="search_no_results">Nothing found</string>
+    <string name="search_no_results_body">The server matches whole words. Try other words or fewer filters.</string>
+    <string name="search_placeholder">Search messages in all rooms</string>
+    <string name="search_progress">Searched %1$s of %2$s rooms</string>
     <string name="settings_group_by_type">Group by type</string>
     <string name="settings_names">Show users as</string>
     <string name="settings_names_real">Full names</string>

@@ -118,8 +118,11 @@ object LoadMoreRules {
 
 /** The room a message to show is in ([ShowChain]). */
 sealed interface ShowRoom {
-    /** A room by its id (the room on screen, a search's room). */
-    data class Id(val room: OpenRoom) : ShowRoom
+    /** A room by its id (the room on screen, a search's room); [title] its name for "Opening…" when known. */
+    data class Id(val room: OpenRoom, val title: String = "") : ShowRoom {
+        // A room's name is never written out.
+        override fun toString(): String = "Id(room=$room)"
+    }
 
     /** A link's room as the facade named it ([LinkTarget.target]). */
     data class Target(val serverId: String, val target: AppTarget) : ShowRoom
@@ -135,7 +138,7 @@ interface ShowSteps {
      * Back returns to it) and waits until its room's screen is there: that room; null when it
      * could not be opened (the "Opening…" screen says why and stays) or the user went elsewhere.
      */
-    suspend fun open(serverId: String, target: AppTarget): OpenRoom?
+    suspend fun open(serverId: String, target: AppTarget, title: String = ""): OpenRoom?
 
     /** `Room.locate` on [room]'s handle; throws the facade's error. Ends when [room] leaves the screen. */
     suspend fun locate(room: OpenRoom, messageId: String): MessagePlace
@@ -205,7 +208,7 @@ class ShowChain(private val steps: ShowSteps, private val log: (String) -> Unit)
     private suspend fun room(where: ShowRoom): OpenRoom? {
         val here = steps.onScreen()
         return when (where) {
-            is ShowRoom.Id -> if (here == where.room) here else steps.open(where.room.serverId, AppTarget.Room(where.room.rid))
+            is ShowRoom.Id -> if (here == where.room) here else steps.open(where.room.serverId, AppTarget.Room(where.room.rid), where.title)
             is ShowRoom.Target -> {
                 val rid = (where.target as? AppTarget.Room)?.rid
                 if (here != null && rid != null && here == OpenRoom(where.serverId, rid)) here else steps.open(where.serverId, where.target)

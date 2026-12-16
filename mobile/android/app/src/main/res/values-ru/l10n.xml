@@ -316,6 +316,55 @@
     </plurals>
     <string name="mobile_search_invalid">Не удалось выполнить этот поиск. Проверьте шаблон.</string>
     <string name="mobile_search_not_allowed">Вы не можете искать сообщения в этой комнате.</string>
+    <string name="mobile_search_all_again">Искать снова</string>
+    <plurals name="mobile_search_all_encrypted">
+        <item quantity="one">Зашифрованные комнаты не проверяются: %1$d</item>
+        <item quantity="few">Зашифрованные комнаты не проверяются: %1$d</item>
+        <item quantity="many">Зашифрованные комнаты не проверяются: %1$d</item>
+        <item quantity="other">Зашифрованные комнаты не проверяются: %1$d</item>
+    </plurals>
+    <plurals name="mobile_search_all_failed">
+        <item quantity="one">Не удалось проверить комнат: %1$d</item>
+        <item quantity="few">Не удалось проверить комнат: %1$d</item>
+        <item quantity="many">Не удалось проверить комнат: %1$d</item>
+        <item quantity="other">Не удалось проверить комнат: %1$d</item>
+    </plurals>
+    <plurals name="mobile_search_all_found">
+        <item quantity="one">Найдено сообщений: %1$d</item>
+        <item quantity="few">Найдено сообщений: %1$d</item>
+        <item quantity="many">Найдено сообщений: %1$d</item>
+        <item quantity="other">Найдено сообщений: %1$d</item>
+    </plurals>
+    <string name="mobile_search_all_hint">Поиск сообщения во всех ваших комнатах. Фильтры можно писать и вручную: from:user, in:#room</string>
+    <string name="mobile_search_all_interrupted">Поиск прерван: приложение было в фоне или без связи.</string>
+    <string name="mobile_search_all_more_in_room">Ещё в этой комнате</string>
+    <plurals name="mobile_search_all_more_rooms">
+        <item quantity="one">и ещё комнат: %1$d</item>
+        <item quantity="few">и ещё комнат: %1$d</item>
+        <item quantity="many">и ещё комнат: %1$d</item>
+        <item quantity="other">и ещё комнат: %1$d</item>
+    </plurals>
+    <plurals name="mobile_search_all_not_searched">
+        <item quantity="one">Не проверено комнат: %1$d</item>
+        <item quantity="few">Не проверено комнат: %1$d</item>
+        <item quantity="many">Не проверено комнат: %1$d</item>
+        <item quantity="other">Не проверено комнат: %1$d</item>
+    </plurals>
+    <string name="mobile_search_all_offline">Нет связи: поиск начнётся, когда приложение подключится.</string>
+    <string name="mobile_search_all_offline_manual">Нет связи: повторите поиск, когда приложение подключится.</string>
+    <string name="mobile_search_all_searching">Идёт поиск…</string>
+    <string name="mobile_search_all_show_all">Показать все (%1$s)</string>
+    <string name="mobile_search_all_show_less">Свернуть</string>
+    <plurals name="mobile_search_all_skipped">
+        <item quantity="one">Менее активные комнаты не проверяются: %1$d</item>
+        <item quantity="few">Менее активные комнаты не проверяются: %1$d</item>
+        <item quantity="many">Менее активные комнаты не проверяются: %1$d</item>
+        <item quantity="other">Менее активные комнаты не проверяются: %1$d</item>
+    </plurals>
+    <string name="mobile_search_all_too_large">Ответ сервера слишком велик для загрузки. Уточните поиск.</string>
+    <string name="mobile_search_all_too_long">Слишком длинный текст поиска.</string>
+    <string name="mobile_search_all_too_many">Слишком много результатов: уточните поиск.</string>
+    <string name="mobile_search_all_waiting">Ожидание сервера…</string>
     <string name="mobile_send_files_only_first">Не более %1$s файлов за раз: остальные не взяты.</string>
     <string name="mobile_send_files_preparing">Подготовка…</string>
     <string name="mobile_send_files_read_failed">Не удалось прочитать файл.</string>
@@ -672,6 +721,11 @@
     <string name="room_timeline_unsupported_media">Этот тип файла нельзя воспроизвести; сохраните его</string>
     <string name="room_timeline_yesterday">Вчера</string>
     <string name="search_clear">Очистить</string>
+    <string name="search_hint_title">Поиск сообщений</string>
+    <string name="search_no_results">Ничего не найдено</string>
+    <string name="search_no_results_body">Сервер ищет целые слова. Попробуйте другие слова или меньше фильтров.</string>
+    <string name="search_placeholder">Поиск сообщений во всех комнатах</string>
+    <string name="search_progress">Проверено комнат: %1$s из %2$s</string>
     <string name="settings_group_by_type">Группировать по типу</string>
     <string name="settings_names">Показывать пользователей</string>
     <string name="settings_names_real">По именам</string>

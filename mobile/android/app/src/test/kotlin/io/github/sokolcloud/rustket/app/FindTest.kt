@@ -87,7 +87,8 @@ class FindTest {
         assertEquals(listOf("own"), s.mine.map { it.rid })
         assertEquals(listOf("hidden", "open"), s.rooms.map { it.rid })
         val lines = SearchLines.of(ListContent.NothingFound, FindState("a", r), "a") { it == "listed" }
-        assertEquals(listOf("f:r:own", "find:rooms", "f:r:hidden", "f:r:open"), lines.map { it.key })
+        // "Search messages" before the server's rows, its own rooms too: nothing lands above it later.
+        assertEquals(listOf("find:messages", "f:r:own", "find:rooms", "f:r:hidden", "f:r:open"), lines.map { it.key })
     }
 
     @Test
@@ -118,7 +119,7 @@ class FindTest {
         assertTrue(view.directWith("zara"))
         assertFalse(view.directWith("ann"))
         val lines = SearchLines.of(ListContent.NothingFound, FindState("a", r), "a", partner = view::directWith) { false }
-        assertEquals(listOf("find:people", "f:p:ann"), lines.map { it.key })
+        assertEquals(listOf("find:messages", "find:people", "f:p:ann"), lines.map { it.key })
     }
 
     @Test
@@ -176,25 +177,35 @@ class FindTest {
         val find = FindState("an", results(rooms = listOf(foundRoom("X", joined = false)), people = listOf(foundPerson("ann"))))
         val lines = SearchLines.of(ListContent.NothingFound, find, " an ") { false }
         assertEquals(
-            listOf("find:people", "f:p:ann", "find:rooms", "f:r:X"),
+            // "Search messages" first with no own row: the search of every room with this text.
+            listOf("find:messages", "find:people", "f:p:ann", "find:rooms", "f:r:X"),
             lines.map { it.key },
         )
         // A previous text's rows never show under a newer one: the newer one is being asked.
         val newer = SearchLines.of(ListContent.NothingFound, find, "ann") { false }
-        assertEquals(listOf(SearchItem.Asking), newer)
-        // The own list still computing for this text: its line first.
-        assertEquals(SearchItem.Waiting, SearchLines.of(ListContent.Searching, find, "an") { false }.first())
+        assertEquals(listOf(SearchItem.Messages("ann"), SearchItem.Asking), newer)
+        // The own list's rows keep their place: "Search messages" comes after them, above the server's rows.
+        val own = RoomListView.of(snapshot(4u, "an", section("channels", row("an1"), row("an2"))), emptySet())
+        val withOwn = SearchLines.of(ListContent.Rooms(own), find, "an") { false }
+        assertEquals(own.items.map { it.key } + listOf("find:messages", "find:people"), withOwn.take(own.items.size + 2).map { it.key })
+        val withMine = SearchLines.of(ListContent.Rooms(own), FindState("an", results(rooms = listOf(foundRoom("mine")))), "an") { false }
+        assertEquals(own.items.map { it.key } + listOf("find:messages", "f:r:mine"), withMine.map { it.key })
+        // The own list still computing for this text: its line, and no "Search messages" until its rows settle.
+        val waiting = SearchLines.of(ListContent.Searching, find, "an") { false }
+        assertEquals(SearchItem.Waiting, waiting.first())
+        assertTrue(waiting.none { it is SearchItem.Messages })
+        assertTrue(SearchLines.of(ListContent.Loading, find, "an") { false }.none { it is SearchItem.Messages })
     }
 
     @Test
     fun theLinesSayWhatIsMissingOrThatNothingWasFound() {
-        assertEquals(listOf(SearchItem.Asking), SearchLines.of(ListContent.NothingFound, FindState("a", asking = true), "a") { false })
+        assertEquals(listOf(SearchItem.Messages("a"), SearchItem.Asking), SearchLines.of(ListContent.NothingFound, FindState("a", asking = true), "a") { false })
         assertEquals(
-            listOf(SearchItem.Partial(canRetry = false)),
+            listOf(SearchItem.Messages("a"), SearchItem.Partial(canRetry = false)),
             SearchLines.of(ListContent.NothingFound, FindState("a", results(complete = false), partial = true), "a") { false },
         )
-        assertEquals(listOf(SearchItem.Nothing), SearchLines.of(ListContent.NothingFound, FindState("a", results()), "a") { false })
-        // A text the facade does not take is not asked: nothing found.
+        assertEquals(listOf(SearchItem.Messages("a"), SearchItem.Nothing), SearchLines.of(ListContent.NothingFound, FindState("a", results()), "a") { false })
+        // A text the facade does not take is not asked: nothing found (and no "Search messages").
         val long = "x".repeat(FindRules.MAX_TEXT + 1)
         assertEquals(listOf(SearchItem.Nothing), SearchLines.of(ListContent.NothingFound, FindState(long), long) { false })
     }
@@ -249,7 +260,7 @@ class FindTest {
         waitUntil("answered") { answered.size == 1 }
         val st = s.state.await("not asking") { !it.asking }
         assertEquals(FindState("a", partial = true, canRetry = true), st)
-        assertEquals(listOf(SearchItem.Partial(canRetry = true)), SearchLines.of(ListContent.NothingFound, st, "a") { false })
+        assertEquals(listOf(SearchItem.Messages("a"), SearchItem.Partial(canRetry = true)), SearchLines.of(ListContent.NothingFound, st, "a") { false })
         answer = { t -> results(people = listOf(foundPerson(t))) }
         s.retry()
         val again = s.state.await("answered") { it.results != null && !it.asking }

@@ -159,6 +159,24 @@ class SearchCoreTest {
     }
 
     @Test
+    fun theSearchOfEveryRoomOpensWithTheTextAndAnotherWorkspaceEndsIt() = runBlocking<Unit> {
+        val id = signedIn()
+        // The room list's "Search messages": the screen with the text in its field (the handle opens
+        // only when the screen is shown, so nothing is asked here).
+        core.openSearchAll(id, "needle")
+        val m = core.searchAll.await("the search") { it?.serverId == id }!!
+        assertEquals(Screen.SearchAll(id), screen())
+        assertEquals("needle", m.state.value.text)
+        assertFalse(m.takeFocus())
+        // Another workspace: the search ends.
+        core.select("another")
+        core.searchAll.await("ended") { it == null }
+        assertNull(core.nav.value.searchAll)
+        m.type("more")
+        assertEquals("needle", m.state.value.text)
+    }
+
+    @Test
     fun theRoomTappedInTheListClosesItsSearch() = runBlocking<Unit> {
         val id = signedIn()
         val key = OpenRoom(id, "A")

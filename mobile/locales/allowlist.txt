@@ -336,6 +336,12 @@ room_panel.search_placeholder
 room_panel.search_hint
 room_panel.no_results
 e2e.search_hint
+# Searching all rooms (search-all slice): the desktop's search view.
+search.placeholder
+search.progress
+search.hint_title
+search.no_results
+search.no_results_body
 
 # Room details (the details screen, its lists, the room actions).
 room_header.room_info

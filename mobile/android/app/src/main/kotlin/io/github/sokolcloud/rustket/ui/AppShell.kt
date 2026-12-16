@@ -140,7 +140,7 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
                             screen !is Screen.AddServer && screen !is Screen.Room && screen !is Screen.Thread &&
                                 screen !is Screen.Opening && screen !is Screen.Directory && screen !is Screen.New &&
                                 screen !is Screen.ThreadList && screen !is Screen.Viewer && screen !is Screen.Video &&
-                                screen !is Screen.Search && screen !is Screen.Panel
+                                screen !is Screen.Search && screen !is Screen.Panel && screen !is Screen.SearchAll
                         }
                         WorkspaceMenu(core, title, accounts, entry, removable, onRemove = { removing = it.serverId })
                     } else {
@@ -177,6 +177,7 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
                         title = { ThreadListTitle(roomState) },
                     )
                     screen is Screen.Search -> MessageSearchBar(core, screen, roomState)
+                    screen is Screen.SearchAll -> SearchAllBar(core, screen)
                     screen is Screen.Panel -> PanelBar(core, screen)
                     screen is Screen.Opening -> TopAppBar(
                         navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
@@ -369,6 +370,7 @@ private fun Body(
         is Screen.Room -> screen.serverId
         is Screen.Opening -> screen.serverId
         is Screen.Directory -> screen.serverId
+        is Screen.SearchAll -> screen.serverId
         is Screen.New -> screen.serverId
         is Screen.Thread -> screen.serverId
         is Screen.ThreadList -> screen.serverId
@@ -423,6 +425,7 @@ private fun Screens(
         // Keyed: another open is a screen of its own.
         is Screen.Opening -> key(screen.opening.id) { OpeningScreen(core, screen, padding) }
         is Screen.Directory -> if (entry != null) DirectoryScreen(core, entry, padding)
+        is Screen.SearchAll -> if (entry != null) SearchAllScreen(core, entry, screen, padding)
         is Screen.New -> NewScreenBody(core, screen, padding)
         // Keyed: another thread is a screen of its own.
         is Screen.Thread -> if (roomState != null && entry != null) {

@@ -142,6 +142,11 @@ class MainActivity : ComponentActivity() {
             outState.putBoolean(KEY_SEARCH_FRONT, search.front)
             outState.putString(KEY_SEARCH_TEXT, nav.searchText.orEmpty())
         }
+        // The search of every room and its text (never a result: it is asked again once).
+        nav.searchAll?.let { id ->
+            outState.putString(KEY_SEARCH_ALL, id)
+            outState.putString(KEY_SEARCH_ALL_TEXT, nav.searchAllText.orEmpty())
+        }
         // The one piece of user text kept: an unsent draft (losing it is worse), up to a size
         // the saved state can carry; the core keeps drafts in memory only.
         outState.putString(KEY_DRAFT, DraftRules.forSavedState(nav.room?.let(core::draft)))
@@ -243,6 +248,8 @@ class MainActivity : ComponentActivity() {
             searchText = state.getString(KEY_SEARCH_TEXT),
             panels = if (server != null && rid != null) readPanels(state, "nav.", OpenRoom(server, rid)) else null,
             layers = if (server != null && rid != null) readLayers(state, server, state.getStringArray(KEY_BELOW).orEmpty().toList()) else emptyList(),
+            searchAll = state.getString(KEY_SEARCH_ALL),
+            searchAllText = state.getString(KEY_SEARCH_ALL_TEXT),
         )
     }
 
@@ -373,6 +380,8 @@ private const val KEY_ACCOUNT = "nav.account"
 private const val KEY_BELOW = "nav.below"
 private const val KEY_SEARCH_FRONT = "nav.search.front"
 private const val KEY_SEARCH_TEXT = "nav.search.text"
+private const val KEY_SEARCH_ALL = "nav.search_all"
+private const val KEY_SEARCH_ALL_TEXT = "nav.search_all.text"
 // Under "nav." for the room on screen, "nav.below.<i>." for a room under it.
 private const val PANELS = "panels"
 private const val PANELS_FRONT = "panels.front"
