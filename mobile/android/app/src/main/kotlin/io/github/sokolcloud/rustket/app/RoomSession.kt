@@ -799,20 +799,20 @@ class RoomSession(
             // The draft, never a message's text being edited (it waits aside then).
             composer.state.map { it.draftText }.distinctUntilChanged().collectLatest { text ->
                 if (text.isNotEmpty()) delay(draftPauseMs)
-                // Only the text this waited for: a newer one is on its way here with its own pause.
-                synchronized(lock) { if (composer.state.value.draftText == text) flushDraft() }
+                // Only the text this waited for: a newer one is on its way here with its own pause
+                // (the field may change between this test and a second read, so the text is handed over).
+                synchronized(lock) { if (composer.state.value.draftText == text) flushDraft(text) }
             }
         }
     }
 
     /**
-     * Under [lock]: the field's text goes to the core's draft now, if it differs. Before the
-     * core's draft was read an empty field sends nothing (it would clear a draft it never saw);
-     * a field with text wins over it anyway.
+     * Under [lock]: [text] (the field's text, unless the caller waited for one) goes to the core's
+     * draft now, if it differs. Before the core's draft was read an empty field sends nothing (it
+     * would clear a draft it never saw); a field with text wins over it anyway.
      */
-    private fun flushDraft() {
+    private fun flushDraft(text: String = composer.state.value.draftText) {
         val core = draftCore
-        val text = composer.state.value.draftText
         if (closed || text == core || core == null && text.isEmpty()) return
         draftCore = text
         handle?.setDraft(text)
