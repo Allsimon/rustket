@@ -72,6 +72,9 @@ pub use dto::room_list::{
     RoomPreview, RoomRow, RoomSection, RoomSort, SectionKind,
 };
 pub use dto::search::{LinkTarget, MessagePlace, Reveal, SearchHit, SearchPage};
+pub use dto::suggest::{
+    SuggestIcon, SuggestKind, Suggestion, Suggestions, TextEdit, apply_suggestion, suggest_delay_ms,
+};
 pub use dto::text::{LocalizedText, TextArg, TextLabel, TextValue};
 pub use dto::thread_list::{ThreadFilter, ThreadListRow, ThreadListSnapshot};
 pub use dto::timeline::{

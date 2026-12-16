@@ -139,9 +139,10 @@ pub enum Refusal {
     /// server answers that as `NotAllowed`): the room header's `send` says
     /// why once the room's state has arrived.
     RoomNotWritable,
-    /// The text is a slash command (`/leave`, `/remind …`), which this
-    /// version does not run and never posts as a message (it may carry
-    /// private parameters). Nothing was sent: keep the text in the field.
+    /// The text is a slash command (`/leave`, `/topic …`), which `send`,
+    /// `retry_send` and `edit_message` never post as a message (it may
+    /// carry private parameters). Nothing was sent: keep the text in the
+    /// field and run it with `Room.run_command` (when there were no quotes).
     CommandNotSent,
     /// The message is not one this room shows (deleted meanwhile, never
     /// loaded, or an id of another room), or the server no longer has it
@@ -204,10 +205,20 @@ pub enum Refusal {
     /// "This user was not found."
     UnknownUser,
     /// The user is the room's last owner and cannot leave it before naming
-    /// another owner (`Room.leave`; the server's
-    /// `error-you-are-last-owner`). Sentence: "You are the last owner of
-    /// this room. Name another owner before leaving it."
+    /// another owner (`Room.leave`, `/leave` through `Room.run_command`; the
+    /// server's `error-you-are-last-owner`). Sentence: "You are the last
+    /// owner of this room. Name another owner before leaving it."
     LastOwner,
+    /// `Room.run_command`: the server has no such command (it is not in
+    /// `commands.list`; the server's "The command provided does not exist
+    /// (or is disabled)."). Nothing was run: keep the text.
+    /// Sentence: "There is no such command."
+    UnknownCommand,
+    /// `Room.run_command`: the command belongs to an app installed on the
+    /// server, which may answer with a dialog this version cannot show.
+    /// Nothing was run: keep the text. Sentence: "This command cannot be
+    /// run in this app yet."
+    AppCommand,
     /// Another refusal of the server, without a kind of its own.
     Other,
 }

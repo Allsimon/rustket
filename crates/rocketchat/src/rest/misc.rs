@@ -131,7 +131,10 @@ impl RestClient {
         }
     }
 
-    /// Runs a slash command (`command` without the leading `/`).
+    /// Runs a slash command (`command` without the leading `/`). What the
+    /// command's executor answers is not read (nobody uses it, and an app's
+    /// answer may be large): only the answer's success and error fields,
+    /// the rest is skipped unbuilt.
     pub async fn commands_run(
         &self,
         command: &str,
@@ -139,7 +142,7 @@ impl RestClient {
         rid: &str,
         tmid: Option<&str>,
         trigger_id: Option<&str>,
-    ) -> Result<Value> {
+    ) -> Result<()> {
         let mut body = json!({
             "command": command.trim_start_matches('/'),
             "params": params,
@@ -151,6 +154,8 @@ impl RestClient {
         if let Some(t) = trigger_id {
             body["triggerId"] = Value::String(t.into());
         }
-        self.post("commands.run", &body).await
+        self.records(self.post_request("commands.run", &body), ())
+            .await
+            .map(drop)
     }
 }

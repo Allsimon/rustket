@@ -7,11 +7,11 @@ use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Alignment, Element, Length};
 use rocketchat::models::RoomType;
 use rust_i18n::t;
-use rustket_core::compose::suggest::merge_items;
 pub use rustket_core::compose::suggest::{
     GROUP_PREVIEW, Item, MAX_ITEMS, group_footer, match_commands, match_emoji, match_rooms,
     match_users, remote_rooms, remote_users, wants_remote,
 };
+use rustket_core::compose::suggest::{is_command_text_key, merge_items};
 use rustket_core::emoji::ResolvedEmoji;
 use rustket_core::room_list::Avatar;
 use rustket_ui::theme::{SPACE_1, SPACE_2, TEXT_CAPTION, TEXT_SMALL};
@@ -79,10 +79,7 @@ fn command_text(s: &str) -> Option<String> {
     if !translated.is_empty() {
         return Some(translated);
     }
-    let looks_like_key =
-        !s.contains(' ') && (s.contains('_') || s.chars().all(char::is_alphanumeric));
-    let is_hint = s.starts_with('#') || s.starts_with('@');
-    (is_hint || !looks_like_key).then(|| s.to_owned())
+    (!is_command_text_key(s)).then(|| s.to_owned())
 }
 
 pub fn view<'a, M: Clone + 'a>(

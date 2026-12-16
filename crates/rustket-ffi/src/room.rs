@@ -18,6 +18,7 @@ use crate::dto::details::{
 };
 use crate::dto::room_list::RoomKind;
 use crate::dto::search::{LinkTarget, MessagePlace, Reveal, SearchPage};
+use crate::dto::suggest::Suggestions;
 use crate::dto::thread_list::ThreadFilter;
 use crate::dto::timeline::{
     RoomClosedReason, RoomHeader, SendAvailability, SendOptions, TimelineSnapshot,
@@ -376,9 +377,9 @@ impl Room {
     /// Refused, with nothing sent: `InvalidArgument` for an empty text or a
     /// quoted id that is not a sent message shown in this room (not pending,
     /// system, removed, undecrypted or ephemeral); `Refused { CommandNotSent }` for a
-    /// slash command (`/leave`, also with quotes: this version runs no
-    /// commands and never posts one as a message; `//text` and `\/text`
-    /// are plain text); `Refused { RoomNotWritable }` when the room does not
+    /// slash command (`/leave`, also with quotes: `send` never posts one as a
+    /// message; without quotes run it with `run_command`; `//text` and
+    /// `\/text` are plain text); `Refused { RoomNotWritable }` when the room does not
     /// accept messages from the user (the header's `send` says why);
     /// `EncryptionRequired` in an encrypted room; `MessageTooLong` above the
     /// server's limit or above 1 MiB of UTF-8 (then with `max` 349,525). The
@@ -817,6 +818,123 @@ impl Room {
             handle,
             text,
             offset,
+            reply,
+        })
+        .await
+    }
+
+    /// What the composer suggests for the token at `cursor` of `text`, as
+    /// the desktop's composer does: people after `@` (the room's members
+    /// first, then the server's; `@all` and `@here` where the user may use
+    /// them), channels and private groups after `#`, emoji after `:` and two
+    /// characters (the server's own first), and the slash commands the user
+    /// may run after a `/` at the very start of the text. `cursor` is in
+    /// UTF-16 code units (what the text field reports; one inside a
+    /// surrogate pair or past the text is moved back to the character's
+    /// start or to the end). Call it at every change of the text or the
+    /// cursor while the selection is empty; a newer call makes an older one
+    /// moot (cancel it). Apply a tapped item only with `apply_suggestion`.
+    ///
+    /// `None`: nothing to suggest (no trigger at the cursor, a canned
+    /// response's `!`, a token longer than 256 characters, a text over 1 MiB
+    /// of UTF-8, a composer that may not send here, as `send` refuses it,
+    /// or a `/` where slash commands are not run). On a thread's handle it
+    /// suggests for the thread's room.
+    ///
+    /// Two passes. With `ask_server` false it answers at once from what the
+    /// account holds, asking the server nothing for this answer; the first
+    /// `@` in a room starts the load of its members (its first 100, kept 5
+    /// minutes) and the first `/` the load of the server's commands (kept 10
+    /// minutes), both in the background. `pending` true says the server may
+    /// add to the list: wait for a pause in the typing (`suggest_delay_ms`)
+    /// and call again with `ask_server` true for the same text and cursor.
+    /// That call waits for the loads its trigger needs and, after `@` and
+    /// `#`, asks the server for the token (one request), then answers the
+    /// merged list with `pending` false. A load or a query that fails leaves
+    /// out what it would have added. A read: nothing on the server changes
+    /// and nothing the snapshots show; cancelling the call (Kotlin) stops its
+    /// query and its wait (a load goes on and fills what is kept).
+    ///
+    /// Refused: `UnknownRoom` after `detach`; `NotSignedIn` (also when a
+    /// sign-out ends a waiting call); with `ask_server` only,
+    /// `NotConnected` while the app is suspended (also when a suspension
+    /// ends a waiting call) or without a client, and `CleartextNotAllowed`.
+    /// The text, the token and the names never reach a log line or an
+    /// error.
+    pub async fn suggest(
+        &self,
+        text: String,
+        cursor: u32,
+        ask_server: bool,
+    ) -> Result<Option<Suggestions>, FfiError> {
+        if self.shared.is_closed() {
+            return Err(FfiError::UnknownRoom);
+        }
+        let Some(asked) = crate::dto::suggest::locate(&text, cursor) else {
+            return Ok(None);
+        };
+        drop(text);
+        let handle = self.handle;
+        self.ask(|reply| RoomCmd::Suggest {
+            handle,
+            asked,
+            ask_server,
+            reply,
+        })
+        .await
+    }
+
+    /// Runs the slash command `text` (`/topic Release on Friday`, as typed:
+    /// trimmed, the command's name and its parameters) on the server, as
+    /// the desktop does (`commands.run`); on a thread's handle in the
+    /// thread. Call it with the composer's text when `send` answered
+    /// `Refused { CommandNotSent }` and there were no quotes; keep the text
+    /// in the field until this answers `Ok`. `Ok` once the server answered:
+    /// what the command did comes as the session brings it (a message in
+    /// the timeline, a room's new topic in `details`); nothing is shown
+    /// before. Some commands answer only with a message only this user
+    /// sees, which this version does not show yet.
+    ///
+    /// The command must be in the server's list (`commands.list`, the one
+    /// `suggest` keeps: the call waits for its load when it is not there,
+    /// and tries it again at once after a failed one). One command of a
+    /// room at a time: a call while one runs waits and runs after the
+    /// calls before it, in their order, checked again at its turn.
+    /// Cancelling the call (Kotlin) does not stop the command: a request
+    /// sent runs to its end, a call waiting for its turn still runs.
+    ///
+    /// Refused, with nothing run: `UnknownRoom` after `detach`;
+    /// `NotSignedIn`; `InvalidArgument` for a text that is not a command
+    /// or is over 1 MiB of UTF-8; `MessageTooLong` above the server's
+    /// limit of a message; `Refused { RoomNotWritable }` where the
+    /// composer may not write (as `send`), on a thread's handle the
+    /// thread's refusals of `send`; `EncryptionRequired` in every end-to-end
+    /// encrypted room, as `send` (a command may post its parameters as a
+    /// message, and this version sends no plain text into such a room, also
+    /// where the server allows unencrypted messages);
+    /// `Refused { UnknownCommand }` for a command the server does not list
+    /// (the server's
+    /// `Message_AllowUnrecognizedSlashCommand` is not followed: such a text
+    /// is never posted); `Refused { AppCommand }` for a command of an app
+    /// (it may answer with a dialog this version cannot show);
+    /// `Refused { NotAllowed }` without the command's permission;
+    /// `NotConnected` while the app is suspended (also a call waiting for
+    /// its turn when the suspension comes) or without a client;
+    /// `CleartextNotAllowed`; a failed load of the list with its error.
+    /// The server's refusals by their code: `Refused { UnknownCommand }`,
+    /// `Refused { NotAllowed }` (no permission, no access to the room),
+    /// `Refused { LastOwner }` (`/leave`), `Refused { MessageGone }` (the
+    /// thread is not the room's), `UnknownRoom`, `InvalidArgument` (the
+    /// parameters), the others as for the other actions, never the
+    /// server's text. After `RateLimited`, `Network`, `Timeout` or `Server`
+    /// the command may have run all the same; a sign-out while a request
+    /// runs answers `NotSignedIn` and the command may still run. The text
+    /// reaches no log line and no error.
+    pub async fn run_command(&self, text: String) -> Result<(), FfiError> {
+        let handle = self.handle;
+        self.ask(|reply| RoomCmd::RunCommand {
+            handle,
+            text,
             reply,
         })
         .await

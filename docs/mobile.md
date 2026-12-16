@@ -948,8 +948,9 @@ the notice.
   published before it returns, then `Sent` or `Failed { error }` under the
   same id. The text is trimmed and an unclosed code block closed. A text
   the desktop takes for a slash command (`/name …` after trimming) is never
-  posted: `Refused { CommandNotSent }`, keep the text in the field (this
-  version runs no commands; `//text`, `\/text` and a `/` after another line
+  posted: `Refused { CommandNotSent }`, keep the text in the field and,
+  when there were no quotes, run it with `Room.run_command` (Running a
+  slash command, below; `//text`, `\/text` and a `/` after another line
   are plain text and go out as typed). `SendOptions.quoting` (ids of sent
   messages this room shows; duplicates count once) makes a quote reply: one
   `[ ](permalink)` line per quoted message goes before the text, the
@@ -963,8 +964,9 @@ the notice.
   `Refused { RoomNotWritable }` (the room does not accept the user's
   messages: the header says why), `EncryptionRequired`,
   `MessageTooLong { max }` (UTF-16 units: the server's limit, or 349,525
-  for a text over 1 MiB of UTF-8, which the core would cut). Not done
-  here, unlike the desktop: running commands, mention groups, the
+  for a text over 1 MiB of UTF-8, which the core would cut). `send` runs
+  no slash command (`Room.run_command` does, Running a slash command
+  below). Not done here, unlike the desktop: mention groups, the
   confirmation before `@all`/`@here`. Sends use the account's REST client,
   not the session: they go out while the session reconnects or the app is
   suspended, and settle after the room is closed. `retry_send(id)` sends a
@@ -2245,6 +2247,218 @@ roles, editing a room and deleting it are a later slice.
   `Timeout` or `Server` the action may have reached the server all the
   same: the room list shows it when it did (as for `create_room`).
 
+#### Suggestions while typing
+
+What the composer suggests while the user types, as the desktop's composer
+does (`crates/rustket/src/room/composer/popup.rs`, `cache.rs`): people
+after `@`, channels and private groups after `#`, emoji after `:`, slash
+commands after a `/` at the very start of the text. The rules (the trigger
+at the cursor, the matching and ranking, the merge, the completion) are the
+core's `rustket_core::compose::suggest`; the facade's part is
+`crates/rustket-ffi/src/account/rooms/suggest.rs`, records and the UTF-16
+border in `dto/suggest.rs`.
+
+- `Room.suggest(text, cursor, ask_server) -> Option<Suggestions>`, on a
+  room's handle (a thread's handle suggests for its room). `cursor` is in
+  UTF-16 code units, as Android's and iOS's text fields report it; one
+  inside a surrogate pair or past the text is moved back to the
+  character's start or to the end. `None`: nothing to suggest (no trigger
+  at the cursor, a canned response's `!`, a token of more than 256
+  characters, a text over 1 MiB of UTF-8, a composer that may not send
+  here as `send` refuses it (read-only, not joined, archived, muted,
+  blocked, an end-to-end encrypted room, which covers every room where
+  slash commands are blocked). A text without a trigger answers `None` without reaching the
+  account.
+- The trigger: the word before the cursor (up to white space) starting
+  with `@`, `#`, `:` followed by at least two characters of an emoji code
+  (letters, digits, `_`, `-`, `+`, no second `:`), or `/` when the word is
+  the very start of the text. The token to replace runs from the trigger
+  character to the end of the word after the cursor: `Suggestions.start`
+  and `end`, in UTF-16 units of the text passed.
+- Two passes. With `ask_server` false the call answers at once from what
+  the account holds, asking the server nothing for this answer: the room's
+  members kept by the account (its first 100, from
+  `rooms.membersOrderedByRole`, in a direct message `im.members`), the
+  workspace's rooms, the emoji tables with the server's custom emoji, the
+  server's commands kept by the account (`commands.list`). The first `@` in
+  a room starts the load of its members and the first `/` the load of the
+  commands, in the background; a call while a load runs does not start
+  another. `pending` true says the server may add to the answer: a load
+  this trigger needs is running, or the trigger is `@` or `#` (the server
+  is asked for people and rooms the account does not hold). `pending` is
+  false while the server cannot be asked (suspended, no client, a
+  cleartext server not allowed).
+- With `ask_server` true (the host's second call after the pause, for the
+  same text and cursor) the call waits for the loads its trigger needs,
+  asks the server for the token after `@` (`users.autocomplete`) or `#`
+  (`rooms.autocomplete.channelAndPrivate`), one request, and answers the
+  account's matches followed by the server's that are not listed yet, at
+  most 10, with `pending` false. A load or a query that fails leaves out
+  what it would have added (the answer is what there is, never an error).
+  `:` asks the server nothing: the answer is the same as without
+  `ask_server`.
+- What is kept, per account, as the desktop keeps it: a room's members 5
+  minutes (unlike the desktop, a failed load is tried again not before 15
+  seconds, the commands' retry pause, so typing does not ask again and
+  again and a load that failed at a network switch does not leave `@`
+  without members for five minutes; an empty list the server answered is
+  kept the 5 minutes), for at most 64 rooms (the oldest
+  goes first: nothing is kept for a room after that); the commands 10
+  minutes, a failed load (or an empty list: the server's Apps-Engine still
+  starting) tried again not before 15 seconds. A sign-out and a new
+  sign-in drop it all.
+- A read: nothing on the server changes and nothing the snapshots show.
+  Cancelling an `ask_server` call (Kotlin) ends its wait and drops its
+  query; a load goes on and fills what is kept. A sign-out answers a
+  waiting call `NotSignedIn`, a suspension `NotConnected` (the local
+  answer keeps working while suspended), the account's end
+  `AccountStopped`. Refused: `UnknownRoom` after `detach`;
+  `NotSignedIn`; with `ask_server` only `NotConnected` (suspended or no
+  client) and `CleartextNotAllowed`.
+- `Suggestions { kind, start, end, items, pending }`, `kind` one of
+  `User`, `Room`, `Emoji`, `Command`; `items` best first, in the core's
+  order (people: `@all` and `@here` where the user may use them in this
+  room (`mention-all`, `mention-here`, room roles counted), then the
+  members ranked by user name or name: prefix, then word prefix, then
+  anywhere; the user left out; then the server's. Rooms: by the same rank,
+  then by name. Emoji: exact, prefix, then anywhere, the server's own first
+  within a rank. Commands the user may run here, by name).
+- `Suggestion { insert, title, subtitle, hint_key, subtitle_key, icon }`. `insert`: what replaces
+  the token, `@username`, `@all`, `@here`, `#room`, `:code:`, `/command`
+  (never cut: an item whose name is longer than 255 bytes is left out).
+  `title`: a person's name as the room list names people (the real name
+  when the account shows real names and the person has one, else the user
+  name), `@all`/`@here`, a room's name, an emoji's `:code:`, a command's
+  `/command`, followed by its parameters' hint when the hint is text (such
+  as `#channel`); one line, at most 300 characters. `subtitle`: a person's
+  `@username`; an emoji found by another of its names, that name
+  (`:alias:`); a command's description when it is text (one line, at most
+  1,000 characters). Rocket.Chat's own commands send i18n keys as their
+  hint and description (`your_message_optional`,
+  `Slash_Gimme_Description`), which the desktop translates
+  (`room_composer.cmd.<key>`) or hides: the core's rule
+  `compose::suggest::is_command_text_key` (one word with an underscore or
+  of letters and digits only, not starting with `#` or `@`) tells a key
+  from text, and a key goes to `hint_key` or `subtitle_key` instead (at
+  most 128 bytes, else left out; `None` on every other row). The host
+  shows its translation of `room_composer.cmd.<key>` when its strings have
+  one (a translated hint after the title, a translated description as the
+  second line; the generated mobile strings can take the desktop's) and
+  nothing otherwise.
+- `SuggestIcon`: `User { avatar_url, status }` (the avatar through
+  `Account.fetch_asset`, a presence dot), `Broad` (`@all`, `@here`),
+  `Room { kind, avatar_url }` (`kind` `Channel` or `Private`; `avatar_url`
+  empty when the room is not known by id), `Emoji { glyph }` (show the
+  glyph), `CustomEmoji { url }` (the server's picture through
+  `Account.fetch_asset`, as the timeline's custom emoji), `Command`.
+- `apply_suggestion(text, start, end, insert) -> TextEdit { text, cursor }`
+  (a plain function, no account): replaces `start..end` (UTF-16 units)
+  with `insert` and a space, unless a space follows already; `cursor` is
+  after the space, in UTF-16 units. Offsets inside a surrogate pair or past
+  the text are moved back or to the end. `suggest_delay_ms()` is the pause
+  before the second pass: 250 ms, the desktop's.
+- Left out: canned responses (`!`, omnichannel), mention groups and their
+  "manage" row (the facade does not expand a group when it sends; they are
+  left out before the list is cut to 10, so a people list is not shorter
+  because groups matched), an emoji picker, and the commands of apps
+  (`Room.run_command` does not run them). A suggested command is run with
+  `Room.run_command` (below).
+- Bounds: the text is read to the cursor once (to turn its offset into
+  bytes) and then only the token around it; the members, the server's users
+  (at most 50) and rooms (at most 50) and the commands (at most 500) are
+  read through the gated list readers and kept bounded per record (ids and
+  user names of at most 255 bytes, else the record is left out; names one
+  line of at most 300 characters; a command's texts at most 1,000; a
+  command with more than 32 permissions or one longer than 255 bytes is left
+  out; so a command whose permission list the facade cannot read, not
+  strings or more than 32 names, is unknown to it: not suggested, and
+  `run_command` answers `Refused { UnknownCommand }`, though the desktop
+  shows and runs it), and every string of an answer is cut where its row
+  is built. A room whose name is longer than 255 bytes is skipped before
+  it is ranked: it is neither shown nor takes one of the 10 places. The
+  text, the token and the names reach no log line, no error text and no
+  `Debug` output (the records' `Debug` shows kinds and counts).
+
+#### Running a slash command
+
+`Room.run_command(text)` runs a command the user typed on the server, as the
+desktop's composer does (`crates/rustket/src/room/composer/send.rs`
+`dispatch_text`, `crates/rustket/src/uikit/commands.rs`); the facade's part
+is `crates/rustket-ffi/src/account/rooms/commands.rs`.
+
+- The flow: the user sends the composer's text with `send`; a command text
+  answers `Refused { CommandNotSent }` with nothing sent. When the message
+  had no quotes, the host calls `run_command` with the same text and keeps
+  the text in the field until it answers `Ok` (then clears it); otherwise it
+  shows the refusal's sentence and keeps the text. A command with quotes is
+  not run (the desktop does not run one either).
+- The text is taken as `send` takes it (trimmed, an unclosed code block
+  closed); `parse_slash` of the core gives the command's name and its
+  parameters (trimmed). The request is the desktop's: `commands.run` with
+  the command's name in lower case and without the slash (the server
+  compares in lower case: `/Topic` from a phone's keyboard runs `topic`),
+  the parameters, the room, on a thread's handle the thread (`tmid`), and a
+  fresh trigger id (`rocketchat::ids::random_id`, as the desktop's
+  `slash_command_trigger` makes it). The call answers `Ok` after the
+  server's answer, which is not read further. What the command did comes as
+  the session brings it (a message in the timeline, a room's new topic in
+  `details` and the header); nothing is added locally. Some commands answer
+  only with a message for this user alone (`/join` of a channel that does
+  not exist, a `/kick` of an unknown user), which this version does not
+  show yet: the call is `Ok` all the same.
+- The command must be in the server's list (`commands.list`), the one
+  `Room.suggest` keeps (10 minutes): when it is not there the call starts
+  its load (also in the 15 seconds after a failed one: a user's command
+  tries again at once) and waits for it; a failed load is the call's error
+  (an empty list, which the server answers while its Apps-Engine starts:
+  `Server`). A command the list marks `clientOnly` runs too, as on the
+  desktop: Rocket.Chat 8.9.1's (`/shrug`, `/gimme`, `/lennyface`,
+  `/tableflip`, `/unflip`) post their message on the server as the web
+  client does itself. The server's setting
+  `Message_AllowUnrecognizedSlashCommand` is not followed: a text with an
+  unknown command is refused, never posted.
+- Refused, with nothing run: `UnknownRoom` after `detach`; `NotSignedIn`;
+  `InvalidArgument` (not a command text, or over 1 MiB of UTF-8);
+  `MessageTooLong { max }` (over the server's limit of a message, as the
+  desktop refuses it); `Refused { RoomNotWritable }` where the composer may
+  not write (as `send`); on a thread's handle `Refused { ThreadsOff }` and
+  `Refused { MessageGone }` as for a reply; `EncryptionRequired` in every
+  end-to-end encrypted room, as `send` answers there (a command may post
+  its parameters as a message, `/shrug x`, `/me x`, and this version sends
+  no plain text into such a room, also where the server allows unencrypted
+  messages; the desktop, which posts plain messages there, runs commands
+  there too); `Refused { UnknownCommand }` (not
+  in the server's list); `Refused { AppCommand }` (a command of an app: it
+  may answer with a dialog, which this version cannot show yet);
+  `Refused { NotAllowed }` (the user has none of the command's permissions
+  here, by the rule of the suggestions); `NotConnected` (suspended, no
+  client); `CleartextNotAllowed`.
+- The server's refusals, by their code (never the server's text, which may
+  repeat the parameters): "The command provided does not exist (or is
+  disabled)." is `Refused { UnknownCommand }`; `error-not-authorized` (the
+  command's permission) and an HTTP 403 (no access to the room) are
+  `Refused { NotAllowed }`; "Invalid thread." is `Refused { MessageGone }`;
+  `invalid-params` and `invalid-command-usage` are `InvalidArgument`;
+  `error-room-not-found` and `error-invalid-room` are `UnknownRoom`;
+  `error-you-are-last-owner` (`/leave`) is `Refused { LastOwner }`; the
+  others as for the other actions (`FfiError::of_action`: a 4xx with a code
+  of no kind of its own is `Refused { Other }`, a 5xx `Server`). After
+  `RateLimited`, `Network`, `Timeout` or `Server` the command may have run
+  all the same: say so, and let the timeline and the room tell (no
+  automatic retry).
+- A write, run to its end in the account's actor: the request runs in a
+  task of its own, also when the caller stops waiting (Kotlin), and is not
+  stopped by a sign-out. One command of a room at a time: a call while one
+  runs waits and runs after the calls before it, in their order, its checks
+  made again at its turn (the facade has no "busy" refusal; waiting keeps
+  the user's order, as the room actions do). A call waiting for its turn
+  still runs when its caller stopped waiting. A sign-out answers every call
+  `NotSignedIn` at once (a request already sent may still run on the
+  server); a suspension answers the calls not sent yet `NotConnected` (a
+  request running answers as usual); the account's end `AccountStopped`.
+- The text, the parameters and the server's answer reach no log line, no
+  error text and no `Debug` output; a failure is logged by its kind.
+
 #### Refusals
 
 `FfiError::Refused { refusal }` (inside records `ErrorKind::Refused`): the
@@ -2261,7 +2475,7 @@ that would hide one. `Refusal`, with the sentence each wants:
 | `NotAllowed` | a permission is missing or a server rule forbids it: `error-not-allowed`, `error-action-not-allowed`, `error-not-authorized`, `[error-unauthorized]`, an HTTP 403, an HTTP 401 that is not about the session | "You are not allowed to do this here." |
 | `MessageLocked` | the edit time limit passed (`error-message-editing-blocked`); a delete past it is answered as `NotAllowed` (the server does not tell them apart) | "This message can no longer be changed." |
 | `RoomNotWritable` | the room does not take the user's messages: refused by the facade from the room's state (also when the user is not a member), or by the server (read-only, archived, muted, blocked; the server answers a send of a non-member with `error-not-allowed`, which is `NotAllowed`) | the header's `send` reason, else "You cannot write in this room." |
-| `CommandNotSent` | the text is a slash command (`send`, `retry_send`, `edit`) | "Commands cannot be sent from this app yet." (keep the text) |
+| `CommandNotSent` | the text is a slash command (`send`, `retry_send`, `edit`) | none for a `send` without quotes: run it with `Room.run_command`; else "Commands cannot be sent as a message." (keep the text) |
 | `MessageGone` | the message is not a row of this room (deleted meanwhile, never loaded, an id of another room), or the server no longer has it (`error-message-not-found`, `error-invalid-message`, "No message found"); `Room.locate`: a message of another room or one the user may not read (`error-not-allowed`) | "This message no longer exists." (refresh the menu) |
 | `NotSent` | the message is not on the server yet: `Sending`, `Failed`, or `ephemeral` | "This message has not been sent." (offer retry or discard for a failed one) |
 | `Encrypted` | the message is end-to-end encrypted and this version does not edit it or give its link; `Room.search` in an encrypted room (the server cannot search it) | "Not available for encrypted messages." (for a search: "Messages of encrypted rooms cannot be searched.") |
@@ -2276,7 +2490,9 @@ that would hide one. `Refusal`, with the sentence each wants:
 | `NameInvalid` | `create_room`: the server's name rules refuse the name (checked first by the facade, then `error-invalid-room-name`) | "This name cannot be used." |
 | `WrongJoinCode` | `Room.join`: the room asks for a code and it was missing or wrong (`error-code-required`, `error-code-invalid`) | "The code is wrong." (keep the field, ask again) |
 | `UnknownUser` | `Account.user_card`: the server knows no user of that name or does not show them ("User not found.") | "This user was not found." |
-| `LastOwner` | `Room.leave`: the user is the room's last owner (`error-you-are-last-owner`) | "You are the last owner of this room. Name another owner before leaving it." |
+| `LastOwner` | `Room.leave`, `/leave` through `Room.run_command`: the user is the room's last owner (`error-you-are-last-owner`) | "You are the last owner of this room. Name another owner before leaving it." |
+| `UnknownCommand` | `Room.run_command`: the server has no such command (not in `commands.list`, or its "The command provided does not exist (or is disabled).") | "There is no such command." (keep the text) |
+| `AppCommand` | `Room.run_command`: the command belongs to an app installed on the server (it may answer with a dialog this app cannot show yet) | "This command cannot be run in this app yet." (keep the text) |
 | `Other` | any other refusal of the server (a code without a kind of its own); `open_target`: a user name nobody has | "The server refused this." |
 
 Where it applies: the errors of a send (`Delivery::Failed`), of an upload
@@ -2995,6 +3211,73 @@ The writes:
     `RateLimited`, `Network`, `Timeout` or `Server` say the action may not
     have happened and let the room list tell (no automatic retry).
 
+#### Changes for hosts in the input slice
+
+1. New call on a room's handle (Suggestions while typing, above):
+   `Room.suggest(text, cursor, ask_server) -> Suggestions?` (Kotlin
+   `room.suggest(text, cursor.toUInt(), askServer)`, Swift
+   `suggest(text:cursor:askServer:)`), and two plain functions:
+   `apply_suggestion(text, start, end, insert) -> TextEdit` (Kotlin
+   `applySuggestion(...)`) and `suggest_delay_ms() -> u32` (Kotlin
+   `suggestDelayMs()`).
+2. New records and enums: `Suggestions`, `Suggestion` (with
+   `hint_key` and `subtitle_key`, item 6), `SuggestKind`, `SuggestIcon`,
+   `TextEdit`.
+3. Call `suggest(text, cursor, false)` at every change of the composer's
+   text or cursor while the selection is empty (with a selection, show no
+   list). Each call makes the one before moot: cancel the older coroutine
+   (only the newest answer is shown). `None` hides the list; an empty
+   `items` shows nothing either (keep the list hidden, or a quiet "no
+   match" row for `@` once `pending` is false).
+4. When the answer's `pending` is true, wait `suggest_delay_ms()` (250 ms)
+   with no further change of the text or the cursor, then call
+   `suggest(text, cursor, true)` for the same text and cursor and replace
+   the list with its answer; a change meanwhile cancels the wait and the
+   call (step 3 starts again).
+5. A tapped item is applied only through `apply_suggestion(text,
+   suggestions.start, suggestions.end, item.insert)`: set the field's text
+   to `TextEdit.text` and its cursor to `TextEdit.cursor` (UTF-16 units),
+   never by the host's own string edits. Hide the list after it.
+6. Rows: `icon` first (`User`: the avatar from `fetch_asset(avatar_url)`
+   with the presence dot; `Broad`: a group icon and the host's own hint,
+   "notify everyone in the room" for `@all`, "notify the members online"
+   for `@here`; `Room`: the avatar when `avatar_url` is not empty, else a
+   `#` or a lock by `kind`; `Emoji`: the glyph; `CustomEmoji`: the picture
+   from `fetch_asset(url)`; `Command`: a slash icon), then `title` and,
+   when set, `subtitle` on a second, quieter line. A section title by
+   `kind` (People, Rooms, Emoji, Commands) as the desktop's popup. A
+   command's row may carry the server's i18n keys instead of texts:
+   `hint_key` (show the host's translation of `room_composer.cmd.<key>`
+   after the title) and `subtitle_key` (its translation as the second
+   line), each only when the host's strings have that key (the desktop
+   translates 28 of them: the mobile strings take its
+   `room_composer.cmd.*` keys through `mobile/locales/allowlist.txt`,
+   Localisation below), and nothing otherwise: never the key itself.
+7. A slash command runs with the new `Room.run_command(text)` (Kotlin
+   `room.runCommand(text)`, Swift `runCommand(text:)`; Running a slash
+   command, above). When `send` answers `Refused { CommandNotSent }` and
+   the message had no quotes, call `run_command` with the same text; keep
+   the text in the field (and the send button busy) until it answers, clear
+   it on `Ok`, show the refusal's sentence and keep the text otherwise.
+   After `RateLimited`, `Network`, `Timeout` or `Server` say that the
+   command may have run (no automatic retry). Do not cancel the call when
+   the user types on: it runs anyway. Run the call in a scope that outlives
+   the screen (as an upload), not in the composer's own: a cancelled
+   coroutine leaves the text in the field while the command still runs, so
+   a second send would run it twice.
+8. `Refusal` has two new kinds: `UnknownCommand` ("There is no such
+   command.") and `AppCommand` ("This command cannot be run in this app
+   yet.": commands of apps, which may answer with a dialog, are not there
+   yet); give each its own sentence in the exhaustive `when`. The Android
+   app does not compile against these bindings until it has them.
+   `CommandNotSent` now means "run it with `run_command`" for a plain
+   `send` (its sentence stays for `edit_message`, `retry_send` and a send
+   with quotes).
+9. Errors of `suggest`: `UnknownRoom` and `NotSignedIn` end the list;
+   `NotConnected` and `CleartextNotAllowed` of the second pass keep the
+   first pass's list as it was (with no "loading" mark). Commands of apps
+   are not suggested.
+
 #### Signing out and removing a server
 
 - `logout(everywhere)`: allowed while `SignedIn`, `Suspended`, `Restoring`
@@ -3462,6 +3745,8 @@ request log, pushed stream events, killed sockets, a frozen reader):
 | `search.rs` | `Room.search` (the search slice): a page of the dev server's answer (`tests/fixtures/f7b/chat_search.json`) as hits (the request's text trimmed, its room, offset and count; a thread reply's `thread_id`; markup not rendered; the author as the timeline names it), the second page by `next_offset` and the end, a blank text with no request, a text over 256 characters refused before any request (256 pass), a hostile answer (10,000 hits, a megabyte of text, an id and a thread id over 255 bytes, a hit of another room, system and `command` messages, an empty `tmid`: 25 hits, none of these but the last as no thread, one line of at most 1,000 characters), the count of files and the edited mark, `next_offset` counting the hits left out, an encrypted message's hit without text, the refusals with no request (an encrypted room, a thread's handle, after `detach`), the server's refusals (its bare failure and a 403 as `NotAllowed`, a bad pattern in both forms as `InvalidArgument` without its text, a rate limit with its wait), a Kotlin cancellation of a request that never answers (the client closes it), a sign-out answering a search in flight at once, a held page answered when it arrives, no search text or hit text in a log line, an error or a page's `Debug` |
 | `details.rs` | The details slice's reads: `Room.details` with no request (a channel's names, kind, avatar, texts with their line breaks, count, marks and actions; a direct message's partner; a broadcast room; a thread's handle; `detach`), `leave` not offered without `leave-c`, a new topic, a favourite set elsewhere and a member count each publishing the timeline with a new `details_digest` and answered by `details`, hostile room texts (a megabyte, bidi and control characters: at most 2,000 characters); `Room.members` from the dev server's answer (`tests/fixtures/f8/`: the request, the owner's role, names by the real-names preference, `filter`, `status`, `offset`, `im.members` in a direct message) and a hostile one (10,000 members, a megabyte of name, long ids and user names, no user name, 42 roles: 25 rows, roles only the three), the refusals (a text over 256 characters with no request, a 403, a 404, a bare failure, a rate limit, `detach`); the three message lists from the dev server's answers equal to `Room.search`'s page of the same answer, 25 hits of 31 with the next offset; `Room.files` from the dev server's answer (every field of the row, `typeGroup`, `name`, `groups.files` in a private group) and a hostile one (10,000 files, a megabyte of name, a long id, another server's address, an address over 8 KiB, an encrypted upload); `Account.user_card` from the dev server's answers (bob in a channel with its roles, alice's own card, jonas's direct room and server roles, no roles asked in a direct message or without a room, an unknown user, an answer about another user, an unknown room and bad arguments with no request, the room's roles failing) and a hostile one (a megabyte of bio, of status text and of name, 10,000 roles, 10,000 role holders); a Kotlin cancellation of each of the four requests (the client closes it); a sign-out answering two reads in flight at once; no filter, name, bio or status text in a log line, an error or a `Debug` |
 | `room_actions.rs` | The details slice's writes, each server answer held behind the mock's gate where the order matters: `set_favorite` answering after the stream's change when the server answered first and after the server's answer when the change came first (one request; the row and `details` read when the call returns), the mark the room has with no request; `hide` out of the room list with its handle still open and its timeline going on, a hidden room with no request; `leave` out of the list with both handles of the room ended `Gone`; a change that never arrives applied by the account after the wait; the refusals with no request (no `leave-c`, a direct message, `Favorite_Rooms` off, `detach`) and the server's (the dev server's answers in `tests/fixtures/f8/`: the last owner, a favourite of a room the user is not in; a 401, a rate limit, a 500 without its text) with nothing changed, `error-room-already-hidden` and `error-user-not-in-room` counted as done; two favourites at once sharing one request and a hide waiting behind them; a Kotlin cancellation that does not stop the action; a suspension while the request runs and while the call waits for its change (applied at once), a sign-out while one call waits for its change and another's request runs (`NotSignedIn` at once); a thread's handle acting on its room |
+| `commands.rs` | `Room.run_command` (the input slice): a built-in command run as the desktop runs it (the list loaded once, `commands.run` with the name in lower case and without its slash, the parameters trimmed, the room, a fresh 17-character trigger id; the call answering only after the server, held behind the gate), on a thread's handle with `tmid`; every refusal with nothing sent (not a command, over 1 MiB, over the server's limit, unknown, an app's, without the permission, a 300-byte name, a read-only and an encrypted room, `detach`; an encrypted room whose server allows unencrypted messages and a room known only by its subscription, both `EncryptionRequired`; a room encrypted while the call waits for the list, `EncryptionRequired` at its turn; a thread's handle after threads were turned off, `Refused { ThreadsOff }`); the list loaded on demand, an empty list and a failed load as the call's error and tried again at once, a suggestion's load waited for; the server's refusals by code with no server text and no parameter in an error or a log line; a Kotlin cancellation that does not stop the command; two calls on one room in turn while another room's runs; a sign-out (`NotSignedIn` for a running, a queued and a list-waiting call) and a suspension (`NotConnected` for the queued call, the running one answered as usual) |
+| `suggest.rs` | `Room.suggest` and `apply_suggestion` (the input slice): each trigger at a cursor in UTF-16 units with non-ASCII text before it and inside a surrogate pair; `/` only at the text's start; the local answer with nothing loaded (`pending`, one load for many calls) and after the load (the core's ranking, `@all`/`@here` by the room's rule, real names); `ask_server` merging the server's users and rooms without duplicates, cut to ten; a cancelled call (its query dropped, the load still kept); a failed members load tried again after the 15-second pause, an empty list kept five minutes; a call parked for one room's members not answered by another room's load; at most 64 rooms' members kept; the commands by permission, their retry pause and their i18n keys apart (`hint_key`, `subtitle_key`); emoji with the server's own first; a long room name that takes none of the ten places; nothing where the composer may not send; a direct message's members by its type; a thread suggesting for its room; the bounds; a sign-out (waiting calls `NotSignedIn`, a load in flight dropped, nothing kept for the next login) and a suspension (`NotConnected`, a query in flight dropped); no text in a log line or `Debug` |
 | `mock_rc_session.rs` | The mock against a real `rocketchat` session |
 | `log_sink.rs` | `set_log_sink` under the real global dispatcher |
 
@@ -3511,7 +3796,10 @@ alice with their roles in it (named `f8-…`, deleted afterwards),
 `f8-…` (deleted afterwards): one alice makes (favoured and unfavoured,
 refused `LastOwner` for her leave, hidden with its handle left open), one
 `admin` makes with alice as a member (left: out of her room list, her
-handle ended `Gone`),
+handle ended `Gone`), the suggestions in a private group alice makes with
+bob and `Room.run_command` in one of her own (`/topic` seen in `details`,
+an unknown command refused, `/shrug` posting a message; both named `f9-…`,
+deleted afterwards),
 the probe, and an OAuth browser login through Keycloak
 (`RUSTKET_TEST_KEYCLOAK`; that test skips itself when the server has no
 `keycloak` service or Keycloak does not answer, also with
@@ -4302,6 +4590,18 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
   account's end stop every upload (Sending files, above).
 
 ## Open items and unverified points
+
+- Input slice: commands of apps and the dialogs they open (UIKit) are not
+  run or suggested; a command's answers shown only to the user (ephemeral
+  messages: `/join` of a channel that does not exist) are not shown; the
+  server's setting `Message_AllowUnrecognizedSlashCommand` is not followed
+  (an unknown command is refused, never posted); mention groups (neither
+  suggested nor expanded when sending), canned responses (`!`) and an emoji
+  picker are not there. The facade holds no end-to-end key, so `suggest`
+  and `run_command` refuse every encrypted room through `send`'s rule; the
+  day it holds E2E keys, both must follow
+  `rustket_core::e2e::outgoing::slash_commands_blocked` as the desktop
+  does (no command where the room must stay encrypted).
 
 - Details slice: the Android and iOS apps use none of it yet. The room's
   topic, announcement and description, and a user's bio, cross as plain

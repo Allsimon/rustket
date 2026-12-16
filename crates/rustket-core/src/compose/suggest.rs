@@ -228,6 +228,19 @@ pub fn rank(hay: &str, query: &str) -> Option<u8> {
 /// wins) and room members by username or name; the current user is left
 /// out.
 pub fn match_users(ws: &Workspace, rid: &str, members: &[UserSummary], query: &str) -> Vec<Item> {
+    match_people(ws, rid, members, query, true)
+}
+
+/// [`match_users`], with the mention groups left out when `groups` is
+/// false (a client that does not expand them): the list is cut to
+/// [`MAX_ITEMS`] after, so it is not shorter because groups matched.
+pub fn match_people(
+    ws: &Workspace,
+    rid: &str,
+    members: &[UserSummary],
+    query: &str,
+    groups: bool,
+) -> Vec<Item> {
     let q = query.to_lowercase();
     let mut out = Vec::new();
     for (special, allowed) in [
@@ -238,7 +251,7 @@ pub fn match_users(ws: &Workspace, rid: &str, members: &[UserSummary], query: &s
             out.push(Item::Special(special));
         }
     }
-    let groups = ws
+    let matched = ws
         .mention_groups()
         .matching(&q)
         .filter(|g| {
@@ -246,12 +259,12 @@ pub fn match_users(ws: &Workspace, rid: &str, members: &[UserSummary], query: &s
                 .iter()
                 .any(|m| m.username.as_deref() == Some(g.name.as_str()))
         })
-        .take(MAX_GROUP_ITEMS)
+        .take(if groups { MAX_GROUP_ITEMS } else { 0 })
         .map(|g| Item::Group {
             name: g.name.clone(),
             members: g.members.clone(),
         });
-    out.extend(groups);
+    out.extend(matched);
     let me = ws.username();
     let mut ranked: Vec<(u8, usize, Item)> = members
         .iter()
@@ -318,6 +331,14 @@ pub fn remote_users(ws: &Workspace, list: Vec<UserSummary>) -> Vec<Item> {
 
 /// `#` candidates among the workspace's channels and private groups.
 pub fn match_rooms(ws: &Workspace, query: &str) -> Vec<Item> {
+    match_rooms_within(ws, query, usize::MAX)
+}
+
+/// [`match_rooms`] among the rooms whose name is at most `max_name` bytes:
+/// a longer name is skipped before it is lower-cased or ranked, so it
+/// takes none of the [`MAX_ITEMS`] places (a client that shows no longer
+/// name).
+pub fn match_rooms_within(ws: &Workspace, query: &str, max_name: usize) -> Vec<Item> {
     let q = query.to_lowercase();
     let mut ranked: Vec<(u8, String, RoomType)> = ws
         .rooms()
@@ -326,7 +347,7 @@ pub fn match_rooms(ws: &Workspace, query: &str) -> Vec<Item> {
         .filter(|e| !e.is_discussion() && !e.is_service_room())
         .filter_map(|e| {
             let name = e.name();
-            if name.is_empty() {
+            if name.is_empty() || name.len() > max_name {
                 return None;
             }
             rank(name, &q).map(|r| (r, name.to_owned(), e.room_type()))
@@ -388,6 +409,19 @@ pub fn match_commands(
             description: c.description.clone().filter(|d| !d.is_empty()),
         })
         .collect()
+}
+
+/// Whether a command's parameters' hint or description, as the server
+/// sends it, is an i18n key of the server (`Slash_Gimme_Description`,
+/// `your_message_optional`) rather than text to show: one word with an
+/// underscore or of letters and digits only, and not a hint such as
+/// `#channel` or `@user`. A client shows its translation of a key, or
+/// nothing.
+pub fn is_command_text_key(s: &str) -> bool {
+    let looks_like_key =
+        !s.contains(' ') && (s.contains('_') || s.chars().all(char::is_alphanumeric));
+    let is_hint = s.starts_with('#') || s.starts_with('@');
+    looks_like_key && !is_hint
 }
 
 /// Whether the kind asks the server too.
@@ -566,6 +600,37 @@ mod tests {
         assert_eq!(group_footer(&ws, "a", &[]), None);
     }
 
+    /// Without groups the people fill the list: groups are left out before
+    /// the cut, not after it.
+    #[test]
+    fn people_without_groups_fill_the_list() {
+        let mut ws = ws_with(&["user"]);
+        with_groups(
+            &mut ws,
+            &[("aa", &["bob"]), ("ab", &["carol"]), ("ac", &["x"])],
+        );
+        let members: Vec<UserSummary> = (0..12)
+            .map(|i| member(&format!("{i}"), &format!("a{i:02}"), ""))
+            .collect();
+        let with = match_users(&ws, "r", &members, "a");
+        assert_eq!(
+            with.iter()
+                .filter(|i| matches!(i, Item::Group { .. }))
+                .count(),
+            3
+        );
+        assert_eq!(with.len(), MAX_ITEMS);
+        let people = match_people(&ws, "r", &members, "a", false);
+        let names: Vec<String> = people.iter().map(Item::replacement).collect();
+        assert_eq!(
+            names,
+            [
+                "@a00", "@a01", "@a02", "@a03", "@a04", "@a05", "@a06", "@a07", "@a08", "@a09"
+            ]
+        );
+        assert_eq!(match_people(&ws, "r", &members, "a", true), with);
+    }
+
     #[test]
     fn commands_by_prefix() {
         let cmds = vec![
@@ -587,6 +652,61 @@ mod tests {
         let items = match_commands(&ws, "r", &cmds, "le");
         let names: Vec<String> = items.iter().map(Item::replacement).collect();
         assert_eq!(names, ["/leave", "/lennyface"]);
+    }
+
+    /// A room whose name is longer than the caller shows is skipped before
+    /// the cut: it takes none of the ten places. `match_rooms` (the
+    /// desktop) reads every name.
+    #[test]
+    fn rooms_within_a_name_length() {
+        use crate::test_util::{me, room, sub};
+        let long = "a".repeat(300);
+        let mut names: Vec<String> = (0..10).map(|i| format!("b{i}")).collect();
+        names.push(long.clone());
+        let mut ws = Workspace::new();
+        ws.apply_initial(InitialData {
+            me: me("me", "me"),
+            subscriptions: names
+                .iter()
+                .map(|n| sub(&format!("r-{n}"), n, RoomType::Channel))
+                .collect(),
+            rooms: names
+                .iter()
+                .map(|n| room(&format!("r-{n}"), n, RoomType::Channel))
+                .collect(),
+            ..Default::default()
+        });
+        let shown = |items: Vec<Item>| -> Vec<String> {
+            items
+                .iter()
+                .map(|i| match i {
+                    Item::Room { name, .. } => name.clone(),
+                    _ => String::new(),
+                })
+                .collect()
+        };
+        let all = shown(match_rooms(&ws, ""));
+        assert_eq!(all.len(), MAX_ITEMS);
+        assert_eq!(all[0], long);
+        let within = shown(match_rooms_within(&ws, "", 255));
+        assert_eq!(within, names[..10]);
+        assert!(match_rooms_within(&ws, "aaa", 255).is_empty());
+        assert_eq!(shown(match_rooms(&ws, "aaa")), [long]);
+    }
+
+    #[test]
+    fn command_texts_that_are_keys() {
+        for key in [
+            "Slash_Shrug_Description",
+            "your_message_optional",
+            "Some_Unknown_Key",
+            "Invite",
+        ] {
+            assert!(is_command_text_key(key), "{key}");
+        }
+        for text in ["#channel", "@username", "Invite a user", "#channel_name"] {
+            assert!(!is_command_text_key(text), "{text}");
+        }
     }
 
     #[test]

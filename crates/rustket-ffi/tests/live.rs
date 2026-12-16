@@ -3097,3 +3097,113 @@ fn live_room_actions() {
     own_room.detach();
     assert_eq!(logout(&alice), Ok(()));
 }
+
+/// What the composer suggests, on the dev server: in a private group alice
+/// made with bob (named `f9-`, deleted at the end), `@b` brings bob from the
+/// room's members, `@car` brings carol (not in the room) only with
+/// `ask_server`, `:smi` brings `:smile:` and `/` brings the server's
+/// commands.
+#[test]
+fn live_suggest() {
+    use rustket_ffi::{Room, SuggestKind, Suggestions};
+    use std::sync::Arc;
+    let Some(server) = server() else { return };
+    let alice_rest = Rest::login(&server, "alice");
+    let room = alice_rest.group_named(
+        format!("f9-{}", rocketchat::ids::random_id_len(10).to_lowercase()),
+        &["bob"],
+    );
+    let device = Device::new(&server, "live-suggest");
+    let (alice, _rec) = device.signed_in("alice");
+    let (alice_room, obs) = open(&alice, &room.rid);
+    wait_timeline(&obs, "the room's state", |t| {
+        t.header.send == rustket_ffi::SendAvailability::Allowed
+    });
+    let suggest = |r: &Arc<Room>, text: &str, ask: bool| -> Suggestions {
+        let (r, t) = (r.clone(), text.to_owned());
+        let cursor = u32::try_from(t.encode_utf16().count()).unwrap();
+        call("suggest", async move { r.suggest(t, cursor, ask).await })
+            .unwrap()
+            .expect("a suggestion list")
+    };
+    let has = |s: &Suggestions, insert: &str| s.items.iter().any(|i| i.insert == insert);
+
+    let first = suggest(&alice_room, "hi @b", false);
+    assert_eq!(first.kind, SuggestKind::User);
+    assert!(first.pending);
+    let asked = suggest(&alice_room, "hi @b", true);
+    assert!(!asked.pending);
+    assert!(has(&asked, "@bob"), "{asked:?}");
+    // The members are kept now: bob without asking the server.
+    let local = suggest(&alice_room, "hi @b", false);
+    assert!(has(&local, "@bob"), "{local:?}");
+
+    let local = suggest(&alice_room, "@car", false);
+    assert!(!has(&local, "@carol"), "{local:?}");
+    let asked = suggest(&alice_room, "@car", true);
+    assert!(has(&asked, "@carol"), "{asked:?}");
+
+    let emoji = suggest(&alice_room, "nice :smi", false);
+    assert_eq!(emoji.kind, SuggestKind::Emoji);
+    assert!(has(&emoji, ":smile:"), "{emoji:?}");
+
+    let commands = suggest(&alice_room, "/", true);
+    assert_eq!(commands.kind, SuggestKind::Command);
+    assert!(!commands.items.is_empty(), "{commands:?}");
+    assert!(commands.items.iter().all(|i| i.insert.starts_with('/')));
+    let leave = suggest(&alice_room, "/lea", false);
+    assert!(has(&leave, "/leave"), "{leave:?}");
+    alice_room.detach();
+    assert_eq!(logout(&alice), Ok(()));
+}
+
+/// `Room.run_command` against the dev server, as alice in a private group of
+/// her own (named `f9-`, deleted at the end): `/topic <text>` changes the
+/// room's topic (seen in `details`), an unknown command is refused with
+/// nothing run, `/shrug hello` posts a message that arrives in the timeline.
+#[test]
+fn live_run_command() {
+    use rustket_ffi::{Refusal, Room};
+    use std::sync::Arc;
+    let Some(server) = server() else { return };
+    let alice_rest = Rest::login(&server, "alice");
+    let room = alice_rest.group_named(
+        format!("f9-{}", rocketchat::ids::random_id_len(10).to_lowercase()),
+        &[],
+    );
+    let device = Device::new(&server, "live-run-command");
+    let (alice, _rec) = device.signed_in("alice");
+    let (alice_room, obs) = open(&alice, &room.rid);
+    wait_timeline(&obs, "the room's state", |t| {
+        t.header.send == rustket_ffi::SendAvailability::Allowed
+    });
+    let run = |r: &Arc<Room>, text: &str| {
+        let (r, t) = (r.clone(), text.to_owned());
+        call("run_command", async move { r.run_command(t).await })
+    };
+
+    let topic = unique("f9 topic");
+    assert_eq!(run(&alice_room, &format!("/topic {topic}")), Ok(()));
+    poll_until("the new topic in details", || {
+        let r = alice_room.clone();
+        let d = call("details", async move { r.details().await }).unwrap();
+        d.topic.as_deref() == Some(topic.as_str())
+    });
+
+    assert_eq!(
+        run(&alice_room, "/f9-no-such-command x"),
+        Err(rustket_ffi::FfiError::Refused {
+            refusal: Refusal::UnknownCommand
+        })
+    );
+
+    let word = unique("hello");
+    assert_eq!(run(&alice_room, &format!("/shrug {word}")), Ok(()));
+    wait_timeline(&obs, "the shrug", |t| {
+        t.rows
+            .iter()
+            .any(|m| text(m).is_some_and(|s| s.starts_with(&word) && s.contains("(ツ)")))
+    });
+    alice_room.detach();
+    assert_eq!(logout(&alice), Ok(()));
+}

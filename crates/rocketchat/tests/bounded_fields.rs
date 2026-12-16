@@ -2638,7 +2638,7 @@ const SECTIONS: &[(&str, &[&str])] = &[
 /// The number of `GAP` lines in `bounded_exempt.txt`, all sections. Each
 /// belongs to one known gap of [`GAP_GROUPS`], which says who can fill it,
 /// how large and where it reaches.
-const KNOWN_GAPS: usize = 32;
+const KNOWN_GAPS: usize = 31;
 
 /// One known gap: what members (or apps) can fill and the client reads
 /// whole, in words for a reader outside the project.
@@ -2769,22 +2769,20 @@ const GAP_GROUPS: &[GapGroup] = &[
     GapGroup {
         name: "App answers",
         who: "an installed app answering a member's click or submit (a button of an app's \
-              message, an app's action button, a view the member submits) or the member's own \
-              slash command: what the app answers can be members' input",
+              message, an app's action button, a view the member submits): what the app \
+              answers can be members' input",
         size: "a view answered over REST (ui_interaction) up to 64 MiB (JSON_BODY_MAX), though \
                the same view on the uiInteraction stream is refused past 4 MiB \
                (UI_INTERACTION_LIMIT) of JSON; uikit::Limits caps only counts, every string is \
-               kept whole; a command's answer (commands_run) up to 64 MiB (JSON_BODY_MAX)",
+               kept whole",
         reach: "the desktop's UIKit controller opens a view as a modal, a contextual bar beside a \
                 room or a banner and keeps the whole view (its raw value too) while it is open; \
-                it holds a command's answer until it is handled, then keeps only whether it \
-                failed; the mobile facade has no caller",
+                the mobile facade has no caller",
         lines: &[
             "TextObject",
             "TextI18n",
             "RestClient::ui_interaction",
             "RestClient::ui_interaction_with_timeout",
-            "RestClient::commands_run",
         ],
     },
 ];
