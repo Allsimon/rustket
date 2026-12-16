@@ -3,7 +3,7 @@
 //!
 //! One file per area: `text` (localisable text and labels), `account` (servers,
 //! login, account state), `room_list` (the room list), `find` (finding people and rooms), `search` (searching a room's
-//! messages), `details` (a room's details, members and files, a user's card), `suggest` (what the composer suggests while the user types), `timeline` (an open room), `thread_list` (a room's thread list), `upload` (sending a file) and `rich` (message text). Errors as values (`ErrorInfo`, `ErrorKind`)
+//! messages), `details` (a room's details, members and files, a user's card), `people` (a member's actions, adding people, the invite link), `suggest` (what the composer suggests while the user types), `timeline` (an open room), `thread_list` (a room's thread list), `upload` (sending a file) and `rich` (message text). Errors as values (`ErrorInfo`, `ErrorKind`)
 //! live in `crate::error`, next to `FfiError`, which they mirror.
 
 pub mod account;
@@ -11,9 +11,11 @@ pub mod actions;
 pub mod attachment;
 pub mod details;
 pub mod find;
+pub mod people;
 pub mod rich;
 pub mod room_list;
 pub mod search;
+pub mod settings;
 pub mod suggest;
 pub mod text;
 pub mod thread_list;

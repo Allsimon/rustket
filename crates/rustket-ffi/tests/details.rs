@@ -9,8 +9,8 @@
 mod support;
 
 use rustket_ffi::{
-    FfiError, FileKind, FileShape, MembersPage, MessageListKind, PresenceStatus, Refusal,
-    RoomActions, RoomKind, UserRef,
+    ArchiveAction, FfiError, FileKind, FileShape, MembersPage, MessageListKind, PresenceStatus,
+    Refusal, RoomActions, RoomKind, UserRef,
 };
 use serde_json::{Value, json};
 use support::account::*;
@@ -129,7 +129,12 @@ fn details_of_rooms() {
         RoomActions {
             favorite: true,
             hide: true,
-            leave: true
+            leave: true,
+            invite: false,
+            invite_link: false,
+            edit: false,
+            archive: ArchiveAction::NotOffered,
+            delete: false,
         }
     );
     // Nothing was asked for it (a room handle's own requests aside).

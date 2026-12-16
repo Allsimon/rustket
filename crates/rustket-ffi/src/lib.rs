@@ -67,6 +67,10 @@ pub use dto::find::{
     DirectoryKind, DirectoryPage, DirectoryQuery, DirectoryRow, DirectoryRowKind, DirectorySort,
     FindResults, FoundPerson, FoundRoom, NameCheck, NewRoom, RoomTarget, UserRow,
 };
+pub use dto::people::{
+    IgnoreAction, InviteFailure, InviteLink, InviteOutcome, InviteStop, MAX_INVITES, MemberAction,
+    MemberActions, MuteAction, RoleAction,
+};
 pub use dto::rich::{BlockKind, EmojiRef, MentionKind, MentionRef, RichText, TextBlock, TextSpan};
 pub use dto::room_list::{
     BadgeVariant, FoldedMark, Indicator, PreviewKind, RoomKind, RoomListPrefs, RoomListSnapshot,
@@ -76,6 +80,7 @@ pub use dto::search::{
     LinkTarget, MessagePlace, MessageSearchSnapshot, Reveal, SearchClosedReason, SearchGroup,
     SearchHit, SearchPage, SearchPhase, SearchStop,
 };
+pub use dto::settings::{ArchiveAction, RoomSettings, RoomSettingsChanges, SettingLocks};
 pub use dto::suggest::{
     SuggestIcon, SuggestKind, Suggestion, Suggestions, TextEdit, apply_suggestion, suggest_delay_ms,
 };

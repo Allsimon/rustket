@@ -831,7 +831,7 @@ fn a_network_reason_has_no_address() {
     }
 }
 
-/// A history page whose answer breaks off (an `Internal` error): the error
+/// A history page whose answer breaks off (a `Network` error): the error
 /// the call returns and the one the timeline shows name no address. Seen to
 /// catch: the reason taken from reqwest's text as it is.
 #[test]

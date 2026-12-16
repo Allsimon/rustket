@@ -2173,8 +2173,9 @@ its files, and who a person is: the desktop's room panels
 helpers are the core's `rustket_core::room_details`; the facade's part is
 `crates/rustket-ffi/src/account/rooms/details.rs`, records in
 `dto/details.rs`; favouriting, hiding and leaving a room are
-`account/rooms/room_actions.rs`. Inviting, removing and muting members,
-roles, editing a room and deleting it are a later slice.
+`account/rooms/room_actions.rs`. Roles, muting, removing and adding
+members and the invite link are Managing a room's people, below; a room's
+settings, archiving and deleting it are A room's settings, below.
 
 - `Room.details() -> RoomDetails`: from what the account holds, no
   request, so it answers at once, also offline. `rid`; `name` (as the room
@@ -2366,6 +2367,269 @@ roles, editing a room and deleting it are a later slice.
   bound). After `RateLimited`, `Network`,
   `Timeout` or `Server` the action may have reached the server all the
   same: the room list shows it when it did (as for `create_room`).
+
+#### Managing a room's people
+
+Roles, muting, removing and ignoring a member, adding people and the
+room's invite link: the desktop's user panel
+(`crates/rustket/src/room/panel/user_info.rs`) and invite panel
+(`invite.rs`: adding people and the link) without their widgets. Who may do what and the requests are the core's
+`rustket_core::room_admin` (`available_actions`, `member_action_call`,
+`invite_users`, `find_or_create_invite`); the facade's part is
+`crates/rustket-ffi/src/account/rooms/people.rs`, run in the room's action
+queue of `room_actions.rs`, records in `dto/people.rs`.
+
+- What is offered: `UserCard.member: MemberActions?` on a card asked with
+  a `rid` of a channel or private group (teams and discussions too), by
+  the desktop's rule, with the room roles the card already read (no other
+  request): `owner`, `moderator`, `leader` (`RoleAction { NotOffered, Set,
+  Remove }`: `set-owner`, `set-moderator`, `set-leader`, by whether the
+  member has the role), `mute` (`MuteAction { NotOffered, Mute, Unmute,
+  Either }`: `mute-user`; `Unmute` when the room lists the member as muted
+  or, in a read-only room, as not unmuted and the user (the one viewing,
+  as the web client tests it) has no `post-readonly` there; `Either` when
+  the account cannot tell), `remove` (`remove-user`)
+  and `ignore` (`IgnoreAction { NotOffered, Ignore, Unignore }`: any member
+  for anyone but themselves). On the user's own card only the roles. `None`
+  without a `rid`, in a direct message or a livechat room, or when nothing
+  is offered. The permissions count the user's server roles and the room
+  roles of their subscription, as on the desktop (an administrator is
+  offered everything). `RoomDetails.actions` has `invite` (add people:
+  `add-user-to-joined-room` for a member, `add-user-to-any-c-room` or
+  `add-user-to-any-p-room`; channels and private groups only: an
+  archived room is offered and refused by the server) and `invite_link`
+  (`create-invite-links`, channels and private groups only). Both follow
+  `details_digest` like the other actions.
+- `Room.member_action(user_id, username, action)`: `MemberAction { SetOwner,
+  RemoveOwner, SetModerator, RemoveModerator, SetLeader, RemoveLeader,
+  Mute, Unmute, Remove, Ignore, Unignore }` on the member (the card's
+  `user_id` and `username`). The desktop's requests: the role calls and
+  removal by id (`channels.addOwner` … or `groups.*`; removal is
+  `channels.kick`, `groups.kick`, in a team's main room
+  `teams.removeMember`), muting by user name (`rooms.muteUser`,
+  `rooms.unmuteUser`), ignoring as `chat.ignoreUser`. The call does what it
+  names, whatever the card showed: muting a muted member asks again (the
+  server answers success). A role or a removal answers after the server's
+  answer (`user_card` asked again reads the room roles from the server
+  each time). A mute, unmute, ignore or unignore answers once the
+  account's state shows it: the card's muted and ignored marks come from
+  the account's copy of the room's record (its `muted` list) and of the
+  user's subscription (its `ignored` list), which the server streams
+  within moments of its answer; answered after the publish that shows
+  the change, or, when the server confirmed it and 5 seconds passed (or
+  the app is suspended meanwhile), after the change was applied to the
+  copy the request started from; when a newer copy came meanwhile, that
+  copy stands and the server's next one corrects it. So `user_card` asked
+  right after the answer shows the change, except a mute in a read-only
+  room seen by a user with `post-readonly` (by default owners and
+  administrators): the server only takes the member out of `unmuted`, so
+  the card offers Mute again, as the web client does. Read the card again
+  after the call's answer and whenever it opens: a mute or an ignore made
+  from another client shows at the card's next read (`details_digest` does
+  not follow these marks).
+- `Room.invite(usernames) -> InviteOutcome { added, failed, stopped }`:
+  1 to 50 user names (`MAX_INVITES` in the Rust code; the bindings do not
+  carry it) (each 1 to 255 bytes, no two the same
+  ignoring case; else `InvalidArgument` with nothing asked), added one at a
+  time in their order (`channels.invite` or `groups.invite`, one name a
+  request, as the desktop's add-members box). A name the server does not
+  know (or a banned user, or one an app refused) goes to `failed` as an
+  `InviteFailure { username, refusal }` and the next name is tried. A name
+  already in the room counts as `added` (the server answers success). The
+  call stops early, with what it did, when going on cannot help: the room
+  refuses everyone (no permission, archived: that name in `failed` with
+  `NotAllowed`), a rate limit, the connection lost, a suspension or a
+  sign-out between two names. `stopped: InviteStop { error, unsure,
+  not_tried }` then says why (`error` an `ErrorInfo`), the name whose
+  answer was lost (`unsure`: the server may have added them; the members
+  list tells) and the names not asked. `stopped` is `None` when every name
+  was tried. A name in `not_tried` was never carried out; the `unsure` one
+  may have been (an answer lost, cut or not understood after its request
+  was sent: `Network`, `Timeout`, `Server`, `Internal`). A server's default
+  rate limit is ten calls a minute for an endpoint and an invite makes one
+  call a name: an invite of more names stops with `RateLimited` and its
+  `not_tried` list; offer that list again after the wait the error
+  carries (`retry_after_ms`). Nothing waits inside the call. Refused with
+  nothing asked (an `Err`): what `actions.invite` does not offer, and the
+  checks below.
+- `Room.invite_link() -> InviteLink { url, expires_ms, uses_left }`: the
+  room's link as the desktop's members panel makes it
+  (`findOrCreateInvite` with the desktop's defaults: one day, no limit of
+  uses; the server gives the same link while one with those settings is
+  valid). `expires_ms` is `None` for a link that does not expire,
+  `uses_left` `None` without a limit. The link lets anyone join the room:
+  it is a capability. It never reaches a log line, an error text, a
+  snapshot or a `Debug` output (`InviteLink`'s prints none); show it, copy
+  it, share it only on the user's action. `url` is at most 8 KiB and is
+  either `https://` or on the account's own server address (the server's
+  own fallback, `Site_Url` plain HTTP), written out as the facade parsed
+  and checked it (a `\` read as `/`, so that another parser, Android's
+  `Uri`, reads the same host); any other answer is `FfiError::Server`
+  without the address. The server keeps the link after
+  the room is deleted; this version has no call to revoke it.
+- They are writes, run in the room's queue with favouriting, hiding and
+  leaving (one call of a room at a time, in the order made, each checked
+  again at its turn: its handle, the room, the rule, the state): a caller
+  that stops waiting (Kotlin) does not stop them (an invite goes on to its
+  last name, also when the host detaches or drops the handle of a room
+  the user is in (a previewed room is forgotten with its last handle, and
+  the invite stops before its next name with `UnknownRoom`): the handle
+  is checked only at the call's turn; each later name checks the room by
+  its id, the rule, the sign-in, the suspension and the cleartext rule),
+  and nothing is asked twice. A suspension: the request that
+  runs ends and answers the server's answer, a call whose turn comes while
+  suspended is refused `NotConnected` with nothing asked, an invite stops
+  before its next name. A sign-out answers `NotSignedIn` at once
+  (`invite`: its outcome so far, `stopped` with `NotSignedIn` and the
+  name in flight as `unsure`). On a thread's handle they act on the
+  thread's room.
+- Refused with nothing asked: `UnknownRoom` after `detach` or a room gone
+  by the call's turn; `NotSignedIn`; `InvalidArgument` for an id or user
+  name that is empty or longer than 255 bytes; `Refused { NotAllowed }`
+  where the rule does not offer it (also the user acting on themselves by
+  id or by their own user name); `NotConnected` while suspended or without
+  a client; `CleartextNotAllowed`. The server's refusals by their code
+  (Rocket.Chat 8.9.1), never its text: `Refused { NotInRoom }` for a
+  member who left meanwhile (`error-user-not-in-room`; taking a role from
+  someone without a subscription, where the server answers
+  `error-invalid-room`), `Refused
+  { NoChange }` for a role the member has already or has not
+  (`error-user-already-owner`, `error-user-not-moderator`, …), `Refused
+  { LastOwner }` for taking the owner role from the room's last owner or
+  removing them: the room would be left without an owner
+  (`error-remove-last-owner`, `error-you-are-last-owner`), `Refused { UnknownUser }` for a user the
+  server does not know (`error-invalid-user`, `error-user-not-found`,
+  `invalid-user-invite-list`, `invalid-user`), `UnknownRoom` for a room
+  gone (`error-room-not-found`, `error-invalid-room`,
+  `team-does-not-exist`), `Refused { NotAllowed }` without the permission
+  (`error-not-allowed`, a 403, `not_authorized`), for an archived room,
+  a room type without the action; `RateLimited` with its wait, the others
+  as for the other actions (`FfiError::of_action`). A connection that
+  could not be made answers `NotConnected` (nothing was sent). After a
+  write, `Network`, `Timeout`, `Server`, `RateLimited` and `Internal` all
+  mean "may have happened" (`Network` also for an answer that broke off
+  after its headers, `Internal` for one that came whole and was not
+  understood): read the card or the members again, never retry by
+  itself. Only `NotConnected`, a refusal and the argument errors mean it
+  did not. No name, user name or link reaches a log line or an error
+  text.
+
+#### A room's settings
+
+A room's name, topic, announcement, description, type and read-only
+marks, its system messages, archiving and deleting it: the desktop's room
+settings panel (`crates/rustket/src/room/panel/settings.rs`) and the
+delete of its info panel, without their widgets. The rules, the form and the requests are
+the core's `rustket_core::room_admin` (`Allowed`, `RoomSettings`,
+`save_room_settings`, `set_archived`) and `room_details`
+(`RoomAction::Delete`); the facade's part is
+`crates/rustket-ffi/src/account/rooms/settings.rs`, run in the room's
+action queue of `room_actions.rs`, records in `dto/settings.rs`.
+
+- What is offered: `RoomActions.edit` (`edit-room`, channels and private
+  groups, teams and discussions too; not for a room known only by the
+  user's subscription, whose record the account does not hold), `archive` (`ArchiveAction {
+  NotOffered, Archive, Unarchive }` by the room's archived mark:
+  `archive-room`, `unarchive-room`; by default only an administrator
+  unarchives), `delete` (`delete-c`, `delete-p`, `delete-d`, in a team's
+  room also `delete-team-channel` / `delete-team-group`; never a team's
+  main room or a federated room). They follow `details_digest` like the
+  other actions.
+- `Room.settings() -> RoomSettings { name, topic, announcement,
+  description, private, read_only, react_when_read_only,
+  hide_system_messages, locks: SettingLocks }`: from what the account
+  holds, no request, also offline. What an editable field shows is
+  exactly what the room holds: `name` is the server's name (the desktop's
+  form: `fname` where the server allows special characters) when it is
+  one line of at most 300 characters as a label keeps it; the topic, the
+  announcement and the description are the room's own texts, unchanged
+  (white space, blank lines, indentation), when each has at most 2,000
+  characters and no control character but line feed, carriage return and
+  tab, and no bidi control: an edit of one word then sends exactly the
+  room's text with that word. Any other value is shown as `RoomDetails`
+  shows it (a label; plain text with line breaks, white space collapsed,
+  `…` when cut) and its field is locked. Empty when unset. `locks` has
+  one mark a field, by the desktop's rule: every field without `edit`; a
+  field the room's own edit locks hold (`permissions::room_edit_locks`,
+  as federated rooms have); the type for a default room unless an
+  administrator, and without `create-c` (to
+  make a group public) or `create-p` (to make a channel private);
+  read-only and reacting when read-only for a broadcast room and without
+  `set-readonly` / `set-react-when-readonly`; and a value the facade
+  cannot show as the room holds it (above), so that a save never writes a
+  reworked or cut text over the room's own. A room known only by the
+  user's subscription (no record) has every field locked and empty, and
+  `actions.edit` is false there.
+- `Room.save_settings(changes: RoomSettingsChanges)`: each field optional
+  (`None`: keep). The facade compares each given field with what
+  `settings` shows now (the name trimmed) and sends only those that
+  differ, in one `rooms.saveRoomSettings` with the desktop's body
+  (`roomName`, `roomTopic`, `roomAnnouncement`, `roomDescription`,
+  `roomType`, `readOnly`, `reactWhenReadOnly`, `systemMessages`: every
+  kind, or none). A call that changes nothing (no field, or every field as
+  shown, locked ones too) answers `Ok` at once with nothing asked; a
+  locked field given with another value refuses the whole call
+  `Refused { NotAllowed }` with nothing asked. A name changed is checked
+  as the desktop does: empty is `InvalidArgument`, and so is white space
+  where the server does not allow special characters. A new name equal to
+  the room's address name (its slug, where the form shows the display
+  name) is no change: the server keeps the name as it is, so nothing is
+  sent for it. A name over 300 characters or a text over 2,000 is
+  `InvalidArgument` before it is copied.
+- `Room.set_archived(archived)`: `rooms.changeArchivationState`. The
+  state the room has already answers `Ok` with nothing asked; what
+  `archive` does not offer is `Refused { NotAllowed }`. An archived room
+  leaves the room list (the server closes the subscription); its handle
+  goes on.
+- `Room.delete()`: `rooms.delete`. It answers once the room is out of the
+  account; each open handle of it (also a thread's) ends once with
+  `RoomClosedReason.Gone` before the answer, as after a leave. Ask the
+  user to confirm first: the room and its messages are gone for everyone.
+- Each call is a write in the room's queue (one call of a room at a time,
+  in the order made, checked again at its turn: its handle, the room, the
+  rule, the values shown), sent once and never repeated. It answers after
+  the publish that shows the change (the stream's room and, for the name,
+  the type and the archived mark, the subscription); or, when the server
+  confirmed it and 5 seconds passed, after the change was applied to the
+  copies the request started from; when a newer copy came meanwhile, that
+  copy stands (another client's change, or an earlier save's late copy)
+  and the server's next one corrects it; the call answers `Ok`. A type
+  change keeps the room's id and its handles. Two archivings of the same
+  room share one request; two saves never do (the second compares with
+  what the first saved). A caller that stops waiting (Kotlin) does not
+  stop the call. A suspension: the request that runs ends and answers; a
+  call whose turn comes while suspended is `NotConnected` with nothing
+  asked. A sign-out answers `NotSignedIn` at once. On a thread's handle
+  they act on the thread's room.
+- Refused with nothing asked: `UnknownRoom` after `detach` or a room gone
+  by the call's turn; `NotSignedIn`; `NotConnected` while suspended or
+  without a client; `CleartextNotAllowed`; `Refused { NotAllowed }` and
+  `InvalidArgument` as above. The server's refusals by their code
+  (Rocket.Chat 8.9.1), never its text: `Refused { NameTaken }` for
+  `error-duplicate-channel-name`, `error-archived-duplicate-name`,
+  `error-duplicate-handle`; `Refused { NameInvalid }` for
+  `error-invalid-room-name` (the server's name rule); `UnknownRoom` for
+  `error-room-not-found`, `error-invalid-room`, `invalid-room`;
+  `Refused { NotAllowed }` for `error-action-not-allowed`,
+  `error-not-authorized`, `error-not-allowed`, `error-room-archived`,
+  `error-direct-room`, `error-invalid-room-type`,
+  `error-cannot-delete-team-channel`, `error-cannot-delete-federated-room`,
+  `error-app-prevented-deleting` and a 403; `RateLimited` with its wait,
+  the others as for the other actions (`FfiError::of_action`). The server
+  saves a request's fields one after the other (in the order of their
+  keys) and stops at one it refuses (a taken name, a refused type change),
+  leaving the ones before it saved and telling no client: a refused save
+  of several fields may have saved some of them, so the account reads the
+  room once (`rooms.info`) and answers the refusal after that publish;
+  `settings()` after the answer shows what the room holds (when the read
+  fails, the next sync brings it). A refused save of one field reads
+  nothing. A connection that could not be made answers `NotConnected`
+  (nothing was sent). After a write, `Network`, `Timeout`, `Server`,
+  `RateLimited` and `Internal` all mean "may have happened": read
+  `settings` again, never retry by itself; only `NotConnected`, a refusal
+  and the argument errors mean it did not. No name or text
+  of a room reaches a log line, an error text or a `Debug` output
+  (`RoomSettings` and `RoomSettingsChanges` print only lengths).
 
 #### Suggestions while typing
 
@@ -2615,8 +2879,8 @@ that would hide one. `Refusal`, with the sentence each wants:
 | `NameTaken` | `create_room`: a room of that name exists, possibly archived (`error-duplicate-channel-name`, `error-archived-duplicate-name`) | "This name is taken." |
 | `NameInvalid` | `create_room`: the server's name rules refuse the name (checked first by the facade, then `error-invalid-room-name`) | "This name cannot be used." |
 | `WrongJoinCode` | `Room.join`: the room asks for a code and it was missing or wrong (`error-code-required`, `error-code-invalid`) | "The code is wrong." (keep the field, ask again) |
-| `UnknownUser` | `Account.user_card`: the server knows no user of that name or does not show them ("User not found.") | "This user was not found." |
-| `LastOwner` | `Room.leave`, `/leave` through `Room.run_command`: the user is the room's last owner (`error-you-are-last-owner`) | "You are the last owner of this room. Name another owner before leaving it." |
+| `UnknownUser` | `Account.user_card`: the server knows no user of that name or does not show them ("User not found."); `Room.member_action` and a name of `Room.invite` (`error-invalid-user`, `error-user-not-found`, `invalid-user`) | "This user was not found." |
+| `LastOwner` | the room would be left without an owner: `Room.leave`, `/leave` through `Room.run_command` (the user is the room's last owner, `error-you-are-last-owner`); `Room.member_action` taking the owner role from the last owner or removing them (`error-remove-last-owner`, `error-you-are-last-owner`) | leaving: "You are the last owner of this room. Name another owner before leaving it."; a member action: "This member is the room's last owner. Name another owner first." |
 | `UnknownCommand` | `Room.run_command`: the server has no such command (not in `commands.list`, or its "The command provided does not exist (or is disabled).") | "There is no such command." (keep the text) |
 | `AppCommand` | `Room.run_command`: the command belongs to an app installed on the server (it may answer with a dialog this app cannot show yet) | "This command cannot be run in this app yet." (keep the text) |
 | `Other` | any other refusal of the server (a code without a kind of its own); `open_target`: a user name nobody has | "The server refused this." |
@@ -3380,6 +3644,97 @@ The writes:
     `RateLimited`, `Network`, `Timeout` or `Server` say the action may not
     have happened and let the room list tell (no automatic retry).
 
+#### Changes for hosts in the people slice
+
+1. New calls on a room's handle (Managing a room's people, above), all
+   async: `Room.member_action(user_id, username, action)` (Kotlin
+   `room.memberAction(userId, username, action)`, Swift
+   `memberAction(userId:username:action:)`), `Room.invite(usernames) ->
+   InviteOutcome`, `Room.invite_link() -> InviteLink` (Kotlin
+   `room.inviteLink()`). An invite takes at most 50 names (`MAX_INVITES`
+   of the Rust code is not in the bindings: use the number).
+2. New records and enums: `MemberActions`, `RoleAction`, `MuteAction`,
+   `IgnoreAction`, `MemberAction`, `InviteOutcome`, `InviteFailure`,
+   `InviteStop`, `InviteLink`.
+3. `RoomActions` has two new fields `invite` and `invite_link` (Kotlin
+   `inviteLink`), `UserCard` a new field `member` (`MemberActions?`): the
+   Android app's fixtures that build them must pass them (`false`,
+   `false` and `null` will do). `Refusal` has two new kinds: `NotInRoom`
+   (`mobile.refusal.not_in_room`, "This user is not a member of this
+   room.") and `NoChange` (`mobile.refusal.no_change`, "Nothing changed:
+   the member's roles are already so."): give each its own sentence in
+   the exhaustive `when`.
+4. The user's card opened from a room shows the actions `member` offers
+   (none when it is `null`): the three roles as "Set as owner" / "Remove
+   as owner" and so on by `RoleAction`, "Mute" or "Unmute" by
+   `MuteAction` (both for `Either`), "Remove from room", "Ignore" or
+   "Unignore". Ask for a confirmation before muting and before removing a
+   member, as the desktop does. Keep a busy mark on the action until the
+   call returns, then call `user_card` again: it shows the change (but see
+   the read-only exception under `member_action`; the roles come from the
+   server, the muted and ignored marks from the account's copy, which the
+   call waited for). Read the card again
+   whenever it opens: a mute or an ignore made from another client shows
+   at its next read. After `Refused { NotInRoom }` close the card's
+   actions; after `Refused { NoChange }` read the card again. Give
+   `Refused { LastOwner }` after a member action its own sentence: "This
+   member is the room's last owner. Name another owner first."
+5. The members screen offers "Add people" when `RoomDetails.actions.invite`
+   (a user search, up to 50 names: `Account.find` or
+   `Room.suggest` with `@` give the user names) and calls `invite`; show
+   who was added, each name in `failed` with its refusal's sentence, and
+   when `stopped` is set its error's sentence, the `unsure` name as "may
+   have been added" and the `not_tried` names as not added (offer them
+   again). A server's default rate limit is ten calls a minute for an
+   endpoint and an invite makes one call a name: an invite of more names
+   stops with `RateLimited` and its `not_tried` list; offer that list again
+   after the wait the error carries. It offers "Invite link" when `actions.invite_link`: call
+   `invite_link()`, show the link with its expiry (`expires_ms`, "never"
+   when `null`) and uses left, and offer to copy or share it. The link
+   lets anyone join: never log it, never put it in a crash report or an
+   analytics event, keep it out of saved UI state.
+6. All three are writes: cancelling the coroutine or closing the screen
+   (detaching the handle) stops only the wait (an invite goes on to its
+   last name). After `RateLimited`, `Network`, `Timeout`, `Server` or
+   `Internal` say the action may have happened and let the card or the
+   members list tell (no automatic retry); only `NotConnected`, a refusal
+   and the argument errors mean it did not.
+
+#### Changes for hosts in the settings slice
+
+1. New calls on a room's handle (A room's settings, above), all async:
+   `Room.settings() -> RoomSettings`, `Room.save_settings(changes)`
+   (Kotlin `room.saveSettings(changes)`, Swift `saveSettings(changes:)`),
+   `Room.set_archived(archived)` (Kotlin `room.setArchived(archived)`),
+   `Room.delete()`.
+2. New records and enums: `RoomSettings`, `SettingLocks`,
+   `RoomSettingsChanges` (every field defaults to `null`/`nil`),
+   `ArchiveAction`.
+3. `RoomActions` has three new fields `edit`, `archive` (`ArchiveAction`)
+   and `delete`: the Android app's fixtures that build them must pass them
+   (`false`, `ArchiveAction.NOT_OFFERED`, `false` will do).
+4. The room's info screen offers "Edit" when `actions.edit`: a form filled
+   from `settings()`, each locked field shown and not editable, saving only
+   the fields the user touched (or all: unchanged ones are not sent). Keep
+   a busy mark until the call returns, then read `settings()` again. Give
+   `Refused { NameTaken }` and `Refused { NameInvalid }` their sentences
+   next to the name field.
+5. "Archive" or "Unarchive" by `actions.archive`, and "Delete" when
+   `actions.delete`, each after a confirmation as on the desktop (delete:
+   "the room and all its messages are deleted for everyone"). After a
+   delete the room's handles end with `Gone`: close the room's screens as
+   after a leave.
+6. All are writes: cancelling the coroutine stops only the wait. After
+   `RateLimited`, `Network`, `Timeout`, `Server` or `Internal` say the
+   change may have happened and read `settings()` or `details()` (no
+   automatic retry); only `NotConnected`, a refusal and the argument
+   errors mean it did not. After a refused save read `settings()` again:
+   a refused save of several fields may have saved some of them, and
+   `settings()` shows what the room holds.
+7. A text field of the form is the room's own text when it is editable
+   (prefill the editor with it as it is); a locked one shows its display
+   form. Do not rework an editable text before saving it.
+
 #### Changes for hosts in the input slice
 
 1. New call on a room's handle (Suggestions while typing, above):
@@ -3430,8 +3785,8 @@ The writes:
    it on `Ok`, show the refusal's sentence and keep the text otherwise.
    `NotConnected` means nothing was sent (also a connection that could not
    be made): say so and keep the text. After `RateLimited`, `Network`,
-   `Timeout` or `Server` say that the command may have run (no automatic
-   retry). Do not cancel the call when
+   `Timeout`, `Server` or `Internal` say that the command may have run (no
+   automatic retry). Do not cancel the call when
    the user types on: it runs anyway. Run the call in a scope that outlives
    the screen (as an upload), not in the composer's own: a cancelled
    coroutine leaves the text in the field while the command still runs, so
@@ -3903,7 +4258,7 @@ request log, pushed stream events, killed sockets, a frozen reader):
 | `host_fields.rs` | What the first Android screens had to guess: the list's `loaded` (a held load, a server without rooms, a reconnect, a sign-out), folded marks under both schemes (a room that hides its unread state), `room_name` (a channel and a direct message shown by their full names), `AccountInfo.server_version` (probe, the first load, session, sign-out), the reading state and `first_unread_id` (each row, a mark, a new message, a state changed after a mark, a room unread by its threads, rule A also hidden), drafts, `AvatarChanged.discussions` (also by a subscription's `prid`), the debug lines of automatic marks, no address in a network or history error |
 | `threads.rs` | Threads (F4 part 1): opening by a parent, by a reply (the parent fetched after the answer) and by an unknown id (fetched before it), the refusals in their order (a 300-byte id or `tmid`, Rocket.Chat's bare 400, another room, `error-not-allowed`, a proxy's 403, a rate limit, a failed own message, an unknown room, threads off), the checks again after the fetch (threads turned off, the room removed, a sign-out), a cancelled open, the room kept open under a thread and after its last room handle, pages and their retry, parent fetch errors that keep the thread and the answers that end it, `load_older` retrying the parent, a live reply in the thread and the room row's summary, replies with and without `also_to_room` (and a quote of the parent), a failed reply retried from either handle and discarded, a deleted reply and a removed parent, L13b (an own parent kept when the delete's read-back fails), room ends and sign-outs ending threads, two handles on one thread, `mark_read` (one `chat.readThread` at a time), the read rule (each of rows (a) to (e), the state armed on a listing and re-armed on an `lr` move, accounted for only by a read sent after it: an ordinary reply costs one question and one mark, an unread thread opened costs only its first page (also with the parent's `tlm` ahead), a first page asked before the listing does not count, a reply with or before its listing and after a resume, a reply held back by the preview parser and overtaken by a later one, the own reply or live, the replies a question fills in below the report waiting for their report (each of two; not the user's own, one above the report, any with nothing reported; not settled by a hidden handle; dropped when deleted, when the thread is unlisted, at a suspension and at a new viewing), a first page below a live report not waited for, a `load_older` page no read, an answer before a re-arm, a pending reply's report, a parent's `tlm` ahead asked about once (also after the guard), the question: its spacing (a whole grace period, also after a failed one and after one its timer sent), at once when explained, one at a time, none while a mark is in flight, its grace period kept across re-arms, ended by its own timer, none while hidden or catching up, its answer kept to its thread, a failed one retried only at an occasion, the guard until the subscription changes, the retries of a failed mark, viewings that start over when shown again, at a reconnect and a suspension, reports of hidden handles, no room mark from a thread), the dev server's payloads (`tests/fixtures/f4/`), no reply text or name in logs (the rule's lines included) or errors; a page that added no reply (a server that repeats a page) asking nothing by itself, a page the core dropped (a loaded reply deleted while it was out, also the first page) asked again, and hidden replies asked at most 200 in a row, each call answered |
 | `thread_list.rs` | Following and the thread list (F4 part 2): `follow_thread` from a room, a thread and a list handle (one request, no read-back, the new state in every copy when it returns, also with the server's re-broadcast first; a reply's id; a removed parent, refused on a room or thread handle and followed from a list row whether the room holds its copy or not; an unlisted or over-long id, a rate limit; an open thread whose parent the room's page lacks shows the new state), a parent with its followers cut (`Unknown`: follow and unfollow), `Follow`/`Unfollow` in the message actions by state, the list's filters, search text, pages, end and its 500-row cap (a message of another room, a hidden type and a 300-byte id in an answer left out; a page that crosses 500 cut; a thread bumped between two pages listed once; a page that adds no row answered `true` with `has_more`; `load_more` with threads off refused before a request), rows kept live by parent changes, the subscription's marks and the real-names setting with no insertion, a listed thread opened with no request before the answer, the search text, a parent's text and its author's name never in a log line or an error (over 1,000 characters `InvalidArgument`), lists ended by detach, the room's end, a sign-out and a held page, the dev server's payloads (`tests/fixtures/f4b/`) |
-| `cleartext.rs` | `http://` refused except loopback unless allowed: the probe, configured and restored accounts, the switch turned off during a session (the client dropped by a suspension or a refused start, a sign-out's revoke; `Room.search` and `Room.locate` sending nothing), a download's redirect |
+| `cleartext.rs` | `http://` refused except loopback unless allowed: the probe, configured and restored accounts, the switch turned off during a session (the client dropped by a suspension or a refused start, a sign-out's revoke; `Room.search`, `Room.locate`, the people's writes and the settings' writes sending nothing), a download's redirect |
 | `lifecycle.rs` | Suspend, resume with a delta, re-watching, late results, network changes |
 | `log_helper.rs` | The tests' log helper: a reading after the sink dropped lines fails and says so (a binary of its own: it drops lines on purpose) |
 | `stuck_writer.rs` | Suspend and resume with a close that hangs behind a DDP writer blocked on a full socket (8 MiB frames: a binary of its own, so that they do not slow the others) |
@@ -3917,6 +4272,8 @@ request log, pushed stream events, killed sockets, a frozen reader):
 | `search_all.rs` | `Account.open_message_search` and `MessageSearch` (the search-all slice), on the mock's `rocketchatSearch.getProvider`, `rocketchatSearch.search` (over `method.call`) and `chat.search`: a server-wide search in one request (groups by their newest hit, five hits each, `cut` at the limit, `room_hits` newest first); rooms one by one, the most recently active first, at most two in flight, the provider's interval measured on the mock's read times, the counters; `chat.search` for another provider with an `in:` filter of two rooms; a failed provider lookup (`chat.search` meanwhile, no lookup again before its back-off); a rate limit (`Waiting`, then on); a room failing three times (counted, the search goes on); three rejections in a row (`Stopped { Rejected }`); a new query with a request in flight (dropped, the serial); a blank query; the 200 rooms and the hits' bound (`Stopped { TooMany }`); a second search (`Replaced`); `detach` and dropping the handle with a request in flight (the observer released); a suspension (`Stopped { NotConnected }`, refused, the provider looked up again after the resume, a new query); no request while suspended or while the session is not connected (the provider's lookup included); a query before the rooms are loaded; a sign-out and a session the server ended (`SignedOut`); a caller of `set_query` that stops waiting; `room_hits` of the query on screen; the bound reached exactly and the request it drops; the pacing outliving a run (also after a rate limit); a message brought again changed; a renamed room's group; at most 100 groups; a long room name in a group; answers racing new queries; a service room's hit; hostile answers (a megabyte text, 10,000 hits, a hit of another room, of a room the user is not in, without an id, an encrypted one); a text over 256 characters; no text or name in the records' `Debug`. The lib tests of `account/search.rs` add a query whose caller left and its answer after the publish, answers of an older run, of a target not in flight and after a stop, a too-large answer, a new session's new plan; `message_search.rs` a publish after the end; `lib.rs` no exported method named `close` or `destroy`. `cleartext.rs` adds the switch turned off during a search, `live.rs` `live_message_search` |
 | `details.rs` | The details slice's reads: `Room.details` with no request (a channel's names, kind, avatar, texts with their line breaks, count, marks and actions; a direct message's partner; a broadcast room; a thread's handle; `detach`), `leave` not offered without `leave-c`, a new topic, a favourite set elsewhere and a member count each publishing the timeline with a new `details_digest` and answered by `details`, hostile room texts (a megabyte, bidi and control characters: at most 2,000 characters); `Room.members` from the dev server's answer (`tests/fixtures/f8/`: the request, the owner's role, names by the real-names preference, `filter`, `status`, `offset`, `im.members` in a direct message) and a hostile one (10,000 members, a megabyte of name, long ids and user names, no user name, 42 roles: 25 rows, roles only the three), the refusals (a text over 256 characters with no request, a 403, a 404, a bare failure, a rate limit, `detach`); the three message lists from the dev server's answers equal to `Room.search`'s page of the same answer, 25 hits of 31 with the next offset; `Room.files` from the dev server's answer (every field of the row, `typeGroup`, `name`, `groups.files` in a private group) and a hostile one (10,000 files, a megabyte of name, a long id, another server's address, an address over 8 KiB, an encrypted upload); `Account.user_card` from the dev server's answers (bob in a channel with its roles, alice's own card, jonas's direct room and server roles, no roles asked in a direct message or without a room, an unknown user, an answer about another user, an unknown room and bad arguments with no request, the room's roles failing) and a hostile one (a megabyte of bio, of status text and of name, 10,000 roles, 10,000 role holders); a Kotlin cancellation of each of the four requests (the client closes it); a sign-out answering two reads in flight at once; no filter, name, bio or status text in a log line, an error or a `Debug` |
 | `room_actions.rs` | The details slice's writes, each server answer held behind the mock's gate where the order matters: `set_favorite` answering after the stream's change when the server answered first and after the server's answer when the change came first (one request; the row and `details` read when the call returns), the mark the room has with no request; `hide` out of the room list with its handle still open and its timeline going on, a hidden room with no request; `leave` out of the list with both handles of the room ended `Gone`; a change that never arrives applied by the account after the wait; the refusals with no request (no `leave-c`, a direct message, `Favorite_Rooms` off, `detach`) and the server's (the dev server's answers in `tests/fixtures/f8/`: the last owner, a favourite of a room the user is not in; a 401, a rate limit, a 500 without its text) with nothing changed, `error-room-already-hidden` and `error-user-not-in-room` counted as done; two favourites at once sharing one request and a hide waiting behind them; a Kotlin cancellation that does not stop the action; a suspension while the request runs and while the call waits for its change (applied at once), a sign-out while one call waits for its change and another's request runs (`NotSignedIn` at once); a thread's handle acting on its room |
+| `people.rs` | A room's people (`tests/fixtures/f11/`, the dev server's answers): what a card and a room offer by the user's role (owner, moderator, plain member, an administrator) and the room (a channel, a private group, a team's main room, a read-only room, a room where the member is muted and ignored, a direct message, no room, the user's own card); each action's request (the endpoint by the room's type, by id or by name, ignoring as a query, `teams.removeMember` in a team's main room, a thread's handle acting on its room); refusals with nothing asked (the rule, the user acting on themselves by id and by their own user name, bad ids, `detach`); the server's refusals by code (already owner, not a moderator, the last owner, not in the room, an unknown user, a 403, a 500 without its text, a rate limit), an answer lost after the request (asked once) and a connection never made (`NotConnected`, nothing sent); the room's queue (a member action behind a favourite, a leave behind a member action, in order); a Kotlin cancellation that stops neither a member action nor an invite; a suspension (the running request answered, the next call `NotConnected` with nothing asked, an invite stopped before its next name) and a sign-out (`NotSignedIn`, an invite's outcome with the name in flight unsure); `invite` (a refused name in the middle with the next one tried, an answer lost in the middle, a rate limit, an archived room ending at the first name, a group's endpoint, the bounds and the rule with nothing asked); `invite_link` (the record with expiry and uses, the desktop's defaults in the request, an address that is neither `https://` nor the server's refused without it, `not_authorized`, the rule; no link in a log line or a `Debug`) |
+| `settings.rs` | A room's settings: what is offered and locked by role (owner, moderator, plain member, an administrator) and room (a channel, a private group, a direct message, a team's main room, a broadcast room, a default room, an archived room, a topic the facade shows cut), with nothing asked; each field alone and several together (the request's body, the answer only after the stream's room and, for the name and the type, the subscription; `settings` showing it; a type change keeping the handle); nothing sent for an unchanged field, a value the facade shows normalised, a locked field with its value, no field; a locked field that differs, archiving and deleting not offered, bad names and texts over the bounds refused with nothing asked; the dev server's refusals by code (`tests/fixtures/f11/`: name taken, name invalid, not allowed, not authorized, a room gone), a rate limit, a 500 without its text, an answer lost after the request (asked once), a connection never made (`NotConnected`, nothing sent); archive and unarchive (out of the room list and back, the handle going on); a delete ending every handle of the room once with `Gone` before its answer; the 5-second bound applying the change (also a delete) and a newer copy standing; the room's queue (a save behind a favourite, two archivings sharing one request, a delete behind them, a second save with nothing left to send); a Kotlin cancellation; a suspension and a sign-out |
 | `commands.rs` | `Room.run_command` (the input slice): a built-in command run as the desktop runs it (the list loaded once, `commands.run` with the name in lower case and without its slash, the parameters trimmed, the room, a fresh 17-character trigger id; the call answering only after the server, held behind the gate), on a thread's handle with `tmid`; every refusal with nothing sent (not a command, over 1 MiB, over the server's limit, unknown, an app's, without the permission, a 300-byte name, a read-only and an encrypted room, `detach`; an encrypted room whose server allows unencrypted messages and a room known only by its subscription, both `EncryptionRequired`; a room encrypted while the call waits for the list, `EncryptionRequired` at its turn; a thread's handle after threads were turned off, `Refused { ThreadsOff }`); the list loaded on demand, an empty list and a failed load as the call's error and tried again at once, a suggestion's load waited for; the server's refusals by code with no server text and no parameter in an error or a log line; a Kotlin cancellation that does not stop the command; two calls on one room in turn while another room's runs; a sign-out (`NotSignedIn` for a running, a queued and a list-waiting call) and a suspension (`NotConnected` for the queued call, the running one answered as usual) |
 | `suggest.rs` | `Room.suggest` and `apply_suggestion` (the input slice): each trigger at a cursor in UTF-16 units with non-ASCII text before it and inside a surrogate pair; `/` only at the text's start; the local answer with nothing loaded (`pending`, one load for many calls) and after the load (the core's ranking, `@all`/`@here` by the room's rule, real names); `ask_server` merging the server's users and rooms without duplicates, cut to ten; a cancelled call (its query dropped, the load still kept); a failed members load tried again after the 15-second pause, an empty list kept five minutes; a call parked for one room's members not answered by another room's load; at most 64 rooms' members kept; the commands by permission, their retry pause and their i18n keys apart (`hint_key`, `subtitle_key`); emoji with the server's own first; a long room name that takes none of the ten places; nothing where the composer may not send; a direct message's members by its type; a thread suggesting for its room; the bounds; a sign-out (waiting calls `NotSignedIn`, a load in flight dropped, nothing kept for the next login) and a suspension (`NotConnected`, a query in flight dropped); no text in a log line or `Debug` |
 | `mock_rc_session.rs` | The mock against a real `rocketchat` session |
@@ -3971,7 +4328,17 @@ refused `LastOwner` for her leave, hidden with its handle left open), one
 handle ended `Gone`), the suggestions in a private group alice makes with
 bob and `Room.run_command` in one of her own (`/topic` seen in `details`,
 an unknown command refused, `/shrug` posting a message; both named `f9-…`,
-deleted afterwards),
+deleted afterwards), a room's people in a channel alice makes (named
+`f11-…`, deleted afterwards): bob added (an unknown name refused by
+itself), made moderator (a second time `NoChange`), muted, unmuted,
+ignored and no longer ignored, each seen on his card, removed (then
+`NotInRoom`), and the room's invite link made (the server keeps the link's
+record after the room is deleted; the test removes it as `admin`), a room's
+settings in a channel alice makes (named `f11-…`): topic and description
+changed, made private (its handle gets a new message), made read-only,
+archived (unarchiving refused with nothing asked: `unarchive-room` is an
+administrator's by default) and deleted through `Room.delete` (its handle
+ended `Gone`),
 the probe, and an OAuth browser login through Keycloak
 (`RUSTKET_TEST_KEYCLOAK`; that test skips itself when the server has no
 `keycloak` service or Keycloak does not answer, also with
@@ -4765,6 +5132,14 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
 
 ## Open items and unverified points
 
+- Settings slice: the Android and iOS apps use none of it yet. Not there:
+  the room's retention policy, its join code (password), end-to-end
+  encryption on or off, converting a channel to a team or a team back,
+  the members of a team (adding rooms to it, moving one out), banning a
+  member, the room's avatar, the favourite and default marks an
+  administrator sets, and read-only for broadcast rooms. The 5-second
+  bound and the newer copy that stands are as for the room actions
+  (Details slice, below).
 - Search-all slice: the Android and iOS apps use none of it yet. Not in
   this slice: a local search, encrypted rooms (counted only), the
   desktop's query builder, a server-wide search's paging past its 100

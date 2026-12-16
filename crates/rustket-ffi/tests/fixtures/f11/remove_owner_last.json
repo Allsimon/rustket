@@ -1,0 +1,1 @@
+{"success":false,"error":"This is the last owner. Please set a new owner before removing this one. [error-remove-last-owner]","errorType":"error-remove-last-owner","details":{"method":"removeRoomOwner"}}

@@ -27,11 +27,23 @@
 //! too: `UnknownRoom` once the room is gone). A sign-out answers every call
 //! `NotSignedIn`, the account's end `AccountStopped`; a request already sent
 //! still reaches the server.
+//!
+//! The same queue runs the room's other writes, each in turn with these:
+//! the people's (`super::people`: a member's action, adding people, the
+//! invite link), which answer after the server's answer; and the room's
+//! administration (`super::settings`): `Room.save_settings`,
+//! `Room.set_archived` and `Room.delete`, which run as the actions above
+//! (each answered once the state shows it: the room's record and the
+//! user's subscription carry the change, or the room is gone; applied by the
+//! account at the bound) but are not sent while the app is suspended, and a
+//! connection that could not be made is `NotConnected`. A delete's settle
+//! removes the room whatever copy the account holds: the server confirmed
+//! it is gone, and no later copy of it can come.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
-use rocketchat::{RcDate, RestClient};
+use rocketchat::RestClient;
 use rustket_core::Change;
 use rustket_core::room_details::{RoomAction, room_action_allowed};
 use tokio::task::AbortHandle;
@@ -39,13 +51,109 @@ use tokio::task::AbortHandle;
 use super::super::Account;
 use super::super::actor::{Actor, Cmd, Done, Reply};
 use super::super::lifecycle;
-use super::{RoomCmd, RoomDone, answer, handle_of};
+use super::settings::{self, Before, Sent};
+use super::{RoomCmd, RoomDone, answer, handle_of, people};
 use crate::FfiError;
+use crate::dto::people::member_action_offered;
+use crate::dto::settings::{self as dto, Prepared, RoomSettingsChanges};
 use crate::error::Refusal;
+use rustket_core::room_admin::{self as admin, UserAction};
 
 /// How long an action the server carried out waits for its subscription
 /// change before the facade applies it itself.
 const ACTION_WAIT: Duration = Duration::from_secs(5);
+
+/// A call of a room's queue.
+pub(crate) enum Job {
+    /// `Room.set_favorite`, `hide`, `leave`.
+    Room {
+        action: RoomAction,
+        reply: Reply<()>,
+    },
+    /// A write of `people`.
+    People(people::Job),
+    /// `Room.save_settings`.
+    Settings {
+        changes: RoomSettingsChanges,
+        reply: Reply<()>,
+    },
+    /// `Room.set_archived`.
+    Archive { archived: bool, reply: Reply<()> },
+}
+
+/// A room run's call, without its caller.
+enum Call {
+    Room(RoomAction),
+    Settings(RoomSettingsChanges),
+    Archive(bool),
+    /// A member action whose change the account's state shows (mute and
+    /// ignore: `people::shown_by_state`).
+    Member {
+        user_id: String,
+        username: String,
+        action: UserAction,
+    },
+}
+
+impl Job {
+    /// A room run's call and its caller; a people's job as it is.
+    fn split(self) -> Result<(Call, Reply<()>), people::Job> {
+        match self {
+            Self::Room { action, reply } => Ok((Call::Room(action), reply)),
+            Self::Settings { changes, reply } => Ok((Call::Settings(changes), reply)),
+            Self::Archive { archived, reply } => Ok((Call::Archive(archived), reply)),
+            Self::People(people::Job::Member {
+                user_id,
+                username,
+                action,
+                reply,
+            }) if people::shown_by_state(&action) => Ok((
+                Call::Member {
+                    user_id,
+                    username,
+                    action,
+                },
+                reply,
+            )),
+            Self::People(job) => Err(job),
+        }
+    }
+}
+
+/// What a room run does: a room action of the core (`Room.set_favorite`,
+/// `hide`, `leave`, `delete`), a save of the settings, an archiving, a
+/// member's mute or ignore.
+enum Act {
+    Core(RoomAction),
+    Settings(Sent),
+    Archive(bool),
+    Member {
+        user_id: String,
+        username: String,
+        action: UserAction,
+        call: admin::Call,
+    },
+}
+
+impl Act {
+    /// The writes of the room's administration (and the people's): not
+    /// sent while suspended, a connection never made is `NotConnected`.
+    fn admin(&self) -> bool {
+        !matches!(
+            self,
+            Self::Core(RoomAction::Favorite(_) | RoomAction::Hide | RoomAction::Leave)
+        )
+    }
+
+    /// Whether `job` is the same call (it joins the run): never a save.
+    fn joins(&self, job: &Job) -> bool {
+        match (self, job) {
+            (Self::Core(a), Job::Room { action, .. }) => a == action,
+            (Self::Archive(a), Job::Archive { archived, .. }) => a == archived,
+            _ => false,
+        }
+    }
+}
 
 /// Ends of this area's requests and waits.
 pub(crate) enum ActionDone {
@@ -58,6 +166,21 @@ pub(crate) enum ActionDone {
     },
     /// The wait of the run `seq` of room `rid` is over.
     WaitOver { epoch: u64, seq: u64, rid: String },
+    /// The read of the room that the refused save `seq` of room `rid`
+    /// made ended (`room_actions::reread`).
+    Reread {
+        epoch: u64,
+        seq: u64,
+        rid: String,
+        room: rocketchat::Result<Box<rocketchat::models::Room>>,
+    },
+    /// A request of the people's run `seq` of room `rid` ended.
+    People {
+        epoch: u64,
+        seq: u64,
+        rid: String,
+        end: people::End,
+    },
 }
 
 /// The action running on each room, and the ones waiting behind it.
@@ -74,18 +197,30 @@ pub(in crate::account) struct Actions {
 struct Asked {
     /// The handle it was made on: checked again at its turn.
     handle: u64,
-    action: RoomAction,
-    reply: Reply<()>,
+    job: Job,
 }
 
-/// The action running on a room: its request, then (the server carried it
-/// out) the wait for its subscription change.
+/// The call running on a room and the ones waiting behind it.
 struct Run {
     seq: u64,
-    action: RoomAction,
-    /// The `_updatedAt` of the user's subscription when the request started:
-    /// the copy the account may apply the action to.
-    before: Option<RcDate>,
+    work: Work,
+    /// Other calls made meanwhile, run in turn after this one.
+    queued: VecDeque<Asked>,
+}
+
+/// What a run is doing.
+enum Work {
+    Room(RoomRun),
+    People(people::Running),
+}
+
+/// A room action running: its request, then (the server carried it out)
+/// the wait for its subscription change.
+struct RoomRun {
+    action: Act,
+    /// The `_updatedAt` of the user's subscription (and of the room's record)
+    /// when the request started: the copies the account may apply it to.
+    before: Before,
     /// The callers of this action.
     waiters: Vec<Reply<()>>,
     /// The server carried the action out: the run answers once the state
@@ -93,8 +228,9 @@ struct Run {
     confirmed: bool,
     /// The wait for the change, while it runs.
     timer: Option<Timer>,
-    /// Other calls made meanwhile, run in turn after this one.
-    queued: VecDeque<Asked>,
+    /// The server refused a save of several fields: the room is read once
+    /// before the callers get this refusal (`reread`).
+    refused: Option<FfiError>,
 }
 
 /// A wait's timer task, stopped when the run goes.
@@ -106,10 +242,37 @@ impl Drop for Timer {
     }
 }
 
+/// The room action running on `rid`, if one is.
+fn room_run<'a>(actor: &'a Actor, rid: &str) -> Option<&'a RoomRun> {
+    match &actor.rooms.actions.runs.get(rid)?.work {
+        Work::Room(r) => Some(r),
+        Work::People(_) => None,
+    }
+}
+
+fn room_run_mut<'a>(actor: &'a mut Actor, rid: &str) -> Option<&'a mut RoomRun> {
+    match &mut actor.rooms.actions.runs.get_mut(rid)?.work {
+        Work::Room(r) => Some(r),
+        Work::People(_) => None,
+    }
+}
+
 /// What the state says of `action` on `rid`: `Some(Ok)` once it shows it,
 /// `Some(Err)` when it never will (a favourite of a room the user left
 /// meanwhile), `None` while it does not.
-fn shown(actor: &Actor, rid: &str, action: RoomAction) -> Option<Result<(), FfiError>> {
+fn shown(actor: &Actor, rid: &str, action: &Act) -> Option<Result<(), FfiError>> {
+    let action = match action {
+        Act::Core(RoomAction::Delete) => return actor.ws.room(rid).is_none().then_some(Ok(())),
+        Act::Core(a) => *a,
+        Act::Settings(sent) => return settings::shows(&actor.ws, rid, sent),
+        Act::Archive(a) => return settings::archive_shows(&actor.ws, rid, *a),
+        Act::Member {
+            user_id,
+            username,
+            action,
+            ..
+        } => return people::member_shows(&actor.ws, rid, action, user_id, username),
+    };
     let sub = actor.ws.subscription(rid);
     match action {
         RoomAction::Favorite(on) => match sub {
@@ -126,14 +289,65 @@ fn shown(actor: &Actor, rid: &str, action: RoomAction) -> Option<Result<(), FfiE
 /// subscription when that copy is still the one the request started from;
 /// when a newer copy came meanwhile, that copy stands and the run answers
 /// `Ok`. [`check`] answers an applied run once the batch's changes are in.
-fn settle(actor: &mut Actor, rid: &str, action: RoomAction) {
-    let Some(before) = actor.rooms.actions.runs.get(rid).map(|r| r.before) else {
+fn settle(actor: &mut Actor, rid: &str) {
+    let Some((before, action)) = room_run(actor, rid).map(|r| {
+        let a = match &r.action {
+            Act::Core(a) => Some(*a),
+            _ => None,
+        };
+        (r.before, a)
+    }) else {
         return;
     };
+    let Some(action) = action else {
+        // A save, an archiving, a mute or an ignore: applied where it may
+        // be, then answered (after this batch is published).
+        if let Some(Run {
+            work: Work::Room(run),
+            ..
+        }) = actor.rooms.actions.runs.get(rid)
+        {
+            match &run.action {
+                Act::Settings(sent) => {
+                    settings::settle(&mut actor.ws, rid, Some(sent), false, before)
+                }
+                Act::Archive(a) => settings::settle(&mut actor.ws, rid, None, *a, before),
+                Act::Member {
+                    user_id,
+                    username,
+                    action,
+                    ..
+                } => people::member_settle(&mut actor.ws, rid, action, user_id, username, before),
+                Act::Core(_) => {}
+            }
+        }
+        let gone = actor.ws.room(rid).is_none();
+        return finish(
+            actor,
+            rid,
+            if gone {
+                Err(FfiError::UnknownRoom)
+            } else {
+                Ok(())
+            },
+        );
+    };
+    if action == RoomAction::Delete {
+        // Gone on the server: whatever copy the account holds goes.
+        let entry = actor.ws.room(rid);
+        let room = entry.and_then(|e| e.room.clone());
+        let sub = entry.and_then(|e| e.sub.clone());
+        match (room, sub) {
+            (Some(r), _) => actor.ws.apply_room(Change::Removed, r),
+            (None, Some(s)) => actor.ws.apply_subscription(Change::Removed, s),
+            (None, None) => {}
+        }
+        return;
+    }
     let Some(sub) = actor.ws.subscription(rid) else {
         return;
     };
-    if sub.updated_at != before {
+    if sub.updated_at != before.sub {
         return finish(actor, rid, Ok(()));
     }
     let mut sub = sub.clone();
@@ -150,9 +364,10 @@ fn settle(actor: &mut Actor, rid: &str, action: RoomAction) {
     }
 }
 
-/// The checks of an action on `rid` asked now: `None` when the state shows
-/// it already (nothing to ask), else the client to ask with.
-fn step(actor: &Actor, handle: u64, action: RoomAction) -> Result<Option<RestClient>, FfiError> {
+/// The checks of a room run's call asked now, its rule first: `None` when
+/// the state shows it already or there is nothing to send (nothing asked),
+/// else the client to ask with and what to run.
+fn step(actor: &Actor, handle: u64, call: Call) -> Result<Option<(RestClient, Act)>, FfiError> {
     if !actor.is_signed_in() {
         return Err(FfiError::NotSignedIn);
     }
@@ -162,60 +377,156 @@ fn step(actor: &Actor, handle: u64, action: RoomAction) -> Result<Option<RestCli
     if actor.ws.room(rid).is_none() {
         return Err(FfiError::UnknownRoom);
     }
-    if !room_action_allowed(&actor.ws, rid, action) {
-        return Err(FfiError::Refused {
-            refusal: Refusal::NotAllowed,
-        });
-    }
-    if let Some(r) = shown(actor, rid, action) {
+    let not_allowed = || FfiError::Refused {
+        refusal: Refusal::NotAllowed,
+    };
+    let action = match call {
+        Call::Room(action) => {
+            if !room_action_allowed(&actor.ws, rid, action) {
+                return Err(not_allowed());
+            }
+            Act::Core(action)
+        }
+        Call::Archive(archived) => {
+            if !dto::archive_offered(&actor.ws, rid, archived) {
+                return Err(not_allowed());
+            }
+            Act::Archive(archived)
+        }
+        Call::Member {
+            user_id,
+            username,
+            action,
+        } => {
+            if !member_action_offered(&actor.ws, rid, &user_id, &username, &action) {
+                return Err(not_allowed());
+            }
+            let call = admin::member_action_call(&actor.ws, rid, &action, &user_id, &username)
+                .ok_or(FfiError::UnknownRoom)?;
+            Act::Member {
+                user_id,
+                username,
+                action,
+                call,
+            }
+        }
+        Call::Settings(changes) => match dto::prepare(&actor.ws, rid, &changes)? {
+            Prepared::Nothing => return Ok(None),
+            Prepared::Send {
+                want,
+                before,
+                fields,
+            } => Act::Settings(Sent {
+                want,
+                before,
+                fields,
+            }),
+        },
+    };
+    // A member action goes out as asked: whether the member is muted or
+    // ignored already is the server's to say.
+    if !matches!(action, Act::Member { .. })
+        && let Some(r) = shown(actor, rid, &action)
+    {
         return r.map(|()| None);
     }
+    // No session while suspended: an administration write waits for none,
+    // it is not sent.
+    if action.admin() && lifecycle::is_suspended(actor) {
+        return Err(FfiError::NotConnected);
+    }
     actor.check_cleartext()?;
-    actor.rest.clone().ok_or(FfiError::NotConnected).map(Some)
+    let rest = actor.rest.clone().ok_or(FfiError::NotConnected)?;
+    Ok(Some((rest, action)))
 }
 
 /// `RoomCmd::Action`.
-pub(super) fn start(actor: &mut Actor, handle: u64, action: RoomAction, reply: Reply<()>) {
+pub(super) fn start(actor: &mut Actor, handle: u64, job: Job) {
     let rid = match handle_of(actor, handle) {
         Ok((rid, _)) => rid,
-        Err(e) => return answer(actor, reply, Err(e)),
+        Err(e) => return refuse(actor, job, e),
     };
     if !actor.is_signed_in() {
-        return answer(actor, reply, Err(FfiError::NotSignedIn));
+        return refuse(actor, job, FfiError::NotSignedIn);
     }
-    let asked = Asked {
-        handle,
-        action,
-        reply,
-    };
     if let Some(run) = actor.rooms.actions.runs.get_mut(&rid) {
         // The same action joins the run only when nothing waits behind it:
         // the calls keep their order (on, off, on ends on).
-        if run.action == action && run.queued.is_empty() {
-            run.waiters.push(asked.reply);
-        } else {
-            run.queued.push_back(asked);
+        let joins =
+            run.queued.is_empty() && matches!(&run.work, Work::Room(r) if r.action.joins(&job));
+        match (&mut run.work, job) {
+            (
+                Work::Room(r),
+                Job::Room { reply, .. } | Job::Archive { reply, .. } | Job::Settings { reply, .. },
+            ) if joins => r.waiters.push(reply),
+            (_, job) => run.queued.push_back(Asked { handle, job }),
         }
         return;
     }
-    begin(actor, rid, VecDeque::from([asked]));
+    begin(actor, rid, VecDeque::from([Asked { handle, job }]));
+}
+
+/// Answers `job`, which did not run, with `e`.
+fn refuse(actor: &mut Actor, job: Job, e: FfiError) {
+    match job.split() {
+        Ok((_, reply)) => answer(actor, reply, Err(e)),
+        Err(job) => people::refuse(actor, job, e),
+    }
 }
 
 /// Runs the calls of `queue` on `rid` in turn, each unless its checks
 /// answer it, until one runs.
 fn begin(actor: &mut Actor, rid: String, mut queue: VecDeque<Asked>) {
     while let Some(a) = queue.pop_front() {
-        match step(actor, a.handle, a.action) {
-            Ok(Some(rest)) => return run(actor, rest, rid, a, queue),
-            Ok(None) => answer(actor, a.reply, Ok(())),
-            Err(e) => answer(actor, a.reply, Err(e)),
+        match a.job.split() {
+            Ok((call, reply)) => match step(actor, a.handle, call) {
+                Ok(Some((rest, action))) => return run(actor, rest, rid, action, reply, queue),
+                Ok(None) => answer(actor, reply, Ok(())),
+                Err(e) => answer(actor, reply, Err(e)),
+            },
+            Err(job) => {
+                actor.rooms.actions.next += 1;
+                let seq = actor.rooms.actions.next;
+                if let Some(running) = people::begin(actor, seq, a.handle, &rid, job) {
+                    actor.rooms.actions.runs.insert(
+                        rid,
+                        Run {
+                            seq,
+                            work: Work::People(running),
+                            queued: queue,
+                        },
+                    );
+                    return;
+                }
+            }
         }
     }
 }
 
-fn run(actor: &mut Actor, rest: RestClient, rid: String, asked: Asked, queued: VecDeque<Asked>) {
-    let action = asked.action;
-    let before = actor.ws.subscription(&rid).and_then(|s| s.updated_at);
+/// The request of a room run.
+enum Request {
+    Core(RoomAction),
+    Settings(Box<admin::RoomSettings>, Box<admin::RoomSettings>),
+    Archive(bool),
+    Member(admin::Call),
+}
+
+fn run(
+    actor: &mut Actor,
+    rest: RestClient,
+    rid: String,
+    action: Act,
+    reply: Reply<()>,
+    queued: VecDeque<Asked>,
+) {
+    let before = Before::of(&actor.ws, &rid);
+    // What the task sends.
+    let request = match &action {
+        Act::Core(a) => Request::Core(*a),
+        Act::Settings(sent) => Request::Settings(sent.want.clone(), sent.before.clone()),
+        Act::Archive(a) => Request::Archive(*a),
+        Act::Member { call, .. } => Request::Member(call.clone()),
+    };
     let a = &mut actor.rooms.actions;
     a.next += 1;
     let seq = a.next;
@@ -223,17 +534,25 @@ fn run(actor: &mut Actor, rest: RestClient, rid: String, asked: Asked, queued: V
         rid.clone(),
         Run {
             seq,
-            action,
-            before,
-            waiters: vec![asked.reply],
-            confirmed: false,
-            timer: None,
+            work: Work::Room(RoomRun {
+                action,
+                before,
+                waiters: vec![reply],
+                confirmed: false,
+                timer: None,
+                refused: None,
+            }),
             queued,
         },
     );
     let (tx, epoch) = (actor.done_tx.clone(), actor.epoch);
     tokio::spawn(async move {
-        let result = action.run(rest, rid.clone()).await;
+        let result = match request {
+            Request::Core(a) => a.run(rest, rid.clone()).await,
+            Request::Settings(want, before) => Sent::send(rest, rid.clone(), want, before).await,
+            Request::Archive(a) => admin::set_archived(rest, rid.clone(), a).await,
+            Request::Member(call) => admin::run_call(rest, call).await,
+        };
         let _ = tx.send(Done::Room(RoomDone::Action(ActionDone::Ended {
             epoch,
             seq,
@@ -255,13 +574,55 @@ pub(super) fn done(actor: &mut Actor, done: ActionDone) {
                 ended(actor, rid, result);
             }
         }
+        ActionDone::Reread {
+            epoch,
+            seq,
+            rid,
+            room,
+        } => {
+            if epoch == actor.epoch && is_run(actor, &rid, seq) {
+                reread_done(actor, &rid, room);
+            }
+        }
         ActionDone::WaitOver { epoch, seq, rid } => {
-            if epoch == actor.epoch
-                && is_run(actor, &rid, seq)
-                && let Some(action) = confirmed(actor, &rid)
-            {
+            if epoch == actor.epoch && is_run(actor, &rid, seq) && confirmed(actor, &rid) {
                 tracing::debug!(server = %actor.sid, rid, "a room action's change did not arrive in time");
-                settle(actor, &rid, action);
+                settle(actor, &rid);
+            }
+        }
+        ActionDone::People {
+            epoch,
+            seq,
+            rid,
+            end,
+        } => {
+            if epoch != actor.epoch || !is_run(actor, &rid, seq) {
+                return;
+            }
+            let Some(Run {
+                work: Work::People(running),
+                queued,
+                ..
+            }) = actor.rooms.actions.runs.remove(&rid)
+            else {
+                return;
+            };
+            match people::ended(actor, seq, &rid, running, end) {
+                Some(running) => {
+                    actor.rooms.actions.runs.insert(
+                        rid,
+                        Run {
+                            seq,
+                            work: Work::People(running),
+                            queued,
+                        },
+                    );
+                }
+                None => {
+                    if !queued.is_empty() {
+                        begin(actor, rid, queued);
+                    }
+                }
             }
         }
     }
@@ -276,44 +637,43 @@ fn is_run(actor: &Actor, rid: &str, seq: u64) -> bool {
         .is_some_and(|r| r.seq == seq)
 }
 
-/// The action of the run on `rid` once the server carried it out.
-fn confirmed(actor: &Actor, rid: &str) -> Option<RoomAction> {
-    actor
-        .rooms
-        .actions
-        .runs
-        .get(rid)
-        .filter(|r| r.confirmed)
-        .map(|r| r.action)
+/// Whether the server carried out the room action running on `rid`.
+fn confirmed(actor: &Actor, rid: &str) -> bool {
+    room_run(actor, rid).is_some_and(|r| r.confirmed)
 }
 
-/// The request of the run on `rid` ended.
+/// What the state says of the room action running on `rid` ([`shown`]).
+fn run_shown(actor: &Actor, rid: &str) -> Option<Result<(), FfiError>> {
+    room_run(actor, rid).and_then(|r| shown(actor, rid, &r.action))
+}
+
+/// The request of the room action running on `rid` ended.
 fn ended(actor: &mut Actor, rid: String, result: rocketchat::Result<()>) {
-    let Some(action) = actor.rooms.actions.runs.get(&rid).map(|r| r.action) else {
+    let Some(result) = room_run(actor, &rid).map(|r| result.map_err(|e| failure(&r.action, &e)))
+    else {
         return;
     };
-    match result.map_err(|e| failure(action, &e)) {
+    match result {
         // Carried out (or already so on the server). [`check`] answers once
         // the state shows it, at the latest after this batch's changes.
         r @ (Ok(()) | Err(None)) => {
-            let Some(run) = actor.rooms.actions.runs.get_mut(&rid) else {
+            let Some(run) = room_run_mut(actor, &rid) else {
                 return;
             };
             run.confirmed = true;
-            if shown(actor, &rid, action).is_some() {
+            if run_shown(actor, &rid).is_some() {
                 return;
             }
             // The server changed nothing ("already so": no change will
             // come), or no session brings the change now.
             if r.is_err() || lifecycle::is_suspended(actor) {
-                return settle(actor, &rid, action);
+                return settle(actor, &rid);
             }
             let length = actor.rooms.actions.wait.unwrap_or(ACTION_WAIT);
             let (tx, epoch) = (actor.done_tx.clone(), actor.epoch);
-            let Some(run) = actor.rooms.actions.runs.get_mut(&rid) else {
+            let Some(seq) = actor.rooms.actions.runs.get(&rid).map(|r| r.seq) else {
                 return;
             };
-            let seq = run.seq;
             let key = rid.clone();
             let timer = tokio::spawn(async move {
                 tokio::time::sleep(length).await;
@@ -324,18 +684,89 @@ fn ended(actor: &mut Actor, rid: String, result: rocketchat::Result<()>) {
                 })));
             })
             .abort_handle();
-            run.timer = Some(Timer(timer));
+            if let Some(run) = room_run_mut(actor, &rid) {
+                run.timer = Some(Timer(timer));
+            }
         }
         Err(Some(e)) => {
             tracing::debug!(server = %actor.sid, rid, error = %e, "a room action failed");
+            let several = room_run(actor, &rid)
+                .is_some_and(|r| matches!(&r.action, Act::Settings(s) if s.fields.count() > 1));
+            if several && matches!(e, FfiError::Refused { .. }) {
+                return reread(actor, rid, e);
+            }
             finish(actor, &rid, Err(e));
         }
     }
 }
 
+/// The server refused a save of several fields (`e`): it runs the fields'
+/// savers in the order of the request's keys, and one that refuses leaves
+/// the ones before it saved without telling any client. The room is read
+/// once (`rooms.info`, through the account's client) and applied as a copy
+/// of the stream would be (a newer copy wins), and the callers get `e`
+/// after that publish. Without a client, while suspended or signed out, or
+/// when the read fails, they get `e` as it is (the next sync brings the
+/// room).
+fn reread(actor: &mut Actor, rid: String, e: FfiError) {
+    let rest = if actor.is_signed_in()
+        && !lifecycle::is_suspended(actor)
+        && actor.check_cleartext().is_ok()
+    {
+        actor.rest.clone()
+    } else {
+        None
+    };
+    let (Some(rest), Some(seq)) = (rest, actor.rooms.actions.runs.get(&rid).map(|r| r.seq)) else {
+        return finish(actor, &rid, Err(e));
+    };
+    if let Some(run) = room_run_mut(actor, &rid) {
+        run.refused = Some(e);
+    }
+    let (tx, epoch) = (actor.done_tx.clone(), actor.epoch);
+    tokio::spawn(async move {
+        let room = rest.rooms_info(&rid).await.map(Box::new);
+        let _ = tx.send(Done::Room(RoomDone::Action(ActionDone::Reread {
+            epoch,
+            seq,
+            rid,
+            room,
+        })));
+    });
+}
+
+/// The read of [`reread`] ended: its room applied, the refusal answered.
+fn reread_done(
+    actor: &mut Actor,
+    rid: &str,
+    room: rocketchat::Result<Box<rocketchat::models::Room>>,
+) {
+    let Some(e) = room_run_mut(actor, rid).and_then(|r| r.refused.take()) else {
+        return;
+    };
+    match room {
+        // Not a room the account no longer holds (deleted meanwhile).
+        Ok(room) if room.id == rid && actor.ws.room(rid).is_some() => {
+            actor.ws.apply_room(Change::Updated, *room);
+        }
+        Ok(_) => {}
+        Err(err) => {
+            let kind = crate::error::ErrorInfo::from(&err).kind;
+            tracing::debug!(server = %actor.sid, rid, kind = ?kind, "the room's read after a refused save failed");
+        }
+    }
+    finish(actor, rid, Err(e));
+}
+
 /// The error of a failed action, `None` when the server's refusal says the
 /// action holds already (a room hidden before, or one the user is not in).
-fn failure(action: RoomAction, e: &rocketchat::Error) -> Option<FfiError> {
+/// The room's administration by `settings::failure`.
+fn failure(action: &Act, e: &rocketchat::Error) -> Option<FfiError> {
+    let action = match action {
+        Act::Core(a) if !action.admin() => *a,
+        Act::Member { action, .. } => return Some(people::member_failure(action, e)),
+        _ => return Some(settings::failure(e)),
+    };
     match (action, e.api_error_code()) {
         (RoomAction::Hide, Some("error-room-already-hidden"))
         | (RoomAction::Leave, Some("error-user-not-in-room")) => None,
@@ -350,13 +781,19 @@ fn failure(action: RoomAction, e: &rocketchat::Error) -> Option<FfiError> {
     }
 }
 
-/// Ends the run on `rid`: its callers get `r`, then the queued actions run.
+/// Ends the room action running on `rid`: its callers get `r`, then the
+/// queued calls run.
 fn finish(actor: &mut Actor, rid: &str, r: Result<(), FfiError>) {
+    if room_run(actor, rid).is_none() {
+        return;
+    }
     let Some(run) = actor.rooms.actions.runs.remove(rid) else {
         return;
     };
-    for w in run.waiters {
-        answer(actor, w, r.clone());
+    if let Work::Room(room) = run.work {
+        for w in room.waiters {
+            answer(actor, w, r.clone());
+        }
     }
     if !run.queued.is_empty() {
         begin(actor, rid.to_owned(), run.queued);
@@ -373,8 +810,10 @@ pub(super) fn check(actor: &mut Actor) {
         .actions
         .runs
         .iter()
-        .filter(|(_, r)| r.confirmed)
-        .filter_map(|(rid, r)| shown(actor, rid, r.action).map(|s| (rid.clone(), s)))
+        .filter_map(|(rid, r)| match &r.work {
+            Work::Room(r) if r.confirmed => shown(actor, rid, &r.action).map(|s| (rid.clone(), s)),
+            _ => None,
+        })
         .collect();
     for (rid, r) in due {
         finish(actor, &rid, r);
@@ -382,32 +821,42 @@ pub(super) fn check(actor: &mut Actor) {
 }
 
 /// The app is suspended: no session brings a change now, so a run waiting
-/// for one is settled ([`settle`]).
+/// for one is settled ([`settle`]). The people's writes stop before their
+/// next request (`people`).
 pub(super) fn suspended(actor: &mut Actor) {
-    let due: Vec<(String, RoomAction)> = actor
+    let due: Vec<String> = actor
         .rooms
         .actions
         .runs
         .iter()
-        .filter(|(rid, r)| r.confirmed && shown(actor, rid, r.action).is_none())
-        .map(|(rid, r)| (rid.clone(), r.action))
+        .filter_map(|(rid, r)| match &r.work {
+            Work::Room(r) if r.confirmed && shown(actor, rid, &r.action).is_none() => {
+                Some(rid.clone())
+            }
+            _ => None,
+        })
         .collect();
-    for (rid, action) in due {
-        settle(actor, &rid, action);
+    for rid in due {
+        settle(actor, &rid);
     }
 }
 
 /// The workspace is about to be replaced: every caller answers
-/// `NotSignedIn` now; the results of the old workspace are dropped.
+/// `NotSignedIn` now (an invite that sent a request: what it did, stopped
+/// by the sign-out); the results of the old workspace are dropped.
 pub(super) fn workspace_replaced(actor: &mut Actor) {
     let runs = std::mem::take(&mut actor.rooms.actions.runs);
     for (_, run) in runs {
-        let all = run
-            .waiters
-            .into_iter()
-            .chain(run.queued.into_iter().map(|a| a.reply));
-        for w in all.collect::<Vec<_>>() {
-            answer(actor, w, Err(FfiError::NotSignedIn));
+        match run.work {
+            Work::Room(room) => {
+                for w in room.waiters {
+                    answer(actor, w, Err(FfiError::NotSignedIn));
+                }
+            }
+            Work::People(running) => people::signed_out(actor, running),
+        }
+        for a in run.queued {
+            refuse(actor, a.job, FfiError::NotSignedIn);
         }
     }
 }
@@ -464,18 +913,21 @@ mod tests {
         action: RoomAction,
     ) -> tokio::sync::oneshot::Receiver<Result<(), FfiError>> {
         let (reply, rx) = tokio::sync::oneshot::channel();
-        let before = actor.ws.subscription(rid).and_then(|s| s.updated_at);
+        let before = Before::of(&actor.ws, rid);
         actor.rooms.actions.next += 1;
         let seq = actor.rooms.actions.next;
         actor.rooms.actions.runs.insert(
             rid.into(),
             Run {
                 seq,
-                action,
-                before,
-                waiters: vec![reply],
-                confirmed: false,
-                timer: None,
+                work: Work::Room(RoomRun {
+                    action: Act::Core(action),
+                    before,
+                    waiters: vec![reply],
+                    confirmed: false,
+                    timer: None,
+                    refused: None,
+                }),
                 queued: VecDeque::new(),
             },
         );
@@ -646,8 +1098,10 @@ mod tests {
             .queued
             .push_back(Asked {
                 handle: 7,
-                action: RoomAction::Hide,
-                reply,
+                job: Job::Room {
+                    action: RoomAction::Hide,
+                    reply,
+                },
             });
         actor
             .ws
@@ -684,28 +1138,37 @@ mod tests {
             details: None,
         };
         assert_eq!(
-            failure(RoomAction::Hide, &api("error-room-already-hidden")),
+            failure(
+                &Act::Core(RoomAction::Hide),
+                &api("error-room-already-hidden")
+            ),
             None
         );
         assert_eq!(
-            failure(RoomAction::Leave, &api("error-user-not-in-room")),
+            failure(
+                &Act::Core(RoomAction::Leave),
+                &api("error-user-not-in-room")
+            ),
             None
         );
         assert_eq!(
-            failure(RoomAction::Leave, &api("error-you-are-last-owner")),
+            failure(
+                &Act::Core(RoomAction::Leave),
+                &api("error-you-are-last-owner")
+            ),
             Some(FfiError::Refused {
                 refusal: Refusal::LastOwner
             })
         );
         assert_eq!(
-            failure(RoomAction::Leave, &api("error-not-allowed")),
+            failure(&Act::Core(RoomAction::Leave), &api("error-not-allowed")),
             Some(FfiError::Refused {
                 refusal: Refusal::NotAllowed
             })
         );
         assert_eq!(
             failure(
-                RoomAction::Favorite(true),
+                &Act::Core(RoomAction::Favorite(true)),
                 &api("error-invalid-subscription")
             ),
             Some(FfiError::Refused {
@@ -713,18 +1176,18 @@ mod tests {
             })
         );
         assert_eq!(
-            failure(RoomAction::Leave, &api("error-room-archived")),
+            failure(&Act::Core(RoomAction::Leave), &api("error-room-archived")),
             Some(FfiError::Refused {
                 refusal: Refusal::NotAllowed
             })
         );
         assert_eq!(
-            failure(RoomAction::Hide, &api("error-room-not-found")),
+            failure(&Act::Core(RoomAction::Hide), &api("error-room-not-found")),
             Some(FfiError::UnknownRoom)
         );
         assert_eq!(
             failure(
-                RoomAction::Favorite(false),
+                &Act::Core(RoomAction::Favorite(false)),
                 &api("error-room-already-hidden")
             ),
             Some(FfiError::Refused {

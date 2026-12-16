@@ -1,0 +1,1 @@
+{"success":false,"error":"bad!name is not a valid room name. [error-invalid-room-name]","errorType":"error-invalid-room-name","details":{"function":"RocketChat.getValidRoomName","channel_name":"bad!name"}}

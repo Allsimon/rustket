@@ -3255,3 +3255,258 @@ fn live_message_search() {
     search.detach();
     assert_eq!(logout(&alice), Ok(()));
 }
+
+/// A room's people on the dev server, as alice in a channel of her own
+/// (named `f11-`, deleted at the end; its invite link removed by an admin,
+/// since the server keeps it and alice may not remove it): bob added
+/// (a name the server does not know refused by itself), made moderator,
+/// muted, unmuted, ignored and no longer ignored, removed, each seen on his
+/// card or in the members; the room's invite link made.
+#[test]
+fn live_room_people() {
+    use rustket_ffi::{
+        IgnoreAction, MemberAction, MembersQuery, MuteAction, Refusal, RoleAction, RoomKind,
+        UserCard,
+    };
+    let Some(server) = server() else { return };
+    let suffix = rocketchat::ids::random_id_len(10).to_lowercase();
+    let alice_rest = Rest::login(&server, "alice");
+    let name = format!("f11-{suffix}");
+    let created = block(
+        "channels.create",
+        alice_rest
+            .0
+            .channels_create(&rocketchat::rest::CreateRoom::new(name.clone())),
+    )
+    .unwrap_or_else(|e| panic!("channels.create: {e}"));
+    let room = alice_rest.guard(created.id, name);
+    let _links = InviteSweep {
+        server: server.clone(),
+        rid: room.rid.clone(),
+    };
+    let device = Device::new(&server, "live-room-people");
+    let (alice, _rec) = device.signed_in("alice");
+    let (alice_room, obs) = open(&alice, &room.rid);
+    wait_timeline(&obs, "the room's state", |t| {
+        t.header.kind == RoomKind::Channel
+    });
+    let r = alice_room.clone();
+    let d = call("details", async move { r.details().await }).unwrap();
+    assert!(d.actions.invite && d.actions.invite_link, "{:?}", d.actions);
+
+    let (r, names) = (
+        alice_room.clone(),
+        vec!["bob".to_owned(), format!("nobody-f11-{suffix}")],
+    );
+    let out = call("invite", async move { r.invite(names).await }).unwrap();
+    assert_eq!(out.added, ["bob"]);
+    assert_eq!(out.failed.len(), 1);
+    assert_eq!(out.failed[0].refusal, Refusal::UnknownUser);
+    assert!(out.stopped.is_none());
+
+    let card = |who: UserRef| -> UserCard {
+        let (a, rid) = (alice.clone(), room.rid.clone());
+        call(
+            "user_card",
+            async move { a.user_card(who, Some(rid)).await },
+        )
+        .unwrap()
+    };
+    let bob = card(UserRef::Username {
+        username: "bob".into(),
+    });
+    let bob_card = || {
+        card(UserRef::Id {
+            user_id: bob.user_id.clone(),
+        })
+    };
+    let member = bob.member.expect("bob's actions");
+    assert_eq!(member.moderator, RoleAction::Set);
+    assert_eq!(member.mute, MuteAction::Mute);
+    assert!(member.remove);
+    let act = |action: MemberAction| {
+        let (r, id) = (alice_room.clone(), bob.user_id.clone());
+        call("member_action", async move {
+            r.member_action(id, "bob".into(), action).await
+        })
+    };
+
+    assert_eq!(act(MemberAction::SetModerator), Ok(()));
+    let after = bob_card();
+    assert_eq!(after.room_roles, Some(vec!["moderator".to_owned()]));
+    assert_eq!(after.member.unwrap().moderator, RoleAction::Remove);
+    assert_eq!(
+        act(MemberAction::SetModerator),
+        Err(FfiError::Refused {
+            refusal: Refusal::NoChange
+        })
+    );
+
+    // Each answers once the account's copy shows it: the card read once.
+    let mute = || bob_card().member.map(|m| (m.mute, m.ignore));
+    assert_eq!(act(MemberAction::Mute), Ok(()));
+    assert_eq!(mute(), Some((MuteAction::Unmute, IgnoreAction::Ignore)));
+    assert_eq!(act(MemberAction::Unmute), Ok(()));
+    assert_eq!(mute(), Some((MuteAction::Mute, IgnoreAction::Ignore)));
+    assert_eq!(act(MemberAction::Ignore), Ok(()));
+    assert_eq!(mute(), Some((MuteAction::Mute, IgnoreAction::Unignore)));
+    assert_eq!(act(MemberAction::Unignore), Ok(()));
+    assert_eq!(mute(), Some((MuteAction::Mute, IgnoreAction::Ignore)));
+
+    assert_eq!(act(MemberAction::Remove), Ok(()));
+    let r = alice_room.clone();
+    let query = MembersQuery {
+        text: String::new(),
+        online_only: false,
+        offset: 0,
+    };
+    let page = call("members", async move { r.members(query).await }).unwrap();
+    let names: Vec<&str> = page.rows.iter().map(|m| m.username.as_str()).collect();
+    assert_eq!(names, ["alice"]);
+    assert_eq!(
+        act(MemberAction::Mute),
+        Err(FfiError::Refused {
+            refusal: Refusal::NotInRoom
+        })
+    );
+
+    let r = alice_room.clone();
+    let link = call("invite_link", async move { r.invite_link().await }).unwrap();
+    assert!(
+        link.url.starts_with("https://") || link.url.starts_with(&server),
+        "the link is no address this app passes on"
+    );
+    assert!(link.expires_ms.is_some());
+    assert_eq!(link.uses_left, None);
+    alice_room.detach();
+    assert_eq!(logout(&alice), Ok(()));
+}
+
+/// A room's settings on the dev server, as alice in a channel of her own
+/// (named `f11-`): its topic and description changed, made private (its
+/// handle goes on and gets a new message), made read-only, archived (not
+/// unarchived: `unarchive-room` is an administrator's by default, so the
+/// facade refuses it without a request), each seen in `settings` or
+/// `details` when the call returns; then deleted, archived, through
+/// `Room.delete`, which ends the handle once.
+#[test]
+fn live_room_settings() {
+    use rustket_ffi::{ArchiveAction, RoomClosedReason, RoomKind, RoomSettingsChanges};
+    let Some(server) = server() else { return };
+    let suffix = rocketchat::ids::random_id_len(10).to_lowercase();
+    let alice_rest = Rest::login(&server, "alice");
+    let name = format!("f11-{suffix}");
+    let created = block(
+        "channels.create",
+        alice_rest
+            .0
+            .channels_create(&rocketchat::rest::CreateRoom::new(name.clone())),
+    )
+    .unwrap_or_else(|e| panic!("channels.create: {e}"));
+    // Deletes the room when the test fails before its own delete.
+    let guard = alice_rest.guard(created.id, name.clone());
+    let rid = guard.rid.clone();
+    let device = Device::new(&server, "live-room-settings");
+    let (alice, _rec) = device.signed_in("alice");
+    let (room, obs) = open(&alice, &rid);
+    wait_timeline(&obs, "the room's state", |t| {
+        t.header.kind == RoomKind::Channel
+    });
+    let details = || {
+        let r = room.clone();
+        call("details", async move { r.details().await }).unwrap()
+    };
+    let settings = || {
+        let r = room.clone();
+        call("settings", async move { r.settings().await }).unwrap()
+    };
+    let save = |changes: RoomSettingsChanges| {
+        let r = room.clone();
+        call(
+            "save_settings",
+            async move { r.save_settings(changes).await },
+        )
+    };
+    let archive = |on: bool| {
+        let r = room.clone();
+        call("set_archived", async move { r.set_archived(on).await })
+    };
+    let a = details().actions;
+    assert!(a.edit && a.delete, "{a:?}");
+    assert_eq!(a.archive, ArchiveAction::Archive);
+    let s = settings();
+    assert_eq!(s.name, name);
+    assert!(!s.private && !s.read_only);
+    assert!(
+        !s.locks.topic && !s.locks.private && !s.locks.read_only,
+        "{:?}",
+        s.locks
+    );
+
+    assert_eq!(
+        save(RoomSettingsChanges {
+            topic: Some("f11 topic".into()),
+            description: Some("f11 line one\nline two".into()),
+            ..Default::default()
+        }),
+        Ok(())
+    );
+    let s = settings();
+    assert_eq!(s.topic, "f11 topic");
+    assert_eq!(s.description, "f11 line one\nline two");
+
+    assert_eq!(
+        save(RoomSettingsChanges {
+            private: Some(true),
+            ..Default::default()
+        }),
+        Ok(())
+    );
+    assert!(settings().private);
+    assert_eq!(details().kind, RoomKind::Private);
+    let word = unique("after-private");
+    alice_rest.post(&rid, &word);
+    wait_timeline(&obs, "a message after the type change", |t| {
+        row_with_text(t, &word).is_some()
+    });
+
+    assert_eq!(
+        save(RoomSettingsChanges {
+            read_only: Some(true),
+            ..Default::default()
+        }),
+        Ok(())
+    );
+    assert!(settings().read_only);
+    assert!(details().read_only);
+
+    assert_eq!(archive(true), Ok(()));
+    let d = details();
+    assert!(d.archived);
+    // `unarchive-room` is an administrator's by default (8.9.1): alice may
+    // not unarchive, and nothing is asked.
+    assert_eq!(d.actions.archive, ArchiveAction::NotOffered);
+    assert_eq!(
+        archive(false),
+        Err(FfiError::Refused {
+            refusal: rustket_ffi::Refusal::NotAllowed
+        })
+    );
+    assert!(obs.closed().is_empty());
+
+    let r = room.clone();
+    assert_eq!(call("delete", async move { r.delete().await }), Ok(()));
+    wait_room(&obs, "the handle ended", |s| {
+        (!s.closed.is_empty()).then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(obs.closed(), vec![RoomClosedReason::Gone]);
+    let r = room.clone();
+    assert_eq!(
+        call("details", async move { r.details().await }),
+        Err(FfiError::UnknownRoom)
+    );
+    // Deleted through the call it tests: nothing left for the guard.
+    std::mem::forget(guard);
+    assert_eq!(logout(&alice), Ok(()));
+}

@@ -9,7 +9,8 @@ use rocketchat::session::log_safe;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum FfiError {
     // Not `message`: in Kotlin that field would clash with Throwable.message.
-    /// A bug or an unexpected answer.
+    /// A bug or an unexpected answer (after a write: one the server may have
+    /// carried out).
     #[error("internal error: {reason}")]
     Internal { reason: String },
     /// The host passed a value the call does not accept.
@@ -25,7 +26,9 @@ pub enum FfiError {
     /// The server address cannot be used.
     #[error("invalid server address: {reason}")]
     InvalidUrl { reason: String },
-    /// The server could not be reached (worth retrying).
+    /// The server could not be reached, or the connection broke off before
+    /// its answer was read whole (worth retrying a read; after a write, the
+    /// write may have happened).
     #[error("network error: {reason}")]
     Network { reason: String },
     /// The server did not answer in time.
@@ -200,14 +203,20 @@ pub enum Refusal {
     /// wrong (`Room.join`; the server's `error-code-required`,
     /// `error-code-invalid`). Sentence: "The code is wrong."
     WrongJoinCode,
-    /// The server knows no user of that name, or does not show them
-    /// (`Account.user_card`; the server's "User not found."). Sentence:
-    /// "This user was not found."
+    /// The server knows no user of that name or id, or does not show them
+    /// (`Account.user_card`, the server's "User not found."; `Room.member_action`
+    /// and a name of `Room.invite`, the server's `error-invalid-user`,
+    /// `error-user-not-found`, `invalid-user`). Sentence: "This user was not
+    /// found."
     UnknownUser,
-    /// The user is the room's last owner and cannot leave it before naming
-    /// another owner (`Room.leave`, `/leave` through `Room.run_command`; the
-    /// server's `error-you-are-last-owner`). Sentence: "You are the last
-    /// owner of this room. Name another owner before leaving it."
+    /// The room would be left without an owner: the user is its last owner
+    /// and leaves it (`Room.leave`, `/leave` through `Room.run_command`; the
+    /// server's `error-you-are-last-owner`), or a member action takes the
+    /// owner role from the room's last owner or removes them
+    /// (`Room.member_action`; `error-remove-last-owner`,
+    /// `error-you-are-last-owner`). Name another owner first. Sentence:
+    /// "The room would be left without an owner." (the guide gives one for
+    /// leaving and one for a member action).
     LastOwner,
     /// `Room.run_command`: the server has no such command (it is not in
     /// `commands.list`; the server's "The command provided does not exist
@@ -219,6 +228,15 @@ pub enum Refusal {
     /// Nothing was run: keep the text. Sentence: "This command cannot be
     /// run in this app yet."
     AppCommand,
+    /// The person is not a member of the room (`Room.member_action`; the
+    /// server's `error-user-not-in-room`): they left or were removed
+    /// meanwhile. Sentence: "This user is not a member of this room."
+    NotInRoom,
+    /// `Room.member_action`: the member has the role already, or has not
+    /// the role being taken away (the server's `error-user-already-owner`,
+    /// `error-user-not-moderator`, …): nothing changed. Read the card again.
+    /// Sentence: "Nothing changed: the member's roles are already so."
+    NoChange,
     /// Another refusal of the server, without a kind of its own.
     Other,
 }
@@ -500,7 +518,12 @@ impl From<&rocketchat::Error> for FfiError {
             E::Url(m) => Self::InvalidUrl {
                 reason: log_safe(m),
             },
-            E::Http(_) if e.is_transient() => Self::Network {
+            // A transport failure; also an answer whose body broke off while
+            // it was read (its connection dropped after the headers): the
+            // core does not retry that one, but it is the network's all the
+            // same. An answer read whole that does not parse is `Json`
+            // (`Internal` below).
+            E::Http(h) if e.is_transient() || h.is_body() || h.is_decode() => Self::Network {
                 reason: crate::logging::redact_urls(&log_safe(e)).into_owned(),
             },
             E::Status { status: 404, .. } => Self::NotRocketChat,
@@ -527,6 +550,14 @@ impl From<rocketchat::Error> for FfiError {
     fn from(e: rocketchat::Error) -> Self {
         Self::from(&e)
     }
+}
+
+/// Whether `e` is a connection that could not be made: nothing was sent, so
+/// a write did not happen and may be asked again (`NotConnected`). Any other
+/// transport failure (a timeout, also one while connecting, or a failure
+/// after the request was written) leaves the outcome of a write unknown.
+pub(crate) fn never_sent(e: &rocketchat::Error) -> bool {
+    matches!(e, rocketchat::Error::Http(h) if h.is_connect() && !h.is_timeout())
 }
 
 /// The prefix of the server's answer to a request without a valid session

@@ -562,8 +562,9 @@ fn cancelled_and_failed_transfers_leave_nothing() {
         None,
     )
     .unwrap_err();
-    // `fetch_asset`'s mapping: a body cut short is `Internal` ("the
-    // download failed"), a transport error `Network`.
+    // `fetch_asset`'s mapping: a body cut short, like a transport error, is
+    // `Network` ("the download failed"); an answer not understood would be
+    // `Internal`.
     assert!(
         matches!(e, FfiError::Internal { .. } | FfiError::Network { .. }),
         "{e:?}"

@@ -679,7 +679,11 @@ fn switch_turned_off_stops_the_message_search() {
 /// card and the three room actions answer `CleartextNotAllowed` and send
 /// nothing. Seen to catch: the check of `details::checks` removed, the one
 /// of `room_actions::step` and the card's (the reviewer's mutants M24, M46,
-/// M47). `Room.suggest` too: with `ask_server` refused, without it the
+/// M47), and the people's writes (`member_action`, `invite`, `invite_link`:
+/// the check of `people::checks` removed), and the room's administration
+/// (`save_settings`, `set_archived`, `delete`: the check of
+/// `room_actions::step`; the read of the room after a refused save of
+/// several fields: the check of `room_actions::reread`). `Room.suggest` too: with `ask_server` refused, without it the
 /// account's own answer with nothing loaded (`pending` false: the server
 /// cannot be asked); seen to catch the checks of `suggest::client` and
 /// `suggest::asking_client` removed (the members' load and the query went
@@ -696,10 +700,21 @@ fn switch_turned_off_stops_the_room_details() {
     }
     let mock = MockRc::start();
     let _rooms = RoomsMock::install(&mock);
-    let list: Vec<serde_json::Value> = ["leave-c", "leave-p", "view-c-room", "view-d-room"]
-        .into_iter()
-        .map(|id| json!({"_id": id, "roles": ["admin", "user"], "_updatedAt": iso(T0)}))
-        .collect();
+    let list: Vec<serde_json::Value> = [
+        "leave-c",
+        "leave-p",
+        "view-c-room",
+        "view-d-room",
+        "set-moderator",
+        "add-user-to-joined-room",
+        "create-invite-links",
+        "edit-room",
+        "archive-room",
+        "delete-c",
+    ]
+    .into_iter()
+    .map(|id| json!({"_id": id, "roles": ["admin", "user"], "_updatedAt": iso(T0)}))
+    .collect();
     mock.route(
         "GET",
         "/api/v1/permissions.listAll",
@@ -720,7 +735,39 @@ fn switch_turned_off_stops_the_room_details() {
     obs.wait_timeline("the first page", first_page);
     routes.members.push(page("members", Vec::new()));
     assert!(members(&room, "", false, 0).is_ok());
+    // A save of two fields whose refusal comes after the switch was turned
+    // off: answered as it is, the room not read (`room_actions::reread`).
+    let gate = support::mock_rc::Gate::new();
+    mock.route(
+        "POST",
+        "/api/v1/rooms.saveRoomSettings",
+        Reply::json(
+            400,
+            json!({"success": false, "errorType": "error-action-not-allowed", "error": "x"}),
+        )
+        .held(&gate),
+    );
+    let r = room.clone();
+    let saving = std::thread::spawn(move || {
+        call("save_settings", async move {
+            let changes = rustket_ffi::RoomSettingsChanges {
+                topic: Some("two".into()),
+                description: Some("fields".into()),
+                ..Default::default()
+            };
+            r.save_settings(changes).await
+        })
+    });
+    mock.wait_request(|r| r.is("POST", "/api/v1/rooms.saveRoomSettings"));
     rk.set_allow_cleartext(false);
+    gate.open();
+    assert_eq!(
+        join_within(saving),
+        Err(FfiError::Refused {
+            refusal: rustket_ffi::Refusal::NotAllowed
+        })
+    );
+    assert!(mock.requests_to("GET", "/api/v1/rooms.info").is_empty());
     let before = mock.requests().len();
     let refused = |r: Result<(), FfiError>, what: &str| {
         assert!(
@@ -741,6 +788,46 @@ fn switch_turned_off_stops_the_room_details() {
     refused(set_favorite(&room, true), "set_favorite");
     refused(hide(&room), "hide");
     refused(leave(&room), "leave");
+    let r = room.clone();
+    refused(
+        call("member_action", async move {
+            r.member_action(
+                "u-bob".into(),
+                "bob".into(),
+                rustket_ffi::MemberAction::SetModerator,
+            )
+            .await
+        }),
+        "member_action",
+    );
+    let r = room.clone();
+    refused(
+        call("invite", async move { r.invite(vec!["bob".into()]).await }).map(|_| ()),
+        "invite",
+    );
+    let r = room.clone();
+    refused(
+        call("invite_link", async move { r.invite_link().await }).map(|_| ()),
+        "invite_link",
+    );
+    let r = room.clone();
+    refused(
+        call("save_settings", async move {
+            let changes = rustket_ffi::RoomSettingsChanges {
+                topic: Some("a new topic".into()),
+                ..Default::default()
+            };
+            r.save_settings(changes).await
+        }),
+        "save_settings",
+    );
+    let r = room.clone();
+    refused(
+        call("set_archived", async move { r.set_archived(true).await }),
+        "set_archived",
+    );
+    let r = room.clone();
+    refused(call("delete", async move { r.delete().await }), "delete");
     let r = room.clone();
     let asked = call(
         "suggest",
@@ -768,5 +855,66 @@ fn switch_turned_off_stops_the_room_details() {
         .filter(|p| !p.contains("subscriptions.read"))
         .collect();
     assert!(sent.is_empty(), "{sent:?}");
+    room.detach();
+}
+
+/// The rule is asked again before each later name of an invite: with the
+/// switch turned off while the first name's request runs (a session
+/// elsewhere), the invite stops `CleartextNotAllowed` before the second
+/// name, which is not asked.
+#[cfg(unix)]
+#[test]
+fn switch_turned_off_stops_an_invite_before_its_next_name() {
+    use serde_json::json;
+    use support::rooms::{MAIN, RoomRec, RoomsMock, T0, first_page, iso, open};
+
+    if proxied() || any_proxy() {
+        return;
+    }
+    let mock = MockRc::start();
+    let _rooms = RoomsMock::install(&mock);
+    let list: Vec<serde_json::Value> = ["view-c-room", "add-user-to-joined-room"]
+        .into_iter()
+        .map(|id| json!({"_id": id, "roles": ["admin", "user"], "_updatedAt": iso(T0)}))
+        .collect();
+    mock.route(
+        "GET",
+        "/api/v1/permissions.listAll",
+        Reply::json(200, json!({"update": list, "remove": [], "success": true})),
+    );
+    let gate = support::mock_rc::Gate::new();
+    mock.route(
+        "POST",
+        "/api/v1/channels.invite",
+        Reply::json(200, json!({"success": true})).held(&gate),
+    );
+    let rk = start(&dirs("ct-invite"));
+    rk.set_allow_cleartext(true);
+    let account = rk
+        .add_server(probe(&rk, elsewhere(&mock)).unwrap())
+        .unwrap();
+    let rec = Recorder::new();
+    account.set_observer(Some(rec.clone()));
+    sign_in(&account, &rec);
+    let obs = RoomRec::new();
+    let room = open(&account, MAIN, &obs).unwrap();
+    obs.wait_timeline("the first page", first_page);
+    let r = room.clone();
+    let inviting = std::thread::spawn(move || {
+        call("invite", async move {
+            r.invite(vec!["carol".into(), "dave".into()]).await
+        })
+    });
+    mock.wait_request(|r| r.is("POST", "/api/v1/channels.invite"));
+    rk.set_allow_cleartext(false);
+    gate.open();
+    let out = join_within(inviting).unwrap();
+    assert_eq!(out.added, ["carol"]);
+    assert!(out.failed.is_empty());
+    let stop = out.stopped.unwrap();
+    assert_eq!(stop.error.kind, ErrorKind::CleartextNotAllowed);
+    assert_eq!(stop.unsure, None);
+    assert_eq!(stop.not_tried, ["dave"]);
+    assert_eq!(mock.requests_to("POST", "/api/v1/channels.invite").len(), 1);
     room.detach();
 }

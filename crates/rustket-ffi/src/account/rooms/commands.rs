@@ -301,7 +301,7 @@ pub(super) fn done(actor: &mut Actor, done: CommandDone) {
 fn failure(e: &rocketchat::Error) -> FfiError {
     let refused = |refusal| FfiError::Refused { refusal };
     match e {
-        rocketchat::Error::Http(h) if h.is_connect() && !h.is_timeout() => FfiError::NotConnected,
+        e if crate::error::never_sent(e) => FfiError::NotConnected,
         rocketchat::Error::Api { status, .. } if *status < 500 => {
             match e.api_error_code().map(str::trim) {
                 Some(UNKNOWN) => refused(Refusal::UnknownCommand),
