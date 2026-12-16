@@ -2460,7 +2460,13 @@ queue of `room_actions.rs`, records in `dto/people.rs`.
   `uses_left` `None` without a limit. The link lets anyone join the room:
   it is a capability. It never reaches a log line, an error text, a
   snapshot or a `Debug` output (`InviteLink`'s prints none); show it, copy
-  it, share it only on the user's action. `url` is at most 8 KiB and is
+  it, share it only on the user's action. The record the bindings generate
+  is another matter: a Kotlin data class and a Swift struct print every
+  field (`toString`, `description`), so a host never prints, logs or
+  interpolates an `InviteLink` (the Android app turns it at once into a
+  type of its own that prints no address), and the same holds for the
+  records that carry a room's texts or people's names (`RoomSettings`,
+  `RoomSettingsChanges`, `InviteOutcome`, `UserCard`). `url` is at most 8 KiB and is
   either `https://` or on the account's own server address (the server's
   own fallback, `Site_Url` plain HTTP), written out as the facade parsed
   and checked it (a `\` read as `/`, so that another parser, Android's
@@ -5132,7 +5138,16 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
 
 ## Open items and unverified points
 
-- Settings slice: the Android and iOS apps use none of it yet. Not there:
+- People slice: the iOS app uses none of it yet. `UserCard.member` is made
+  from the viewer's permissions and the person's roles and does not look
+  at membership: the card of somebody who is no longer in the room still
+  carries the actions (a tap answers `NotInRoom`; the Android app drops
+  them after a removal of its own). The dev server runs with the REST rate
+  limiter off (`API_Enable_Rate_Limiter` in `dev/docker-compose.yml`), so
+  an invite's `RateLimited` stop and its `not_tried` list are seen only
+  against the mock server; no device has shown them.
+- Settings slice: the iOS app uses none of it yet. `SettingLocks` says
+  that a field is locked, not why. Not there:
   the room's retention policy, its join code (password), end-to-end
   encryption on or off, converting a channel to a team or a team back,
   the members of a team (adding rooms to it, moving one out), banning a
