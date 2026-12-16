@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use rocketchat::models::{Message as RcMessage, SearchProvider};
 use rustket_core::Workspace;
+pub use rustket_core::search::Provider;
 use rustket_core::search::{Has, Pacing, SearchQuery, SearchRun, Target, parse_date};
 
 use crate::error::Failure;
@@ -65,59 +66,6 @@ impl SearchState {
     /// Aborts the requests of every run but `keep`.
     pub fn abort_except(&mut self, keep: &[u64]) {
         self.requests.retain(|(run, _), _| keep.contains(run));
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub enum Provider {
-    #[default]
-    Unknown,
-    /// The lookup is running; `failures`: lookups failed in a row before
-    /// it (a retry keeps counting for the back-off).
-    Loading {
-        failures: u32,
-    },
-    Known(Option<SearchProvider>),
-    /// `rocketchatSearch.getProvider` failed (`failures` times in a row):
-    /// `chat.search` per room meanwhile, asked again from `retry_at`.
-    Failed {
-        failures: u32,
-        retry_at: Instant,
-    },
-}
-
-impl Provider {
-    /// The lookup should be (re)started at `now`.
-    pub fn due(&self, now: Instant) -> bool {
-        match self {
-            Provider::Unknown => true,
-            Provider::Failed { retry_at, .. } => *retry_at <= now,
-            Provider::Loading { .. } | Provider::Known(_) => false,
-        }
-    }
-
-    /// The state while a lookup started from this one runs.
-    pub fn loading(&self) -> Provider {
-        let failures = match self {
-            Provider::Failed { failures, .. } | Provider::Loading { failures } => *failures,
-            Provider::Unknown | Provider::Known(_) => 0,
-        };
-        Provider::Loading { failures }
-    }
-
-    /// The state after a failed lookup: retried after a back-off (30 s
-    /// doubling up to 10 min), or the server's rate-limit wait if longer.
-    pub fn failed(&self, now: Instant, wait: Option<Duration>) -> Provider {
-        let failures = match self {
-            Provider::Failed { failures, .. } | Provider::Loading { failures } => failures + 1,
-            Provider::Unknown | Provider::Known(_) => 1,
-        };
-        let backoff = Duration::from_secs(30u64 << failures.saturating_sub(1).min(5))
-            .min(Duration::from_secs(600));
-        Provider::Failed {
-            failures,
-            retry_at: now + wait.map_or(backoff, |w| w.max(backoff)),
-        }
     }
 }
 
@@ -492,9 +440,7 @@ impl SearchView {
 
 /// Notes on `run` what a failed request of it says to the user.
 pub fn note_failure(run: &mut SearchRun, f: &Failure) {
-    if matches!(f.error(), rocketchat::Error::BodyTooLarge) {
-        run.too_large = true;
-    }
+    rustket_core::search::note_failure(run, f.error());
 }
 
 /// What a stopped run says: its status line and the body of its empty

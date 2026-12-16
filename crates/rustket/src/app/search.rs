@@ -11,8 +11,7 @@ use iced::{Element, Task};
 use rocketchat::models::Message as RcMessage;
 use rustket_core::ServerId;
 use rustket_core::search::{
-    Backend, GLOBAL_LIMIT, LocalMatcher, MatchCtx, Next, PER_ROOM_LIMIT, Pacing, SearchRun, Target,
-    resolve_rooms, rooms_to_search,
+    Backend, LocalMatcher, MatchCtx, Next, Pacing, RunPlan, backend, fetch,
 };
 use rustket_core::workspace::ConnectionState;
 
@@ -24,22 +23,6 @@ use crate::workspace::{MainView, ServerState};
 
 fn online(s: &ServerState) -> bool {
     s.session.is_some() && *s.workspace.connection() == ConnectionState::Connected
-}
-
-/// The backend for the provider the server reported (`None`: not known
-/// yet).
-fn backend(p: &Provider) -> Option<Backend> {
-    match p {
-        Provider::Known(Some(p)) if p.global_search() => Some(Backend::Global),
-        Provider::Known(Some(p)) if p.is_default() => Some(Backend::Provider),
-        // Another provider, none, or the lookup failed (asked again
-        // later): `chat.search` parses the default operators whatever is
-        // active.
-        // A retry after a failure keeps to `chat.search` meanwhile.
-        Provider::Known(_) | Provider::Failed { .. } => Some(Backend::ChatSearch),
-        Provider::Loading { failures } if *failures > 0 => Some(Backend::ChatSearch),
-        Provider::Unknown | Provider::Loading { .. } => None,
-    }
 }
 
 impl App {
@@ -252,21 +235,7 @@ impl App {
         s.search.next_run += 1;
         s.search.timer = None;
         let ws = &s.workspace;
-        let only = (!q.rooms.is_empty()).then(|| resolve_rooms(ws, &q.rooms));
-        let (plain, encrypted) = rooms_to_search(ws, only.as_ref());
-        // A regex the server cannot run finds nothing there: not asked.
-        let (plain, rooms_only) = if q.regex_unsupported() {
-            (Vec::new(), true)
-        } else {
-            (plain, only.is_some())
-        };
-        let mut run = SearchRun::deferred(
-            id,
-            q.server_query_as(ws.username()),
-            plain,
-            encrypted.len(),
-            rooms_only,
-        );
+        let (mut run, only) = RunPlan::new(ws, &q).into_run(id);
         if let Some(b) = backend {
             run.start_server(b);
         }
@@ -384,21 +353,7 @@ impl App {
                     let t2 = target.clone();
                     let key = (id, target.clone());
                     let (task, handle) = Task::perform(
-                        async move {
-                            match (&t2, b) {
-                                (Target::All, _) => {
-                                    rest.provider_search(&q, None, GLOBAL_LIMIT).await
-                                }
-                                (Target::Room(r), Backend::ChatSearch) => {
-                                    rest.search_messages(r, &q, 0, u64::from(PER_ROOM_LIMIT))
-                                        .await
-                                }
-                                (Target::Room(r), _) => {
-                                    rest.provider_search(&q, Some(r), PER_ROOM_LIMIT).await
-                                }
-                            }
-                            .map_err(Failure::from)
-                        },
+                        async move { fetch(&rest, b, &t2, &q).await.map_err(Failure::from) },
                         move |res| {
                             Message::Search(
                                 tsid.clone(),

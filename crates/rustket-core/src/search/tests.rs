@@ -489,3 +489,121 @@ fn day_bounds_follow_the_server() {
         )
     );
 }
+
+#[test]
+fn provider_lookup_is_retried_after_a_failure() {
+    let t0 = std::time::Instant::now();
+    // The app's sequence: Loading while a lookup runs, then its failure.
+    let failed = Provider::Unknown.loading().failed(t0, None);
+    assert!(!failed.due(t0));
+    assert!(failed.due(t0 + Duration::from_secs(30)));
+    let retry = failed.loading();
+    assert!(!retry.due(t0));
+    // The back-off doubles across the Loading state of the retry.
+    let t1 = t0 + Duration::from_secs(30);
+    let again = retry.failed(t1, None);
+    assert_eq!(
+        again,
+        Provider::Failed {
+            failures: 2,
+            retry_at: t1 + Duration::from_secs(60)
+        }
+    );
+    assert!(!again.due(t1 + Duration::from_secs(30)));
+    assert!(again.due(t1 + Duration::from_secs(60)));
+    // Capped at 10 minutes.
+    let mut p = again;
+    for _ in 0..10 {
+        p = p.loading().failed(t1, None);
+    }
+    assert!(!p.due(t1 + Duration::from_secs(599)));
+    assert!(p.due(t1 + Duration::from_secs(600)));
+    // A success starts counting anew.
+    assert_eq!(
+        Provider::Known(None).loading(),
+        Provider::Loading { failures: 0 }
+    );
+    // A rate limit's wait, when longer.
+    let limited = Provider::Unknown.failed(t0, Some(Duration::from_secs(90)));
+    assert!(!limited.due(t0 + Duration::from_secs(60)));
+    assert!(Provider::Unknown.due(t0) && !Provider::Unknown.loading().due(t0));
+}
+
+#[test]
+fn backend_follows_the_provider() {
+    use rocketchat::models::{DEFAULT_SEARCH_PROVIDER, SearchProvider, SearchProviderSettings};
+    let provider = |key: &str, global| {
+        Provider::Known(Some(SearchProvider {
+            key: key.into(),
+            settings: SearchProviderSettings {
+                global_search_enabled: global,
+                page_size: None,
+            },
+        }))
+    };
+    let t0 = Instant::now();
+    assert_eq!(backend(&Provider::Unknown), None);
+    assert_eq!(backend(&Provider::Unknown.loading()), None);
+    assert_eq!(
+        backend(&provider(DEFAULT_SEARCH_PROVIDER, true)),
+        Some(Backend::Global)
+    );
+    assert_eq!(
+        backend(&provider(DEFAULT_SEARCH_PROVIDER, false)),
+        Some(Backend::Provider)
+    );
+    assert_eq!(
+        backend(&provider("chatpalProvider", true)),
+        Some(Backend::ChatSearch)
+    );
+    assert_eq!(backend(&Provider::Known(None)), Some(Backend::ChatSearch));
+    // A failed lookup and its retry keep to `chat.search`.
+    let failed = Provider::Unknown.loading().failed(t0, None);
+    assert_eq!(backend(&failed), Some(Backend::ChatSearch));
+    assert_eq!(backend(&failed.loading()), Some(Backend::ChatSearch));
+}
+
+#[test]
+fn run_plan_of_a_query() {
+    let ws = ws_with(vec![
+        (sub("a", "alpha", RoomType::Channel), Some(10), false),
+        (sub("b", "beta", RoomType::Private), Some(30), false),
+        (sub("c", "secret", RoomType::Private), Some(20), true),
+    ]);
+    let plan = server::RunPlan::new(&ws, &SearchQuery::parse("from:me deploy"));
+    assert_eq!(plan.only, None);
+    assert_eq!(plan.rooms, ["b", "a"]);
+    assert_eq!(plan.encrypted, 1);
+    assert!(!plan.rooms_only);
+    assert_eq!(plan.server_query, "from:me deploy");
+    let (mut run, only) = plan.into_run(4);
+    assert_eq!((run.id, only), (4, None));
+    assert!(run.awaiting_backend());
+    run.start_server(Backend::Global);
+    assert_eq!(run.progress(), (0, 1));
+    // `in:` keeps to its rooms, one by one.
+    let plan = server::RunPlan::new(&ws, &SearchQuery::parse("in:#alpha in:secret x"));
+    assert_eq!(plan.rooms, ["a"]);
+    assert_eq!(plan.encrypted, 1);
+    assert!(plan.rooms_only);
+    let (mut run, only) = plan.into_run(5);
+    assert_eq!(only, Some(HashSet::from(["a".to_owned(), "c".to_owned()])));
+    run.start_server(Backend::Global);
+    assert_eq!(run.backend, Backend::Provider);
+    assert_eq!(run.progress(), (0, 1));
+    // A regex the server cannot run: nothing asked.
+    let plan = server::RunPlan::new(&ws, &SearchQuery::parse("/usr/bin/"));
+    assert!(plan.rooms.is_empty() && plan.rooms_only);
+    let (mut run, _) = plan.into_run(6);
+    run.start_server(Backend::Global);
+    assert!(run.is_finished());
+}
+
+#[test]
+fn an_answer_too_large_is_noted() {
+    let mut run = SearchRun::new(1, "q".into(), Backend::Global, Vec::new(), 0, false);
+    note_failure(&mut run, &rocketchat::Error::Refused);
+    assert!(!run.too_large);
+    note_failure(&mut run, &rocketchat::Error::BodyTooLarge);
+    assert!(run.too_large);
+}
