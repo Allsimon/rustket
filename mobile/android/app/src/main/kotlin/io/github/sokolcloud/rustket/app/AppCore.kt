@@ -18,10 +18,13 @@ import io.github.sokolcloud.rustket.ffi.SearchHit
 import io.github.sokolcloud.rustket.ffi.ServerCandidate
 import io.github.sokolcloud.rustket.ffi.SyncStatus
 import io.github.sokolcloud.rustket.ffi.TransferListener
+import io.github.sokolcloud.rustket.ffi.UserRef
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -41,6 +44,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -270,8 +274,20 @@ class AppCore(
     private val targetSessionFlow = MutableStateFlow<TargetSession?>(null)
     private val directoryFlow = MutableStateFlow<DirectoryModel?>(null)
     private val messageSearchFlow = MutableStateFlow<MessageSearch?>(null)
-    /** The text the next search of [NavState.search] starts with ([restoreNav]). */
-    @Volatile private var searchStart: Pair<OpenRoom, String>? = null
+    /** The searches of the rooms on the stack ([NavState.search] and the layers' under it), by room. */
+    private val searchModels = HashMap<OpenRoom, MessageSearch>()
+    /** The texts the searches of the rooms restored after a process death start with ([restoreNav]). */
+    private val searchStart = HashMap<OpenRoom, String>()
+    private val panelFlow = MutableStateFlow<Map<PanelKey, PanelModel>>(emptyMap())
+    /** Rooms the user is leaving: their end is said by the action ("You left the room"), not as a room that went away. */
+    private val leaving = HashSet<OpenRoom>()
+    /** The rooms' actions under way (one at a time per room, whichever screen started it). */
+    private val roomActions = RoomActionGate()
+    private val roomSheetFlow = MutableStateFlow<RoomSheet?>(null)
+    /** The user's card open as a sheet ([openCard]). */
+    private val cardFlow = MutableStateFlow<UserCardModel?>(null)
+    /** The partners' cards on the details of one-to-one direct messages, by room; under their own lock. */
+    private val partnerCards = HashMap<OpenRoom, UserCardModel>()
     private val newFlow = MutableStateFlow<NewScreen?>(null)
     /** The fields the next form of [NavState.create] starts with ([restoreNav]). */
     @Volatile private var formStart: Pair<OpenNew, FormFields>? = null
@@ -357,6 +373,19 @@ class AppCore(
      */
     val messageSearch: StateFlow<MessageSearch?> = messageSearchFlow.asStateFlow()
 
+    /**
+     * The models of the screens over the rooms of the stack ([NavState.panels] and the layers'
+     * under it): kept while their screen is on the navigation (a rotation, a message shown in the
+     * room, another room over it), dropped when it is left.
+     */
+    val panels: StateFlow<Map<PanelKey, PanelModel>> = panelFlow.asStateFlow()
+
+    /** The room list's sheet of a room's actions (a long press on its row), while it is open. */
+    val roomSheet: StateFlow<RoomSheet?> = roomSheetFlow.asStateFlow()
+
+    /** The user's card shown as a sheet over the screen it was opened from, while it is open ([openCard]). */
+    val card: StateFlow<UserCardModel?> = cardFlow.asStateFlow()
+
     /** The "new direct message" screen or the new room's form on screen ([NavState.create]); kept across a rotation. */
     val newScreen: StateFlow<NewScreen?> = newFlow.asStateFlow()
 
@@ -388,7 +417,16 @@ class AppCore(
             }
         }
         scope.launch { navFlow.map { it.directory }.distinctUntilChanged().collect(::switchDirectory) }
-        scope.launch { navFlow.map { it.search?.room }.distinctUntilChanged().collect(::switchMessageSearch) }
+        scope.launch { navFlow.map { PanelRules.searchRooms(it) to it.search?.room }.distinctUntilChanged().collect { (live, top) -> switchMessageSearch(live, top) } }
+        scope.launch { navFlow.map(PanelRules::liveKeys).distinctUntilChanged().collect(::switchPanels) }
+        scope.launch {
+            // A list restored behind another screen asks once it comes to the front.
+            navFlow.map(PanelRules::frontKey).distinctUntilChanged().collect { key -> key?.let(::panelToFront) }
+        }
+        scope.launch {
+            // A card belongs to the screen it was opened over: any change of the navigation closes it.
+            navFlow.collect { nav -> cardFlow.value?.let { c -> if (c.over != nav && navFlow.value != c.over) closeCard(c) } }
+        }
         scope.launch {
             // A search restored behind its room asks its text once it comes to the front.
             navFlow.map { n -> n.search?.takeIf { it.front }?.room }.distinctUntilChanged().collect { room ->
@@ -471,8 +509,11 @@ class AppCore(
         restored.threadList?.let { list -> listStart = list to (saved.listQuery ?: ThreadQuery()) }
         // The new room's form comes back with what was typed in it.
         restored.create?.let { create -> formStart = create to (saved.form ?: FormFields()) }
-        // The search comes back with its text only: its hits are asked again.
-        restored.search?.let { search -> searchStart = search.room to saved.searchText.orEmpty() }
+        // The searches come back with their texts only: their hits are asked again.
+        synchronized(searchModels) {
+            restored.search?.let { search -> searchStart[search.room] = saved.searchText.orEmpty() }
+            for (layer in saved.layers) layer.searchText?.let { searchStart[layer.room] = it }
+        }
         restored
     }
 
@@ -498,6 +539,7 @@ class AppCore(
                 // What was over the list is replaced (a search of the same room too).
                 below = emptyList(),
                 search = null,
+                panels = null,
             )
         }
     }
@@ -622,6 +664,23 @@ class AppCore(
         return job
     }
 
+    /**
+     * A tap on a quote of message [rowId] shown by [session] (a room's or a thread's), quoting
+     * [quotedId]: where the quoted message lives is asked of that handle first ([ShowChain.quote]).
+     * A newer chain replaces it.
+     */
+    fun showQuote(session: RoomSession, rowId: String, quotedId: String): Job {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            showChain.quote(session.key, quotedId) { session.withHandle { it.quoteTarget(rowId, quotedId) } }
+        }
+        synchronized(showLock) {
+            showJob?.cancel()
+            showJob = job
+        }
+        job.start()
+        return job
+    }
+
     private val linkTaps = LinkTaps(
         scope,
         target = { serverId, url -> entry(serverId)?.account?.linkTarget(url) },
@@ -703,8 +762,9 @@ class AppCore(
         val preview = nav.room?.let { room -> sessionFlow.value?.takeIf { it.key == room }?.preview } == true
         val previews = synchronized(keptSessions) { keptSessions.filterValues { it.preview }.keys.toSet() }
         val form = (newFlow.value as? NewScreen.Room)?.takeIf { it.key == nav.create }?.form?.fields()
-        val searchText = messageSearchFlow.value?.takeIf { it.key == nav.search?.room }?.state?.value?.text
-        return SavedNav.of(nav, threadListQuery(), preview, form, previews, searchText)
+        val texts = synchronized(searchModels) { searchModels.mapValues { it.value.state.value.text } }
+        val searchText = nav.search?.room?.let(texts::get)
+        return SavedNav.of(nav, threadListQuery(), preview, form, previews, searchText, texts)
     }
 
     // Searching a room's messages
@@ -720,15 +780,24 @@ class AppCore(
     fun openSearchHit(room: OpenRoom, hit: SearchHit): Job =
         showMessage(ShowRoom.Id(room), hit.messageId, MessagePlace(hit.threadId, hit.tsMs))
 
-    /** Ends the search left, starts the one of [room]. */
-    private fun switchMessageSearch(room: OpenRoom?) {
-        val old = messageSearchFlow.value
-        if (old?.key == room) return
-        messageSearchFlow.value = null
-        old?.close()
+    /**
+     * Ends the searches no longer on the stack ([live]), keeps the others (a room under another
+     * keeps its search as it was), shows the one of the room on screen ([room]), started anew
+     * when it has none.
+     */
+    private fun switchMessageSearch(live: Set<OpenRoom>, room: OpenRoom?) {
+        val gone = synchronized(searchModels) {
+            searchStart.keys.retainAll(live)
+            searchModels.keys.filter { it !in live }.mapNotNull { searchModels.remove(it) }
+        }
+        if (messageSearchFlow.value?.key != room) messageSearchFlow.value = null
+        gone.forEach { it.close() }
         if (room == null) return
-        val start = searchStart?.takeIf { it.first == room }?.second.orEmpty()
-        searchStart = null
+        synchronized(searchModels) { searchModels[room] }?.let {
+            messageSearchFlow.value = it
+            return
+        }
+        val start = synchronized(searchModels) { searchStart.remove(room) }.orEmpty()
         val modelScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
         val front = { navFlow.value.search?.takeIf { it.room == room }?.front != false }
         val model = MessageSearch(
@@ -742,9 +811,264 @@ class AppCore(
             // A restored search behind its room asks only once it comes to the front.
             front = front(),
         )
+        synchronized(searchModels) { searchModels[room] = model }
         messageSearchFlow.value = model
         // In front meanwhile (before the collector of the front could find the model).
         if (front()) model.toFront()
+    }
+
+    // The room's details and the screens over them
+
+    /** Opens the details of [room] over its screen (the room's top bar). */
+    fun openDetails(room: OpenRoom) = updateNav { ScreenRules.openDetails(it, room) }
+
+    /** Opens [kind] over the details of [room] on screen (an entry of the details). */
+    fun openPanel(room: OpenRoom, kind: PanelKind) = updateNav { ScreenRules.openPanel(it, room, kind) }
+
+    /**
+     * Shows message [hit] of a list over [room] (pinned, starred, mentions) where it lives, as a
+     * search hit: the room with the list behind it, or its thread over the list. Back returns to
+     * the list as it was.
+     */
+    fun openListHit(room: OpenRoom, hit: SearchHit): Job = openSearchHit(room, hit)
+
+    /** Ends the models of the screens left ([live]: those on the navigation), starts the new ones. */
+    private fun switchPanels(live: Set<PanelKey>) {
+        val (gone, start) = synchronized(panelFlow) {
+            val now = panelFlow.value
+            val gone = now.filterKeys { it !in live }.values
+            val start = live.filter { it !in now }
+            panelFlow.value = now.filterKeys { it in live }
+            gone to start
+        }
+        gone.forEach { it.close() }
+        val partners = synchronized(partnerCards) {
+            partnerCards.keys.filter { PanelKey(it, PanelKind.DETAILS) !in live }.mapNotNull { partnerCards.remove(it) }
+        }
+        partners.forEach { it.close() }
+        for (key in start) {
+            val model = newPanel(key) ?: continue
+            val kept = synchronized(panelFlow) {
+                // Left again meanwhile: not kept.
+                if (key in PanelRules.liveKeys(navFlow.value) && key !in panelFlow.value) {
+                    panelFlow.value = panelFlow.value + (key to model)
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!kept) model.close() else if (PanelRules.frontKey(navFlow.value) == key) panelToFront(key)
+        }
+    }
+
+    /** The screen [key] came to the front: a list not asked yet (made behind another screen) asks now. */
+    private fun panelToFront(key: PanelKey) {
+        (panelFlow.value[key] as? Pager<*>)?.toFront()
+    }
+
+    /** The room's session, once it is on screen ([room] under another waits until it is back). */
+    private suspend fun roomSession(room: OpenRoom): RoomSession = sessionFlow.first { it?.key == room }!!
+
+    /** A new model for the screen [key]; null for one this version has no model of. */
+    private fun newPanel(key: PanelKey): PanelModel? {
+        val room = key.room
+        val modelScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
+        // Every list asks only once in front ([panelToFront]): one restored under another screen waits.
+        DetailsRules.listKind(key.kind)?.let { kind ->
+            return MessageList(room, modelScope, { offset -> roomSession(room).withHandle { it.messageList(kind, offset) } }, log, front = false)
+        }
+        return when (key.kind) {
+            PanelKind.DETAILS -> RoomDetailsModel(
+                room,
+                modelScope,
+                digests = sessionFlow.flatMapLatest { s -> if (s?.key == room) s.timeline.map { it?.header?.detailsDigest } else emptyFlow() },
+                read = { roomSession(room).withHandle { it.details() } },
+                act = { action -> roomAction(room, action) { roomSession(room).withHandle(it) } },
+                post = { postFor(room, it) },
+                done = { action -> roomActionDone(room, action) },
+                log = log,
+                actionScope = scope,
+                gate = roomActions,
+            )
+            PanelKind.FILES -> RoomFiles(
+                room,
+                modelScope,
+                messageSearchPauseMs,
+                { query -> roomSession(room).withHandle { it.files(query) } },
+                log,
+                front = false,
+            )
+            PanelKind.MEMBERS -> Members(
+                room,
+                modelScope,
+                messageSearchPauseMs,
+                { query -> roomSession(room).withHandle { it.members(query) } },
+                log,
+                front = false,
+            )
+            PanelKind.PINNED, PanelKind.STARRED, PanelKind.MENTIONS -> null
+        }
+    }
+
+    /** Carries out [action] of [room] on a handle ([on]); a room being left says so itself when it ends. */
+    private suspend fun roomAction(room: OpenRoom, action: RoomAction, onScreen: Boolean = true, on: suspend (suspend (RoomHandle) -> Unit) -> Unit) {
+        val track = onScreen && action == RoomAction.LEAVE
+        if (track) synchronized(leaving) { leaving += room }
+        try {
+            on { h ->
+                when (action) {
+                    RoomAction.FAVORITE -> h.setFavorite(true)
+                    RoomAction.UNFAVORITE -> h.setFavorite(false)
+                    RoomAction.HIDE -> h.hide()
+                    RoomAction.LEAVE -> h.leave()
+                }
+            }
+        } catch (e: Throwable) {
+            if (track) synchronized(leaving) { leaving -= room }
+            throw e
+        }
+    }
+
+    /**
+     * The facade carried out [action] of [room]: a hidden or left room's screens close (the room
+     * under it on the stack shows, else the room list; after a leave the facade ends its handles
+     * too), the room list's sheet of it closes; then the room's end is no longer one's own leave.
+     * Nothing on screen changes when the account was signed out meanwhile (its rooms are gone).
+     */
+    private fun roomActionDone(room: OpenRoom, action: RoomAction) {
+        if (action != RoomAction.HIDE && action != RoomAction.LEAVE) return
+        if (signedIn(room.serverId)) {
+            updateNav { if (ScreenRules.stacked(it, room)) ScreenRules.dropRoom(it, room) else it }
+            roomSheetFlow.value?.takeIf { it.key == room }?.let { closeRoomSheet() }
+        }
+        // After the room's screens left the navigation: an end of the room handled meanwhile
+        // was not said as a removal, a later one (the user back in the room) is.
+        synchronized(leaving) { leaving -= room }
+    }
+
+    /** Signed in, also while the app is in the background (an action may end there). */
+    private fun signedIn(serverId: String): Boolean =
+        entry(serverId)?.timed?.value?.snapshot?.phase.let { it == AccountPhase.SignedIn || it == AccountPhase.Suspended }
+
+    /** A sentence of an action of [room]: not once its account was signed out meanwhile. */
+    private fun postFor(room: OpenRoom, text: LocalizedText) {
+        if (signedIn(room.serverId)) post(text)
+    }
+
+    /**
+     * The room list's sheet of the actions of [row] (a long press): the facade's word on what is
+     * offered comes from `Room.details` on a handle opened for the sheet alone (the row's marks do
+     * not say whether the server lets the user leave), detached when the sheet closes.
+     */
+    fun openRoomSheet(serverId: String, row: RoomRow) {
+        val entry = entry(serverId) ?: return
+        val room = OpenRoom(serverId, row.rid)
+        closeRoomSheet()
+        val sheetScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
+        val flows = io.github.sokolcloud.rustket.RoomFlows()
+        // Opened again by Retry when it could not be opened.
+        val handle = SheetHandle(sheetScope, { startCalls.openRoom(entry.account, row.rid, flows) }, log)
+        val model = RoomDetailsModel(
+            room,
+            CoroutineScope(sheetScope.coroutineContext + SupervisorJob(sheetScope.coroutineContext[Job])),
+            digests = flows.timeline.map { it?.header?.detailsDigest },
+            read = { handle.get().details() },
+            act = { action -> handle.use { h -> roomAction(room, action, onScreen = false) { block -> block(h) } } },
+            post = { postFor(room, it) },
+            done = { action -> roomActionDone(room, action) },
+            log = log,
+            actionScope = scope,
+            gate = roomActions,
+            // The sheet covers the notices: a failure is its own line while it is open.
+            failureInPlace = true,
+        )
+        val sheet = RoomSheet(room, row.name, model, handle)
+        roomSheetFlow.value = sheet
+        handle.start()
+    }
+
+    /** Closes the room list's sheet: its handle is detached (once an action under way on it has ended: it goes on and says how it ended). */
+    fun closeRoomSheet() {
+        val sheet = roomSheetFlow.value ?: return
+        roomSheetFlow.compareAndSet(sheet, null)
+        sheet.close()
+    }
+
+    // A user's card
+
+    /**
+     * Opens the card of [who] of [serverId] as a sheet over the screen on display ([rid]: the
+     * room it was opened from, for the user's roles there); a card open before closes (its call
+     * cancelled). Any change of the navigation closes it.
+     */
+    fun openCard(serverId: String, who: UserRef, rid: String?) {
+        val entry = entry(serverId) ?: return
+        val modelScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
+        val model = UserCardModel(serverId, who, rid, modelScope, { w, r -> startCalls.userCard(entry.account, w, r) }, log, over = navFlow.value)
+        cardFlow.getAndUpdate { model }?.close()
+    }
+
+    /** Closes the card's sheet (its call cancelled). */
+    fun closeCard() {
+        cardFlow.value?.let(::closeCard)
+    }
+
+    private fun closeCard(model: UserCardModel) {
+        if (cardFlow.compareAndSet(model, null)) model.close()
+    }
+
+    /**
+     * A tap on a mention shown in [room] ([target], [label] as shown): a `@user` mention opens the
+     * person's card; a room's opens the room over this one (Back returns here).
+     */
+    fun tapMention(room: OpenRoom, target: AppTarget, label: String) {
+        val who = CardRules.ofMention(target)
+        if (who != null) openCard(room.serverId, who, room.rid) else openTarget(room.serverId, target, label, over = true)
+    }
+
+    /**
+     * The card of the partner of the one-to-one direct message [room] ([username]:
+     * `RoomDetails.dm_username`), shown on its details: kept while they are on the navigation;
+     * null when they are not.
+     */
+    fun partnerCard(room: OpenRoom, username: String): UserCardModel? {
+        val entry = entry(room.serverId) ?: return null
+        val (model, old) = synchronized(partnerCards) {
+            if (PanelKey(room, PanelKind.DETAILS) !in panelFlow.value) return null
+            val kept = partnerCards[room]
+            if (kept != null && (kept.who as? UserRef.Username)?.username == username) return kept
+            val modelScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
+            val m = UserCardModel(room.serverId, CardRules.ofPartner(username), room.rid, modelScope, { w, r -> startCalls.userCard(entry.account, w, r) }, log)
+            partnerCards[room] = m
+            m to kept
+        }
+        old?.close()
+        return model
+    }
+
+    /**
+     * "Message" on card [model]: the user's direct room (`direct_rid`) or a new one by user name
+     * (`open_target`), opened over what is on screen (Back returns to it as it was); the room on
+     * screen itself shows in front of its details. Nothing on one's own card or where the user
+     * cannot write.
+     */
+    fun messageFrom(model: UserCardModel) {
+        val card = model.state.value.card ?: return
+        val action = CardRules.action(card) ?: return
+        if (cardFlow.value === model) closeCard(model)
+        val serverId = model.serverId
+        val title = card.name.ifEmpty { card.username }
+        when (action) {
+            is CardAction.Room -> {
+                val room = OpenRoom(serverId, action.rid)
+                if (navFlow.value.room == room) {
+                    updateNav { if (it.room == room) ScreenRules.searchBehind(it.copy(thread = null, threadList = null)) else it }
+                } else {
+                    openTarget(serverId, AppTarget.Room(action.rid), title, over = true)
+                }
+            }
+            is CardAction.User -> openTarget(serverId, AppTarget.User(action.username), title, over = true)
+        }
     }
 
     /** Opens the directory of [serverId] over its room list. */
@@ -903,7 +1227,9 @@ class AppCore(
             // screen it says why and the room under it comes back; under it, it leaves the stack.
             // A sign-out closes every room of the stack: it is said once.
             val nav = navFlow.value
-            if (nav.room == room && firstSaid(room.serverId, closed.why)) post(closed.why)
+            // Read only: the leave's own end removes the mark ([roomActionDone]), whichever comes first.
+            val left = synchronized(leaving) { room in leaving }
+            if (nav.room == room && !left && firstSaid(room.serverId, closed.why)) post(closed.why)
             if (ScreenRules.stacked(nav, room)) updateNav { ScreenRules.dropRoom(it, room) }
         }
     }
@@ -1261,14 +1587,35 @@ class AppCore(
         when (val d = decision.first) {
             is RoomRequestDecision.Open -> {
                 entry.openRowFlow.value = decision.second.row(d.rid)
-                updateNav { ScreenRules.requested(it, OpenRoom(request.serverId, d.rid), request.tmid) }
+                val room = OpenRoom(request.serverId, d.rid)
+                updateNav { ScreenRules.requested(it, room, request.tmid) }
+                // A link to a message: shown in the room once it is on screen.
+                request.messageId?.let { showMessage(ShowRoom.Id(room), it) }
             }
             // Not in the list: the facade asks the server (a room not joined opens as a preview).
             // The link's values are never shown: "Opening…" has no title.
-            RoomRequestDecision.NotFound -> RoomRequestRules.target(request)
-                ?.let { openTarget(request.serverId, it, title = "") }
-                ?: post(text("mobile.link.room_not_found"))
+            RoomRequestDecision.NotFound -> {
+                val target = RoomRequestRules.target(request)
+                if (target == null) post(text("mobile.link.room_not_found")) else openLinkTarget(request.serverId, target, request.messageId)
+            }
             RoomRequestDecision.Wait -> Unit
+        }
+    }
+
+    /**
+     * Opens [target] of a `rocketchat://room` link whose room the list lacks (what was over the
+     * list is replaced) and, when the link names a message ([messageId]), shows it there once the
+     * room is on screen ([showMessage]: `locate`, then the thread or the reveal).
+     */
+    internal fun openLinkTarget(serverId: String, target: AppTarget, messageId: String?) {
+        // The link's values are never shown: "Opening…" has no title.
+        val opening = startOpen(serverId, target, "", over = false) ?: return
+        if (messageId == null) return
+        scope.launch {
+            val nav = navFlow.first { it.opening != opening }
+            val rid = lastOpened?.takeIf { (o, _) -> o == opening }?.second ?: return@launch
+            val room = OpenRoom(serverId, rid)
+            if (nav.room == room) showMessage(ShowRoom.Id(room), messageId)
         }
     }
 

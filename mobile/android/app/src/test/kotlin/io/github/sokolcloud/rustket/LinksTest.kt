@@ -40,7 +40,7 @@ class LinksTest {
     @Test
     fun roomLinkOfAConfiguredServer() = runBlocking<Unit> {
         assertEquals(
-            LinkOutcome.OpenRoom(w.account.serverId(), "R1", "channel/general"),
+            LinkOutcome.OpenRoom(w.account.serverId(), "R1", "channel/general", null),
             handle("rocketchat://room?host=${w.stub.url}&rid=R1&path=channel/general"),
         )
     }

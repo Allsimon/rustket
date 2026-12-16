@@ -75,8 +75,8 @@ object MessageSearchRules {
         }
     }
 
-    fun footer(s: MessageSearchState): SearchFooter = when {
-        !askable(s.asked) -> SearchFooter.HINT
+    fun footer(s: PagedState<*>): SearchFooter = when {
+        !s.fixed && !askable(s.asked) -> SearchFooter.HINT
         s.error != null -> if (s.loaded) SearchFooter.ERROR else SearchFooter.FAILED
         s.loading -> if (s.loaded) SearchFooter.MORE else SearchFooter.LOADING
         // A page whose messages were all left out may still be followed by others.
@@ -91,7 +91,7 @@ object MessageSearchRules {
      * line, and the last hit or the end line is on screen. A first page that just landed in
      * front of a stale layout reaches nothing.
      */
-    fun reached(s: MessageSearchState, lastVisible: Int?, laidOut: Int): Boolean {
+    fun reached(s: PagedState<*>, lastVisible: Int?, laidOut: Int): Boolean {
         if (!s.loaded || s.loading || s.error != null || s.nextOffset == null) return false
         if (lastVisible == null || laidOut != s.hits.size + 1) return false
         return lastVisible >= laidOut - 2
@@ -116,33 +116,93 @@ object MessageSearchRules {
 }
 
 /**
- * The room search's state: what the field holds ([text]), the trimmed text the hits are of
- * ([asked]: an answer is only ever shown under its own text), the hits of the pages loaded so
- * far ([nextOffset] where the next page starts, null when the server has no more), [loading]
- * while a page is asked (or waits for the pause), [error] the last page's failure (Retry takes a
- * tap once [canRetry]). [loaded]: the first page of [asked] has answered. [query] changes with
- * each new text (the list goes back to its top).
+ * A paged list's state ([Pager]): what the field holds ([text]), the trimmed text the rows are of
+ * ([asked]: an answer is only ever shown under its own text and [filter]), the rows of the pages
+ * loaded so far ([hits]; [nextOffset] where the next page starts, null when the server has no
+ * more), [loading] while a page is asked (or waits for the pause), [error] the last page's
+ * failure (Retry takes a tap once [canRetry]). [loaded]: the first page of [asked] has answered.
+ * [query] changes with each new text or filter (the list goes back to its top). [fixed]: a list
+ * asked also without a text (a room's pinned messages, its files); a search asks nothing for a
+ * blank text.
  */
-data class MessageSearchState(
+data class PagedState<T>(
     val text: String = "",
     val asked: String = "",
-    val hits: List<SearchHit> = emptyList(),
+    val hits: List<T> = emptyList(),
     val nextOffset: UInt? = null,
     val loaded: Boolean = false,
     val loading: Boolean = false,
     val error: SearchFailure? = null,
     val canRetry: Boolean = true,
     val query: Long = 0,
+    val fixed: Boolean = false,
+    val filter: Any? = null,
+    /** The server's count of the rows of [asked] and [filter] (a room's members), from the latest page; null when the list has none. */
+    val total: ULong? = null,
 ) {
-    // The search text and the hits' texts are never written out.
+    // The search text and the rows' texts are never written out.
     override fun toString(): String =
-        "MessageSearchState(text=${text.length}, hits=${hits.size}, next=$nextOffset, loaded=$loaded, loading=$loading, error=${error != null}, query=$query)"
+        "PagedState(text=${text.length}, hits=${hits.size}, next=$nextOffset, loaded=$loaded, loading=$loading, error=${error != null}, query=$query, filter=$filter, total=$total)"
+}
+
+/** The room search's state, and the message lists' ([PagedState] of search hits). */
+typealias MessageSearchState = PagedState<SearchHit>
+
+/** The room's search and its message lists ([Pager] of search hits). */
+typealias MessageSearch = Pager<SearchHit>
+
+/** A page of a [Pager]'s list: its rows, where the next starts (null: no more), the server's count of all rows when it gives one. */
+data class PageOf<T>(val rows: List<T>, val nextOffset: UInt?, val total: ULong? = null)
+
+/** The search of one room's messages ([Pager] over `Room.search`, rows by message id). */
+fun MessageSearch(
+    key: OpenRoom,
+    scope: CoroutineScope,
+    pauseMs: Long,
+    load: suspend (String, UInt) -> SearchPage,
+    log: (String) -> Unit,
+    start: String = "",
+    front: Boolean = true,
+): MessageSearch = Pager(key, scope, pauseMs, { text, _, offset -> load(text, offset).let { PageOf(it.hits, it.nextOffset) } }, { it.messageId }, log, start, front)
+
+/**
+ * One of a room's message lists ([kind]: pinned, starred, mentions; `Room.message_list`): asked
+ * at once, without a text, paged and shown as the search's hits.
+ */
+fun MessageList(
+    key: OpenRoom,
+    scope: CoroutineScope,
+    load: suspend (UInt) -> SearchPage,
+    log: (String) -> Unit,
+    front: Boolean = true,
+): MessageSearch = Pager(
+    key,
+    scope,
+    0,
+    { _, _, offset -> load(offset).let { PageOf(it.hits, it.nextOffset) } },
+    { it.messageId },
+    log,
+    front = front,
+    fixed = true,
+    failure = MessageListRules::failure,
+)
+
+object MessageListRules {
+    /** As a search's, but a list the user may not see says so in its own words. */
+    fun failure(e: FfiException): SearchFailure {
+        val kind = ErrorText.info(e).kind
+        if (kind is ErrorKind.Refused && kind.refusal == Refusal.NOT_ALLOWED) return SearchFailure(text("room_panel.err_not_allowed"), retry = false)
+        return MessageSearchRules.failure(e)
+    }
 }
 
 /**
- * The search of one room's messages ([key]; `Room.search` through [load]): a new text (asked
- * after [pauseMs], or at once by [submit]) cancels the running call's coroutine and drops the
- * hits shown; an answer for an older text is ignored; no call for a blank text. The next page is
+ * A paged list of one room ([key]; the room's search, its message lists, its files, through
+ * [load] with the text, the [PagedState.filter] and the offset): a new text (asked after
+ * [pauseMs], or at once by [submit]) or filter ([filter]) cancels the running call's coroutine
+ * and drops the rows shown; an answer for an older text or filter is ignored; no call for a blank
+ * text unless the list is [fixed] (asked at once when it opens). A row a further page repeats
+ * ([id]) is shown once. The next page is
  * asked at the page's `next_offset` when the list reaches its end, once per reach
  * ([reachedEnd]); a failure waits for Retry (after a rate limit's wait), never asks by itself.
  * Lives while its screen is on the navigation (a rotation and a hit shown in the room keep it);
@@ -150,15 +210,19 @@ data class MessageSearchState(
  * restored behind its room ([front] false), only once the search comes to the front ([toFront]).
  * A search that starts with a text never takes the focus.
  */
-class MessageSearch(
+class Pager<T>(
     val key: OpenRoom,
     private val scope: CoroutineScope,
     private val pauseMs: Long,
-    private val load: suspend (String, UInt) -> SearchPage,
+    private val load: suspend (String, Any?, UInt) -> PageOf<T>,
+    private val id: (T) -> String,
     private val log: (String) -> Unit,
     start: String = "",
     front: Boolean = true,
-) {
+    private val fixed: Boolean = false,
+    private val failure: (FfiException) -> SearchFailure = MessageSearchRules::failure,
+    filter: Any? = null,
+) : PanelModel {
     private val lock = Any()
     private var query = 0L
     private var job: Job? = null
@@ -168,9 +232,9 @@ class MessageSearch(
     private val focus = AtomicBoolean(start.isEmpty())
     /** A restored text not asked yet: the search is behind its room ([toFront]). */
     private var held = false
-    private val stateFlow = MutableStateFlow(MessageSearchState())
+    private val stateFlow = MutableStateFlow(PagedState<T>(fixed = fixed, filter = filter))
 
-    val state: StateFlow<MessageSearchState> = stateFlow.asStateFlow()
+    val state: StateFlow<PagedState<T>> = stateFlow.asStateFlow()
 
     /** Where the list was (first item, offset); the screen sets it and reads it back (a rotation, the return from a hit). */
     @Volatile
@@ -181,22 +245,29 @@ class MessageSearch(
     var topShown: Long = 0
 
     init {
-        if (start.isNotEmpty()) {
+        if (start.isNotEmpty() || fixed) {
             if (front) {
-                type(start)
+                if (start.isNotEmpty()) type(start) else synchronized(lock) { restart(pause = false) }
             } else {
-                // The field shows it; nothing is asked while the search is not on screen.
-                stateFlow.value = MessageSearchState(text = TextLimits.cut(start, MessageSearchRules.MAX_TEXT))
+                // The field shows it; nothing is asked while the list is not on screen.
+                stateFlow.update { it.copy(text = TextLimits.cut(start, MessageSearchRules.MAX_TEXT)) }
                 held = true
             }
         }
     }
 
-    /** The search came to the front: a text restored behind its room is asked now (after the pause). */
+    /** The list came to the front: a text restored behind its room is asked now (after the pause; a list without a text at once). */
     fun toFront() = synchronized(lock) {
         if (!held) return
         held = false
-        restart(pause = true)
+        restart(pause = stateFlow.value.text.isNotBlank())
+    }
+
+    /** Shows the rows of [filter] (the files' type): asked at once, the rows shown dropped. */
+    fun filter(filter: Any?) = synchronized(lock) {
+        if (stateFlow.value.filter == filter) return
+        stateFlow.update { it.copy(filter = filter) }
+        if (!held) restart(pause = false)
     }
 
     /**
@@ -213,6 +284,11 @@ class MessageSearch(
         val again = typed.trim() != s.text.trim()
         stateFlow.value = s.copy(text = typed)
         if (again) restart(pause = true)
+    }
+
+    /** The user asked for the list again (a pull): its first page anew, the rows shown dropped; nothing for a list held behind its room. */
+    fun refresh() = synchronized(lock) {
+        if (!held) restart(pause = false)
     }
 
     /** The keyboard's search action: a text waiting for the pause is asked now. */
@@ -236,7 +312,7 @@ class MessageSearch(
         page(if (s.loaded) s.nextOffset ?: return else 0u, pause = false)
     }
 
-    fun close() = synchronized(lock) {
+    override fun close() = synchronized(lock) {
         query++
         scope.cancel()
     }
@@ -252,15 +328,16 @@ class MessageSearch(
         waitJob?.cancel()
         val text = stateFlow.value.text.trim()
         stateFlow.update {
-            it.copy(asked = text, hits = emptyList(), nextOffset = null, loaded = false, loading = false, error = null, canRetry = true, query = query)
+            it.copy(asked = text, hits = emptyList(), nextOffset = null, loaded = false, loading = false, error = null, canRetry = true, query = query, total = null)
         }
-        if (MessageSearchRules.askable(text)) page(0u, pause)
+        if (fixed || MessageSearchRules.askable(text)) page(0u, pause && text.isNotEmpty())
     }
 
     /** Under [lock]: the page at [offset] of the text asked. */
     private fun page(offset: UInt, pause: Boolean) {
         val s = stateFlow.value
         val text = s.asked
+        val filter = s.filter
         val mine = query
         job?.cancel()
         waitJob?.cancel()
@@ -273,7 +350,7 @@ class MessageSearch(
                 synchronized(lock) { if (mine == query) pausing = false }
             }
             val answer = try {
-                Result.success(load(text, offset))
+                Result.success(load(text, filter, offset))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: FfiException) {
@@ -285,17 +362,18 @@ class MessageSearch(
                     onSuccess = { p ->
                         stateFlow.update {
                             it.copy(
-                                hits = MessageSearchRules.append(if (offset == 0u) emptyList() else it.hits, p.hits),
+                                hits = (if (offset == 0u) p.rows else it.hits + p.rows).distinctBy(id),
                                 nextOffset = p.nextOffset,
                                 loaded = true,
                                 loading = false,
+                                total = p.total ?: it.total,
                             )
                         }
                     },
                     onFailure = { e ->
                         // Only the class: never the text.
-                        log("message search failed: ${e.javaClass.simpleName}")
-                        val failure = MessageSearchRules.failure(e as FfiException)
+                        log("room list page failed: ${e.javaClass.simpleName}")
+                        val failure = failure(e as FfiException)
                         val wait = (ErrorText.info(e).kind as? ErrorKind.RateLimited)?.retryAfterMs
                         // The page may be asked again (Retry).
                         asked = null

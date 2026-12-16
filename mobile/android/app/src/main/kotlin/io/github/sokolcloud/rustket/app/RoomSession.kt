@@ -3,6 +3,13 @@ package io.github.sokolcloud.rustket.app
 import io.github.sokolcloud.rustket.RoomFlows
 import io.github.sokolcloud.rustket.ffi.Delivery
 import io.github.sokolcloud.rustket.ffi.FileOptions
+import io.github.sokolcloud.rustket.ffi.FilesPage
+import io.github.sokolcloud.rustket.ffi.FilesQuery
+import io.github.sokolcloud.rustket.ffi.LinkTarget
+import io.github.sokolcloud.rustket.ffi.MembersPage
+import io.github.sokolcloud.rustket.ffi.MembersQuery
+import io.github.sokolcloud.rustket.ffi.MessageListKind
+import io.github.sokolcloud.rustket.ffi.RoomDetails
 import io.github.sokolcloud.rustket.ffi.FileToSend
 import io.github.sokolcloud.rustket.ffi.ErrorKind
 import io.github.sokolcloud.rustket.ffi.FfiException
@@ -132,6 +139,30 @@ interface RoomHandle {
     /** A page of the room's search for [text] from [offset] (`Room.search`, a room's handle only). */
     suspend fun search(text: String, offset: UInt): SearchPage
 
+    /** What the room is (`Room.details`): answered from what the account holds, no request. */
+    suspend fun details(): RoomDetails
+
+    /** A page of the room's pinned, starred or mentioning messages (`Room.message_list`). */
+    suspend fun messageList(kind: MessageListKind, offset: UInt): SearchPage
+
+    /** A page of the room's files (`Room.files`). */
+    suspend fun files(query: FilesQuery): FilesPage
+
+    /** A page of the room's members (`Room.members`). */
+    suspend fun members(query: MembersQuery): MembersPage
+
+    /** Favourites ([on]) or unfavourites the room (`Room.set_favorite`); answers once the room list shows it. */
+    suspend fun setFavorite(on: Boolean)
+
+    /** Hides the room (`Room.hide`); answers once it is out of the room list. */
+    suspend fun hide()
+
+    /** Leaves the room (`Room.leave`); answers once it is out of the list and its handles ended. */
+    suspend fun leave()
+
+    /** Where the message quoted by row [id] lives when that is not this room (`Room.quote_target`). */
+    suspend fun quoteTarget(id: String, quotedId: String): LinkTarget?
+
     /** Ends the handle: no callback starts afterwards; releases the object. */
     fun detach()
 }
@@ -197,6 +228,22 @@ class FfiRoomHandle(private val room: Room) : RoomHandle {
     override suspend fun locate(id: String): MessagePlace = room.locate(id)
 
     override suspend fun search(text: String, offset: UInt): SearchPage = room.search(text, offset)
+
+    override suspend fun details(): RoomDetails = room.details()
+
+    override suspend fun messageList(kind: MessageListKind, offset: UInt): SearchPage = room.messageList(kind, offset)
+
+    override suspend fun files(query: FilesQuery): FilesPage = room.files(query)
+
+    override suspend fun members(query: MembersQuery): MembersPage = room.members(query)
+
+    override suspend fun setFavorite(on: Boolean) = room.setFavorite(on)
+
+    override suspend fun hide() = room.hide()
+
+    override suspend fun leave() = room.leave()
+
+    override suspend fun quoteTarget(id: String, quotedId: String): LinkTarget? = room.quoteTarget(id, quotedId)
 
     override fun detach() {
         room.detach()
@@ -1180,10 +1227,13 @@ class RoomSession(
     fun openThread(id: String, tmid: String, focus: ThreadFocus) = onOpenThread(id, tmid, focus)
 
     /** A page of the room's search (`Room.search`), once the handle is open; `UnknownRoom` after it closed. */
-    suspend fun search(text: String, offset: UInt): SearchPage {
+    suspend fun search(text: String, offset: UInt): SearchPage = withHandle { it.search(text, offset) }
+
+    /** [block] on the room's handle, once it is open; `UnknownRoom` when it will not be (it could not be opened, or closed). */
+    suspend fun <T> withHandle(block: suspend (RoomHandle) -> T): T {
         phase.first { it != RoomPhase.Opening }
         val h = synchronized(lock) { handle.takeUnless { closed } } ?: throw FfiException.UnknownRoom()
-        return h.search(text, offset)
+        return block(h)
     }
 
     /**

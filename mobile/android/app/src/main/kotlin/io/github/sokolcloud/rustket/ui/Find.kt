@@ -1,6 +1,8 @@
 package io.github.sokolcloud.rustket.ui
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -63,6 +65,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sokolcloud.rustket.R
 import io.github.sokolcloud.rustket.app.AccountEntry
 import io.github.sokolcloud.rustket.app.AppCore
+import io.github.sokolcloud.rustket.app.CardRules
 import io.github.sokolcloud.rustket.app.DirectoryModel
 import io.github.sokolcloud.rustket.app.DirectoryRules
 import io.github.sokolcloud.rustket.app.FindRules
@@ -105,8 +108,11 @@ internal fun FoundRow(core: AppCore, serverId: String, line: FoundLine) {
     when (line) {
         is FoundLine.Person -> {
             val presence = line.status?.let { tr(RowRules.presenceText(it)) }
+            // A long press opens the person's card (as in the directory); a tap their direct message.
+            val who = CardRules.ofFound(line)
             FoundLineLayout(
                 onClick = { core.openTarget(serverId, line.target, title) },
+                onLongClick = who?.let { w -> { core.openCard(serverId, w, null) } },
                 avatar = {
                     Avatar(serverId, line.avatarUrl, title, RowRules.kind(RoomKind.Direct), 44.dp, core.clock, line.status, presence)
                 },
@@ -128,6 +134,7 @@ internal fun FoundRow(core: AppCore, serverId: String, line: FoundLine) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FoundLineLayout(
     onClick: () -> Unit,
@@ -135,13 +142,19 @@ private fun FoundLineLayout(
     title: String,
     subtitle: String?,
     mark: String?,
+    onLongClick: (() -> Unit)? = null,
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
             .semantics(mergeDescendants = true) { mark?.let { stateDescription = it } }
-            .clickable(role = Role.Button, onClick = onClick)
+            .combinedClickable(
+                role = Role.Button,
+                onLongClickLabel = onLongClick?.let { str(R.string.room_panel_user_info) },
+                onLongClick = onLongClick,
+                onClick = onClick,
+            )
             .heightIn(min = 48.dp)
             .padding(horizontal = 16.dp, vertical = 8.dp),
     ) {
@@ -440,10 +453,15 @@ private fun FindNothingDirectory() {
     )
 }
 
-/** A row: avatar, title, topic or user name in one line, the counts, "joined" where it is. */
+/**
+ * A row: avatar, title, topic or user name in one line, the counts, "joined" where it is. A tap
+ * opens the room or the direct message; a long press on a person opens their card.
+ */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DirectoryLine(core: AppCore, serverId: String, row: DirectoryRow) {
     val target = DirectoryRules.target(row)
+    val who = CardRules.ofDirectory(row)
     val kind = RowRules.kind(DirectoryRules.kind(row))
     val joined = if (DirectoryRules.joined(row)) str(R.string.directory_joined) else null
     val counts = DirectoryRules.counts(row).map { tr(it) }
@@ -452,7 +470,18 @@ private fun DirectoryLine(core: AppCore, serverId: String, row: DirectoryRow) {
         modifier = Modifier
             .fillMaxWidth()
             .semantics(mergeDescendants = true) { joined?.let { stateDescription = it } }
-            .then(if (target != null) Modifier.clickable(role = Role.Button) { core.openTarget(serverId, target, row.title) } else Modifier)
+            .then(
+                when {
+                    who != null -> Modifier.combinedClickable(
+                        role = Role.Button,
+                        onLongClickLabel = str(R.string.room_panel_user_info),
+                        onLongClick = { core.openCard(serverId, who, null) },
+                        onClick = { target?.let { core.openTarget(serverId, it, row.title) } },
+                    )
+                    target != null -> Modifier.clickable(role = Role.Button) { core.openTarget(serverId, target, row.title) }
+                    else -> Modifier
+                },
+            )
             .heightIn(min = 48.dp)
             .padding(horizontal = 16.dp, vertical = 8.dp),
     ) {

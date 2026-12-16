@@ -12,6 +12,8 @@ import io.github.sokolcloud.rustket.ffi.NewRoom
 import io.github.sokolcloud.rustket.ffi.Refusal
 import io.github.sokolcloud.rustket.ffi.RoomObserver
 import io.github.sokolcloud.rustket.ffi.RoomTarget
+import io.github.sokolcloud.rustket.ffi.UserCard
+import io.github.sokolcloud.rustket.ffi.UserRef
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -190,6 +192,12 @@ interface StartCalls {
     suspend fun createRoom(account: Account, room: NewRoom): String
 
     suspend fun checkRoomName(account: Account, name: String): NameCheck
+
+    /** Opens a handle of room [rid] of the account's list (`Account.open_room`), for the room list's sheet. */
+    suspend fun openRoom(account: Account, rid: String, observer: RoomObserver): RoomHandle = FfiRoomHandle(account.openRoom(rid, observer))
+
+    /** A user's card (`Account.user_card`). */
+    suspend fun userCard(account: Account, who: UserRef, rid: String?): UserCard = account.userCard(who, rid)
 
     companion object {
         val FFI: StartCalls = object : StartCalls {

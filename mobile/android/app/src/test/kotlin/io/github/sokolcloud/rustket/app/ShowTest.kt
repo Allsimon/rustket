@@ -249,6 +249,27 @@ class ShowTest {
         assertEquals(0, RevealPlace.gapAbove(1000, 1500))
     }
 
+    @Test
+    fun aTallRowShowsItsStartAndTheDividerCountsInTheGap() {
+        // An ordinary row: a quarter of the list above it, with or without the divider in it.
+        assertEquals(250, RevealPlace.rowTop(1000, 100, 0))
+        assertEquals(250, RevealPlace.rowTop(1000, 100, 40))
+        // A tall row under the divider: the gap shrinks so that the whole row shows (it used to be
+        // measured on the divider: a quarter above the divider, the row's end cut).
+        assertEquals(100, RevealPlace.rowTop(1000, 900, 40))
+        assertEquals(0, RevealPlace.rowTop(1000, 1000, 40))
+        // Taller than the list: its start at the list's top, never its end at the bottom.
+        assertEquals(0, RevealPlace.rowTop(1000, 2500, 40))
+        // A short list: the divider whole above the row when the row still fits under it.
+        assertEquals(48, RevealPlace.rowTop(160, 60, 48))
+        assertEquals(20, RevealPlace.rowTop(160, 140, 48))
+        // The scroll: a row whose top is 1500 px above the list's top (laid out from the bottom,
+        // its end at the bottom) moves down by as much; one below its place moves up.
+        assertEquals(1500, RevealPlace.scroll(1000, -1500, 2500, 0))
+        assertEquals(-650, RevealPlace.scroll(1000, 900, 100, 0))
+        assertEquals(0, RevealPlace.scroll(1000, 250, 100, 30))
+    }
+
     // The chain
 
     private class Steps(var here: OpenRoom?) : ShowSteps {

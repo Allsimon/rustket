@@ -142,6 +142,8 @@ object ErrorText {
         Refusal.NAME_TAKEN -> text("create_room.err_name_taken")
         Refusal.NAME_INVALID -> text("create_room.err_name_invalid")
         Refusal.WRONG_JOIN_CODE -> text("mobile.refusal.wrong_join_code")
+        Refusal.UNKNOWN_USER -> text("mobile.refusal.unknown_user")
+        Refusal.LAST_OWNER -> text("mobile.refusal.last_owner")
         Refusal.OTHER -> text("mobile.refusal.other")
     }
 

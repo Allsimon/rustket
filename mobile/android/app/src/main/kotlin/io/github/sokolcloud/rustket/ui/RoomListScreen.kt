@@ -3,6 +3,7 @@ package io.github.sokolcloud.rustket.ui
 import android.text.format.DateFormat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -286,6 +287,7 @@ private fun SectionHeader(header: RoomItem.Header, onToggle: () -> Unit) {
     }
 }
 
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun RoomLine(core: AppCore, serverId: String, item: RoomItem.Room, roomTime: RoomTime, now: Long) {
     val row = item.row
@@ -301,7 +303,12 @@ private fun RoomLine(core: AppCore, serverId: String, item: RoomItem.Room, roomT
         modifier = Modifier
             .fillMaxWidth()
             .semantics(mergeDescendants = true) { unread?.let { stateDescription = it } }
-            .clickable { core.openRoom(serverId, row) }
+            // A long press: the room's actions (favourite, hide, leave) in a sheet.
+            .combinedClickable(
+                onLongClickLabel = str(R.string.mobile_details_actions),
+                onLongClick = { core.openRoomSheet(serverId, row) },
+                onClick = { core.openRoom(serverId, row) },
+            )
             .padding(horizontal = 16.dp, vertical = 8.dp),
     ) {
         Avatar(

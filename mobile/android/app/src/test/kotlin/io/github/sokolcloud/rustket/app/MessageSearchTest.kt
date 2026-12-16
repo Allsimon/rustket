@@ -183,9 +183,10 @@ class MessageSearchTest {
         assertEquals(25u, m.state.value.nextOffset)
         val second = gate("p", 25u)
         m.reachedEnd()
-        m.reachedEnd()
         waitUntil("the second page asked") { "p|25" in asked }
         assertEquals(SearchFooter.MORE, MessageSearchRules.footer(m.state.value))
+        // Reached again while the page is asked: nothing more (counted after its answer).
+        m.reachedEnd()
         second.complete(Unit)
         m.state.await("second page") { it.hits.size == 6 && !it.loading }
         // At 25, not at the 3 hits shown; once for two reaches.

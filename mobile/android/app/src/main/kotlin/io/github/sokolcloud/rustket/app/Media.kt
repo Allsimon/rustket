@@ -41,10 +41,17 @@ data class FileRef(val serverId: String, val url: String, val name: String?) {
 /** What the user does with a downloaded file (the card's menu, the viewer's and player's bars). */
 enum class FileAction { OPEN, OPEN_WITH, SAVE, SHARE }
 
-/** Where a picture, file or sound was tapped: the room screen, or a thread screen over it. */
-data class MediaPlace(val room: OpenRoom, val thread: OpenThread?) {
-    /** Whether this place is still on screen, or under what is ([nav]): a room or thread not left for good. */
-    fun kept(nav: NavState): Boolean = nav.room == room && (thread == null || ScreenRules.thread(nav) == thread)
+/** Where a picture, file or sound was tapped: the room screen, or a thread screen over it, or the room's files ([files]). */
+data class MediaPlace(val room: OpenRoom, val thread: OpenThread?, val files: Boolean = false) {
+    /**
+     * Whether this place is still on screen, or under what is ([nav]): a room or thread not left
+     * for good; the room's files while they are on the navigation (a sound of them stops when
+     * they are left).
+     */
+    fun kept(nav: NavState): Boolean = when {
+        files -> nav.room == room && PanelKey(room, PanelKind.FILES) in PanelRules.liveKeys(nav)
+        else -> nav.room == room && (thread == null || ScreenRules.thread(nav) == thread)
+    }
 }
 
 /** The type handed to another app with a file: never a text of the message. */

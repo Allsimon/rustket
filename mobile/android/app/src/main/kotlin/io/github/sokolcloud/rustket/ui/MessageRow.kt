@@ -11,6 +11,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
@@ -81,6 +82,7 @@ import androidx.core.os.ConfigurationCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sokolcloud.rustket.R
 import io.github.sokolcloud.rustket.app.AppCore
+import io.github.sokolcloud.rustket.app.CardRules
 import io.github.sokolcloud.rustket.app.MediaPlace
 import io.github.sokolcloud.rustket.app.RowRules
 import io.github.sokolcloud.rustket.app.ThreadFocus
@@ -108,7 +110,6 @@ import io.github.sokolcloud.rustket.app.RichRules
 import io.github.sokolcloud.rustket.app.RichRun
 import io.github.sokolcloud.rustket.app.RoomSession
 import io.github.sokolcloud.rustket.app.RowTexts
-import io.github.sokolcloud.rustket.app.ShowRoom
 import io.github.sokolcloud.rustket.app.TimelineItem
 import io.github.sokolcloud.rustket.app.text
 import io.github.sokolcloud.rustket.ffi.Delivery
@@ -182,6 +183,9 @@ fun UnreadDivider() {
 }
 
 private val AVATAR = 36.dp
+
+/** The author's place in a row: the avatar at its top left, the card's tap target (48 dp) around it, the gap to the text included. */
+private val AUTHOR_BOX = 48.dp
 
 /**
  * One message: the author's avatar and name with the time (unless it continues the previous
@@ -261,11 +265,12 @@ fun MessageLine(
                     .padding(start = 12.dp, end = 12.dp, top = if (item.grouped) 2.dp else 10.dp, bottom = 2.dp),
             ) {
                 if (item.grouped) {
-                    Spacer(Modifier.width(AVATAR))
+                    Spacer(Modifier.width(AUTHOR_BOX))
                 } else {
-                    Avatar(serverId, row.author.avatarUrl, authorName(row), KindIcon.DIRECT, AVATAR, core.clock)
+                    Box(Modifier.authorTap(core, serverId, session, row, openMenu, menuLabel).size(AUTHOR_BOX)) {
+                        Avatar(serverId, row.author.avatarUrl, authorName(row), KindIcon.DIRECT, AVATAR, core.clock)
+                    }
                 }
-                Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     // A room's reply also sent to it: a tap opens its thread there.
                     if (session.thread == null) row.inThread?.let {
@@ -274,10 +279,11 @@ fun MessageLine(
                             session.openThread(open.id, open.tmid, ThreadFocus.Row(row.id))
                         }
                     }
-                    if (!item.grouped) Header(row, formats)
+                    if (!item.grouped) Header(row, formats, Modifier.authorTap(core, serverId, session, row, openMenu, menuLabel))
                     // A mention opens its room over this one: Back returns here.
+                    // A person's mention opens their card; a room's opens the room over this one (Back returns here).
                     Body(row, model.body, revealed, { revealed = true }, formats, openLink) { target, label ->
-                        core.openTarget(serverId, target, label, over = true)
+                        core.tapMention(session.key, target, label)
                     }
                     RowTexts.textCut(row.body)?.let { Note(tr(it)) }
                     if (item.grouped && (row.edited || pending)) Marks(row)
@@ -290,7 +296,7 @@ fun MessageLine(
                                 revealed,
                                 { revealed = true },
                                 openLink,
-                                { id -> core.showMessage(ShowRoom.Id(session.key), id, quote = true) },
+                                { id -> core.showQuote(session, row.id, id) },
                                 core.clock,
                                 onLongPress = openMenu,
                                 longPressLabel = menuLabel.takeIf { openMenu != null },
@@ -347,10 +353,28 @@ fun rememberLinkOpener(core: AppCore): LinkOpener {
     }
 }
 
+/**
+ * A tap on the author's avatar or name opens their card (by id, with the room); the long press
+ * stays the message's menu ([openMenu]). Nothing for an author without an id.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun Modifier.authorTap(core: AppCore, serverId: String, session: RoomSession, row: MessageRow, openMenu: (() -> Unit)?, menuLabel: String): Modifier {
+    val who = CardRules.ofAuthor(row.author) ?: return this
+    return this.combinedClickable(
+        role = Role.Button,
+        onClickLabel = str(R.string.room_panel_user_info),
+        onLongClickLabel = menuLabel.takeIf { openMenu != null },
+        onLongClick = openMenu,
+        onClick = { core.openCard(serverId, who, session.key.rid) },
+    )
+}
+
 private fun authorName(row: MessageRow): String = row.author.name.ifBlank { row.author.username.orEmpty() }
 
+/** The author's name (with [modifier]: its tap), the time and the marks. */
 @Composable
-private fun Header(row: MessageRow, formats: RoomFormats) {
+private fun Header(row: MessageRow, formats: RoomFormats, modifier: Modifier = Modifier) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(
             authorName(row),
@@ -358,7 +382,7 @@ private fun Header(row: MessageRow, formats: RoomFormats) {
             fontWeight = FontWeight.Bold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
+            modifier = Modifier.weight(1f, fill = false).then(modifier),
         )
         Spacer(Modifier.width(8.dp))
         Text(

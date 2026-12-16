@@ -42,12 +42,42 @@ data class OpenSearch(val serverId: String, val rid: String, val front: Boolean 
     val room: OpenRoom get() = OpenRoom(serverId, rid)
 }
 
+/** A screen over a room ([OpenPanels]): its details and the lists reached from them. */
+enum class PanelKind {
+    DETAILS,
+    MEMBERS,
+    PINNED,
+    STARRED,
+    MENTIONS,
+    FILES,
+}
+
+/**
+ * The screens over room [rid] of account [serverId] ([NavState.panels]), the first opened first:
+ * the last is on screen, Back returns to the one before it. [front]: they are on screen; false
+ * while a message one of them led to is shown in the room under them (Back from the room brings
+ * them back as they were). Never empty.
+ */
+data class OpenPanels(val serverId: String, val rid: String, val kinds: List<PanelKind>, val front: Boolean = true) {
+    val room: OpenRoom get() = OpenRoom(serverId, rid)
+    val top: PanelKind get() = kinds.last()
+}
+
 /**
  * A room under the one on screen ([NavState.below]): what it showed when a room was opened from
- * inside it (a mention, a link), so that Back returns there: the room, and the thread or the
- * thread list that was over it.
+ * inside it (a mention, a link), so that Back returns there: the room, the thread or the thread
+ * list that was over it, its search and the screens of its details.
  */
-data class RoomLayer(val room: OpenRoom, val thread: OpenThread? = null, val threadList: OpenThreadList? = null)
+data class RoomLayer(
+    val room: OpenRoom,
+    val thread: OpenThread? = null,
+    val threadList: OpenThreadList? = null,
+    val search: OpenSearch? = null,
+    val panels: OpenPanels? = null,
+)
+
+/** What was over a room of the stack, as the saved state keeps it ([SavedNav.layers]): kinds and the search's text only. */
+data class SavedLayer(val room: OpenRoom, val panels: OpenPanels? = null, val search: OpenSearch? = null, val searchText: String? = null)
 
 /** What the user chose to look at; the screen itself follows from this and the core's state. */
 data class NavState(
@@ -101,6 +131,11 @@ data class NavState(
      * thread opened from one of its hits goes over it. Saved with its text, never its hits.
      */
     val search: OpenSearch? = null,
+    /**
+     * The details of [room] and the lists reached from them (only while [room] is its room:
+     * [ScreenRules.normal]), under [search] when both are there. Saved by their kinds.
+     */
+    val panels: OpenPanels? = null,
 )
 
 /**
@@ -124,6 +159,10 @@ data class SavedNav(
     /** The search over [room] ([NavState.search]) and the text in its field; never a hit. */
     val search: OpenSearch? = null,
     val searchText: String? = null,
+    /** The screens of the details over [room] ([NavState.panels]), by their kinds. */
+    val panels: OpenPanels? = null,
+    /** What was over the rooms of [below] (their search with its text, their panels); a room without an entry had nothing. */
+    val layers: List<SavedLayer> = emptyList(),
 ) {
     companion object {
         /**
@@ -132,7 +171,8 @@ data class SavedNav(
          * handle is all the app knows of it): the room under it shows instead, or the room list.
          * [previews]: the rooms under it that are previews, left out the same way. An open under
          * way is not restored either: the room under it shows. [searchText]: what the field of
-         * the search over the room holds.
+         * the search over the room holds. [layerTexts]: what the fields of the searches over the
+         * rooms under it hold.
          */
         fun of(
             nav: NavState,
@@ -141,6 +181,7 @@ data class SavedNav(
             form: FormFields? = null,
             previews: Set<OpenRoom> = emptySet(),
             searchText: String? = null,
+            layerTexts: Map<OpenRoom, String> = emptyMap(),
         ): SavedNav {
             val top = nav.room?.takeIf { !preview }
             val under = nav.below.map { it.room }.filter { it !in previews }
@@ -148,6 +189,11 @@ data class SavedNav(
             val below = if (top != null) under else under.dropLast(1)
             val create = nav.create?.takeIf { it.kind != NewKind.DIRECT }
             val search = nav.search?.takeIf { top != null && it.room == top }
+            val panels = nav.panels?.takeIf { top != null && it.room == top }
+            // A room under a preview that comes to the top brings what was over it.
+            val layers = nav.below.filter { it.room !in previews && (it.search != null || it.panels != null) }
+                .map { SavedLayer(it.room, it.panels, it.search, layerTexts[it.room].takeIf { _ -> it.search != null }) }
+            val topLayer = if (top == null) layers.firstOrNull { it.room == room } else null
             return SavedNav(
                 nav.selected,
                 room,
@@ -158,8 +204,10 @@ data class SavedNav(
                 create,
                 form?.takeIf { create != null },
                 below,
-                search,
-                searchText?.takeIf { search != null },
+                search ?: topLayer?.search,
+                if (search != null) searchText else topLayer?.searchText,
+                panels ?: topLayer?.panels,
+                layers.filter { it.room in below },
             )
         }
     }
@@ -178,8 +226,18 @@ data class SavedNav(
                 thread = thread,
                 threadList = threadList,
                 create = create?.takeIf { it.serverId == selected && it.kind != NewKind.DIRECT },
-                below = if (room == null) emptyList() else ScreenRules.bounded(below.filter { it.serverId == selected && it != room }.distinct().map(::RoomLayer)),
+                below = if (room == null) {
+                    emptyList()
+                } else {
+                    ScreenRules.bounded(
+                        below.filter { it.serverId == selected && it != room }.distinct().map { r ->
+                            val over = layers.firstOrNull { it.room == r }
+                            RoomLayer(r, search = over?.search?.takeIf { it.room == r }, panels = over?.panels?.takeIf { it.room == r && it.kinds.isNotEmpty() })
+                        },
+                    )
+                },
                 search = search?.takeIf { it.room == room },
+                panels = panels?.takeIf { it.room == room && it.kinds.isNotEmpty() },
             ),
         )
     }
@@ -224,7 +282,12 @@ sealed interface Screen {
         val room: OpenRoom get() = OpenRoom(serverId, rid)
     }
 
-    /** A thread over its room ([OpenThread]), or over the room's thread list or search. */
+    /** A screen of the room's details over its room ([OpenPanels]): the details, or a list reached from them. */
+    data class Panel(val serverId: String, val rid: String, val kind: PanelKind) : Screen {
+        val room: OpenRoom get() = OpenRoom(serverId, rid)
+    }
+
+    /** A thread over its room ([OpenThread]), or over the room's thread list, search or details. */
     data class Thread(val serverId: String, val rid: String, val id: String, val tmid: String = id) : Screen {
         val key: OpenThread get() = OpenThread(serverId, rid, id, tmid)
     }
@@ -255,6 +318,7 @@ object ScreenRules {
         var n = if (nav.thread == null || nav.thread.room == nav.room) nav else nav.copy(thread = null)
         if (n.threadList != null && n.threadList.room != n.room) n = n.copy(threadList = null)
         if (n.search != null && n.search.room != n.room) n = n.copy(search = null)
+        if (n.panels != null && (n.panels.room != n.room || n.panels.kinds.isEmpty())) n = n.copy(panels = null)
         if (n.media != null && !mediaOver(n, n.media)) n = n.copy(media = null)
         n = normalBelow(n)
         return if (n.notices == null || n.notices == n.accountScreen) n else n.copy(notices = null)
@@ -281,7 +345,13 @@ object ScreenRules {
     /** [nav]'s room on screen as it is (with its thread or thread list) put under the next one. */
     private fun pushed(nav: NavState): List<RoomLayer> {
         val room = nav.room ?: return nav.below
-        val layer = RoomLayer(room, nav.thread?.takeIf { it.room == room }, nav.threadList?.takeIf { it.room == room })
+        val layer = RoomLayer(
+            room,
+            nav.thread?.takeIf { it.room == room },
+            nav.threadList?.takeIf { it.room == room },
+            nav.search?.takeIf { it.room == room },
+            nav.panels?.takeIf { it.room == room },
+        )
         return bounded(nav.below.filter { it.room != room } + layer)
     }
 
@@ -330,6 +400,8 @@ object ScreenRules {
             room = room,
             thread = null,
             threadList = null,
+            search = null,
+            panels = null,
             media = null,
             opening = null,
             below = pushed(nav).filter { it.room != room },
@@ -343,6 +415,8 @@ object ScreenRules {
             room = layer.room,
             thread = layer.thread,
             threadList = layer.threadList,
+            search = layer.search,
+            panels = layer.panels,
             media = null,
             opening = null,
             below = nav.below.dropLast(1),
@@ -387,7 +461,12 @@ object ScreenRules {
         nav.room == media.room &&
             nav.accountScreen == null &&
             nav.thread == media.thread &&
-            (media.thread != null || nav.threadList == null && nav.search?.front != true)
+            (
+                media.thread != null ||
+                    nav.threadList == null && nav.search?.front != true &&
+                    // Over the room, or over its files (a picture or video opened from them).
+                    (nav.panels?.front != true || nav.panels.top == PanelKind.FILES)
+                )
 
     /** [nav] with [media] over its room or thread, while that is on screen. */
     fun openMedia(nav: NavState, media: OpenMedia): NavState =
@@ -426,6 +505,7 @@ object ScreenRules {
         diagnostics = false,
         below = emptyList(),
         search = null,
+        panels = null,
     )
 
     /**
@@ -438,8 +518,38 @@ object ScreenRules {
         return nav.copy(search = search.copy(front = true), thread = null, threadList = null)
     }
 
-    /** [nav] with the room's own timeline in front of its search (a hit of the room shown there); Back brings the search back. */
-    fun searchBehind(nav: NavState): NavState = nav.search?.let { nav.copy(search = it.copy(front = false)) } ?: nav
+    /**
+     * [nav] with the room's own timeline in front of its search and its details (a message of the
+     * room shown there); Back brings them back.
+     */
+    fun searchBehind(nav: NavState): NavState =
+        nav.copy(search = nav.search?.copy(front = false), panels = nav.panels?.copy(front = false))
+
+    /**
+     * [nav] with the room's details on screen over it, while that room is on screen (its top
+     * bar): only the details. They replace what was left behind the room (a list's or a search's
+     * hit shown), so that Back from a hit opened later returns to the screen it was opened from.
+     */
+    fun openDetails(nav: NavState, room: OpenRoom): NavState {
+        if (nav.room != room) return nav
+        return nav.copy(
+            panels = OpenPanels(room.serverId, room.rid, listOf(PanelKind.DETAILS)),
+            search = nav.search?.takeIf { it.front },
+            thread = null,
+            threadList = null,
+        )
+    }
+
+    /** [nav] with [kind] over the screen of the details on screen (an entry of the details); unchanged otherwise. */
+    fun openPanel(nav: NavState, room: OpenRoom, kind: PanelKind): NavState {
+        val panels = nav.panels?.takeIf { it.room == room && it.front && nav.room == room } ?: return nav
+        if (kind == PanelKind.DETAILS || panels.top == kind) return nav
+        val over = nav.search?.front == true || nav.thread != null || nav.threadList != null
+        return if (over) nav else nav.copy(panels = panels.copy(kinds = panels.kinds + kind))
+    }
+
+    /** [nav] with the screens of [room]'s details closed (its room left, hidden). */
+    fun closePanels(nav: NavState, room: OpenRoom): NavState = if (nav.panels?.room == room) nav.copy(panels = null) else nav
 
     /** [nav] with the thread list [list] over its room, while that room is on screen. */
     fun openThreadList(nav: NavState, list: OpenThreadList): NavState =
@@ -492,6 +602,7 @@ object ScreenRules {
                     ?.let { Screen.Thread(id, it.rid, it.id, it.tmid) }
                     ?: nav.threadList?.takeIf { it.room == nav.room }?.let { Screen.ThreadList(id, it.rid) }
                     ?: nav.search?.takeIf { it.front && it.room == nav.room }?.let { Screen.Search(id, it.rid) }
+                    ?: nav.panels?.takeIf { it.front && it.room == nav.room }?.let { Screen.Panel(id, it.rid, it.top) }
                     ?: Screen.Room(id, nav.room.rid)
                 nav.opening?.serverId == id -> Screen.Opening(id, nav.opening)
                 nav.directory == id -> Screen.Directory(id)
@@ -513,9 +624,13 @@ object ScreenRules {
         // Back to the search a hit of it was shown from, to the room it was opened from (a
         // mention, a link), else to the list.
         is Screen.Room -> when {
-            nav.search != null && !nav.search.front -> nav.copy(search = nav.search.copy(front = true))
+            nav.search != null && !nav.search.front ->
+                nav.copy(search = nav.search.copy(front = true), panels = nav.panels?.copy(front = true))
+            nav.panels != null && !nav.panels.front -> nav.copy(panels = nav.panels.copy(front = true))
             else -> pop(nav) ?: nav.copy(room = null, thread = null, threadList = null)
         }
+        // The list or the details before it, else the room as it was.
+        is Screen.Panel -> nav.copy(panels = nav.panels?.let { it.copy(kinds = it.kinds.dropLast(1)) })
         // The search closes: its room as it was.
         is Screen.Search -> nav.copy(search = null)
         is Screen.Opening -> pop(nav) ?: nav.copy(opening = null)

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
@@ -402,7 +403,7 @@ private fun Messages(core: AppCore, serverId: String, session: RoomSession, view
                 if (v != null) {
                     if (target.newViewing) {
                         // Some of what precedes the message stays in view above it.
-                        jumpTo(session, listState, { currentView }) { scrollToTop(listState, targetIndex(v, target.id), RevealPlace::gapAbove) }
+                        jumpTo(session, listState, { currentView }) { revealRow(listState, v.indexOf(target.id) ?: -1, v) }
                     } else {
                         scrollToTop(listState, targetIndex(v, target.id))
                     }
@@ -538,6 +539,29 @@ private suspend fun scrollToTop(state: LazyListState, index: Int, gap: (viewport
     val room = info.viewportEndOffset - (item.offset + item.size) - gap(info.viewportEndOffset - info.viewportStartOffset, item.size)
     // Backwards (towards the newer rows below), so that the line ends at the top (or the gap under it).
     if (room > 0) state.scrollBy(-room.toFloat())
+}
+
+/**
+ * Shows row [index] of [view] (the list laid out from the bottom) with its start on screen: as
+ * much above it as [RevealPlace.rowTop] leaves, the unread divider right above it counted in
+ * that gap. Measured on the row itself, after a first scroll brought it into the layout.
+ */
+private suspend fun revealRow(state: LazyListState, index: Int, view: TimelineView) {
+    if (index < 0) return
+    state.scrollToItem(index)
+    val info = state.layoutInfo
+    val item = info.visibleItemsInfo.firstOrNull { it.index == index } ?: return
+    val divider = if (view.items.getOrNull(index + 1) is TimelineItem.Divider) {
+        info.visibleItemsInfo.firstOrNull { it.index == index + 1 }?.size ?: 0
+    } else {
+        0
+    }
+    val viewport = info.viewportEndOffset - info.viewportStartOffset
+    // Laid out from the bottom: the row's top is its far edge.
+    val top = info.viewportEndOffset - (item.offset + item.size)
+    val move = RevealPlace.scroll(viewport, top, item.size, divider)
+    // Negative moves the row up; positive down (a row taller than the list, its top above it).
+    if (move != 0) state.scrollBy(move.toFloat())
 }
 
 @Composable
@@ -869,7 +893,15 @@ fun RoomTitle(core: AppCore, serverId: String, rid: String, state: RoomScreenSta
     val name = header?.name ?: row?.name ?: return
     val presence: PresenceStatus? = if (header != null) header.dmStatus else row?.dmStatus
     val topic = header?.topic?.takeIf { it.isNotBlank() }
-    Row(verticalAlignment = Alignment.CenterVertically) {
+    // The avatar and the name are one target: the room's details.
+    val detailsLabel = str(R.string.room_header_room_info)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .clickable(onClickLabel = detailsLabel, role = Role.Button) { core.openDetails(OpenRoom(serverId, rid)) }
+            .semantics(mergeDescendants = true) {}
+            .heightIn(min = 48.dp),
+    ) {
         Avatar(
             serverId,
             header?.avatarUrl ?: row?.avatarUrl,

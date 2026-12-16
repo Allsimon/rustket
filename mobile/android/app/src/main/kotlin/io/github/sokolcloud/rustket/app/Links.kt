@@ -45,8 +45,15 @@ object LinkGate {
     }
 }
 
-/** A room a link asked for; [AppCore] opens it once its account's list has it ([tmid]: and its thread over it, a notice's action). */
-data class RoomRequest(val serverId: String, val rid: String?, val path: String?, val tmid: String? = null)
+/**
+ * A room a link asked for; [AppCore] opens it once its account's list has it ([tmid]: and its
+ * thread over it, a notice's action; [messageId]: the message a `rocketchat://room` link names,
+ * shown once the room is open).
+ */
+data class RoomRequest(val serverId: String, val rid: String?, val path: String?, val tmid: String? = null, val messageId: String? = null) {
+    // A link's values are never written out.
+    override fun toString(): String = "RoomRequest($serverId, rid=${rid != null}, path=${path != null}, tmid=${tmid != null}, message=${messageId != null})"
+}
 
 /** What the app does with one `LinkOutcome` (or the error `handle_url` threw). */
 data class LinkRoute(
@@ -83,7 +90,7 @@ object LinkRouter {
         // The room opens once the account's list has it (AppCore.resolve).
         is LinkOutcome.OpenRoom -> LinkRoute(
             select = outcome.serverId,
-            room = RoomRequest(outcome.serverId, outcome.rid, outcome.path),
+            room = RoomRequest(outcome.serverId, outcome.rid, outcome.path, messageId = outcome.messageId),
         )
         is LinkOutcome.OfferAddServer -> LinkRoute(addServer = outcome.url)
         is LinkOutcome.OtherOrigin -> LinkRoute(

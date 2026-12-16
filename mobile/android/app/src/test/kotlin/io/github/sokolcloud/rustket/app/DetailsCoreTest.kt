@@ -1,0 +1,522 @@
+package io.github.sokolcloud.rustket.app
+
+import io.github.sokolcloud.rustket.HostLibrary
+import io.github.sokolcloud.rustket.RestStub
+import io.github.sokolcloud.rustket.await
+import io.github.sokolcloud.rustket.ffi.Account
+import io.github.sokolcloud.rustket.ffi.AccountPhase
+import io.github.sokolcloud.rustket.ffi.FfiException
+import io.github.sokolcloud.rustket.ffi.MessageListKind
+import io.github.sokolcloud.rustket.ffi.NameCheck
+import io.github.sokolcloud.rustket.ffi.NewRoom
+import io.github.sokolcloud.rustket.ffi.Refusal
+import io.github.sokolcloud.rustket.ffi.Reveal
+import io.github.sokolcloud.rustket.ffi.RoomClosedReason
+import io.github.sokolcloud.rustket.ffi.RoomObserver
+import io.github.sokolcloud.rustket.ffi.Rustket
+import io.github.sokolcloud.rustket.ffi.SearchPage
+import io.github.sokolcloud.rustket.waitUntil
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+/**
+ * [AppCore]'s room details over a real `Rustket` and the REST stub, with the rooms on fake
+ * handles: the details read on the room's handle and again for a new digest, hide and leave
+ * closing the room's screens (no "no longer available" after one's own leave, "You left the
+ * room" in either order of the room's end and the answer, a later removal said), an action that
+ * outlives its screen, a list's message shown in the room and Back to the same list, a list's
+ * call ended with its screen, a list restored behind its room asking only in front, a search and
+ * a list under another room coming back as they were, the room list's sheet on a handle of its
+ * own (opened again by Retry, a failure said in it), the details' place kept, the saved state.
+ */
+class DetailsCoreTest {
+    private val stubs = CopyOnWriteArrayList<RestStub>()
+    private val rustkets = CopyOnWriteArrayList<Rustket>()
+    private val rooms = ConcurrentHashMap<String, FakeRoom>()
+    private val sheetRooms = ConcurrentHashMap<String, FakeRoom>()
+    private lateinit var core: AppCore
+
+    private val calls = object : StartCalls {
+        override suspend fun openTarget(account: Account, target: AppTarget, observer: RoomObserver): RoomHandle {
+            val rid = (target as? AppTarget.Room)?.rid ?: throw FfiException.UnknownRoom()
+            return room(rid).also { it.observer = observer }
+        }
+
+        override suspend fun createRoom(account: Account, room: NewRoom): String = throw AssertionError("no create")
+
+        override suspend fun checkRoomName(account: Account, name: String): NameCheck = throw AssertionError("no check")
+
+        override suspend fun openRoom(account: Account, rid: String, observer: RoomObserver): RoomHandle {
+            sheetOpens.incrementAndGet()
+            if (sheetFails.getAndUpdate { if (it > 0) it - 1 else 0 } > 0) throw FfiException.Network("down")
+            return sheetRooms.getOrPut(rid) { FakeRoom().apply { roomId = rid } }.also { it.observer = observer }
+        }
+    }
+
+    /** The sheet's opens asked, and how many of the next ones fail. */
+    private val sheetOpens = AtomicInteger()
+    private val sheetFails = AtomicInteger()
+
+    private fun room(rid: String): FakeRoom = rooms.getOrPut(rid) { FakeRoom().apply { roomId = rid } }
+
+    @Before
+    fun assume() {
+        HostLibrary.assume()
+        HostLibrary.assumeNoProxyFor127()
+    }
+
+    @After
+    fun stop() {
+        try {
+            rustkets.forEach { it.close() }
+        } finally {
+            stubs.forEach { it.close() }
+        }
+    }
+
+    private suspend fun signedIn(): String {
+        val s = RestStub().apply {
+            route("POST", "/api/v1/login", RestStub.Reply.fixture(200, "login_success.json"))
+            route("POST", "/api/v1/logout", RestStub.Reply.json(200, """{"status":"success","data":{}}"""))
+        }.also { stubs += it }
+        val r = Rustket.withMemorySecrets(HostLibrary.tempDirs()).also { rustkets += it }
+        core = AppCore(
+            r,
+            debug = false,
+            clock = { System.nanoTime() / 1_000_000 },
+            log = {},
+            searchPauseMs = 20,
+            messageSearchPauseMs = 20,
+            startCalls = calls,
+        )
+        core.launch()
+        core.lifecycle.state.await("started") { it == StartState.Started }
+        core.probe(s.url).use { core.addServer(it) }
+        val entry = core.accounts.value.single()
+        entry.timed.await("options") { it.snapshot.phase is AccountPhase.SignedOut && it.snapshot.login?.options != null }
+        core.loginPassword(entry.serverId, "alice", "alicepass")
+        entry.timed.await("signed in") { it.snapshot.phase == AccountPhase.SignedIn }
+        return entry.serverId
+    }
+
+    private suspend fun onScreen(id: String, rid: String): RoomSession {
+        core.nav.await("room $rid") { it.room == OpenRoom(id, rid) && it.opening == null }
+        val s = core.session.await("its session") { it?.key == OpenRoom(id, rid) }!!
+        s.phase.await("open") { it == RoomPhase.Open }
+        return s
+    }
+
+    private fun screen(): Screen = ScreenRules.decide(StartState.Started, core.nav.value, core.accounts.value.map { it.serverId }, AccountPhase.SignedIn, false)
+
+    private suspend fun details(key: OpenRoom): RoomDetailsModel =
+        core.panels.await("the details") { it[PanelKey(key, PanelKind.DETAILS)] != null }[PanelKey(key, PanelKind.DETAILS)] as RoomDetailsModel
+
+    @Test
+    fun theDetailsAreReadOnTheRoomsHandleAndAgainForANewDigest() = runBlocking<Unit> {
+        val id = signedIn()
+        val key = OpenRoom(id, "A")
+        core.openTarget(id, AppTarget.Room("A"), "A")
+        val a = onScreen(id, "A")
+        val fake = room("A")
+        fake.publish(timeline(message("m", 5)))
+        a.view.await("view") { it.messages == 1 }
+        fake.detailsAnswer = { roomDetails(topic = "first") }
+        core.openDetails(key)
+        assertEquals(Screen.Panel(id, "A", PanelKind.DETAILS), screen())
+        val d = details(key)
+        d.state.await("read") { it.details?.topic == "first" }
+        // Another digest: read again; the same one: not.
+        fake.detailsAnswer = { roomDetails(topic = "second") }
+        val t = timeline(message("m", 5))
+        fake.publish(t.copy(version = 2u, header = t.header.copy(detailsDigest = 42u)))
+        d.state.await("read again") { it.details?.topic == "second" }
+        val reads = fake.calls.count { it == "details" }
+        fake.publish(t.copy(version = 3u, header = t.header.copy(detailsDigest = 42u)))
+        // A timeline with nothing new for the details: no read (a fixed wait bounds the window).
+        Thread.sleep(200)
+        assertEquals(reads, fake.calls.count { it == "details" })
+        // Back: the room; the model ends.
+        core.back(screen())
+        core.panels.await("ended") { it.isEmpty() }
+        assertEquals(Screen.Room(id, "A"), screen())
+    }
+
+    @Test
+    fun hidingClosesTheRoomsScreensAndLeavingSaysItLeft() = runBlocking<Unit> {
+        val id = signedIn()
+        val key = OpenRoom(id, "A")
+        core.openTarget(id, AppTarget.Room("A"), "A")
+        onScreen(id, "A")
+        core.openDetails(key)
+        val d = details(key)
+        d.state.await("read") { it.details != null }
+        val gate = CompletableDeferred<Unit>()
+        room("A").actionAnswer = { gate.await() }
+        d.run(RoomAction.HIDE)
+        waitUntil("hide asked") { "hide" in room("A").calls }
+        // Not closed before the facade answers.
+        assertEquals(Screen.Panel(id, "A", PanelKind.DETAILS), screen())
+        gate.complete(Unit)
+        core.nav.await("the room closed") { it.room == null }
+        assertEquals(Screen.Home(id), screen())
+        waitUntil("detached") { "detach" in room("A").calls }
+        assertTrue(core.messages.value.any { it.text == text("room_panel.hidden_ok") })
+
+        // Leave: the facade ends the room's handles before it answers.
+        core.openTarget(id, AppTarget.Room("B"), "B")
+        onScreen(id, "B")
+        val keyB = OpenRoom(id, "B")
+        core.openDetails(keyB)
+        val db = details(keyB)
+        db.state.await("read") { it.details != null }
+        room("B").actionAnswer = { room("B").observer!!.onClosed(RoomClosedReason.GONE) }
+        db.run(RoomAction.LEAVE)
+        core.nav.await("B closed") { it.room == null }
+        waitUntil("said") { core.messages.value.any { it.text == text("room_panel.left_ok") } }
+        assertFalse(core.messages.value.any { it.text == text("mobile.room.closed_gone") })
+    }
+
+    private fun said(t: io.github.sokolcloud.rustket.ffi.LocalizedText) = core.messages.value.count { it.text == t }
+
+    @Test
+    fun aLeaveAnsweredBeforeTheRoomsEndLetsALaterRemovalBeSaid() = runBlocking<Unit> {
+        val id = signedIn()
+        val key = OpenRoom(id, "A")
+        core.openTarget(id, AppTarget.Room("A"), "A")
+        onScreen(id, "A")
+        core.openDetails(key)
+        details(key).state.await("read") { it.details != null }
+        // The answer comes and the room's screens close before its end is handled.
+        room("A").actionAnswer = {}
+        details(key).run(RoomAction.LEAVE)
+        core.nav.await("closed") { it.room == null }
+        waitUntil("left said") { said(text("room_panel.left_ok")) == 1 }
+        // Later the user is in the room again and someone removes them: that is said.
+        core.openTarget(id, AppTarget.Room("A"), "A")
+        onScreen(id, "A")
+        room("A").observer!!.onClosed(RoomClosedReason.GONE)
+        core.nav.await("closed again") { it.room == null }
+        waitUntil("the removal said") { said(text("mobile.room.closed_gone")) == 1 }
+    }
+
+    @Test
+    fun aLeaveIsSaidAlsoWhenTheRoomsEndClosedItsScreenFirst() = runBlocking<Unit> {
+        val id = signedIn()
+        val key = OpenRoom(id, "B")
+        core.openTarget(id, AppTarget.Room("B"), "B")
+        onScreen(id, "B")
+        core.openDetails(key)
+        details(key).state.await("read") { it.details != null }
+        // The room's end is handled (its screens and the details' model closed) before the answer.
+        room("B").actionAnswer = {
+            room("B").observer!!.onClosed(RoomClosedReason.GONE)
+            core.panels.first { PanelKey(key, PanelKind.DETAILS) !in it }
+            // Its model is closed just after it leaves the map: give that time (the answer may come later at any speed).
+            delay(200)
+        }
+        details(key).run(RoomAction.LEAVE)
+        waitUntil("left said") { said(text("room_panel.left_ok")) == 1 }
+        assertNull(core.nav.value.room)
+        assertEquals(0, said(text("mobile.room.closed_gone")))
+    }
+
+    @Test
+    fun aHideGoesOnWhenTheDetailsAreLeftAndClosesTheRoom() = runBlocking<Unit> {
+        val id = signedIn()
+        val key = OpenRoom(id, "A")
+        core.openTarget(id, AppTarget.Room("A"), "A")
+        onScreen(id, "A")
+        core.openDetails(key)
+        val d = details(key)
+        d.state.await("read") { it.details != null }
+        val gate = CompletableDeferred<Unit>()
+        room("A").actionAnswer = { gate.await() }
+        d.run(RoomAction.HIDE)
+        waitUntil("hide asked") { "hide" in room("A").calls }
+        // Back while it runs: the details close; the hide does not.
+        core.back(screen())
+        core.panels.await("the details closed") { it.isEmpty() }
+        assertEquals(Screen.Room(id, "A"), screen())
+        gate.complete(Unit)
+        core.nav.await("the room closed") { it.room == null }
+        waitUntil("said") { said(text("room_panel.hidden_ok")) == 1 }
+        assertEquals(1, room("A").calls.count { it == "hide" })
+    }
+
+    @Test
+    fun aRefusedLeaveKeepsTheRoomWithItsSentence() = runBlocking<Unit> {
+        val id = signedIn()
+        val key = OpenRoom(id, "A")
+        core.openTarget(id, AppTarget.Room("A"), "A")
+        onScreen(id, "A")
+        core.openDetails(key)
+        val d = details(key)
+        d.state.await("read") { it.details != null }
+        room("A").actionAnswer = { throw FfiException.Refused(Refusal.LAST_OWNER) }
+        d.run(RoomAction.LEAVE)
+        waitUntil("said") { core.messages.value.any { it.text == text("mobile.refusal.last_owner") } }
+        d.state.await("idle") { it.busy == null }
+        assertEquals(Screen.Panel(id, "A", PanelKind.DETAILS), screen())
+        // The room is still the user's: a later end from elsewhere is said as ever.
+        room("A").observer!!.onClosed(RoomClosedReason.GONE)
+        waitUntil("said gone") { core.messages.value.any { it.text == text("mobile.room.closed_gone") } }
+    }
+
+    @Test
+    fun aListsMessageIsShownInTheRoomAndBackReturnsToTheSameList() = runBlocking<Unit> {
+        val id = signedIn()
+        val key = OpenRoom(id, "A")
+        core.openTarget(id, AppTarget.Room("A"), "A")
+        val a = onScreen(id, "A")
+        val fake = room("A")
+        fake.publish(timeline(message("m", 5)))
+        a.view.await("view") { it.messages == 1 }
+        fake.listAnswer = { kind, _ -> if (kind == MessageListKind.PINNED) SearchPage(listOf(hit("m")), null) else SearchPage(emptyList(), null) }
+        core.openDetails(key)
+        details(key)
+        core.openPanel(key, PanelKind.PINNED)
+        assertEquals(Screen.Panel(id, "A", PanelKind.PINNED), screen())
+        val list = core.panels.await("the list") { it[PanelKey(key, PanelKind.PINNED)] != null }[PanelKey(key, PanelKind.PINNED)] as MessageSearch
+        list.state.await("hits") { it.loaded && it.hits.size == 1 }
+        assertEquals(listOf("list:PINNED|0"), fake.calls.filter { it.startsWith("list:") })
+        list.position = 0 to 3
+        fake.revealAnswer = { _, _ -> Reveal.SHOWN }
+        core.openListHit(key, list.state.value.hits.single()).join()
+        assertEquals(Screen.Room(id, "A"), screen())
+        a.scroll.await("scrolled to") { it != null }
+        waitUntil("revealed") { "reveal:m|1000" in fake.calls }
+        assertEquals(listOf("reveal:m|1000"), fake.calls.filter { it.startsWith("reveal:") || it.startsWith("locate:") })
+        core.back(screen())
+        assertEquals(Screen.Panel(id, "A", PanelKind.PINNED), screen())
+        assertSame(list, core.panels.value[PanelKey(key, PanelKind.PINNED)])
+        assertEquals(0 to 3, list.position)
+        assertEquals(1, fake.calls.count { it.startsWith("list:") })
+        core.back(screen())
+        assertEquals(Screen.Panel(id, "A", PanelKind.DETAILS), screen())
+        core.panels.await("the list ended") { PanelKey(key, PanelKind.PINNED) !in it }
+    }
+
+    @Test
+    fun aListsCallEndsWhenItsScreenIsLeft() = runBlocking<Unit> {
+        val id = signedIn()
+        val key = OpenRoom(id, "A")
+        core.openTarget(id, AppTarget.Room("A"), "A")
+        onScreen(id, "A")
+        val cancelled = AtomicBoolean(false)
+        val never = CompletableDeferred<Unit>()
+        room("A").listAnswer = { _, _ ->
+            try {
+                never.await()
+            } catch (e: CancellationException) {
+                cancelled.set(true)
+                throw e
+            }
+            SearchPage(emptyList(), null)
+        }
+        core.openDetails(key)
+        details(key)
+        core.openPanel(key, PanelKind.PINNED)
+        waitUntil("asked") { "list:PINNED|0" in room("A").calls }
+        // Back: the list's model ends and its call with it.
+        core.back(screen())
+        assertEquals(Screen.Panel(id, "A", PanelKind.DETAILS), screen())
+        waitUntil("the call cancelled") { cancelled.get() }
+    }
+
+    @Test
+    fun aListRestoredBehindItsRoomAsksOnlyInFront() = runBlocking<Unit> {
+        for (kind in listOf(PanelKind.PINNED, PanelKind.FILES)) {
+            val r = Rustket.withMemorySecrets(HostLibrary.tempDirs()).also { rustkets += it }
+            val fresh = AppCore(r, debug = false, clock = { 0L }, log = {})
+            val room = OpenRoom("x", "A")
+            // A process death while a message of the list was shown in the room.
+            fresh.restoreNav(SavedNav("x", room, null, panels = OpenPanels("x", "A", listOf(PanelKind.DETAILS, kind), front = false)))
+            fresh.launch()
+            @Suppress("UNCHECKED_CAST")
+            val list = fresh.panels.await("$kind made") { it[PanelKey(room, kind)] != null }[PanelKey(room, kind)] as Pager<Any>
+            // Behind the room: nothing asked (a fixed wait bounds the window).
+            Thread.sleep(200)
+            assertFalse("$kind asked behind", list.state.value.loading)
+            // In front: asked (the room has no session here, so the page stays asked).
+            fresh.back(Screen.Room("x", "A"))
+            list.state.await("$kind asked in front") { it.loading }
+        }
+    }
+
+    @Test
+    fun theDetailsKeepTheirPlaceUnderAnEntry() = runBlocking<Unit> {
+        val id = signedIn()
+        val key = OpenRoom(id, "A")
+        core.openTarget(id, AppTarget.Room("A"), "A")
+        onScreen(id, "A")
+        core.openDetails(key)
+        val d = details(key)
+        d.state.await("read") { it.details != null }
+        // The screen keeps where its list was; Files over it, then Back.
+        d.position = 7 to 12
+        core.openPanel(key, PanelKind.FILES)
+        core.panels.await("the files") { PanelKey(key, PanelKind.FILES) in it }
+        core.back(screen())
+        assertEquals(Screen.Panel(id, "A", PanelKind.DETAILS), screen())
+        assertSame(d, core.panels.value[PanelKey(key, PanelKind.DETAILS)])
+        assertEquals(7 to 12, d.position)
+    }
+
+    @Test
+    fun aSearchUnderAnotherRoomComesBackAsItWas() = runBlocking<Unit> {
+        val id = signedIn()
+        val key = OpenRoom(id, "A")
+        core.openTarget(id, AppTarget.Room("A"), "A")
+        val a = onScreen(id, "A")
+        val fake = room("A")
+        fake.publish(timeline(message("m", 5)))
+        a.view.await("view") { it.messages == 1 }
+        fake.searchAnswer = { _, _ -> SearchPage(listOf(hit("m")), null) }
+        core.openMessageSearch(key)
+        val m = core.messageSearch.await("the search") { it?.key == key }!!
+        m.type("hello")
+        m.state.await("hits") { it.loaded && it.hits.size == 1 }
+        core.openSearchHit(key, m.state.value.hits.single()).join()
+        // A link in the shown message opens B over A.
+        core.openTarget(id, AppTarget.Room("B"), "B", over = true)
+        onScreen(id, "B")
+        core.messageSearch.await("not B's") { it == null }
+        assertEquals("hello", core.savedNav().layers.single().searchText)
+        // Back: A as it was, then its search, the same model.
+        core.back(Screen.Room(id, "B"))
+        onScreen(id, "A")
+        core.back(Screen.Room(id, "A"))
+        assertEquals(Screen.Search(id, "A"), screen())
+        assertSame(m, core.messageSearch.await("back") { it != null })
+        assertEquals(1, fake.calls.count { it.startsWith("search:") })
+    }
+
+    @Test
+    fun theRoomListsSheetUsesAHandleOfItsOwn() = runBlocking<Unit> {
+        val id = signedIn()
+        core.openRoomSheet(id, row("S"))
+        val sheet = core.roomSheet.await("the sheet") { it != null }!!
+        sheet.model.state.await("read") { it.details != null }
+        val fake = sheetRooms["S"]!!
+        assertEquals(listOf("details"), fake.calls.filter { it == "details" })
+        // Hidden: the sheet closes, its handle is detached.
+        sheet.model.run(RoomAction.HIDE)
+        core.roomSheet.await("closed") { it == null }
+        waitUntil("detached") { "detach" in fake.calls }
+        assertEquals(1, fake.calls.count { it == "hide" })
+        // Closed by the user: detached once.
+        core.openRoomSheet(id, row("T"))
+        core.roomSheet.await("the sheet") { it?.key == OpenRoom(id, "T") }!!.model.state.await("read") { it.details != null }
+        core.closeRoomSheet()
+        waitUntil("T detached") { sheetRooms["T"]!!.calls.contains("detach") }
+        assertEquals(1, sheetRooms["T"]!!.calls.count { it == "detach" })
+    }
+
+    @Test
+    fun theSheetsRetryOpensItsHandleAgain() = runBlocking<Unit> {
+        val id = signedIn()
+        sheetFails.set(1)
+        core.openRoomSheet(id, row("S"))
+        val sheet = core.roomSheet.await("the sheet") { it != null }!!
+        sheet.model.state.await("failed") { it.error != null }
+        assertEquals(1, sheetOpens.get())
+        sheet.retry()
+        sheet.model.state.await("read") { it.details != null && it.error == null }
+        assertEquals(2, sheetOpens.get())
+        assertEquals(1, sheetRooms["S"]!!.calls.count { it == "details" })
+    }
+
+    @Test
+    fun aFailureFromTheSheetIsSaidInTheSheet() = runBlocking<Unit> {
+        val id = signedIn()
+        core.openRoomSheet(id, row("S"))
+        val sheet = core.roomSheet.await("the sheet") { it != null }!!
+        sheet.model.state.await("read") { it.details != null }
+        sheetRooms["S"]!!.actionAnswer = { throw FfiException.Refused(Refusal.LAST_OWNER) }
+        sheet.model.run(RoomAction.LEAVE)
+        // Its line in the sheet, which stays open with its actions usable; no notice under it.
+        sheet.model.state.await("said") { it.failure == text("mobile.refusal.last_owner") && it.busy == null }
+        assertSame(sheet, core.roomSheet.value)
+        assertEquals(0, said(text("mobile.refusal.last_owner")))
+        // Closed by the user: the next sheet starts without it.
+        core.closeRoomSheet()
+        core.openRoomSheet(id, row("S"))
+        val next = core.roomSheet.await("the next sheet") { it != null }!!
+        assertNull(next.model.state.await("read") { it.details != null }.failure)
+    }
+
+    @Test
+    fun aHideAnsweredInTheBackgroundStillClosesTheRoomAndSaysIt() = runBlocking<Unit> {
+        val id = signedIn()
+        val key = OpenRoom(id, "A")
+        core.openTarget(id, AppTarget.Room("A"), "A")
+        onScreen(id, "A")
+        core.openDetails(key)
+        val d = details(key)
+        d.state.await("read") { it.details != null }
+        val held = CompletableDeferred<Unit>()
+        room("A").actionAnswer = { held.await() }
+        d.run(RoomAction.HIDE)
+        waitUntil("hide asked") { "hide" in room("A").calls }
+        // Home while the request runs: its answer finds the account suspended.
+        core.lifecycle.background()
+        core.accounts.value.single().timed.await("suspended") { it.snapshot.phase == AccountPhase.Suspended }
+        held.complete(Unit)
+        core.nav.await("the hidden room's screens closed") { it.room == null }
+        waitUntil("said") { said(text("room_panel.hidden_ok")) == 1 }
+    }
+
+    @Test
+    fun anUnexpectedExceptionLeavesTheRoomsActionsUsable() = runBlocking<Unit> {
+        val id = signedIn()
+        val key = OpenRoom(id, "A")
+        core.openTarget(id, AppTarget.Room("A"), "A")
+        onScreen(id, "A")
+        core.openDetails(key)
+        val d = details(key)
+        d.state.await("read") { it.details != null }
+        // Not the facade's exception: a panic in the core surfaces as one.
+        val held = CompletableDeferred<Unit>()
+        room("A").actionAnswer = {
+            held.await()
+            throw IllegalStateException("not the facade's")
+        }
+        d.run(RoomAction.FAVORITE)
+        d.state.await("busy") { it.busy == RoomAction.FAVORITE }
+        held.complete(Unit)
+        d.state.await("the room's actions usable again") { it.busy == null }
+        room("A").actionAnswer = {}
+        d.run(RoomAction.HIDE)
+        waitUntil("the next action runs") { "hide" in room("A").calls }
+    }
+
+    @Test
+    fun theSavedStateKeepsThePanelsByKind() = runBlocking<Unit> {
+        val id = signedIn()
+        val key = OpenRoom(id, "A")
+        core.openTarget(id, AppTarget.Room("A"), "A")
+        onScreen(id, "A")
+        room("A").detailsAnswer = { roomDetails(name = "secret name", topic = "secret topic") }
+        core.openDetails(key)
+        details(key).state.await("read") { it.details != null }
+        core.openPanel(key, PanelKind.FILES)
+        val saved = core.savedNav()
+        assertEquals(OpenPanels(id, "A", listOf(PanelKind.DETAILS, PanelKind.FILES)), saved.panels)
+        assertFalse(saved.toString().contains("secret"))
+    }
+}

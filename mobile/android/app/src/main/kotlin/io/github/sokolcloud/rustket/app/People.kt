@@ -1,0 +1,269 @@
+package io.github.sokolcloud.rustket.app
+
+import io.github.sokolcloud.rustket.ffi.Author
+import io.github.sokolcloud.rustket.ffi.DirectoryRow
+import io.github.sokolcloud.rustket.ffi.DirectoryRowKind
+import io.github.sokolcloud.rustket.ffi.ErrorKind
+import io.github.sokolcloud.rustket.ffi.FfiException
+import io.github.sokolcloud.rustket.ffi.LocalizedText
+import io.github.sokolcloud.rustket.ffi.MemberRow
+import io.github.sokolcloud.rustket.ffi.MembersPage
+import io.github.sokolcloud.rustket.ffi.MembersQuery
+import io.github.sokolcloud.rustket.ffi.Refusal
+import io.github.sokolcloud.rustket.ffi.UserCard
+import io.github.sokolcloud.rustket.ffi.UserRef
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+/** A room's members' list ([Pager] of [MemberRow]; its filter is "online only", a [Boolean]). */
+typealias MembersModel = Pager<MemberRow>
+
+/**
+ * The members of room [key] (`Room.members`): all of them at once when the screen comes to the
+ * front ([front]; [Pager.toFront] later), then by "online only" ([Pager.filter], at once) and the
+ * text typed (after [pauseMs]); paged by `next_offset` once per reach. A snapshot of the moment:
+ * nothing is asked again by itself.
+ */
+fun Members(
+    key: OpenRoom,
+    scope: CoroutineScope,
+    pauseMs: Long,
+    load: suspend (MembersQuery) -> MembersPage,
+    log: (String) -> Unit,
+    front: Boolean = true,
+): MembersModel = Pager(
+    key,
+    scope,
+    pauseMs,
+    { text, filter, offset -> load(MembersQuery(text, filter == true, offset)).let { PageOf(it.rows, it.nextOffset, it.total) } },
+    { it.userId },
+    log,
+    front = front,
+    fixed = true,
+    failure = MembersRules::failure,
+    filter = false,
+)
+
+object MembersRules {
+    /** As a search's, but a room whose members the user may not see says so in its own words. */
+    fun failure(e: FfiException): SearchFailure {
+        val kind = ErrorText.info(e).kind
+        if (kind is ErrorKind.Refused && kind.refusal == Refusal.NOT_ALLOWED) return SearchFailure(text("mobile.members.not_allowed"), retry = false)
+        return MessageSearchRules.failure(e)
+    }
+
+    /** The screen's title: "Members (128)" once the server counted them, else "Members". */
+    fun title(total: ULong?): LocalizedText =
+        total?.let { text("mobile.members.title", "count" to it.toLong().coerceAtLeast(0)) } ?: text("room_panel.members")
+
+    /** Whether "online only" is on in [s] (its filter). */
+    fun onlineOnly(s: PagedState<*>): Boolean = s.filter == true
+
+    /** What the list shows when the first page is empty: none found, or none online. */
+    fun nothing(s: PagedState<*>): LocalizedText =
+        if (onlineOnly(s) || s.asked.isNotEmpty()) text("room_panel.no_members") else text("mobile.details.nothing")
+}
+
+/** A role's chip: its id and the app's label, null for a role it has no label of (a custom role: its id is shown). */
+data class RoleChip(val id: String, val label: LocalizedText?)
+
+object RoleRules {
+    fun label(id: String): LocalizedText? = when (id) {
+        "owner" -> text("room_panel.role_owner")
+        "moderator" -> text("room_panel.role_moderator")
+        "leader" -> text("room_panel.role_leader")
+        "admin" -> text("room_panel.role_admin")
+        "bot" -> text("room_panel.role_bot")
+        "user" -> text("room_panel.role_user")
+        else -> null
+    }
+
+    /** Chips of [first] then [then], each role once, blank ids left out. */
+    fun chips(first: List<String>, then: List<String> = emptyList()): List<RoleChip> =
+        (first + then).filter { it.isNotBlank() }.distinct().map { RoleChip(it, label(it)) }
+}
+
+/** What "Message" on a card does: nothing, the direct room the user has, or a direct room asked by user name. */
+sealed interface CardAction {
+    data class Room(val rid: String) : CardAction
+
+    data class User(val username: String) : CardAction
+}
+
+/** Why a card could not be read: its sentence, and whether Retry is offered. */
+data class CardFailure(val text: LocalizedText, val retry: Boolean)
+
+object CardRules {
+    private const val DAY_MIN = 24 * 60
+    private const val MINUTE_MS = 60_000L
+
+    /** The card of a member of a room's list: by id (the row's user name is a display text). */
+    fun ofMember(row: MemberRow): UserRef = UserRef.Id(row.userId)
+
+    /** The card of a message's author: by id (the author's user name is cut for showing); none without an id. */
+    fun ofAuthor(author: Author): UserRef? = author.userId.takeIf { it.isNotEmpty() }?.let { UserRef.Id(it) }
+
+    /** The card of a person's row of the directory, by id; none for a room. */
+    fun ofDirectory(row: DirectoryRow): UserRef? =
+        if (row.kind == DirectoryRowKind.User && row.id.isNotEmpty()) UserRef.Id(row.id) else null
+
+    /** The card of a person found by the room list's search (a long press), by id; none without one. */
+    fun ofFound(line: FoundLine.Person): UserRef? = line.userId.takeIf { it.isNotEmpty() }?.let { UserRef.Id(it) }
+
+    /** The card a tap on a mention opens: a `@user` mention's, by user name; null for a room's (it opens the room). */
+    fun ofMention(target: AppTarget): UserRef? = (target as? AppTarget.User)?.username?.takeIf { it.isNotEmpty() }?.let { UserRef.Username(it) }
+
+    /** The card of a one-to-one direct message's partner (`RoomDetails.dm_username`), by user name. */
+    fun ofPartner(username: String): UserRef = UserRef.Username(username)
+
+    /** "Message": none on one's own card or where the facade says the user cannot write; the room the user has, else by user name. */
+    fun action(card: UserCard): CardAction? = when {
+        card.isMe || !card.canMessage -> null
+        !card.directRid.isNullOrEmpty() -> CardAction.Room(card.directRid!!)
+        card.username.isNotEmpty() -> CardAction.User(card.username)
+        else -> null
+    }
+
+    /** The roles' chips: the room's first (when the card was opened from a room), then the server's. */
+    fun roles(card: UserCard): List<RoleChip> = RoleRules.chips(card.roomRoles.orEmpty(), card.roles)
+
+    /** The minute of the day (0 until 1440) at [nowMs] (UTC milliseconds) for a person [offsetMin] minutes off UTC. */
+    fun minuteOfDay(nowMs: Long, offsetMin: Int): Int =
+        Math.floorMod(Math.floorDiv(nowMs, MINUTE_MS) + offsetMin, DAY_MIN.toLong()).toInt()
+
+    /** [minute] of the day as a clock: "14:05", or "2:05 PM" (in [locale]'s words) when the device does not use 24 hours. */
+    fun clock(minute: Int, h24: Boolean, locale: Locale = Locale.ROOT): String {
+        val h = minute / 60
+        val m = minute % 60
+        if (h24) return String.format(Locale.ROOT, "%02d:%02d", h, m)
+        return java.time.LocalTime.of(h, m).format(DateTimeFormatter.ofPattern("h:mm a", locale))
+    }
+
+    /** The person's local time at [nowMs], null without an offset. */
+    fun localTime(nowMs: Long, offsetMin: Int?, h24: Boolean = true, locale: Locale = Locale.ROOT): String? =
+        offsetMin?.let { clock(minuteOfDay(nowMs, it), h24, locale) }
+
+    /** How long until the next minute starts after [nowMs] (1 to 60,000 ms): the card's clock moves then. */
+    fun untilNextMinute(nowMs: Long): Long = MINUTE_MS - Math.floorMod(nowMs, MINUTE_MS)
+
+    /** The font scale from which the card's sheet opens to its full height (its half would not show the person). */
+    const val LARGE_FONT = 1.3f
+
+    /** Whether the card's sheet opens to its full height: in landscape and at a large font scale. */
+    fun fullHeight(landscape: Boolean, fontScale: Float): Boolean = landscape || fontScale >= LARGE_FONT
+
+    fun failure(e: FfiException): CardFailure {
+        val info = ErrorText.info(e)
+        return when (val kind = info.kind) {
+            is ErrorKind.Refused -> when (kind.refusal) {
+                Refusal.UNKNOWN_USER -> CardFailure(text("mobile.card.unknown_user"), retry = false)
+                else -> CardFailure(ErrorText.room(info), retry = kind.refusal != Refusal.NOT_ALLOWED)
+            }
+            // A user name or id the facade does not take: no such user.
+            ErrorKind.InvalidArgument -> CardFailure(text("mobile.card.unknown_user"), retry = false)
+            is ErrorKind.RateLimited -> CardFailure(ErrorText.rateLimited(kind.retryAfterMs), retry = true)
+            else -> CardFailure(ErrorText.room(info), retry = true)
+        }
+    }
+}
+
+/**
+ * What a user's card shows: the [card] read, [loading] while it is asked, [failure] when it could
+ * not be (Retry takes a tap once [canRetry]: after a rate limit's wait).
+ */
+data class CardState(
+    val card: UserCard? = null,
+    val loading: Boolean = true,
+    val failure: CardFailure? = null,
+    val canRetry: Boolean = true,
+) {
+    // Names, the bio and the status text are never written out.
+    override fun toString(): String = "CardState(card=${card != null}, loading=$loading, failure=${failure != null}, canRetry=$canRetry)"
+}
+
+/**
+ * A user's card ([who], with room [rid] when opened from a room: `Account.user_card`), read once
+ * when it opens; Retry after a failure. A snapshot of the moment: nothing is asked again by
+ * itself. [over]: the navigation it was opened over (a sheet closes when that changes); null for
+ * the partner's card on a direct message's details. [close] cancels the call.
+ */
+class UserCardModel(
+    val serverId: String,
+    val who: UserRef,
+    val rid: String?,
+    private val scope: CoroutineScope,
+    private val load: suspend (UserRef, String?) -> UserCard,
+    private val log: (String) -> Unit,
+    internal val over: NavState? = null,
+) : PanelModel {
+    private val lock = Any()
+    private var asks = 0L
+    private var job: Job? = null
+    private val stateFlow = MutableStateFlow(CardState())
+
+    val state: StateFlow<CardState> = stateFlow.asStateFlow()
+
+    init {
+        synchronized(lock) { ask() }
+    }
+
+    /** Asks again after a failure that offers Retry (once its wait is over). */
+    fun retry() = synchronized(lock) {
+        val s = stateFlow.value
+        val f = s.failure ?: return
+        if (!f.retry || !s.canRetry || s.loading) return
+        ask()
+    }
+
+    override fun close() = synchronized(lock) {
+        asks++
+        scope.cancel()
+    }
+
+    /** Under [lock]. */
+    private fun ask() {
+        val mine = ++asks
+        job?.cancel()
+        stateFlow.update { it.copy(loading = true, failure = null) }
+        job = scope.launch {
+            val answer = try {
+                Result.success(load(who, rid))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: FfiException) {
+                Result.failure(e)
+            }
+            synchronized(lock) {
+                if (mine != asks) return@launch
+                answer.fold(
+                    onSuccess = { c -> stateFlow.value = CardState(card = c, loading = false) },
+                    onFailure = { e ->
+                        // Only the class: never who.
+                        log("user card failed: ${e.javaClass.simpleName}")
+                        val wait = (ErrorText.info(e as FfiException).kind as? ErrorKind.RateLimited)?.retryAfterMs
+                        stateFlow.value = CardState(loading = false, failure = CardRules.failure(e), canRetry = wait == null)
+                        if (wait != null) {
+                            scope.launch {
+                                delay(wait.toLong())
+                                synchronized(lock) { if (mine == asks) stateFlow.update { it.copy(canRetry = true) } }
+                            }
+                        }
+                    },
+                )
+            }
+        }
+    }
+
+    // Who it is (a user name) is never written out.
+    override fun toString(): String = "UserCardModel($serverId, ${if (who is UserRef.Id) "by id" else "by name"}, room=${rid != null})"
+}
