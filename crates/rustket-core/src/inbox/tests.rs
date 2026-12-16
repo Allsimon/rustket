@@ -974,3 +974,60 @@ fn rc_activity_total_counts_each_thread_once() {
     ]);
     assert_eq!(rc_activity_total(&ws), 1 + 1 + 2 + 1);
 }
+
+#[test]
+fn failures_count_by_their_class() {
+    use rocketchat::Error;
+    let api = |status, error: Option<&str>| Error::Api {
+        status,
+        error: error.map(str::to_owned),
+        error_type: None,
+        message: None,
+        details: None,
+    };
+    assert_eq!(load::classify(&api(400, None)), load::Class::NotFound);
+    assert_eq!(load::classify(&Error::Refused), load::Class::NotFound);
+    assert_eq!(
+        load::classify(&api(400, Some("error-not-allowed"))),
+        load::Class::NotAllowed
+    );
+    assert_eq!(load::classify(&Error::Timeout("t")), load::Class::Transient);
+    assert_eq!(load::classify(&api(503, None)), load::Class::Transient);
+    assert_eq!(
+        load::classify(&Error::Io(std::io::Error::other("reset"))),
+        load::Class::Transient
+    );
+    let limited = |retry_after| Error::RateLimited {
+        retry_after,
+        message: None,
+    };
+    assert_eq!(
+        load::classify(&limited(None)),
+        load::Class::RateLimited(load::RATE_LIMIT_PAUSE)
+    );
+    assert_eq!(
+        load::classify(&limited(Some(Duration::from_secs(3600)))),
+        load::Class::RateLimited(load::MAX_PAUSE)
+    );
+    assert_eq!(
+        load::load_failure(&limited(Some(Duration::ZERO))),
+        LoadFailure::RateLimited(Duration::from_secs(1))
+    );
+    assert_eq!(load::load_failure(&api(400, None)), LoadFailure::Other);
+    assert_eq!(load::load_failure(&Error::Refused), LoadFailure::Other);
+    assert_eq!(
+        load::load_failure(&api(403, Some("error-not-allowed"))),
+        LoadFailure::NotAllowed
+    );
+    assert_eq!(
+        load::load_failure(&Error::Timeout("t")),
+        LoadFailure::Transient
+    );
+    assert_eq!(
+        load::load_failure(&Error::Status {
+            status: 404,
+            body: String::new(),
+        }),
+        LoadFailure::Other
+    );
+}

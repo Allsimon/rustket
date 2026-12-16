@@ -28,6 +28,7 @@ use super::lifecycle::{self, LifeCmd, LifeDone, LifeState};
 use super::login::{self, LoginCmd, LoginDone, LoginState};
 use super::restore::{self, RestoreCmd, RestoreDone, RestoreState, StartMode};
 use super::rooms::{self, RoomCmd, RoomDone, RoomsState};
+use super::search::{self, SearchCmd, SearchDone, SearchState};
 use super::session::{self, SessionDone, SessionState};
 use super::signout::{self, SignOutCmd, SignOutDone};
 use super::view::{self, ViewCmd, ViewState};
@@ -48,6 +49,7 @@ pub(crate) enum Cmd {
     Browser(BrowserCmd),
     Room(RoomCmd),
     Find(FindCmd),
+    Search(SearchCmd),
     Life(LifeCmd),
     View(ViewCmd),
     Restore(RestoreCmd),
@@ -64,6 +66,7 @@ pub(crate) enum Done {
     Session(SessionDone),
     Room(RoomDone),
     Find(FindDone),
+    Search(SearchDone),
     Restore(RestoreDone),
     Life(LifeDone),
     // No sign-out work posts a result: the revoke answers its caller itself.
@@ -110,6 +113,8 @@ pub(super) struct Actor {
     pub(super) rooms: RoomsState,
     /// The searches of `find` (`find`).
     pub(super) find: FindState,
+    /// The search of every room's messages (`search`).
+    pub(super) search: SearchState,
     pub(super) life: LifeState,
     pub(super) view: ViewState,
     /// The last state published, without its revision.
@@ -165,6 +170,7 @@ pub(super) fn spawn(
         restore: RestoreState::default(),
         rooms: RoomsState::default(),
         find: FindState::default(),
+        search: SearchState::default(),
         life: LifeState::new(app.net.is_suspended()),
         view: ViewState::new(shared.filter()),
         last_state: None,
@@ -281,6 +287,7 @@ impl Actor {
             Input::Cmd(Cmd::Browser(c)) => browser::handle(self, c),
             Input::Cmd(Cmd::Room(c)) => rooms::handle(self, c),
             Input::Cmd(Cmd::Find(c)) => find::handle(self, c),
+            Input::Cmd(Cmd::Search(c)) => search::handle(self, c),
             Input::Cmd(Cmd::Life(c)) => return lifecycle::handle(self, c),
             Input::Cmd(Cmd::View(c)) => view::handle(self, c),
             Input::Cmd(Cmd::Restore(c)) => restore::handle(self, c),
@@ -292,6 +299,7 @@ impl Actor {
             Input::Done(Done::Session(d)) => session::done(self, d),
             Input::Done(Done::Room(d)) => rooms::done(self, d),
             Input::Done(Done::Find(d)) => find::done(self, d),
+            Input::Done(Done::Search(d)) => search::done(self, d),
             Input::Done(Done::Restore(d)) => restore::done(self, d),
             Input::Done(Done::SignOut(d)) => signout::done(self, d),
             Input::Done(Done::Life(d)) => lifecycle::done(self, d),
@@ -310,6 +318,7 @@ impl Actor {
         rooms::after_changes(self, &changes);
         self.publish_state();
         view::publish(self);
+        search::after_batch(self, &changes);
         while self.timers.try_join_next().is_some() {}
         rooms::flush(self);
     }
@@ -380,6 +389,7 @@ impl Actor {
     pub(super) fn reset_workspace(&mut self) {
         rooms::workspace_replaced(self);
         find::workspace_replaced(self);
+        search::workspace_replaced(self);
         self.epoch += 1;
         self.ws = Workspace::new();
         self.timers.abort_all();
@@ -778,6 +788,7 @@ pub(super) mod tests {
             restore: RestoreState::default(),
             rooms: RoomsState::default(),
             find: FindState::default(),
+            search: SearchState::default(),
             life: LifeState::default(),
             view: ViewState::new(shared.filter()),
             last_state: None,

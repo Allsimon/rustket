@@ -311,6 +311,49 @@
     </plurals>
     <string name="mobile_search_invalid">No se pudo realizar esta búsqueda. Revisa el patrón.</string>
     <string name="mobile_search_not_allowed">No puedes buscar mensajes en esta sala.</string>
+    <string name="mobile_search_all_again">Buscar de nuevo</string>
+    <plurals name="mobile_search_all_encrypted">
+        <item quantity="one">%1$d sala cifrada no se busca</item>
+        <item quantity="many">%1$d salas cifradas no se buscan</item>
+        <item quantity="other">%1$d salas cifradas no se buscan</item>
+    </plurals>
+    <plurals name="mobile_search_all_failed">
+        <item quantity="one">No se pudo buscar en %1$d sala</item>
+        <item quantity="many">No se pudo buscar en %1$d salas</item>
+        <item quantity="other">No se pudo buscar en %1$d salas</item>
+    </plurals>
+    <plurals name="mobile_search_all_found">
+        <item quantity="one">%1$d mensaje encontrado</item>
+        <item quantity="many">%1$d mensajes encontrados</item>
+        <item quantity="other">%1$d mensajes encontrados</item>
+    </plurals>
+    <string name="mobile_search_all_hint">Encuentra un mensaje en todas tus salas. También puedes escribir filtros: from:user, in:#room</string>
+    <string name="mobile_search_all_interrupted">La búsqueda se interrumpió: la aplicación estaba en segundo plano o sin conexión.</string>
+    <string name="mobile_search_all_more_in_room">Más en esta sala</string>
+    <plurals name="mobile_search_all_more_rooms">
+        <item quantity="one">y %1$d sala más</item>
+        <item quantity="many">y %1$d salas más</item>
+        <item quantity="other">y %1$d salas más</item>
+    </plurals>
+    <plurals name="mobile_search_all_not_searched">
+        <item quantity="one">%1$d sala sin buscar</item>
+        <item quantity="many">%1$d salas sin buscar</item>
+        <item quantity="other">%1$d salas sin buscar</item>
+    </plurals>
+    <string name="mobile_search_all_offline">Sin conexión: la búsqueda empezará cuando la aplicación se conecte.</string>
+    <string name="mobile_search_all_offline_manual">Sin conexión: vuelve a buscar cuando la aplicación se conecte.</string>
+    <string name="mobile_search_all_searching">Buscando…</string>
+    <string name="mobile_search_all_show_all">Mostrar todos (%1$s)</string>
+    <string name="mobile_search_all_show_less">Mostrar menos</string>
+    <plurals name="mobile_search_all_skipped">
+        <item quantity="one">%1$d sala menos activa no se busca</item>
+        <item quantity="many">%1$d salas menos activas no se buscan</item>
+        <item quantity="other">%1$d salas menos activas no se buscan</item>
+    </plurals>
+    <string name="mobile_search_all_too_large">Una respuesta del servidor era demasiado grande para cargarla. Acota la búsqueda.</string>
+    <string name="mobile_search_all_too_long">El texto de búsqueda es demasiado largo.</string>
+    <string name="mobile_search_all_too_many">Demasiados resultados: acota la búsqueda.</string>
+    <string name="mobile_search_all_waiting">Esperando al servidor…</string>
     <string name="mobile_send_files_only_first">Como máximo %1$s archivos a la vez: los demás no se tomaron.</string>
     <string name="mobile_send_files_preparing">Preparando…</string>
     <string name="mobile_send_files_read_failed">No se pudo leer este archivo.</string>
@@ -661,6 +704,11 @@
     <string name="room_timeline_unsupported_media">Este tipo de archivo no se puede reproducir aquí; guárdalo</string>
     <string name="room_timeline_yesterday">Ayer</string>
     <string name="search_clear">Borrar</string>
+    <string name="search_hint_title">Buscar mensajes</string>
+    <string name="search_no_results">No se encontró nada</string>
+    <string name="search_no_results_body">El servidor busca palabras completas. Prueba otras palabras o menos filtros.</string>
+    <string name="search_placeholder">Buscar mensajes en todas las salas</string>
+    <string name="search_progress">Buscado en %1$s de %2$s salas</string>
     <string name="settings_group_by_type">Agrupar por tipo</string>
     <string name="settings_names">Mostrar usuarios como</string>
     <string name="settings_names_real">Nombres completos</string>

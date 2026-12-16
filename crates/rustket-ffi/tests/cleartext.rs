@@ -611,6 +611,69 @@ fn switch_turned_off_stops_search_and_locate() {
     room.detach();
 }
 
+/// The switch turned off while a session elsewhere runs: a message search
+/// of every room stops (`Stopped { NotConnected }`, its requests dropped),
+/// a new query answers `CleartextNotAllowed`, and nothing more is sent
+/// (the provider's lookup, `rocketchatSearch.search`, `chat.search`). Seen
+/// to catch: the check of `account::search::client` removed (the run went
+/// on and asked the third room once one of the two held answers ended)
+/// and the one of `account::search::query` (the new query was taken).
+#[cfg(unix)]
+#[test]
+fn switch_turned_off_stops_the_message_search() {
+    use rustket_ffi::{SearchPhase, SearchStop};
+    use support::find::serve_rooms;
+    use support::mock_rc::Gate;
+    use support::rooms::{RoomsMock, T0};
+    use support::search_all::*;
+
+    if proxied() || any_proxy() {
+        return;
+    }
+    let mock = MockRc::start();
+    let _rooms = RoomsMock::install(&mock);
+    let (subs, all) = rooms(0);
+    serve_rooms(&mock, subs, all);
+    let routes = Routes::install(&mock);
+    let gate = Gate::new();
+    routes.search.push(B, found(docs_of(B, 1, T0)).held(&gate));
+    routes.search.push(A, found(docs_of(A, 1, T0)).held(&gate));
+    let rk = start(&dirs("ct-search-all"));
+    rk.set_allow_cleartext(true);
+    let account = rk
+        .add_server(probe(&rk, elsewhere(&mock)).unwrap())
+        .unwrap();
+    let rec = Recorder::new();
+    account.set_observer(Some(rec.clone()));
+    sign_in(&account, &rec);
+    let obs = SearchRec::new();
+    let search = open_search(&account, &obs).unwrap();
+    let serial = set_query(&search, "found").unwrap();
+    // Two held: nothing else starts until one ends.
+    wait_searches(&mock, 2);
+    rk.set_allow_cleartext(false);
+    let before = mock.requests().len();
+    let r = set_query(&search, "found");
+    assert!(refused(&r), "{r:?}");
+    obs.wait_snapshot("stopped", |x| {
+        x.serial == serial
+            && x.phase
+                == SearchPhase::Stopped {
+                    why: SearchStop::NotConnected,
+                }
+    });
+    gate.open();
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    let sent: Vec<String> = mock.requests()[before..]
+        .iter()
+        .map(|r| r.path.clone())
+        .filter(|p| !p.contains("subscriptions.read"))
+        .collect();
+    assert!(sent.is_empty(), "{sent:?}");
+    assert_eq!(lookups(&mock), 1);
+    search.detach();
+}
+
 /// The calls of the room details: with the switch turned off while a
 /// session elsewhere runs, the three reads that ask the server, the user's
 /// card and the three room actions answer `CleartextNotAllowed` and send

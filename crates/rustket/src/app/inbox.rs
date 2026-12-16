@@ -20,7 +20,6 @@ use crate::inbox::{CatchUpKey, InboxKind, InboxScreen, Msg, Out};
 use crate::message::Message;
 use crate::reads::Origin;
 use crate::room::{self, UpdateCtx};
-use crate::workspace::threads::{Class, classify};
 use crate::workspace::{MainView, ServerState};
 
 /// Mentions fetched per room (`chat.getMentionedMessages`).
@@ -28,12 +27,7 @@ const MENTIONS_COUNT: u64 = 50;
 
 /// How a failed fetch counts for the loader's pacing.
 pub(super) fn load_failure(f: &Failure) -> LoadFailure {
-    match classify(f) {
-        Class::RateLimited(d) => LoadFailure::RateLimited(d),
-        Class::Transient => LoadFailure::Transient,
-        Class::NotAllowed => LoadFailure::NotAllowed,
-        Class::NotFound | Class::Other => LoadFailure::Other,
-    }
+    load::load_failure(f.error())
 }
 
 /// Effects a room view handles itself (they need the room open).

@@ -217,6 +217,7 @@ private fun SearchRooms(core: AppCore, entry: AccountEntry, content: ListContent
                 SearchItem.Asking -> FindAsking()
                 is SearchItem.Partial -> FindPartial(line.canRetry) { entry.find.retry() }
                 SearchItem.Nothing -> FindNothing()
+                is SearchItem.Messages -> SearchMessagesRow(core, entry.serverId, line.text)
             }
         }
     }

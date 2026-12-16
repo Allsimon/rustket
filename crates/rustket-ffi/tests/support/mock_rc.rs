@@ -23,6 +23,9 @@
 //!   DDP resume `login` needs [`TOKEN`]; otherwise REST answers 401
 //!   (`error_not_logged_in.json`) and DDP a 403, as Rocket.Chat 8.9 does.
 //!   [`MockRc::accept_token`] revokes the token (the server logged it out).
+//! - **Meteor methods over REST**: route [`method_path`]`(name)` (`POST`)
+//!   and answer with [`Reply::method_result`] or [`Reply::method_error`];
+//!   [`Request::method_frame`] reads the method's parameters.
 //! - **Held replies**: [`Reply::held`] keeps a reply back until its [`Gate`]
 //!   opens (the request is logged at once); [`Reply::hang`] never answers,
 //!   and [`MockRc::abandoned`] counts those whose client closed the
@@ -206,6 +209,28 @@ impl Reply {
     fn not_found() -> Self {
         Self::raw(404, "text/plain", "Not Found")
     }
+
+    /// The answer of a `method.call` ([`method_path`]) whose DDP frame
+    /// carries `result`, as Rocket.Chat 8.9 sends it.
+    pub fn method_result(result: Value) -> Self {
+        let frame = json!({"msg": "result", "id": "1", "result": result});
+        Self::json(200, json!({"message": frame.to_string(), "success": true}))
+    }
+
+    /// The answer of a `method.call` whose method threw `error` (a
+    /// `Meteor.Error` as EJSON, e.g. `{"error": "too-many-requests",
+    /// "details": {"timeToReset": 1500}}`): a 400 with the frame, as
+    /// Rocket.Chat 8.9 sends it.
+    pub fn method_error(error: Value) -> Self {
+        let frame = json!({"msg": "result", "id": "1", "error": error});
+        Self::json(400, json!({"message": frame.to_string(), "success": false}))
+    }
+}
+
+/// The REST path of the Meteor method `name` over `method.call`
+/// (`POST`).
+pub fn method_path(name: &str) -> String {
+    format!("/api/v1/method.call/{name}")
 }
 
 fn chrono_now_ms() -> i64 {
@@ -250,6 +275,15 @@ impl Request {
 
     pub fn json(&self) -> Value {
         serde_json::from_str(&self.body).unwrap_or_default()
+    }
+
+    /// The DDP frame a `method.call` request carries in its `message`,
+    /// parsed (`Null` for another request).
+    pub fn method_frame(&self) -> Value {
+        self.json()["message"]
+            .as_str()
+            .and_then(|m| serde_json::from_str(m).ok())
+            .unwrap_or_default()
     }
 }
 

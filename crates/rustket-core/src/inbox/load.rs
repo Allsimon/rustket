@@ -64,6 +64,54 @@ pub enum LoadFailure {
     Other,
 }
 
+/// How a failed request counts, for the loaders that pace their requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    RateLimited(Duration),
+    /// Network, timeout, 5xx: retried with back-off.
+    Transient,
+    /// `chat.getMessage` for a missing id: a bare `400 {"success":false}`.
+    NotFound,
+    /// `error-not-allowed`: no access to the room (or Threads disabled,
+    /// which the planner sees from the settings).
+    NotAllowed,
+    Other,
+}
+
+pub fn classify(e: &rocketchat::Error) -> Class {
+    use rocketchat::Error;
+    match e {
+        Error::RateLimited { retry_after, .. } => Class::RateLimited(
+            retry_after
+                .unwrap_or(RATE_LIMIT_PAUSE)
+                .clamp(Duration::from_secs(1), MAX_PAUSE),
+        ),
+        Error::Api {
+            status: 400,
+            error: None,
+            error_type: None,
+            ..
+        } => Class::NotFound,
+        // Too large to load: as good as missing, and so on every try.
+        Error::Refused => Class::NotFound,
+        e if e.is_transient() => Class::Transient,
+        e if e.api_error_code() == Some("error-not-allowed") => Class::NotAllowed,
+        // E.g. the connection dropped while the body was read.
+        Error::Http(_) | Error::Io(_) => Class::Transient,
+        _ => Class::Other,
+    }
+}
+
+/// How a failed fetch counts for the loader's pacing.
+pub fn load_failure(e: &rocketchat::Error) -> LoadFailure {
+    match classify(e) {
+        Class::RateLimited(d) => LoadFailure::RateLimited(d),
+        Class::Transient => LoadFailure::Transient,
+        Class::NotAllowed => LoadFailure::NotAllowed,
+        Class::NotFound | Class::Other => LoadFailure::Other,
+    }
+}
+
 /// What the view needs, in display order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Wanted {

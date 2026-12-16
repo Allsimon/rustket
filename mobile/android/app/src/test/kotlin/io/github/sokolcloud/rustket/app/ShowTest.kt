@@ -280,7 +280,7 @@ class ShowTest {
 
         override fun onScreen(): OpenRoom? = here
 
-        override suspend fun open(serverId: String, target: AppTarget): OpenRoom? {
+        override suspend fun open(serverId: String, target: AppTarget, title: String): OpenRoom? {
             calls += "open:$target"
             return opens(serverId, target).also { here = it ?: here }
         }

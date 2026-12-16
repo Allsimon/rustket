@@ -283,7 +283,7 @@ private fun QuietLine(sentence: String) {
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun HitRow(serverId: String, hit: SearchHit, formats: RoomFormats, clock: () -> Long, onOpen: () -> Unit) {
+internal fun HitRow(serverId: String, hit: SearchHit, formats: RoomFormats, clock: () -> Long, onOpen: () -> Unit) {
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val author = MessageSearchRules.author(hit.author)
     val time = ThreadRules.lastReplyTime(hit.tsMs, formats.today, formats.zone, formats.time, formats.stamp)

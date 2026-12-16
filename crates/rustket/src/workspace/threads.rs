@@ -51,8 +51,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iced::Task;
+use rocketchat::RcDate;
 use rocketchat::models::{Message, Paginated, RoomType, Subscription};
-use rocketchat::{Error, RcDate};
 use rustket_core::cache::{CachedFollowed, CachedParentsSynced, CachedStarred, CachedThreads};
 use rustket_core::config::{SidebarSort, ThreadsMode, UiPrefs};
 use rustket_core::inbox::load::retry_delay;
@@ -87,9 +87,6 @@ const MAX_UNREAD_PAGES: u64 = 10;
 /// A new unread thread usually arrives together with its parent broadcast:
 /// give that a moment before asking the server.
 const DEBOUNCE: Duration = Duration::from_secs(1);
-/// Pause after a rate-limit response without a reset time.
-const RATE_LIMIT_PAUSE: Duration = Duration::from_secs(10);
-const MAX_PAUSE: Duration = Duration::from_secs(300);
 /// Minimum time between two `chat.getStarredMessages` calls (at most 6 of
 /// the 10 per minute allowed per IP: the rest is left to the room's
 /// "Starred messages" panel).
@@ -1883,40 +1880,10 @@ pub fn cached_threads(ws: &Workspace, st: &SidebarThreads) -> CachedThreads {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Class {
-    RateLimited(Duration),
-    /// Network, timeout, 5xx: retried with back-off.
-    Transient,
-    /// `chat.getMessage` for a missing id: a bare `400 {"success":false}`.
-    NotFound,
-    /// `error-not-allowed`: no access to the room (or Threads disabled,
-    /// which the planner sees from the settings).
-    NotAllowed,
-    Other,
-}
+pub(crate) use rustket_core::inbox::load::Class;
 
 pub(crate) fn classify(f: &Failure) -> Class {
-    match f.error() {
-        Error::RateLimited { retry_after, .. } => Class::RateLimited(
-            retry_after
-                .unwrap_or(RATE_LIMIT_PAUSE)
-                .clamp(Duration::from_secs(1), MAX_PAUSE),
-        ),
-        Error::Api {
-            status: 400,
-            error: None,
-            error_type: None,
-            ..
-        } => Class::NotFound,
-        // Too large to load: as good as missing, and so on every try.
-        Error::Refused => Class::NotFound,
-        e if e.is_transient() => Class::Transient,
-        e if e.api_error_code() == Some("error-not-allowed") => Class::NotAllowed,
-        // E.g. the connection dropped while the body was read.
-        Error::Http(_) | Error::Io(_) => Class::Transient,
-        _ => Class::Other,
-    }
+    rustket_core::inbox::load::classify(f.error())
 }
 
 fn request(rest: rocketchat::RestClient, epoch: u64, f: Fetch) -> Task<Msg> {
@@ -1978,8 +1945,10 @@ fn request(rest: rocketchat::RestClient, epoch: u64, f: Fetch) -> Task<Msg> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use rocketchat::Error;
     use rocketchat::models::{RoomType, User, UserRef};
     use rustket_core::Change;
+    use rustket_core::inbox::load::RATE_LIMIT_PAUSE;
     use rustket_core::sync::DeltaData;
 
     fn ts(ms: i64) -> RcDate {

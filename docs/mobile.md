@@ -1865,8 +1865,8 @@ read's error; a suspension answers it at once, a sign-out `NotSignedIn`.
 
 Searching the messages of one room (`crates/rustket-ffi/src/account/rooms/search.rs`,
 records in `dto/search.rs`) and showing a given message in a room or a
-thread (`account/rooms/reveal.rs`). Searching all rooms at once (the
-desktop's paced search view) is not in the facade yet.
+thread (`account/rooms/reveal.rs`). Searching all rooms at once is the
+next section.
 
 - `Room.search(text, offset) -> SearchPage { hits, next_offset }`: one page
   of the server's `chat.search` of the handle's room, as the desktop's
@@ -2043,6 +2043,126 @@ desktop's paced search view) is not in the facade yet.
   bytes), `None` without one. With one, once the room is open go on as for
   a link's target (`locate`, then `reveal`). It decides nothing about
   signing in.
+
+#### Searching all rooms
+
+Searching the messages of every room of an account at once, as the
+desktop's search view does (`crates/rustket-ffi/src/account/search.rs`,
+the handle in `message_search.rs`, records in `dto/search.rs`; the run,
+its pacing and the server's search provider are the core's
+`rustket_core::search`, which the desktop uses too).
+
+- `Account.open_message_search(observer) -> MessageSearch`: one search per
+  account; opening another ends the older one (`on_closed(Replaced)`).
+  `NotSignedIn` when signed out. The observer (`MessageSearchObserver`)
+  has `on_search(MessageSearchSnapshot)` and `on_closed(reason)`: calls
+  are coalesced (a slow observer sees the newest snapshot, not every
+  one), made on the facade's callback thread, never under a lock.
+- `MessageSearch.set_query(text) -> serial` starts a new search (the one
+  before it ends: its requests are dropped and its late answers ignored)
+  and answers its serial (it grows by one with each call) once the
+  snapshot that shows it is published, so `snapshot().serial` matches it
+  then. The text is passed in the server's syntax, as the desktop takes
+  it: words, `from:`, `mention:`, `has:`, `is:`, dates, and `in:` names
+  that limit the search to rooms of the account (resolved by the core,
+  not sent). A blank text clears the results (`Idle`) with no request.
+  Refused before anything changes: `InvalidArgument` for a text longer
+  than 256 characters; `NotConnected` while the app is suspended or
+  without a client; `CleartextNotAllowed`; `UnknownRoom` once the search
+  was closed, replaced or ended.
+- `snapshot()` and `room_hits(rid, serial)` are reads with no call to the
+  actor. `room_hits` gives every hit the search holds of a room for the
+  query of `serial`, newest first (the group shows five), for a "show
+  all" list: pass the `serial` of the snapshot on screen. It is empty when
+  that serial is not the query last published (a newer snapshot is on its
+  way and rebuilds the screen). The room lists and the snapshot are
+  published together.
+- `detach()`: ends the search; its requests are dropped and no observer
+  call starts after it returns (one being delivered may still complete).
+  In Kotlin the generated `close()` (or `use {}`) releases the object,
+  which ends the search too; releasing the last reference ends it in
+  Swift. A sign-out, a session the server ended and a new login end it
+  with `on_closed(SignedOut)`; the account's end makes no call.
+- `MessageSearchSnapshot { serial, phase, rooms_done, rooms_total,
+  rooms_failed, rooms_encrypted, rooms_skipped, hits_total, groups,
+  groups_more }`. `phase`, and what a host shows for it:
+  - `Idle`: no query; the empty screen.
+  - `Searching`: requests run, or wait: for the account's rooms right
+    after a sign-in (the plan is made once they are loaded), for the
+    server's search provider, or for the session while it reconnects
+    (show the account's `connection` when it is not `Online`); a
+    progress line from `rooms_done` of `rooms_total`. `rooms_total` is 0
+    until the account's rooms are loaded: show "Searching…" without
+    numbers then.
+  - `Waiting`: the server asked the client to slow down; the search goes
+    on by itself after the server's wait. "Waiting for the server".
+  - `Done`: every room asked.
+  - `Stopped { why }`: `Rejected` (three rooms in a row refused the
+    query: a bad pattern, say so and keep the text), `TooLarge` (the
+    server's answer was over the facade's size bound), `TooMany` (1,000
+    hits held: narrow the query), `NotConnected` (the app was suspended
+    or the client went: call `set_query` again after the resume).
+    What the search found until then stays shown.
+- Counters, the same after every end: `rooms_done` rooms asked and
+  answered, or given up after being asked; `rooms_failed` rooms given up
+  after being asked (no access, three failures, a rejection); rooms a stop
+  left unasked or unanswered are `rooms_total - rooms_done` (counted by
+  neither).
+  `rooms_encrypted` end-to-end encrypted rooms (not searched one by one:
+  the server holds only ciphertext and the facade no key; a server-wide
+  answer may still bring and show their unencrypted messages, as on the
+  desktop), `rooms_skipped` rooms past the 200 most recently active (not
+  searched), `hits_total` every hit held.
+- `groups`: at most 100 rooms with hits, the room with the newest hit
+  first. A group (`SearchGroup`) has the room's `rid`, `name` and `kind`
+  as the room list shows them, `avatar_url`, `hits` (its five newest, the
+  room search's `SearchHit`), `count` (every hit held of the room) and
+  `cut` (the server's answer reached its limit, 25 a room or 100 for a
+  server-wide search, so it may have more; show "more in the room" that
+  opens the room's own search, `Room.search`). `groups_more` counts the
+  rooms with hits past the 100 (rooms gone from the account among them).
+- How it runs: when the server's search provider (asked once a session,
+  `rocketchatSearch.getProvider`) allows a server-wide search, one
+  request answers for every room (100 hits); otherwise the rooms are
+  asked one by one, the most recently active first, at most two at once,
+  the provider's 1.1 s apart (`rocketchatSearch.search`, 25 a room), or
+  6.5 s apart with `chat.search` when the server's provider is another
+  one or its lookup failed (it is asked again after 30 s, doubling to ten
+  minutes). A room that fails is asked again after 5 s, then 10 s, and
+  counted failed after three tries. Every request goes through the
+  account's client; no request starts while the app is suspended or the
+  session is not connected (the provider's lookup included; one already
+  running finishes), and a suspension stops a search that is not over. A
+  new session asks the provider again and the search goes on; one that
+  had asked nothing yet is planned again with the new provider.
+- Bounds: the 200 most recently active rooms; at most 1,000 hits, then
+  `Stopped { TooMany }`; at most 100 groups of five hits in a snapshot.
+  A hit is the room search's record (text at most 1,000 characters on one
+  line), built once when it arrives and again only when the server sends
+  the message changed. What a hit can weigh, and so a search: one hit at
+  most about 16 KiB (its text 4,000 bytes, three ids of 255 bytes, the
+  author's two labels, an avatar address of at most 8 KiB); the search
+  holds each hit twice (its results and the published list of its room:
+  2 × 1,000 × 16 KiB, about 32 MiB) and the published snapshot at most
+  500 (about 8 MiB), so one search holds at most about 40 MiB. For a
+  moment more: a publish that builds the groups again holds the new ones
+  beside the published (8 MiB) and the new lists of the rooms one answer
+  changed beside the old (at most 100 hits, 1.6 MiB), while a delivery and
+  each `snapshot()` call in progress may hold its copy of the snapshot and
+  the buffer it is lowered into for the host (8 MiB each): about 66 MiB
+  with one delivery. A change of the counters alone
+  changes the published snapshot in place (no copy of its groups), and
+  the groups are built again only when the hits change or a room of them
+  shows itself otherwise (its name, kind or picture). The snapshot a host
+  receives is at most about 8 MiB. Real hits are far smaller (an avatar
+  address is the server's address and a user name).
+- Not there: a local search (the facade keeps no message store to
+  search), encrypted rooms (counted, not searched), the desktop's query
+  builder (the host may build `from:` and `in:` words itself), a search of
+  threads apart from their rooms (a reply's hit names its thread).
+- The query, the hits' texts and the rooms' and people's names reach no
+  log line, no error text and no `Debug` output (`SearchGroup`'s and
+  `SearchHit`'s `Debug` show lengths); failures are logged by kind.
 
 #### Room details
 
@@ -3145,6 +3265,49 @@ The writes:
     as in the timeline; a message that is only quotes has an empty text.
     A thread list row's and a `tshow` row's text change the same way.
 
+#### Changes for hosts in the search-all slice
+
+1. New call `Account.open_message_search(observer) -> MessageSearch`
+   (Kotlin `account.openMessageSearch(observer)`, Swift
+   `openMessageSearch(observer:)`), async, and the foreign trait
+   `MessageSearchObserver { on_search(snapshot), on_closed(reason) }`
+   (Searching all rooms, above). Open it when the search screen opens and
+   end it when the screen goes for good (Kotlin `use {}` or `detach()`,
+   Swift `detach()`); one per account: opening a second ends the first
+   with `on_closed(Replaced)`.
+2. Call `set_query(text)` after a pause in typing (about half a second),
+   not at every key stroke; a blank text clears the screen. Keep the
+   returned serial and show a snapshot only when its `serial` is the
+   newest one asked (an older query's snapshot may still arrive between).
+   On `NotConnected` show the offline sentence and call it again once the
+   account is online; `InvalidArgument` means the text is too long.
+3. Show `groups` as sections: the room's avatar, `name` and kind, its
+   five `hits` (author, time, the one-line text, a file mark, an edited
+   mark), and "show all `count`" when `count` is over five, which lists
+   `room_hits(rid, serial)` with the `serial` of the snapshot on screen
+   (an empty answer: a newer snapshot is coming; show it when it does).
+   When `cut` is set, add "more in this room", which
+   opens the room and its own search (`Room.search`) with the same text.
+   After the hundredth group say how many rooms more (`groups_more`).
+4. Open a hit by the room's id (`Account.open_room(rid, observer)`), or
+   for a reply by its thread (`Account.open_thread(rid, thread_id)`), then
+   `reveal(message_id, ts_ms)` on that handle, as for the room search.
+5. A status line for the phase and the counters: "Searching N of M
+   rooms" (`rooms_done`, `rooms_total`; without numbers while
+   `rooms_total` is 0), with the account's connection
+   when it is not `Online` (the search waits for it); "Waiting for the
+   server" (`Waiting`); on `Done` and `Stopped` the found count, then,
+   when not zero, "N rooms could not be searched" (`rooms_failed`), on
+   `Stopped` the reason (as in the section above; `TooMany`: "Too many
+   results: narrow the search") and "N rooms were not searched"
+   (`rooms_total - rooms_done`), "N encrypted rooms are not searched"
+   (`rooms_encrypted`), "N less active rooms are not searched"
+   (`rooms_skipped`).
+6. On `on_closed(SignedOut)` leave the screen; on `on_closed(Replaced)`
+   nothing (another screen took the search).
+7. The Android app must add: a search of all rooms (from the room list's
+   top bar) built from items 1 to 6, its strings in the mobile locales.
+
 #### Changes for hosts in the details slice
 
 1. New calls on a room's handle, all async (Room details, above):
@@ -3751,6 +3914,7 @@ request log, pushed stream events, killed sockets, a frozen reader):
 | `links.rs` | `Account.link_target` and `Room.locate` (the search slice): permalinks on the server's address and on `Site_Url` of a room the account has (by name, by id, a `direct` path of a known room) and of a channel or group it does not have (by name, percent-decoded), with no request; `None` for a `direct` path of an unknown room, a foreign host, a host that only starts like the server's, no or an empty `msg`, another path kind, a `rocketchat://` link, an empty text and a link over 8 KiB (8 KiB read), before the first sign-in and after a sign-out; `locate` of a room's message (time, no thread, the request's `msgId`), of a thread reply on the room's and on the thread's handle, of the thread's parent, of a reply also sent to the room (its thread); an empty `tmid` and the message's own id as no thread; a group name over 255 bytes answering `None` (255 read); `MessageGone` for another room's message, a missing one, a removed one, an answer about another message and one the server refuses (without its text), `RateLimited` with its wait; ids empty or over 255 bytes refused with no request, `UnknownRoom` after `detach`, a signed-out account; a Kotlin cancellation of a held request and the next call answered; no link or id in a log line or an error |
 | `reveal.rs` | `Room.reveal` (the search slice), each history page held behind the mock's gate: a loaded message shown at once with no request; the first of 120 messages found on the third page, the pages asked one at a time and the row in the snapshot at the answer; `ts_ms` reached without the message (at once, and after one page); no more history without `ts_ms`; the cap (2,000 messages: 20 pages, then nothing more asked); pages that show nothing (3,000 thread replies) waited for without counting toward the 20, and a message behind 40 such pages shown; the bound of 100 requests in all on a room and on a thread (hidden replies); the thread's own cap of 20 pages, a failed thread page ending the seek; a loaded message the timeline does not show `NotLoaded`; a time equal to the oldest loaded message's reached with no page; a thread's parent whose fetch is in flight waited for (`Shown`; `NotLoaded` when it fails); a seek through an endless history of thread replies (ended at 100 requests, its chain at 200 pages, nothing more asked), a seek started in the middle of a chain going over the chain's end and on a thread that repeats a page (20 pages of its own); a failed page ending it with its error and a retry; a newer reveal answering the running one `Cancelled` (and no further page); a `load_older` during a seek (answered `false`, one request a page); `detach` of one of two handles, a sign-out and a suspension during a seek; a Kotlin cancellation asking no further page; a reveal before the first page waiting for it (a live message older than the page's window not taken for loaded), a removed message `Gone`; a thread handle (the parent by the thread's id, a reply two pages back) and a reply that is no row of the room; ids empty or over 255 bytes refused without echo, and `UnknownRoom` after `detach` |
 | `search.rs` | `Room.search` (the search slice): a page of the dev server's answer (`tests/fixtures/f7b/chat_search.json`) as hits (the request's text trimmed, its room, offset and count; a thread reply's `thread_id`; markup not rendered; the author as the timeline names it), the second page by `next_offset` and the end, a blank text with no request, a text over 256 characters refused before any request (256 pass), a hostile answer (10,000 hits, a megabyte of text, an id and a thread id over 255 bytes, a hit of another room, system and `command` messages, an empty `tmid`: 25 hits, none of these but the last as no thread, one line of at most 1,000 characters), the count of files and the edited mark, `next_offset` counting the hits left out, an encrypted message's hit without text, the refusals with no request (an encrypted room, a thread's handle, after `detach`), the server's refusals (its bare failure and a 403 as `NotAllowed`, a bad pattern in both forms as `InvalidArgument` without its text, a rate limit with its wait), a Kotlin cancellation of a request that never answers (the client closes it), a sign-out answering a search in flight at once, a held page answered when it arrives, no search text or hit text in a log line, an error or a page's `Debug` |
+| `search_all.rs` | `Account.open_message_search` and `MessageSearch` (the search-all slice), on the mock's `rocketchatSearch.getProvider`, `rocketchatSearch.search` (over `method.call`) and `chat.search`: a server-wide search in one request (groups by their newest hit, five hits each, `cut` at the limit, `room_hits` newest first); rooms one by one, the most recently active first, at most two in flight, the provider's interval measured on the mock's read times, the counters; `chat.search` for another provider with an `in:` filter of two rooms; a failed provider lookup (`chat.search` meanwhile, no lookup again before its back-off); a rate limit (`Waiting`, then on); a room failing three times (counted, the search goes on); three rejections in a row (`Stopped { Rejected }`); a new query with a request in flight (dropped, the serial); a blank query; the 200 rooms and the hits' bound (`Stopped { TooMany }`); a second search (`Replaced`); `detach` and dropping the handle with a request in flight (the observer released); a suspension (`Stopped { NotConnected }`, refused, the provider looked up again after the resume, a new query); no request while suspended or while the session is not connected (the provider's lookup included); a query before the rooms are loaded; a sign-out and a session the server ended (`SignedOut`); a caller of `set_query` that stops waiting; `room_hits` of the query on screen; the bound reached exactly and the request it drops; the pacing outliving a run (also after a rate limit); a message brought again changed; a renamed room's group; at most 100 groups; a long room name in a group; answers racing new queries; a service room's hit; hostile answers (a megabyte text, 10,000 hits, a hit of another room, of a room the user is not in, without an id, an encrypted one); a text over 256 characters; no text or name in the records' `Debug`. The lib tests of `account/search.rs` add a query whose caller left and its answer after the publish, answers of an older run, of a target not in flight and after a stop, a too-large answer, a new session's new plan; `message_search.rs` a publish after the end; `lib.rs` no exported method named `close` or `destroy`. `cleartext.rs` adds the switch turned off during a search, `live.rs` `live_message_search` |
 | `details.rs` | The details slice's reads: `Room.details` with no request (a channel's names, kind, avatar, texts with their line breaks, count, marks and actions; a direct message's partner; a broadcast room; a thread's handle; `detach`), `leave` not offered without `leave-c`, a new topic, a favourite set elsewhere and a member count each publishing the timeline with a new `details_digest` and answered by `details`, hostile room texts (a megabyte, bidi and control characters: at most 2,000 characters); `Room.members` from the dev server's answer (`tests/fixtures/f8/`: the request, the owner's role, names by the real-names preference, `filter`, `status`, `offset`, `im.members` in a direct message) and a hostile one (10,000 members, a megabyte of name, long ids and user names, no user name, 42 roles: 25 rows, roles only the three), the refusals (a text over 256 characters with no request, a 403, a 404, a bare failure, a rate limit, `detach`); the three message lists from the dev server's answers equal to `Room.search`'s page of the same answer, 25 hits of 31 with the next offset; `Room.files` from the dev server's answer (every field of the row, `typeGroup`, `name`, `groups.files` in a private group) and a hostile one (10,000 files, a megabyte of name, a long id, another server's address, an address over 8 KiB, an encrypted upload); `Account.user_card` from the dev server's answers (bob in a channel with its roles, alice's own card, jonas's direct room and server roles, no roles asked in a direct message or without a room, an unknown user, an answer about another user, an unknown room and bad arguments with no request, the room's roles failing) and a hostile one (a megabyte of bio, of status text and of name, 10,000 roles, 10,000 role holders); a Kotlin cancellation of each of the four requests (the client closes it); a sign-out answering two reads in flight at once; no filter, name, bio or status text in a log line, an error or a `Debug` |
 | `room_actions.rs` | The details slice's writes, each server answer held behind the mock's gate where the order matters: `set_favorite` answering after the stream's change when the server answered first and after the server's answer when the change came first (one request; the row and `details` read when the call returns), the mark the room has with no request; `hide` out of the room list with its handle still open and its timeline going on, a hidden room with no request; `leave` out of the list with both handles of the room ended `Gone`; a change that never arrives applied by the account after the wait; the refusals with no request (no `leave-c`, a direct message, `Favorite_Rooms` off, `detach`) and the server's (the dev server's answers in `tests/fixtures/f8/`: the last owner, a favourite of a room the user is not in; a 401, a rate limit, a 500 without its text) with nothing changed, `error-room-already-hidden` and `error-user-not-in-room` counted as done; two favourites at once sharing one request and a hide waiting behind them; a Kotlin cancellation that does not stop the action; a suspension while the request runs and while the call waits for its change (applied at once), a sign-out while one call waits for its change and another's request runs (`NotSignedIn` at once); a thread's handle acting on its room |
 | `commands.rs` | `Room.run_command` (the input slice): a built-in command run as the desktop runs it (the list loaded once, `commands.run` with the name in lower case and without its slash, the parameters trimmed, the room, a fresh 17-character trigger id; the call answering only after the server, held behind the gate), on a thread's handle with `tmid`; every refusal with nothing sent (not a command, over 1 MiB, over the server's limit, unknown, an app's, without the permission, a 300-byte name, a read-only and an encrypted room, `detach`; an encrypted room whose server allows unencrypted messages and a room known only by its subscription, both `EncryptionRequired`; a room encrypted while the call waits for the list, `EncryptionRequired` at its turn; a thread's handle after threads were turned off, `Refused { ThreadsOff }`); the list loaded on demand, an empty list and a failed load as the call's error and tried again at once, a suggestion's load waited for; the server's refusals by code with no server text and no parameter in an error or a log line; a Kotlin cancellation that does not stop the command; two calls on one room in turn while another room's runs; a sign-out (`NotSignedIn` for a running, a queued and a list-waiting call) and a suspension (`NotConnected` for the queued call, the running one answered as usual) |
@@ -4554,7 +4718,9 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
   suspended. Requests already running finish and new REST requests are
   allowed (sending, history, read marks, assets); `logout` revokes over
   REST. Results of a sync of the closed session are dropped; history pages,
-  sends and read marks still apply.
+  sends and read marks still apply. A search of all rooms that is not over
+  stops (`Stopped { NotConnected }`) and starts no request, the provider's
+  lookup included, until the resume.
 - **Resume.** Returns at once. Each signed-in account starts a new session
   (a closed DDP client cannot reconnect) once its old session has closed,
   never two at once. When it is ready, the account catches up with a delta
@@ -4599,6 +4765,17 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
 
 ## Open items and unverified points
 
+- Search-all slice: the Android and iOS apps use none of it yet. Not in
+  this slice: a local search, encrypted rooms (counted only), the
+  desktop's query builder, a server-wide search's paging past its 100
+  hits (a `cut` group opens the room's own search). The bound of 1,000
+  hits is the facade's own (the desktop has none); the search waits
+  through a reconnect but stops at a suspension, so the host asks again
+  after the resume. As on the desktop: a provider lookup that hangs keeps
+  a search at `Searching` with nothing asked until the client's request
+  timeout (60 s), then it goes on with `chat.search`; a new session forgets
+  a rate-limit pause the server set, so its first request may be refused
+  once more.
 - Input slice: commands of apps and the dialogs they open (UIKit) are not
   run or suggested; a command's answers shown only to the user (ephemeral
   messages: `/join` of a channel that does not exist) are not shown; the

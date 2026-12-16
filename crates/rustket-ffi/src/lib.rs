@@ -34,6 +34,7 @@ pub mod dto;
 mod error;
 mod links;
 mod logging;
+pub mod message_search;
 mod notify;
 pub mod room;
 mod runtime;
@@ -71,7 +72,10 @@ pub use dto::room_list::{
     BadgeVariant, FoldedMark, Indicator, PreviewKind, RoomKind, RoomListPrefs, RoomListSnapshot,
     RoomPreview, RoomRow, RoomSection, RoomSort, SectionKind,
 };
-pub use dto::search::{LinkTarget, MessagePlace, Reveal, SearchHit, SearchPage};
+pub use dto::search::{
+    LinkTarget, MessagePlace, MessageSearchSnapshot, Reveal, SearchClosedReason, SearchGroup,
+    SearchHit, SearchPage, SearchPhase, SearchStop,
+};
 pub use dto::suggest::{
     SuggestIcon, SuggestKind, Suggestion, Suggestions, TextEdit, apply_suggestion, suggest_delay_ms,
 };
@@ -85,6 +89,7 @@ pub use dto::timeline::{
 pub use dto::upload::{FileOptions, FileToSend, UploadRow, UploadState};
 pub use error::{AuthRejection, ErrorInfo, ErrorKind, FfiError, Refusal, StorageFailure};
 pub use logging::{LogLevel, LogSink, set_log_sink};
+pub use message_search::{MessageSearch, MessageSearchObserver};
 pub use room::{Room, RoomObserver};
 pub use secrets::{HostSecretStore, HostSecretStoreError, SecretsBackend, SecretsStatus};
 pub use server::{ServerCandidate, ServerInfo};
@@ -846,6 +851,134 @@ mod tests {
             )
             .into_boxed_str(),
         )
+    }
+
+    /// Every method of the `#[uniffi::export]` impl blocks of `src/`, by
+    /// type: `(type, method, file:line)`. Every `fn` of such a block counts,
+    /// `pub` or not: UniFFI exports them all. Read from the sources (string and
+    /// character literals and line comments skipped when counting braces):
+    /// it does not see a method renamed by `#[uniffi::method(name = …)]`, an
+    /// export made by a macro, or an impl block whose `impl` line does not
+    /// follow its attributes.
+    fn exported_methods() -> Vec<(String, String, String)> {
+        fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    files(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        /// The braces of `line` outside literals and comments: `{` +1, `}` -1.
+        fn braces(line: &str) -> i32 {
+            let (mut n, mut chars) = (0, line.chars().peekable());
+            while let Some(c) = chars.next() {
+                match c {
+                    '/' if chars.peek() == Some(&'/') => break,
+                    '"' => {
+                        while let Some(c) = chars.next() {
+                            match c {
+                                '\\' => {
+                                    chars.next();
+                                }
+                                '"' => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                    '\'' => {
+                        // A character literal ('{', '\''), not a lifetime.
+                        let rest: String = chars.clone().take(3).collect();
+                        if rest.starts_with('\\') || rest.chars().nth(1) == Some('\'') {
+                            while chars.next().is_some_and(|c| c != '\'') {}
+                            if rest.starts_with("\\'") {
+                                chars.next();
+                            }
+                        }
+                    }
+                    '{' => n += 1,
+                    '}' => n -= 1,
+                    _ => {}
+                }
+            }
+            n
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut paths = Vec::new();
+        files(&root, &mut paths);
+        let mut found = Vec::new();
+        for path in paths {
+            let src = std::fs::read_to_string(&path).unwrap();
+            let (mut pending, mut inside): (bool, Option<(String, i32)>) = (false, None);
+            for (n, line) in src.lines().enumerate() {
+                let t = line.trim_start();
+                if let Some((ty, depth)) = inside.as_mut() {
+                    if *depth == 1
+                        && let Some(at) = t.find("fn ")
+                        && t[..at].split_whitespace().all(|w| {
+                            w.starts_with("pub") || matches!(w, "async" | "const" | "unsafe")
+                        })
+                    {
+                        let name: String = t[at + 3..]
+                            .chars()
+                            .take_while(|c| c.is_alphanumeric() || *c == '_')
+                            .collect();
+                        let place = format!("{}:{}", path.display(), n + 1);
+                        found.push((ty.clone(), name, place));
+                    }
+                    *depth += braces(line);
+                    if *depth <= 0 {
+                        inside = None;
+                    }
+                    continue;
+                }
+                if t.starts_with("#[uniffi::export") {
+                    pending = true;
+                } else if pending && !(t.starts_with("#[") || t.starts_with("//")) {
+                    pending = false;
+                    if let Some(rest) = t.strip_prefix("impl ") {
+                        let ty: String = rest
+                            .split(" for ")
+                            .last()
+                            .unwrap_or_default()
+                            .chars()
+                            .take_while(|c| c.is_alphanumeric() || *c == '_')
+                            .collect();
+                        inside = Some((ty, braces(line)));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// No exported method of an object is named `close` or `destroy`: the
+    /// Kotlin bindings give every object a `close()` (`AutoCloseable`) and a
+    /// `destroy()`, and a second one in the class does not compile (an
+    /// exported `MessageSearch.close` did not). The scan must see the
+    /// objects' exports (`MessageSearch.detach`, `Room.detach`), or it
+    /// proves nothing. Seen to catch: `MessageSearch.detach` named `close`.
+    #[test]
+    fn no_exported_method_meets_the_generated_ones() {
+        let found = exported_methods();
+        for (ty, name) in [
+            ("MessageSearch", "detach"),
+            ("MessageSearch", "set_query"),
+            ("Room", "detach"),
+            ("Account", "open_message_search"),
+        ] {
+            assert!(
+                found.iter().any(|(t, m, _)| t == ty && m == name),
+                "{ty}.{name} not seen"
+            );
+        }
+        let bad: Vec<_> = found
+            .iter()
+            .filter(|(_, m, _)| m == "close" || m == "destroy")
+            .collect();
+        assert!(bad.is_empty(), "{bad:?}");
     }
 
     /// reqwest takes the proxy from the environment and does not bypass

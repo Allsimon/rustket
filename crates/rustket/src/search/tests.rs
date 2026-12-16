@@ -220,45 +220,6 @@ fn a_search_answer_too_large_is_said_so() {
 }
 
 #[test]
-fn provider_lookup_is_retried_after_a_failure() {
-    let t0 = std::time::Instant::now();
-    // The app's sequence: Loading while a lookup runs, then its failure.
-    let failed = Provider::Unknown.loading().failed(t0, None);
-    assert!(!failed.due(t0));
-    assert!(failed.due(t0 + Duration::from_secs(30)));
-    let retry = failed.loading();
-    assert!(!retry.due(t0));
-    // The back-off doubles across the Loading state of the retry.
-    let t1 = t0 + Duration::from_secs(30);
-    let again = retry.failed(t1, None);
-    assert_eq!(
-        again,
-        Provider::Failed {
-            failures: 2,
-            retry_at: t1 + Duration::from_secs(60)
-        }
-    );
-    assert!(!again.due(t1 + Duration::from_secs(30)));
-    assert!(again.due(t1 + Duration::from_secs(60)));
-    // Capped at 10 minutes.
-    let mut p = again;
-    for _ in 0..10 {
-        p = p.loading().failed(t1, None);
-    }
-    assert!(!p.due(t1 + Duration::from_secs(599)));
-    assert!(p.due(t1 + Duration::from_secs(600)));
-    // A success starts counting anew.
-    assert_eq!(
-        Provider::Known(None).loading(),
-        Provider::Loading { failures: 0 }
-    );
-    // A rate limit's wait, when longer.
-    let limited = Provider::Unknown.failed(t0, Some(Duration::from_secs(90)));
-    assert!(!limited.due(t0 + Duration::from_secs(60)));
-    assert!(Provider::Unknown.due(t0) && !Provider::Unknown.loading().due(t0));
-}
-
-#[test]
 fn picker_suggestions_follow_the_input() {
     let ws = ws();
     let mut v = SearchView::new(String::new());

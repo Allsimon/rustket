@@ -275,10 +275,12 @@ class AppCore(
     private val threadListSessionFlow = MutableStateFlow<ThreadListSession?>(null)
     private val targetSessionFlow = MutableStateFlow<TargetSession?>(null)
     private val directoryFlow = MutableStateFlow<DirectoryModel?>(null)
+    private val searchAllHolder = SearchAllHolder { serverId, start -> makeSearchAll(serverId, start) }
+
     private val messageSearchFlow = MutableStateFlow<MessageSearch?>(null)
     /** The searches of the rooms on the stack ([NavState.search] and the layers' under it), by room. */
     private val searchModels = HashMap<OpenRoom, MessageSearch>()
-    /** The texts the searches of the rooms restored after a process death start with ([restoreNav]). */
+    /** The texts the searches of the rooms start with: restored after a process death ([restoreNav]), handed over by "More in this room" ([openRoomSearch]). */
     private val searchStart = HashMap<OpenRoom, String>()
     private val panelFlow = MutableStateFlow<Map<PanelKey, PanelModel>>(emptyMap())
     /** Rooms the user is leaving: their end is said by the action ("You left the room"), not as a room that went away. */
@@ -370,6 +372,13 @@ class AppCore(
     val directory: StateFlow<DirectoryModel?> = directoryFlow.asStateFlow()
 
     /**
+     * The search of every room on screen ([NavState.searchAll]): its facade handle and its last
+     * snapshot live here, so that they survive a rotation and a room opened from a hit over it;
+     * dropped (detached once) when the destination leaves the navigation.
+     */
+    val searchAll: StateFlow<SearchAll?> = searchAllHolder.model
+
+    /**
      * The search of the room on screen ([NavState.search]); kept across a rotation and while a
      * hit is shown in the room or its thread, dropped when the search is closed.
      */
@@ -419,6 +428,13 @@ class AppCore(
             }
         }
         scope.launch { navFlow.map { it.directory }.distinctUntilChanged().collect(::switchDirectory) }
+        scope.launch {
+            // Also the accounts: a search restored after a process death waits for its account.
+            navFlow.map { it.searchAll }
+                .combine(accountsFlow) { id, list -> id?.takeIf { list.any { e -> e.serverId == id } } }
+                .distinctUntilChanged()
+                .collect(searchAllHolder::switch)
+        }
         scope.launch { navFlow.map { PanelRules.searchRooms(it) to it.search?.room }.distinctUntilChanged().collect { (live, top) -> switchMessageSearch(live, top) } }
         scope.launch { navFlow.map(PanelRules::liveKeys).distinctUntilChanged().collect(::switchPanels) }
         scope.launch {
@@ -493,6 +509,7 @@ class AppCore(
                 // An open under way and the directory belong to the workspace left.
                 opening = it.opening?.takeIf { o -> o.serverId == serverId },
                 directory = it.directory?.takeIf { d -> d == serverId },
+                searchAll = it.searchAll?.takeIf { d -> d == serverId },
                 create = it.create?.takeIf { c -> c.serverId == serverId },
             )
         }
@@ -516,6 +533,8 @@ class AppCore(
             restored.search?.let { search -> searchStart[search.room] = saved.searchText.orEmpty() }
             for (layer in saved.layers) layer.searchText?.let { searchStart[layer.room] = it }
         }
+        // The search of every room comes back with its text, asked once when it is shown.
+        restored.searchAll?.let { searchAllHolder.startWith(it, saved.searchAllText.orEmpty()) }
         restored
     }
 
@@ -609,7 +628,7 @@ class AppCore(
     private val showSteps = object : ShowSteps {
         override fun onScreen(): OpenRoom? = navFlow.value.room
 
-        override suspend fun open(serverId: String, target: AppTarget): OpenRoom? {
+        override suspend fun open(serverId: String, target: AppTarget, title: String): OpenRoom? {
             if (target is AppTarget.Room) {
                 val room = OpenRoom(serverId, target.rid)
                 if (ScreenRules.stacked(navFlow.value, room)) {
@@ -617,7 +636,7 @@ class AppCore(
                     return room.takeIf { navFlow.value.room == it }
                 }
             }
-            startOpen(serverId, target, title = "", over = true) ?: return null
+            startOpen(serverId, target, title, over = true) ?: return null
             // Until this target's open leaves the screen (its Retry opens the same target again).
             val nav = navFlow.first { n -> n.opening?.let { it.serverId == serverId && it.target == target } != true }
             val rid = lastOpened?.takeIf { (o, _) -> o.serverId == serverId && o.target == target }?.second ?: return null
@@ -766,7 +785,8 @@ class AppCore(
         val form = (newFlow.value as? NewScreen.Room)?.takeIf { it.key == nav.create }?.form?.fields()
         val texts = synchronized(searchModels) { searchModels.mapValues { it.value.state.value.text } }
         val searchText = nav.search?.room?.let(texts::get)
-        return SavedNav.of(nav, threadListQuery(), preview, form, previews, searchText, texts)
+        val allText = searchAll.value?.takeIf { it.serverId == nav.searchAll }?.state?.value?.text
+        return SavedNav.of(nav, threadListQuery(), preview, form, previews, searchText, texts, allText)
     }
 
     // Searching a room's messages
@@ -1092,7 +1112,66 @@ class AppCore(
     fun openDirectory(serverId: String) {
         entry(serverId) ?: return
         dropRoomRequest()
-        updateNav { it.copy(selected = serverId, directory = serverId, accountScreen = null) }
+        updateNav { it.copy(selected = serverId, directory = serverId, accountScreen = null, searchAll = null) }
+    }
+
+    // Searching every room's messages
+
+    /** Opens the search of every room of [serverId] over its room list, with [text] in its field and asked (the room list's search). */
+    fun openSearchAll(serverId: String, text: String) {
+        entry(serverId) ?: return
+        dropRoomRequest()
+        searchAllHolder.startWith(serverId, text)
+        updateNav { it.copy(selected = serverId, searchAll = serverId, directory = null, accountScreen = null) }
+    }
+
+    /** The model of the search of every room of [serverId] ([SearchAllHolder]); its connection follows the account's. */
+    private fun makeSearchAll(serverId: String, start: String): SearchAll? {
+        val entry = entry(serverId) ?: return null
+        val modelScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
+        val model = SearchAll(serverId, modelScope, { observer -> FfiAllRoomsHandle(entry.account.openMessageSearch(observer)) }, log, start)
+        modelScope.launch {
+            entry.timedFlow.map { t ->
+                val s = t.snapshot
+                val online = s.phase == AccountPhase.SignedIn && s.connection is Connection.Online
+                online to (if (online) null else StatusText.connection(s.phase, s.connection, 0).text)
+            }.distinctUntilChanged().collect { (online, line) -> model.connection(online, line) }
+        }
+        modelScope.launch {
+            // The account signed out (`on_closed(SignedOut)`): the screen is left.
+            model.left.first { it }
+            updateNav { if (it.searchAll == serverId) it.copy(searchAll = null) else it }
+        }
+        return model
+    }
+
+    /**
+     * Shows [hit] of room [rid] of [serverId] where it lives: the room (or its thread) opened over
+     * the search ([title], the room's name, on "Opening…"), Back returns to it.
+     */
+    fun openAllHit(serverId: String, rid: String, hit: SearchHit, title: String = ""): Job =
+        showMessage(ShowRoom.Id(OpenRoom(serverId, rid), title), hit.messageId, MessagePlace(hit.threadId, hit.tsMs))
+
+    /** Opens room [rid] of [serverId] over the search of every room ([title] on "Opening…"), at no message. */
+    fun openAllRoom(serverId: String, rid: String, title: String) = openTarget(serverId, AppTarget.Room(rid), title)
+
+    /**
+     * "More in this room": room [rid] of [serverId] opened over the search of every room, then its
+     * own search over it with [text] (asked after the search's pause). A newer chain replaces it.
+     */
+    fun openRoomSearch(serverId: String, rid: String, text: String): Job {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            val room = showSteps.open(serverId, AppTarget.Room(rid)) ?: return@launch
+            // The text its search starts with, as a restored one's.
+            synchronized(searchModels) { searchStart[room] = text }
+            updateNav { ScreenRules.openSearch(it, room) }
+        }
+        synchronized(showLock) {
+            showJob?.cancel()
+            showJob = job
+        }
+        job.start()
+        return job
     }
 
     /** Ends the directory left, starts one for [serverId]. */
@@ -1815,6 +1894,7 @@ class AppCore(
                 notices = it.notices?.takeIf { id -> id != entry.serverId },
                 opening = it.opening?.takeIf { o -> o.serverId != entry.serverId },
                 directory = it.directory?.takeIf { id -> id != entry.serverId },
+                searchAll = it.searchAll?.takeIf { id -> id != entry.serverId },
                 create = it.create?.takeIf { c -> c.serverId != entry.serverId },
             )
         }
@@ -1881,6 +1961,7 @@ class AppCore(
                 accountScreen = it.accountScreen?.takeIf { id -> id != entry.serverId },
                 opening = it.opening?.takeIf { o -> o.serverId != entry.serverId },
                 directory = it.directory?.takeIf { id -> id != entry.serverId },
+                searchAll = it.searchAll?.takeIf { id -> id != entry.serverId },
                 create = it.create?.takeIf { c -> c.serverId != entry.serverId },
             )
         }

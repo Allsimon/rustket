@@ -282,6 +282,14 @@ sealed interface SearchItem {
     data object Nothing : SearchItem {
         override val key: String get() = "find:nothing"
     }
+
+    /** "Search messages" with [text]: opens the search of every room's messages with it. */
+    data class Messages(val text: String) : SearchItem {
+        override val key: String get() = "find:messages"
+
+        // The search text is never written out.
+        override fun toString(): String = "Messages(text=${text.length})"
+    }
 }
 
 object SearchLines {
@@ -291,7 +299,12 @@ object SearchLines {
      * (trimmed), never a previous text's. [listed]: whether the list shows a room id (the found
      * rows leave those out); [partner]: whether it shows a direct room with a user name (that
      * person is not offered again). The user's own rooms the filter did not show come right
-     * after the own rows.
+     * after the own rows. Once the text can be asked and the own list is computed for it,
+     * "Search messages" with it ([SearchItem.Messages]) comes right after the list's own rows and
+     * before every row the server sends later (its own rooms, people, rooms): it appears once, in
+     * its final place, so nothing lands above it under a finger (the room a user opens out of habit
+     * keeps its place: that tap starts no search of every room); with no own row it is the first.
+     * While the own list is still computed ([SearchItem.Waiting]) it is not shown.
      */
     fun of(
         content: ListContent,
@@ -302,11 +315,18 @@ object SearchLines {
     ): List<SearchItem> {
         val text = filter.trim()
         val out = ArrayList<SearchItem>()
-        when (content) {
-            is ListContent.Rooms -> content.view.items.mapTo(out) { SearchItem.Own(it) }
-            ListContent.Searching, ListContent.Loading -> out += SearchItem.Waiting
-            ListContent.NothingFound, ListContent.NoRooms -> Unit
+        val settled = when (content) {
+            is ListContent.Rooms -> {
+                content.view.items.mapTo(out) { SearchItem.Own(it) }
+                true
+            }
+            ListContent.Searching, ListContent.Loading -> {
+                out += SearchItem.Waiting
+                false
+            }
+            ListContent.NothingFound, ListContent.NoRooms -> true
         }
+        val messagesAt = out.size
         val mine = find.text == text
         val sections = if (mine) FindRules.sections(find.results, partner, listed) else FindSections.EMPTY
         sections.mine.mapTo(out) { SearchItem.Found(it) }
@@ -325,6 +345,7 @@ object SearchLines {
             mine && find.partial -> out += SearchItem.Partial(find.canRetry)
         }
         if (out.isEmpty()) out += SearchItem.Nothing
+        if (settled && FindRules.askable(text)) out.add(messagesAt, SearchItem.Messages(text))
         return out
     }
 }
