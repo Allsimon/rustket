@@ -52,7 +52,8 @@ use rocketchat::{RcDate, RestClient};
 use rust_i18n::t;
 pub use rustket_core::cache::account::cached_later;
 use rustket_core::cache::account::{
-    AccountCache, Epoch, OpenOutcome, Pass, PurgedDirs, Restored, SeedAsk, apply_seed, live,
+    AccountCache, Epoch, OpenOutcome, Pass, PurgeJob, PurgedDirs, Restored, SeedAsk, apply_seed,
+    live,
 };
 use rustket_core::cache::{
     Batch, CacheHandle, CachedTimeline, Opened, OutboxEntry, TimelineKey, server_dir,
@@ -120,8 +121,10 @@ pub struct Caches {
     /// Bytes on disk of every server's cache (Settings → Storage).
     pub size: Option<u64>,
     pub clearing: bool,
-    /// Directories purged while their cache was still opening: deleted
-    /// again when the late open arrives.
+    /// Directories the running "Clear" deletes itself (busy in `purged`
+    /// until `Msg::Cleared`).
+    clearing_dirs: Vec<PathBuf>,
+    /// Directories busy with a deletion: none of them is opened meanwhile.
     purged: PurgedDirs,
 }
 
@@ -131,6 +134,7 @@ impl Caches {
             base,
             size: None,
             clearing: false,
+            clearing_dirs: Vec::new(),
             purged: PurgedDirs::default(),
         }
     }
@@ -247,6 +251,9 @@ pub enum Msg {
     Size(u64),
     /// "Clear" finished (the first error, if any).
     Cleared(Result<(), String>),
+    /// A deletion of a cache directory ended (logout, removal, a late open
+    /// of a purged directory).
+    Deleted(PathBuf, Result<(), String>),
 }
 
 /// A queued message to send.
@@ -326,7 +333,11 @@ pub fn after_update(
         return send_queued(s);
     };
     let user = s.credentials.as_ref().map(|c| c.user_id.clone());
-    match s.cache.core.pass(base, &s.id, user.as_deref(), last_room) {
+    match s
+        .cache
+        .core
+        .pass(base, &s.id, user.as_deref(), last_room, &caches.purged)
+    {
         Pass::SignedOut | Pass::Opening => return Task::none(),
         Pass::Failed => return send_queued(s),
         Pass::Open(req) => {
@@ -747,6 +758,9 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Message> {
         }
         Msg::Cleared(r) => {
             app.offline.clearing = false;
+            for dir in std::mem::take(&mut app.offline.clearing_dirs) {
+                app.offline.purged.deleted(&dir);
+            }
             // What is shown is written again in full (the outbox too), after
             // the clear on each writer's queue; also after a partial failure.
             for s in app.servers.values_mut() {
@@ -759,6 +773,13 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Message> {
                 Err(e) => app.toast(BannerKind::Error, t!("cache.clear_failed"), e),
             };
             Task::batch([toast, size_task(app)])
+        }
+        Msg::Deleted(dir, r) => {
+            if let Err(e) = r {
+                tracing::warn!(error = %e, "cannot delete the offline cache");
+            }
+            app.offline.purged.deleted(&dir);
+            Task::none()
         }
     }
 }
@@ -793,14 +814,7 @@ fn on_opened(
         // Signed out, removed or another account meanwhile: the handle is
         // dropped; a cache purged while it was opening is deleted again
         // (the open may have recreated it).
-        OpenOutcome::Stale { destroy: Some(h) } => {
-            return Task::perform(h.destroy(), |r| {
-                if let Err(e) = r {
-                    tracing::warn!(error = %e, "cannot delete the offline cache");
-                }
-                Message::Noop
-            });
-        }
+        OpenOutcome::Stale { destroy: Some(job) } => return run_purge(job),
         OpenOutcome::Stale { destroy: None } => return Task::none(),
         OpenOutcome::Failed(e) => {
             tracing::warn!(server = %sid, error = %e, "offline cache unavailable");
@@ -939,11 +953,14 @@ pub fn purge(app: &mut App, sid: &ServerId) -> Task<Message> {
         .map(|s| std::mem::take(&mut s.cache))
         .unwrap_or_default();
     let job = cache.core.into_purge(dir, &mut app.offline.purged);
-    Task::perform(job.run(), |r| {
-        if let Err(e) = r {
-            tracing::warn!(error = %e, "cannot delete the offline cache");
-        }
-        Message::Noop
+    run_purge(job)
+}
+
+/// Runs a deletion; its end is reported (`Msg::Deleted`) whatever the
+/// result, which frees the directory for the next open.
+fn run_purge(job: PurgeJob) -> Task<Message> {
+    Task::perform(job.run(), |(dir, r)| {
+        wrap(Msg::Deleted(dir, r.map_err(|e| e.to_string())))
     })
 }
 
@@ -954,6 +971,11 @@ pub fn clear_all(app: &mut App) -> Task<Message> {
     let Some(base) = app.offline.base.clone() else {
         return Task::none();
     };
+    // A Clear in flight: as the disabled button (two clicks can reach
+    // `update` in one event batch).
+    if app.offline.clearing {
+        return Task::none();
+    }
     app.offline.clearing = true;
     let mut handles = Vec::new();
     let mut closed = Vec::new();
@@ -966,6 +988,11 @@ pub fn clear_all(app: &mut App) -> Task<Message> {
             None => {}
         }
     }
+    // Busy until `Msg::Cleared`: none of them is opened meanwhile.
+    for dir in &closed {
+        app.offline.purged.deleting(dir.clone());
+    }
+    app.offline.clearing_dirs.extend(closed.iter().cloned());
     Task::perform(
         async move {
             let mut first: Result<(), String> = Ok(());

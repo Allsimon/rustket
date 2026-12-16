@@ -122,7 +122,7 @@ impl Fx {
 
     /// A pass for [`UID`] that asks to open; the open's result.
     async fn open(&self, c: &mut AccountCache) -> Result<Opened, String> {
-        let Pass::Open(req) = c.pass(&self.base, &self.sid, Some(UID), None) else {
+        let Pass::Open(req) = c.pass(&self.base, &self.sid, Some(UID), None, &self.purged) else {
             panic!("asks to open");
         };
         CacheHandle::open(req.dir, req.user, req.preload)
@@ -368,11 +368,11 @@ async fn a_pass_opens_once_per_account_and_not_again_after_a_failure() {
     let mut ws = Workspace::new();
     let mut c = AccountCache::default();
     assert!(matches!(
-        c.pass(&fx.base, &fx.sid, None, None),
+        c.pass(&fx.base, &fx.sid, None, None, &fx.purged),
         Pass::SignedOut
     ));
     assert!(!c.is_opening());
-    let Pass::Open(req) = c.pass(&fx.base, &fx.sid, Some(UID), Some("r1")) else {
+    let Pass::Open(req) = c.pass(&fx.base, &fx.sid, Some(UID), Some("r1"), &fx.purged) else {
         panic!("asks to open");
     };
     assert_eq!(req.dir, fx.dir);
@@ -380,7 +380,7 @@ async fn a_pass_opens_once_per_account_and_not_again_after_a_failure() {
     assert_eq!(req.preload, Some(TimelineKey::room("r1")));
     assert!(c.is_opening());
     assert!(matches!(
-        c.pass(&fx.base, &fx.sid, Some(UID), None),
+        c.pass(&fx.base, &fx.sid, Some(UID), None, &fx.purged),
         Pass::Opening
     ));
     let out = c.opened(
@@ -395,14 +395,14 @@ async fn a_pass_opens_once_per_account_and_not_again_after_a_failure() {
     assert!(c.open_failed() && !c.is_opening() && !c.is_open());
     for _ in 0..2 {
         assert!(matches!(
-            c.pass(&fx.base, &fx.sid, Some(UID), None),
+            c.pass(&fx.base, &fx.sid, Some(UID), None, &fx.purged),
             Pass::Failed
         ));
     }
 
     // Another account: opened again, nothing of the old state kept.
     assert!(matches!(
-        c.pass(&fx.base, &fx.sid, Some("other"), None),
+        c.pass(&fx.base, &fx.sid, Some("other"), None, &fx.purged),
         Pass::Open(_)
     ));
     assert!(!c.open_failed() && c.is_opening());
@@ -419,7 +419,7 @@ async fn a_pass_opens_once_per_account_and_not_again_after_a_failure() {
     );
     assert!(matches!(out, OpenOutcome::Ready(_)));
     assert!(matches!(
-        c.pass(&fx.base, &fx.sid, Some("other"), None),
+        c.pass(&fx.base, &fx.sid, Some("other"), None, &fx.purged),
         Pass::Ready { rewrote: false }
     ));
     c.captured.insert(TimelineKey::room("a"), ((1, 1), 1));
@@ -427,7 +427,7 @@ async fn a_pass_opens_once_per_account_and_not_again_after_a_failure() {
     c.later_keys.insert("m1".into(), 1);
     c.threads_rev = Some(1);
     assert!(matches!(
-        c.pass(&fx.base, &fx.sid, Some(UID), None),
+        c.pass(&fx.base, &fx.sid, Some(UID), None, &fx.purged),
         Pass::Open(_)
     ));
     assert!(!c.is_open() && c.saved_at().is_none() && !c.needs_full);
@@ -444,7 +444,7 @@ async fn a_failed_write_makes_the_next_pass_write_everything_again() {
     first_page(&mut ws, "a", vec![m("m1", "a", 10_000)]);
     ws.take_changes();
     let mut c = fx.installed(&mut ws).await;
-    let pass = |c: &mut AccountCache| c.pass(&fx.base, &fx.sid, Some(UID), None);
+    let pass = |c: &mut AccountCache| c.pass(&fx.base, &fx.sid, Some(UID), None, &fx.purged);
     assert!(matches!(pass(&mut c), Pass::Ready { rewrote: false }));
     let b = c.collect(&ws, Instant::now(), None);
     assert!(b.full.is_some(), "opened after the initial load");
@@ -800,9 +800,10 @@ async fn an_open_is_installed_only_for_the_account_still_opening_it() {
     assert!(c.saved_at().is_some());
 }
 
-/// A purge deletes the open cache's directory; one purged while its open
-/// is in flight is recorded, and the late open is handed back to be
-/// destroyed (once); a purge with nothing opening records nothing.
+/// A purge deletes the open cache's directory and keeps it busy until the
+/// deletion reported; one purged while its open is in flight stays busy
+/// until the late open was handed back to be destroyed (once) and that
+/// deletion reported too; a purge with nothing opening awaits no late open.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cache_purged_while_opening_is_handed_back_for_deletion() {
     let mut fx = Fx::new();
@@ -810,17 +811,23 @@ async fn a_cache_purged_while_opening_is_handed_back_for_deletion() {
     let c = fx.installed(&mut ws).await;
     assert!(fx.dir.exists());
     let job = c.into_purge(fx.dir.clone(), &mut fx.purged);
-    assert!(fx.purged.0.is_empty());
-    job.run().await.unwrap();
+    assert!(fx.purged.busy(&fx.dir));
+    let (dir, r) = job.run().await;
+    r.unwrap();
+    assert_eq!(dir, fx.dir);
     assert!(!fx.dir.exists(), "the open cache deleted");
+    fx.purged.deleted(&dir);
+    assert!(fx.purged.0.is_empty());
 
     let mut c = AccountCache::default();
-    let Pass::Open(req) = c.pass(&fx.base, &fx.sid, Some(UID), None) else {
+    let Pass::Open(req) = c.pass(&fx.base, &fx.sid, Some(UID), None, &fx.purged) else {
         panic!("asks to open");
     };
     let job = std::mem::take(&mut c).into_purge(fx.dir.clone(), &mut fx.purged);
-    assert!(fx.purged.0.contains(&fx.dir));
-    job.run().await.unwrap();
+    let (dir, r) = job.run().await;
+    r.unwrap();
+    fx.purged.deleted(&dir);
+    assert!(fx.purged.busy(&fx.dir), "the late open is awaited");
     let late = CacheHandle::open(req.dir, req.user, req.preload)
         .await
         .map_err(|e| e.to_string());
@@ -833,16 +840,251 @@ async fn a_cache_purged_while_opening_is_handed_back_for_deletion() {
         Some(&fx.dir),
         &mut fx.purged,
     );
-    let OpenOutcome::Stale { destroy: Some(h) } = out else {
+    let OpenOutcome::Stale { destroy: Some(job) } = out else {
         panic!("handed back");
     };
-    assert!(fx.purged.0.is_empty());
-    h.destroy().await.unwrap();
+    assert!(job.handle.is_some());
+    assert!(fx.purged.busy(&fx.dir), "until its deletion reported");
+    let (dir, r) = job.run().await;
+    r.unwrap();
     assert!(!fx.dir.exists());
+    fx.purged.deleted(&dir);
+    assert!(fx.purged.0.is_empty());
 
     let job = AccountCache::default().into_purge(fx.dir.clone(), &mut fx.purged);
+    let (dir, r) = job.run().await;
+    r.unwrap();
+    fx.purged.deleted(&dir);
     assert!(fx.purged.0.is_empty(), "nothing was opening");
-    job.run().await.unwrap();
+}
+
+/// A directory is busy from its purge until every deletion of it reported
+/// back: two deletions need two reports; a deletion the caller runs itself
+/// counts the same; a report for a directory that is not busy changes
+/// nothing; another server's directory is not affected.
+#[test]
+fn a_directory_is_busy_until_every_deletion_reported() {
+    let mut fx = Fx::new();
+    let other = server_dir(&fx.base, &ServerId("s2".into()));
+    fx.purged.deleted(&fx.dir);
+    assert!(fx.purged.0.is_empty(), "unknown: nothing");
+
+    let _job = AccountCache::default().into_purge(fx.dir.clone(), &mut fx.purged);
+    assert!(fx.purged.busy(&fx.dir) && !fx.purged.busy(&other));
+    fx.purged.deleting(fx.dir.clone());
+    fx.purged.deleted(&other);
+    fx.purged.deleted(&fx.dir);
+    assert!(fx.purged.busy(&fx.dir), "one deletion left");
+    fx.purged.deleted(&fx.dir);
+    assert!(!fx.purged.busy(&fx.dir));
+    assert!(fx.purged.0.is_empty());
+    fx.purged.deleted(&fx.dir);
+    assert!(fx.purged.0.is_empty(), "no underflow, nothing left");
+
+    fx.purged.deleting(other.clone());
+    assert!(fx.purged.busy(&other) && !fx.purged.busy(&fx.dir));
+    let mut c = AccountCache::default();
+    assert!(matches!(
+        c.pass(&fx.base, &fx.sid, Some(UID), None, &fx.purged),
+        Pass::Open(_)
+    ));
+    fx.purged.deleted(&other);
+    assert!(fx.purged.0.is_empty());
+}
+
+/// While the account's directory is busy, a pass that would open answers
+/// `Opening` and leaves the state exactly as it was, also when the state
+/// belongs to another account; once the directory is free it opens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_directory_is_not_opened_and_the_state_is_kept() {
+    let mut fx = Fx::new();
+    let mut ws = Workspace::new();
+    let state = |c: &AccountCache| format!("{c:?}");
+
+    let mut c = AccountCache::default();
+    fx.purged.deleting(fx.dir.clone());
+    let before = state(&c);
+    for _ in 0..2 {
+        assert!(matches!(
+            c.pass(&fx.base, &fx.sid, Some(UID), None, &fx.purged),
+            Pass::Opening
+        ));
+        assert_eq!(state(&c), before);
+        assert!(!c.is_opening());
+    }
+
+    // Another account's open cache (in another directory's base), and
+    // another account's open in flight.
+    fx.purged.deleted(&fx.dir);
+    let other_base = fx._tmp.path().join("other");
+    let Pass::Open(req) = c.pass(&other_base, &fx.sid, Some("other"), None, &fx.purged) else {
+        panic!("asks to open");
+    };
+    let r = CacheHandle::open(req.dir, req.user, req.preload)
+        .await
+        .map_err(|e| e.to_string());
+    let out = c.opened(
+        &mut ws,
+        "other".into(),
+        Some("other"),
+        r,
+        None,
+        &mut fx.purged,
+    );
+    assert!(matches!(out, OpenOutcome::Ready(_)));
+    c.captured.insert(TimelineKey::room("a"), ((1, 1), 1));
+    c.later_keys.insert("m1".into(), 1);
+    fx.purged.deleting(fx.dir.clone());
+    let before = state(&c);
+    assert!(matches!(
+        c.pass(&fx.base, &fx.sid, Some(UID), None, &fx.purged),
+        Pass::Opening
+    ));
+    assert_eq!(state(&c), before);
+    assert!(c.is_open() && !c.is_opening());
+
+    let mut c = AccountCache {
+        opening: Some("other".into()),
+        failed_for: Some("third".into()),
+        ..Default::default()
+    };
+    let before = state(&c);
+    assert!(matches!(
+        c.pass(&fx.base, &fx.sid, Some(UID), None, &fx.purged),
+        Pass::Opening
+    ));
+    assert_eq!(state(&c), before);
+
+    fx.purged.deleted(&fx.dir);
+    let Pass::Open(req) = c.pass(&fx.base, &fx.sid, Some(UID), None, &fx.purged) else {
+        panic!("free: asks to open");
+    };
+    assert_eq!(req.dir, fx.dir);
+    assert!(c.is_opening());
+}
+
+/// Signed out while the open is in flight and signed in again at once: no
+/// second open starts, the late open arrives stale (never installed) and is
+/// destroyed with its handle; the directory is busy until that deletion
+/// reported, then the pass opens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_open_is_never_installed_and_keeps_the_directory_busy() {
+    let mut fx = Fx::new();
+    let mut ws = Workspace::new();
+    CacheDb::open(&fx.dir, UID)
+        .unwrap()
+        .0
+        .write(Batch {
+            full: Some(Box::new(cached_rooms(&["z"]))),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut c = AccountCache::default();
+    let late = fx.open(&mut c).await;
+    let purge = std::mem::take(&mut c).into_purge(fx.dir.clone(), &mut fx.purged);
+    assert!(matches!(
+        c.pass(&fx.base, &fx.sid, Some(UID), None, &fx.purged),
+        Pass::Opening
+    ));
+    assert!(!c.is_opening(), "the late open is not current");
+    let (dir, r) = purge.run().await;
+    r.unwrap();
+    fx.purged.deleted(&dir);
+    assert!(matches!(
+        c.pass(&fx.base, &fx.sid, Some(UID), None, &fx.purged),
+        Pass::Opening
+    ));
+
+    let out = c.opened(
+        &mut ws,
+        UID.into(),
+        Some(UID),
+        late,
+        Some(&fx.dir),
+        &mut fx.purged,
+    );
+    let OpenOutcome::Stale { destroy: Some(job) } = out else {
+        panic!("handed back");
+    };
+    assert!(!c.is_open() && !ws.from_cache() && ws.room("z").is_none());
+    assert!(job.handle.is_some(), "destroyed with its handle");
+    assert!(matches!(
+        c.pass(&fx.base, &fx.sid, Some(UID), None, &fx.purged),
+        Pass::Opening
+    ));
+    let (dir, r) = job.run().await;
+    r.unwrap();
+    assert!(!fx.dir.exists());
+    fx.purged.deleted(&dir);
+    assert!(fx.purged.0.is_empty());
+    assert!(matches!(
+        c.pass(&fx.base, &fx.sid, Some(UID), None, &fx.purged),
+        Pass::Open(_)
+    ));
+}
+
+/// A late open that failed is still the one awaited: its directory is
+/// deleted again on a blocking thread (the open may have recreated it) and
+/// nothing stays behind once that reported; a later stale open of the
+/// directory is dropped and deletes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_late_open_deletes_again_and_leaves_nothing() {
+    let mut fx = Fx::new();
+    let mut ws = Workspace::new();
+    let mut c = AccountCache::default();
+    assert!(matches!(
+        c.pass(&fx.base, &fx.sid, Some(UID), None, &fx.purged),
+        Pass::Open(_)
+    ));
+    let purge = std::mem::take(&mut c).into_purge(fx.dir.clone(), &mut fx.purged);
+    let (dir, r) = purge.run().await;
+    r.unwrap();
+    fx.purged.deleted(&dir);
+    assert!(fx.purged.busy(&fx.dir));
+
+    std::fs::create_dir_all(&fx.dir).unwrap();
+    let out = c.opened(
+        &mut ws,
+        UID.into(),
+        Some(UID),
+        Err("boom".into()),
+        Some(&fx.dir),
+        &mut fx.purged,
+    );
+    let OpenOutcome::Stale { destroy: Some(job) } = out else {
+        panic!("deleted again");
+    };
+    assert!(job.handle.is_none());
+    assert!(!c.open_failed(), "not the current account's failure");
+    assert!(fx.purged.busy(&fx.dir));
+    let (dir, r) = job.run().await;
+    r.unwrap();
+    assert!(!fx.dir.exists());
+    fx.purged.deleted(&dir);
+    assert!(fx.purged.0.is_empty(), "nothing stays behind");
+
+    // A stale open of a directory nobody purged.
+    let Pass::Open(req) = c.pass(&fx.base, &fx.sid, Some(UID), None, &fx.purged) else {
+        panic!("asks to open");
+    };
+    let r = CacheHandle::open(req.dir, req.user, req.preload)
+        .await
+        .map_err(|e| e.to_string());
+    let out = c.opened(&mut ws, UID.into(), None, r, Some(&fx.dir), &mut fx.purged);
+    assert!(matches!(out, OpenOutcome::Stale { destroy: None }));
+    assert!(fx.purged.0.is_empty());
+    assert!(fx.dir.join("cache.sqlite").exists(), "not deleted");
+    let out = c.opened(
+        &mut ws,
+        "other".into(),
+        Some(UID),
+        Err("late".into()),
+        Some(&fx.dir),
+        &mut fx.purged,
+    );
+    assert!(matches!(out, OpenOutcome::Stale { destroy: None }));
+    assert!(fx.purged.0.is_empty());
+    assert!(fx.dir.join("cache.sqlite").exists(), "not deleted");
 }
 
 /// What a close, a suspension or a quit writes: thread data (with a
@@ -881,4 +1123,39 @@ async fn a_close_writes_threads_and_later_once_live() {
     })
     .await;
     assert!(fx.db().load_state().unwrap().subscriptions.is_empty());
+}
+
+/// A late open that arrives before the purge's deletion reported counts a
+/// deletion of its own: the directory is free only after both reported, in
+/// either order.
+#[test]
+fn a_late_open_before_the_purge_reported_needs_both_reports() {
+    for purge_first in [true, false] {
+        let mut fx = Fx::new();
+        let mut c = AccountCache::default();
+        assert!(matches!(
+            c.pass(&fx.base, &fx.sid, Some(UID), None, &fx.purged),
+            Pass::Open(_)
+        ));
+        let purge = std::mem::take(&mut c).into_purge(fx.dir.clone(), &mut fx.purged);
+        let late = fx
+            .purged
+            .stale_open(Some(&fx.dir), Err("late".into()))
+            .expect("the late open is deleted");
+        let (first, second) = if purge_first {
+            (purge.dir.clone(), late.dir.clone())
+        } else {
+            (late.dir.clone(), purge.dir.clone())
+        };
+        fx.purged.deleted(&first);
+        assert!(fx.purged.busy(&fx.dir), "one deletion left");
+        assert!(
+            fx.purged
+                .stale_open(Some(&fx.dir), Err("again".into()))
+                .is_none(),
+            "only one late open"
+        );
+        fx.purged.deleted(&second);
+        assert!(fx.purged.0.is_empty());
+    }
 }

@@ -1222,61 +1222,179 @@ async fn a_policy_close_writes_later_and_the_next_pass_opens_again() {
     assert_eq!(e.db().load_outbox().unwrap().len(), 1);
 }
 
+/// No open starts: the pass asks for nothing and the cache is not opening.
+async fn no_open(e: &mut Env, what: &str) {
+    let task = e.pass();
+    assert!(!e.s().cache.is_opening(), "{what}");
+    assert!(outputs(task).await.is_empty(), "{what}");
+}
+
+/// The one deletion `task` reports (`Msg::Deleted`).
+async fn deletion(task: Task<Message>) -> Message {
+    let mut out = outputs(task).await;
+    assert_eq!(out.len(), 1);
+    let m = out.remove(0);
+    assert!(matches!(m, Message::Cache(Msg::Deleted(_, Ok(())))));
+    m
+}
+
 /// Signing out and in again as the same account while the first open is
-/// in flight must keep the cache that ends up installed.
-///
-/// Ignored: fails today (latent issue L1 of the move plan, not fixed by
-/// the move). The first open counts as current and is installed; the second
-/// arrives as stale, finds the directory among the purged ones and deletes
-/// the directory the installed cache uses.
+/// in flight: no second open starts while the directory is busy; the
+/// first open arrives late and is not installed (nothing of the cache is
+/// applied, its outbox is not restored) but destroyed; once that deletion
+/// reported, the app's pass opens the cache again and it is the one kept.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "latent issue L1: a stale second open deletes the installed cache"]
 async fn signing_in_again_during_an_open_keeps_the_installed_cache() {
     let mut e = Env::new();
     let sid = e.sid.clone();
-    // Signed out while the first open runs; signed in again at once.
-    outputs(purge(&mut e.app, &sid)).await;
-    let second = e.pass();
-    assert!(e.s().cache.is_opening());
+    let (mut db, _) = CacheDb::open(&e.dir, UID).unwrap();
+    db.write(Batch {
+        full: Some(Box::new(cached_rooms(&["z"]))),
+        outbox: Some(vec![OutboxEntry {
+            message: msg("q1", "z", 5),
+            queued: true,
+            maybe_sent: false,
+            error: None,
+            send_at: None,
+            scheduled: false,
+            reactions: Vec::new(),
+        }]),
+        ..Default::default()
+    })
+    .unwrap();
+    drop(db);
+    // The first open has read the cache; signed out before it arrives and
+    // signed in again at once.
     let first = CacheHandle::open(e.dir.clone(), UID.into(), None).await;
-    outputs(e.opened(UID, first.map_err(|x| x.to_string()))).await;
-    assert!(e.s().cache.is_open());
-    for m in outputs(second).await {
-        if let Message::Cache(m) = m {
-            outputs(update(&mut e.app, m)).await;
-        }
-    }
-    assert!(e.s().cache.is_open());
+    let purged = purge(&mut e.app, &sid);
+    no_open(&mut e, "busy: the purge's deletion runs").await;
+    let _ = e.app.update(deletion(purged).await);
+    no_open(&mut e, "busy: the late open is awaited").await;
+
+    let destroy = e.opened(UID, first.map_err(|x| x.to_string()));
+    assert!(!e.s().cache.is_open() && !e.s().cache.is_opening());
+    assert!(!e.s().workspace.from_cache());
+    assert!(e.s().workspace.room("z").is_none());
+    assert!(!e.s().cache.is_queued("q1"), "the outbox is not restored");
+    assert_eq!(e.s().workspace.outbox_items().count(), 0);
+    no_open(&mut e, "busy: the late open's deletion runs").await;
+    let done = deletion(destroy).await;
+    assert!(!e.dir.exists(), "the late open destroyed");
+    // The app's pass after the report opens the cache.
+    let _ = e.app.update(done);
+    assert!(e.s().cache.is_opening());
+    e.open().await;
+    assert!(!e.s().workspace.from_cache() && !e.s().cache.is_queued("q1"));
+
+    load_initial(e.ws(), &["a"]);
+    e.pass_and_take();
+    e.flush();
     assert!(
         e.dir.join("cache.sqlite").exists(),
         "the installed cache's file"
     );
+    assert_eq!(e.stored_unread("a"), Some(0), "a write lands in it");
 }
 
-/// Deleting a signed-out account's cache must not delete the cache a new
-/// sign-in opened in the same directory meanwhile.
-///
-/// Ignored: fails today (latent issue L2 of the move plan, not fixed by
-/// the move). Nothing orders the purge's deletion before the next open of
-/// the same directory; here the deletion runs last.
+/// Deleting a signed-out account's cache does not delete the cache a new
+/// sign-in opens in the same directory: no open starts while the deletion
+/// runs; after it reported, the app's pass opens and the file stays.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "latent issue L2: a purge's deletion is not ordered before the next open"]
 async fn a_purge_does_not_delete_the_cache_of_the_next_sign_in() {
     let mut e = Env::new();
     e.open().await;
     let sid = e.sid.clone();
-    let deletion = purge(&mut e.app, &sid);
-    let open = e.pass();
+    let purged = purge(&mut e.app, &sid);
+    no_open(&mut e, "busy: the deletion runs").await;
+    let done = deletion(purged).await;
+    no_open(&mut e, "busy until it reported").await;
+    let _ = e.app.update(done);
     assert!(e.s().cache.is_opening());
-    for m in outputs(open).await {
-        if let Message::Cache(m) = m {
-            let _ = update(&mut e.app, m);
-        }
-    }
-    assert!(e.s().cache.is_open());
-    outputs(deletion).await;
+    e.open().await;
+    load_initial(e.ws(), &["a"]);
+    e.pass_and_take();
+    e.flush();
     assert!(
         e.dir.join("cache.sqlite").exists(),
         "the new sign-in's cache file"
     );
+    assert_eq!(e.stored_unread("a"), Some(0));
+}
+
+/// "Clear" deletes the directory of a signed-out account's cache itself and
+/// keeps it busy until it finished: a sign-in meanwhile does not open it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cleared_directory_is_not_opened_until_the_clear_finished() {
+    let mut e = Env::new();
+    e.open().await;
+    let sid = e.sid.clone();
+    let creds = e.sm().credentials.take();
+    let purged = purge(&mut e.app, &sid);
+    let _ = e.app.update(deletion(purged).await);
+    assert!(!e.app.offline.purged.busy(&e.dir));
+    let clear = clear_all(&mut e.app);
+    e.sm().credentials = creds;
+    no_open(&mut e, "busy: Clear deletes it").await;
+    let cleared = outputs(clear).await;
+    no_open(&mut e, "busy until `Msg::Cleared`").await;
+    assert_eq!(cleared.len(), 1);
+    for m in cleared {
+        let _ = e.app.update(m);
+    }
+    assert!(e.s().cache.is_opening(), "the app's pass opens it");
+}
+
+/// A second "Clear" while one is in flight does nothing: it yields no
+/// message and marks nothing, so the directory stays busy until the first
+/// `Msg::Cleared` and is free after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_clear_while_one_runs_does_nothing() {
+    let mut e = Env::new();
+    e.open().await;
+    let sid = e.sid.clone();
+    e.sm().credentials = None;
+    let purged = purge(&mut e.app, &sid);
+    let _ = e.app.update(deletion(purged).await);
+    let first = clear_all(&mut e.app);
+    let second = clear_all(&mut e.app);
+    assert!(outputs(second).await.is_empty());
+    assert_eq!(e.app.offline.clearing_dirs, [e.dir.clone()]);
+    assert!(e.app.offline.purged.busy(&e.dir));
+    let cleared = outputs(first).await;
+    assert!(e.app.offline.purged.busy(&e.dir), "until `Msg::Cleared`");
+    assert_eq!(cleared.len(), 1);
+    for m in cleared {
+        let _ = e.app.update(m);
+    }
+    assert!(!e.app.offline.purged.busy(&e.dir));
+    assert!(!e.app.offline.clearing);
+}
+
+/// A server removed while its purged open is in flight: the late open
+/// arrives for no server and is deleted again (one `Msg::Deleted`); after
+/// both deletions reported the directory is free.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_open_of_a_removed_server_is_deleted() {
+    let mut e = Env::new();
+    let sid = e.sid.clone();
+    let late = CacheHandle::open(e.dir.clone(), UID.into(), None).await;
+    let purged = purge(&mut e.app, &sid);
+    e.app.servers.remove(&sid);
+    let first = deletion(purged).await;
+    let task = update(
+        &mut e.app,
+        Msg::Opened(
+            sid.clone(),
+            UID.into(),
+            Box::new(late.map_err(|x| x.to_string())),
+        ),
+    );
+    let second = deletion(task).await;
+    assert!(!e.dir.exists(), "the late open deleted");
+    assert!(e.app.offline.purged.busy(&e.dir));
+    for m in [first, second] {
+        let Message::Cache(m) = m else { unreachable!() };
+        let _ = update(&mut e.app, m);
+    }
+    assert!(!e.app.offline.purged.busy(&e.dir));
 }

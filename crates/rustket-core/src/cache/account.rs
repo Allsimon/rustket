@@ -18,6 +18,22 @@
 //!   full at the next pass.
 //! - A pass reads the workspace's pending changes: it runs before the caller
 //!   takes them (`Workspace::take_changes`).
+//! - No open of a cache directory starts while a deletion of it may still
+//!   run, or while an open that was in flight when it was purged has not
+//!   come back; that late open is never installed and is deleted again (the
+//!   purge's own deletion runs while it is in flight). One open per
+//!   directory in flight is assumed: a state that is dropped (closed) while
+//!   its open is in flight and opened again before that open came back
+//!   starts a second one, which this does not cover. [`PurgedDirs`] records
+//!   the directories busy with a deletion. The caller runs every
+//!   [`PurgeJob`] and reports its end with [`PurgedDirs::deleted`], and
+//!   gives every open's result to [`AccountCache::opened`] (or
+//!   [`PurgedDirs::stale_open`]). A directory whose deletion or late open
+//!   never reports has no cache for the rest of the run.
+//! - Purge (or close) the state in the same step in which its account signs
+//!   out: an open that arrives stale while the state still waits for it
+//!   leaves the state waiting, and a purge after that awaits a late open
+//!   that already came (the directory stays busy for the run).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -85,7 +101,8 @@ pub struct AccountCache {
 pub enum Pass {
     /// Signed out (no user): nothing.
     SignedOut,
-    /// The cache is being opened for this user: nothing yet.
+    /// The cache is being opened for this user, or its directory is busy
+    /// with a deletion ([`PurgedDirs::busy`]): nothing yet.
     Opening,
     /// Opening failed for this user: no cache in this run.
     Failed,
@@ -114,38 +131,84 @@ pub struct SeedAsk {
     pub epoch: Epoch,
 }
 
-/// Directories purged while their cache was still opening: deleted again
-/// when the late open arrives. It outlives the [`AccountCache`] a purge
-/// consumes.
+/// Cache directories busy with a deletion: from the purge (or the start of
+/// a deletion the caller runs itself, [`Self::deleting`]) until every
+/// deletion reported back ([`Self::deleted`]) and, when the directory was
+/// purged while its open was in flight, until that late open arrived and
+/// its own deletion reported back. No open of a busy directory starts
+/// ([`AccountCache::pass`]): no open starts while a deletion may still run
+/// or while a purged open has not come back, and that late open is never
+/// installed but deleted again (the purge's own deletion runs while it is
+/// in flight). It outlives the [`AccountCache`] a purge consumes.
 #[derive(Debug, Default)]
-pub struct PurgedDirs(HashSet<PathBuf>);
+pub struct PurgedDirs(HashMap<PathBuf, Busy>);
+
+/// Why a directory is busy.
+#[derive(Debug, Default)]
+struct Busy {
+    /// Deletions that have not reported back.
+    deletions: u32,
+    /// Purged while its open was in flight: that open is still to arrive.
+    late_open: bool,
+}
 
 impl PurgedDirs {
+    /// Whether `dir` is busy with a deletion: no open of it starts.
+    pub fn busy(&self, dir: &Path) -> bool {
+        self.0.contains_key(dir)
+    }
+
+    /// A deletion of `dir` the caller runs itself starts; it reports its
+    /// end with [`Self::deleted`]. Never for a directory whose cache is open
+    /// or being opened.
+    pub fn deleting(&mut self, dir: PathBuf) {
+        let b = self.0.entry(dir).or_default();
+        b.deletions = b.deletions.saturating_add(1);
+    }
+
+    /// One deletion of `dir` ended (successfully or not). The directory is
+    /// free once no deletion is left and no late open is awaited. Nothing
+    /// for a directory that is not busy.
+    pub fn deleted(&mut self, dir: &Path) {
+        let Some(b) = self.0.get_mut(dir) else {
+            return;
+        };
+        b.deletions = b.deletions.saturating_sub(1);
+        if b.deletions == 0 && !b.late_open {
+            self.0.remove(dir);
+        }
+    }
+
     /// An open that is not for the current account (signed out, removed,
-    /// another account meanwhile): its handle is dropped, unless `dir` (the
-    /// account's cache directory, `None` when caching is off) was purged
-    /// while it was opening: then the handle is returned to be destroyed
-    /// (the open may have recreated the directory).
+    /// another account meanwhile). When `dir` (the account's cache
+    /// directory, `None` when caching is off) awaits its late open, this is
+    /// it: the directory is deleted again (the open may have recreated it),
+    /// with the handle when it opened, on a blocking thread when it failed.
+    /// Otherwise the handle is dropped.
     pub fn stale_open(
         &mut self,
         dir: Option<&Path>,
         result: Result<Opened, String>,
-    ) -> Option<CacheHandle> {
-        if let (Some(dir), Ok(o)) = (dir, result)
-            && self.0.remove(dir)
-        {
-            return Some(o.handle);
-        }
-        None
+    ) -> Option<PurgeJob> {
+        let dir = dir?;
+        let b = self.0.get_mut(dir).filter(|b| b.late_open)?;
+        b.late_open = false;
+        b.deletions = b.deletions.saturating_add(1);
+        Some(PurgeJob {
+            handle: result.ok().map(|o| o.handle),
+            dir: dir.to_owned(),
+        })
     }
 }
 
 /// What [`AccountCache::opened`] decided. No `Debug`: it holds the outbox's
 /// texts.
+#[must_use = "a stale outcome may carry a deletion to run"]
 pub enum OpenOutcome {
-    /// Not for the current account: run `destroy` on the handle if there is
-    /// one (its directory was purged while it was opening).
-    Stale { destroy: Option<CacheHandle> },
+    /// Not for the current account: run `destroy` if there is one (its
+    /// directory was purged while it was opening) and report it
+    /// ([`PurgedDirs::deleted`]).
+    Stale { destroy: Option<PurgeJob> },
     /// Opening failed (the caller logs the text); not tried again in this
     /// run.
     Failed(String),
@@ -168,8 +231,11 @@ pub struct Restored {
     pub moved_aside: Option<PathBuf>,
 }
 
-/// Deleting an account's cache (logout, rejected token, removal).
+/// Deleting an account's cache (logout, rejected token, removal, a late
+/// open of a purged directory). Its directory is busy ([`PurgedDirs`]) until
+/// the caller runs it and reports the end with [`PurgedDirs::deleted`].
 #[derive(Debug)]
+#[must_use = "its directory stays busy until it is run and reported"]
 pub struct PurgeJob {
     handle: Option<CacheHandle>,
     dir: PathBuf,
@@ -177,15 +243,23 @@ pub struct PurgeJob {
 
 impl PurgeJob {
     /// Stops the worker after its queued writes and deletes the directory
-    /// (or deletes it on a blocking thread when nothing is open).
-    pub async fn run(self) -> std::io::Result<()> {
+    /// (or deletes it on a blocking thread when nothing is open). Returns
+    /// the directory, to report with [`PurgedDirs::deleted`] whatever the
+    /// result. Run it to completion in a task of its own: a dropped run
+    /// reports nothing and must not be reported (the deletion may go on),
+    /// and the directory stays busy.
+    pub async fn run(self) -> (PathBuf, std::io::Result<()>) {
         let PurgeJob { handle, dir } = self;
-        match handle {
+        let r = match handle {
             Some(h) => h.destroy().await,
-            None => tokio::task::spawn_blocking(move || super::destroy(&dir))
-                .await
-                .unwrap_or_else(|e| Err(std::io::Error::other(e))),
-        }
+            None => {
+                let d = dir.clone();
+                tokio::task::spawn_blocking(move || super::destroy(&d))
+                    .await
+                    .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+            }
+        };
+        (dir, r)
     }
 }
 
@@ -194,13 +268,16 @@ impl AccountCache {
     /// `base`: the cache base directory (caching off is the caller's
     /// branch); `user`: the signed-in user id; `preload`: the room read with
     /// the open. A user other than the open or opening one drops the whole
-    /// state and asks to open.
+    /// state and asks to open, unless the account's directory is busy with a
+    /// deletion (`purged`): then [`Pass::Opening`] and the state is left as
+    /// it is.
     pub fn pass(
         &mut self,
         base: &Path,
         sid: &ServerId,
         user: Option<&str>,
         preload: Option<&str>,
+        purged: &PurgedDirs,
     ) -> Pass {
         let Some(user) = user else {
             return Pass::SignedOut;
@@ -212,12 +289,16 @@ impl AccountCache {
             if self.failed_for.as_deref() == Some(user) {
                 return Pass::Failed;
             }
+            let dir = server_dir(base, sid);
+            if purged.busy(&dir) {
+                return Pass::Opening;
+            }
             *self = AccountCache {
                 opening: Some(user.to_owned()),
                 ..Default::default()
             };
             return Pass::Open(OpenRequest {
-                dir: server_dir(base, sid),
+                dir,
                 user: user.to_owned(),
                 preload: preload.map(TimelineKey::room),
             });
@@ -295,7 +376,8 @@ impl AccountCache {
         asks
     }
 
-    /// The result of the open [`Pass::Open`] asked for `user`. `signed_in`:
+    /// The result of the open [`Pass::Open`] asked for `user`: every open's
+    /// result comes here (or to [`PurgedDirs::stale_open`]). `signed_in`:
     /// the account's user id now; `dir`: its cache directory (`None` when
     /// caching is off). Not current (the state is not opening for `user`, or
     /// `user` is not signed in): [`PurgedDirs::stale_open`]. Otherwise a
@@ -370,11 +452,20 @@ impl AccountCache {
         }
     }
 
-    /// The deletion of the account's cache in `dir`; `dir` is recorded in
-    /// `purged` when its open is still in flight.
+    /// The deletion of the account's cache in `dir`: `dir` is busy in
+    /// `purged` until the job reported back and, when its open is still in
+    /// flight, until that late open arrived and was deleted too. Purge (or
+    /// close) the state in the same step in which its account signs out: an
+    /// open that arrives stale while the state still waits for it leaves the
+    /// state waiting, and a purge after that awaits a late open that already
+    /// came (the directory stays busy for the run).
     pub fn into_purge(self, dir: PathBuf, purged: &mut PurgedDirs) -> PurgeJob {
-        if self.handle.is_none() && self.opening.is_some() {
-            purged.0.insert(dir.clone());
+        purged.deleting(dir.clone());
+        if self.handle.is_none()
+            && self.opening.is_some()
+            && let Some(b) = purged.0.get_mut(&dir)
+        {
+            b.late_open = true;
         }
         PurgeJob {
             handle: self.handle,
