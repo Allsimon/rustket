@@ -4,13 +4,14 @@
 use iced::Task;
 use rocketchat::models::RoomType;
 use rocketchat::rest::RoomMembersOptions;
+use rustket_core::compose::suggest::{MEMBERS_COUNT, QUERY_DELAY};
 use rustket_core::{ServerId, Workspace};
 
 use super::autocomplete::{self, Item, Popup};
 use super::cache::{cached_commands, cached_members, commands_recently_failed};
 use super::send::load_commands;
 use super::text::{self, Trigger, TriggerKind};
-use super::{Composer, MEMBERS_COUNT, Message, QUERY_DELAY};
+use super::{Composer, Message};
 use crate::room::{Action, Effect, UpdateCtx};
 
 impl Composer {
