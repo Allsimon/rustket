@@ -182,7 +182,7 @@ private fun MenuSheet(
     val resolver = LocalTexts.current
     // The row as it is now (its reactions change while the menu is open); the one it opened for when gone.
     val row = rowIn(view, menu.id) ?: menu.row
-    ModalBottomSheet(onDismissRequest = actions::dismissMenu) {
+    ModalBottomSheet(onDismissRequest = actions::dismissMenu, sheetState = rememberSheetState()) {
         Column(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 8.dp)) {
             val entries = menu.entries
             if (entries == null) {
@@ -311,7 +311,7 @@ private fun EmojiButton(emoji: String, given: Boolean, onClick: () -> Unit) {
 private fun PickerSheet(session: RoomSession, id: String, view: TimelineView) {
     val actions = session.actions
     val reactions = rowIn(view, id)?.reactions.orEmpty()
-    ModalBottomSheet(onDismissRequest = actions::dismissPicker) {
+    ModalBottomSheet(onDismissRequest = actions::dismissPicker, sheetState = rememberSheetState()) {
         Text(
             str(R.string.room_timeline_act_react),
             style = MaterialTheme.typography.titleMedium,
@@ -343,7 +343,7 @@ private fun PickerSheet(session: RoomSession, id: String, view: TimelineView) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun WhoSheet(core: AppCore, serverId: String, session: RoomSession, state: WhoState) {
-    ModalBottomSheet(onDismissRequest = session.actions::dismissWho) {
+    ModalBottomSheet(onDismissRequest = session.actions::dismissWho, sheetState = rememberSheetState(skipPartiallyExpanded = true)) {
         Text(
             str(R.string.room_timeline_reactions_title),
             style = MaterialTheme.typography.titleMedium,

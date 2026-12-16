@@ -25,6 +25,8 @@ import io.github.sokolcloud.rustket.ffi.RoomReading
 import io.github.sokolcloud.rustket.ffi.SearchPage
 import io.github.sokolcloud.rustket.ffi.SendAvailability
 import io.github.sokolcloud.rustket.ffi.SendOptions
+import io.github.sokolcloud.rustket.ffi.Refusal
+import io.github.sokolcloud.rustket.ffi.Suggestions
 import io.github.sokolcloud.rustket.ffi.ThreadFilter
 import io.github.sokolcloud.rustket.ffi.ThreadListObserver
 import io.github.sokolcloud.rustket.ffi.TimelineSnapshot
@@ -163,6 +165,15 @@ interface RoomHandle {
     /** Where the message quoted by row [id] lives when that is not this room (`Room.quote_target`). */
     suspend fun quoteTarget(id: String, quotedId: String): LinkTarget?
 
+    /**
+     * What the composer suggests for the token at [cursor] (UTF-16 units) of [text]
+     * (`Room.suggest`); [askServer]: the second pass, which may ask the server.
+     */
+    suspend fun suggest(text: String, cursor: Int, askServer: Boolean): Suggestions?
+
+    /** Runs the slash command [text] on the server (`Room.run_command`). */
+    suspend fun runCommand(text: String)
+
     /** Ends the handle: no callback starts afterwards; releases the object. */
     fun detach()
 }
@@ -244,6 +255,11 @@ class FfiRoomHandle(private val room: Room) : RoomHandle {
     override suspend fun leave() = room.leave()
 
     override suspend fun quoteTarget(id: String, quotedId: String): LinkTarget? = room.quoteTarget(id, quotedId)
+
+    override suspend fun suggest(text: String, cursor: Int, askServer: Boolean): Suggestions? =
+        room.suggest(text, cursor.coerceAtLeast(0).toUInt(), askServer)
+
+    override suspend fun runCommand(text: String) = room.runCommand(text)
 
     override fun detach() {
         room.detach()
@@ -362,6 +378,10 @@ class RoomSession(
     private val opened: OpenedHandle? = null,
     /** A notice that offers [UserAction] under its label (a failed reveal's Retry). */
     private val postAction: (LocalizedText, UserAction, LocalizedText) -> Unit = { t, _, _ -> post(t) },
+    /** The facade's plain functions of the suggestions ([Suggester]). */
+    suggestCalls: SuggestCalls = SuggestCalls.FFI,
+    /** Marks the room while one of its commands runs ([runCommand]). */
+    private val commandMark: CommandMark = CommandMark.NONE,
 ) {
     private val flows = opened?.flows ?: RoomFlows()
     private val lock = Any()
@@ -468,6 +488,15 @@ class RoomSession(
             UploadText.of(ErrorText.info(e), header?.send, header?.uploadMaxBytes?.toSafeLong())
         },
         delete = deleteCopy,
+        log = log,
+    )
+
+    /** What the composer suggests while the user types (`@`, `#`, `:`, `/`); ends with the session. */
+    val suggester = Suggester(
+        scope = scope,
+        handle = { synchronized(lock) { handle.takeUnless { closed } } },
+        composer = composer,
+        calls = suggestCalls,
         log = log,
     )
 
@@ -906,39 +935,83 @@ class RoomSession(
         val out = composer.begin(send) ?: return
         val alsoToRoom = thread != null && alsoSend.checked.value
         appScope.launch {
-            try {
-                try {
-                    loadQuoted(h, out.quoting)
-                } finally {
-                    composer.lookingUp(false)
-                }
-                h.send(out.text, out.quoting, alsoToRoom)
-                composer.sent()
-                if (thread != null) alsoSend.sent(flows.timeline.value?.thread?.alsoSendDefault)
-                // The own message, also when the list was scrolled up (as the desktop).
-                request(ScrollTarget.Bottom)
-            } catch (e: CancellationException) {
-                // Not known to be refused: only that it was not sent.
-                composer.refused(text("room_timeline.not_sent"))
-                throw e
-            } catch (e: FfiException) {
-                log("send refused: ${e.javaClass.simpleName}")
-                val now = flows.timeline.value
-                composer.refused(
-                    SendText.failure(
-                        e,
-                        now?.header?.send,
-                        quoting = out.quoting.isNotEmpty(),
-                        quoteNotLoaded = QuoteRules.notLoaded(now, out.quoting),
-                    ),
-                )
-            } catch (e: Exception) {
-                // The handle was released meanwhile (the room left or closed) or the call failed
-                // otherwise: the text goes back into the field.
-                log("send failed: ${e.javaClass.simpleName}")
-                composer.refused(text("room_timeline.not_sent"))
-            }
+            if (sendText(h, composer, out, alsoToRoom)) runCommand(h, composer, out.text)
         }
+    }
+
+    /**
+     * The send of [out]; true when the facade answered that it is a command (`CommandNotSent`)
+     * and it quoted nothing: [runCommand] follows, the composer still sending.
+     */
+    private suspend fun sendText(h: RoomHandle, composer: Composer, out: Outgoing, alsoToRoom: Boolean): Boolean {
+        try {
+            try {
+                loadQuoted(h, out.quoting)
+            } finally {
+                composer.lookingUp(false)
+            }
+            h.send(out.text, out.quoting, alsoToRoom)
+            composer.sent()
+            if (thread != null) alsoSend.sent(flows.timeline.value?.thread?.alsoSendDefault)
+            // The own message, also when the list was scrolled up (as the desktop).
+            request(ScrollTarget.Bottom)
+        } catch (e: CancellationException) {
+            // Not known to be refused: only that it was not sent.
+            composer.refused(text("room_timeline.not_sent"))
+            throw e
+        } catch (e: FfiException) {
+            if (e is FfiException.Refused && e.refusal == Refusal.COMMAND_NOT_SENT && out.quoting.isEmpty()) return true
+            log("send refused: ${e.javaClass.simpleName}")
+            val now = flows.timeline.value
+            composer.refused(
+                SendText.failure(
+                    e,
+                    now?.header?.send,
+                    quoting = out.quoting.isNotEmpty(),
+                    quoteNotLoaded = QuoteRules.notLoaded(now, out.quoting),
+                ),
+            )
+        } catch (e: Exception) {
+            // The handle was released meanwhile (the room left or closed) or the call failed
+            // otherwise: the text goes back into the field.
+            log("send failed: ${e.javaClass.simpleName}")
+            composer.refused(text("room_timeline.not_sent"))
+        }
+        return false
+    }
+
+    /**
+     * Runs the [command] that `send` did not send (docs/mobile.md, "Running a slash
+     * command"), once: never retried, and in the app's scope, so that leaving the room does not
+     * stop it halfway with its text back in the field (a second send would run it twice). `Ok`
+     * ends the send (the field emptied at its start); a refusal gives the text back with its
+     * sentence; after a failure that may have come after the server ran it, the text comes back
+     * with that warning; a call that never started (the room closed, the handle released) gives
+     * it back as not sent. While it runs the room carries [commandMark] (an end of the room it
+     * brings, `/leave`, is the user's own and says nothing), up to [COMMAND_END_MS] after an `Ok`.
+     */
+    private suspend fun runCommand(h: RoomHandle, composer: Composer, command: String) {
+        commandMark.begin()
+        try {
+            h.runCommand(command)
+        } catch (e: CancellationException) {
+            commandMark.end(endedRoom = false)
+            composer.refused(text("mobile.composer.command_may_have_run"))
+            throw e
+        } catch (e: Exception) {
+            // Not run (a refusal, a closed room, a released handle), or not known to have run:
+            // the text comes back with what happened ([SendText.commandFailure]).
+            commandMark.end(endedRoom = false)
+            log("command refused: ${e.javaClass.simpleName}")
+            composer.refused(SendText.commandFailure(e, flows.timeline.value?.header?.send))
+            return
+        }
+        composer.sent()
+        // What the command posts (`/shrug`, `/me`): as after a send.
+        request(ScrollTarget.Bottom)
+        // The room's end that the command brought (`/leave`) may come after its answer.
+        val ended = withTimeoutOrNull(COMMAND_END_MS) { flows.closedReason.filterNotNull().first() } != null
+        commandMark.end(endedRoom = ended)
     }
 
     /**
@@ -1357,6 +1430,7 @@ class RoomSession(
         }
         actions.close()
         sheet.close()
+        suggester.close()
         h?.detach()
         scope.cancel()
     }
@@ -1366,6 +1440,27 @@ class RoomSession(
         const val BUSY_WAIT_MS = 2_000L
         const val HIGHLIGHT_MS = 3_000L
         const val DRAFT_PAUSE_MS = 500L
+        /** How long after a command's `Ok` the room's end is still taken as the command's own. */
+        const val COMMAND_END_MS = 2_000L
+    }
+}
+
+/**
+ * The mark of a room while one of its commands runs, as the Leave action marks it ([AppCore]):
+ * the room's end meanwhile is the user's own (`/leave`) and says nothing.
+ */
+interface CommandMark {
+    fun begin()
+
+    /** The command answered; [endedRoom]: the facade ended the room with it (or right after its `Ok`). */
+    fun end(endedRoom: Boolean)
+
+    companion object {
+        val NONE: CommandMark = object : CommandMark {
+            override fun begin() {}
+
+            override fun end(endedRoom: Boolean) {}
+        }
     }
 }
 

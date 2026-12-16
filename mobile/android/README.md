@@ -745,6 +745,55 @@ previews, integration cards: not loaded, the owner's decision), a pager through 
 pictures, recording a voice message. Audio and video are downloaded whole before they play, and
 the app strips no EXIF (the server's setting does).
 
+## Input helpers
+
+While the user types in a room's or a thread's field, a list above the composer offers people
+after `@` (`@all` and `@here` with their hint), rooms after `#`, emoji after `:` and two
+characters, and slash commands after a `/` at the start (`app/Suggest`: `Suggester`,
+`SuggestRules`; `ui/Suggestions`). One `Suggester` per room or thread session, ended with it.
+Every change of the field's text or cursor while it has the focus and nothing is selected asks
+`Room.suggest(text, cursor, false)`, after the call before it was cancelled and ended (a held
+key keeps one call in flight); an answer is shown only for the text and cursor it was asked
+for, and the list on screen stays until a newer answer replaces it or says there is none. A
+`pending` answer is shown at once with a small loading mark, and after `suggest_delay_ms()`
+without a change `suggest(text, cursor, true)` replaces it; its `NotConnected`,
+`CleartextNotAllowed` or any other failure keeps the first list (without the mark), `UnknownRoom`
+and `NotSignedIn` end it; nothing is said for a failure. The app decides nothing about the text:
+what a trigger is, what is replaced and what goes in are the facade's. A tap applies the item
+with `apply_suggestion` on the text and range the list was answered for and puts the result
+through the composer's `edit` (a list that is no longer the field's does nothing). Back hides
+the list until the text or the cursor changes. While a message is edited or the next send quotes
+messages, no list of commands is shown. A command's hint and description sent as i18n keys show
+the desktop's `room_composer.cmd.*` strings, or nothing for a key the app does not have. A tap
+changes the field only when the composer took the edit (not while an edit is being saved). The
+list is a window of its own (a non-focusable `Popup`) whose lower edge sits on the composer's
+top: it moves nothing, takes no focus (the keyboard stays), leaves Back and taps outside it to the
+screen, and may cover the top bar in a low window, never a system bar. Its height is at most five
+rows and 40 % of the window above the keyboard, at least two rows, and never more than the space
+from the composer's top up to the status bar or the cutout; when not even the title and one row
+fit there, no list is shown. It is never saved (asked again when the field has the focus after a
+restore) and neither the text nor a row reaches a log line.
+
+A send that `send` refuses with `CommandNotSent` and that quotes nothing runs the command with
+`Room.run_command` in the same task (the app's scope: leaving the room does not stop it), once,
+never retried; the field stays empty and the button busy until it answers. `Ok` ends the send and
+the timeline goes to its end, as after a sent message. A refusal gives the text back with its
+sentence ("There is no such command.", "This command cannot be run in this app yet.", "The command
+did not accept these parameters…" for `InvalidArgument`, …); `NotConnected` gives it back with
+"Not connected to the server: the command was not sent…"; a call that never started (`UnknownRoom`,
+a released handle) gives it back as "Message not sent"; after `RateLimited`, `Network`, `Timeout`,
+`Server`, `NotSignedIn` or `AccountStopped` the text comes back with "The command may have run.
+Check before you send it again.". While a command runs, and up to two seconds after its `Ok`, the
+room carries the mark the Leave action sets (`AppCore.leaving`): a room the command ended
+(`/leave`) closes as after Leave, without "The room is no longer available"; a command that did
+not run clears the mark, so a later end of the room is said as ever. A send with quotes says
+"Commands cannot be sent with quotes. Remove the quotes to run it."; an edit, a retry and a
+caption say "Commands cannot be sent as a message.". A command's text in flight is lost with the
+process, as a message's in flight is, and never runs again by itself. Not there yet: mention
+groups, canned responses, an emoji picker, the commands of apps (and their dialogs), the messages
+a command shows only to the user, and a loading mark before the server's first answer when nothing
+held on the device matched (the list then appears only with that answer).
+
 ## App structure
 
 - `RustketApp` calls `NativeBridge.initTls(applicationContext)` (plain JNI, needed by
@@ -837,7 +886,8 @@ the app strips no EXIF (the server's setting does).
   `OlderMessages`) and "mark read" (without threads, as the desktop's bar). The composer
   (`app/Composer`): the field empties when a send starts and stays editable, one send at a time, a
   refused send puts its text back with the reason (kept until the text changes or the next send;
-  each `Refusal` has its own sentence, a slash command the app cannot run keeps its text). Acting
+  each `Refusal` has its own sentence; a slash command runs with `run_command`, Input helpers
+  above), with the suggestions above it (`app/Suggest`, `ui/Suggestions`). Acting
   on a message (`app/Actions`: `MessageActions`, `MenuRules`, `QuickRules`; `ui/MessageActions`): a
   long press opens the message's menu as a sheet, at once, and fills it with what
   `Room.message_actions` lists, asked again each time, in the facade's order (the desktop's) plus

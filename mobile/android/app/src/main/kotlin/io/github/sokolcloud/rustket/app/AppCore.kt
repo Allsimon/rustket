@@ -227,6 +227,8 @@ class AppCore(
     private val extensionOf: (String) -> String? = { null },
     /** The facade's calls that open and make rooms from what was found (tests answer them). */
     private val startCalls: StartCalls = StartCalls.FFI,
+    /** The facade's plain functions of the composer's suggestions (tests answer them). */
+    private val suggestCalls: SuggestCalls = SuggestCalls.FFI,
 ) {
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, e ->
@@ -946,6 +948,21 @@ class AppCore(
         synchronized(leaving) { leaving -= room }
     }
 
+    /**
+     * A command of [room] runs: marked as a leave is, so that the room's end it brings (`/leave`)
+     * is not said as a room that went away; a command that ended the room ends as Leave does
+     * ([roomActionDone]), any other answer only clears the mark.
+     */
+    private fun commandMark(room: OpenRoom) = object : CommandMark {
+        override fun begin() {
+            synchronized(leaving) { leaving += room }
+        }
+
+        override fun end(endedRoom: Boolean) {
+            if (endedRoom) roomActionDone(room, RoomAction.LEAVE) else synchronized(leaving) { leaving -= room }
+        }
+    }
+
     /** Signed in, also while the app is in the background (an action may end there). */
     private fun signedIn(serverId: String): Boolean =
         entry(serverId)?.timed?.value?.snapshot?.phase.let { it == AccountPhase.SignedIn || it == AccountPhase.Suspended }
@@ -1216,6 +1233,8 @@ class AppCore(
             staged = staged(room.serverId),
             stage = ::stage,
             deleteCopy = ::deleteCopy,
+            suggestCalls = suggestCalls,
+            commandMark = commandMark(room),
         )
         // A room opened anew: its account's "signed out" may be said again.
         synchronized(signedOutSaid) { signedOutSaid.remove(room.serverId) }
@@ -1263,6 +1282,8 @@ class AppCore(
             staged = staged(room.serverId),
             stage = ::stage,
             deleteCopy = ::deleteCopy,
+            suggestCalls = suggestCalls,
+            commandMark = commandMark(room),
         )
         threadSessionFlow.value = session
         // A thread of a room opened from a target (a preview is in no list) opens over its room at once.

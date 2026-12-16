@@ -37,7 +37,7 @@ import io.github.sokolcloud.rustket.ffi.RoomSort
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PrefsSheet(prefs: RoomListPrefs, onChange: (RoomListPrefs) -> Unit, onDismiss: () -> Unit) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberSheetState(skipPartiallyExpanded = true)) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()

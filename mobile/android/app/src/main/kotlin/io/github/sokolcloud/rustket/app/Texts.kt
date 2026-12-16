@@ -144,6 +144,8 @@ object ErrorText {
         Refusal.WRONG_JOIN_CODE -> text("mobile.refusal.wrong_join_code")
         Refusal.UNKNOWN_USER -> text("mobile.refusal.unknown_user")
         Refusal.LAST_OWNER -> text("mobile.refusal.last_owner")
+        Refusal.UNKNOWN_COMMAND -> text("mobile.refusal.unknown_command")
+        Refusal.APP_COMMAND -> text("mobile.refusal.app_command")
         Refusal.OTHER -> text("mobile.refusal.other")
     }
 
