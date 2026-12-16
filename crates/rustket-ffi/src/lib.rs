@@ -53,6 +53,7 @@ use rustket_core::ServerId;
 use rustket_core::config::ServerEntry;
 use rustket_core::login::ServerProbe;
 
+pub use account::download::{DownloadedFile, TransferListener};
 pub use account::{Account, AccountObserver};
 pub use dto::account::*;
 pub use dto::actions::{MessageAction, ReactionUsers, Reactor, WhoReacted};
@@ -67,9 +68,10 @@ pub use dto::thread_list::{ThreadFilter, ThreadListRow, ThreadListSnapshot};
 pub use dto::timeline::{
     Asset, Author, Delivery, FollowState, MAX_UNREAD_THREADS, MessageBody, MessageRow, Participant,
     ReactionStub, RoomClosedReason, RoomHeader, RoomReading, SendAvailability, SendOptions,
-    ThreadInfo, ThreadMark, ThreadSummary, TimelineSnapshot,
+    ThreadInfo, ThreadMark, ThreadSummary, TimelineSnapshot, UploadAvailability,
 };
-pub use error::{AuthRejection, ErrorInfo, ErrorKind, FfiError, Refusal};
+pub use dto::upload::{FileOptions, FileToSend, UploadRow, UploadState};
+pub use error::{AuthRejection, ErrorInfo, ErrorKind, FfiError, Refusal, StorageFailure};
 pub use logging::{LogLevel, LogSink, set_log_sink};
 pub use room::{Room, RoomObserver};
 pub use secrets::{HostSecretStore, HostSecretStoreError, SecretsBackend, SecretsStatus};
@@ -161,7 +163,8 @@ pub struct Rustket {
 /// Lock order: `accounts`, then an account's actor link, then the config and
 /// the snapshot slots. Nothing takes `accounts` while holding another of them.
 /// `removing`, `purge` and `links` are leaves: nothing else is taken while one
-/// is held.
+/// is held. The download gate of an account (`account::download`, an async
+/// semaphore) is taken with none of these held and holds none of them.
 pub(crate) struct AppShared {
     pub(crate) config: ConfigStore,
     pub(crate) secrets: Arc<Secrets>,
@@ -193,6 +196,11 @@ pub(crate) struct AppShared {
     pub(crate) net: account::lifecycle::NetState,
     /// `http://` servers other than this device are allowed (`cleartext`).
     allow_cleartext: AtomicBool,
+    /// `HostDirs.cache_dir`: the downloads live in its `downloads`
+    /// (`account::download`).
+    pub(crate) cache_dir: PathBuf,
+    /// The start's sweep of the download directory ran (once per `Rustket`).
+    swept: AtomicBool,
 }
 
 impl Rustket {
@@ -227,6 +235,8 @@ impl Rustket {
             links: links::LinkState::default(),
             net: account::lifecycle::NetState::default(),
             allow_cleartext: AtomicBool::new(false),
+            cache_dir: PathBuf::from(&dirs.cache_dir),
+            swept: AtomicBool::new(false),
         });
         Ok(Arc::new(Self {
             dirs,
@@ -251,8 +261,13 @@ impl AppShared {
         // Wakes only accounts of an earlier `start`: a new account reads its
         // token by itself.
         account::restore::secrets_checked(self, status);
+        // Before the accounts start: the sweep keeps part files made since.
+        let since = std::time::SystemTime::now();
         let accounts = account::restore::start_accounts(self);
         account::signout::request_purge(self, None);
+        if !self.swept.swap(true, Ordering::SeqCst) {
+            account::download::sweep(self, since);
+        }
         accounts
     }
 

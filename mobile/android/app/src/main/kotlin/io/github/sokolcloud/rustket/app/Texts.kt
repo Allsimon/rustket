@@ -13,6 +13,7 @@ import io.github.sokolcloud.rustket.ffi.Me
 import io.github.sokolcloud.rustket.ffi.Refusal
 import io.github.sokolcloud.rustket.ffi.SendAvailability
 import io.github.sokolcloud.rustket.ffi.SignedOutReason
+import io.github.sokolcloud.rustket.ffi.StorageFailure
 import io.github.sokolcloud.rustket.ffi.SyncStatus
 import io.github.sokolcloud.rustket.ffi.TextArg
 import io.github.sokolcloud.rustket.ffi.TextValue
@@ -65,6 +66,7 @@ object ErrorText {
         is FfiException.AccountStopped -> ErrorInfo(ErrorKind.AccountStopped, null)
         is FfiException.CleartextNotAllowed -> ErrorInfo(ErrorKind.CleartextNotAllowed, e.reason)
         is FfiException.Refused -> ErrorInfo(ErrorKind.Refused(e.refusal), null)
+        is FfiException.Storage -> ErrorInfo(ErrorKind.Storage(e.failure), null)
     }
 
     fun of(e: FfiException): LocalizedText = of(info(e))
@@ -100,6 +102,7 @@ object ErrorText {
             ErrorKind.Cancelled -> text("mobile.error.cancelled")
             ErrorKind.CleartextNotAllowed -> text("mobile.add_server.https_only")
             is ErrorKind.Refused -> refusal(kind.refusal, null)
+            is ErrorKind.Storage -> storage(kind.failure)
             // Not reachable from these screens, or the app's own mistake: no detail to give.
             ErrorKind.Internal, ErrorKind.InvalidArgument, ErrorKind.Unsupported, ErrorKind.UnknownRoom,
             ErrorKind.EncryptionRequired, is ErrorKind.MessageTooLong,
@@ -131,7 +134,19 @@ object ErrorText {
         Refusal.ENCRYPTED -> text("mobile.refusal.encrypted")
         Refusal.UNKNOWN_EMOJI -> text("mobile.refusal.unknown_emoji")
         Refusal.THREADS_OFF -> text("mobile.refusal.threads_off")
+        Refusal.FILE_TOO_LARGE -> text("mobile.refusal.file_too_large")
+        Refusal.UPLOADS_OFF -> text("room_composer.upload.disabled")
+        Refusal.FILE_EMPTY -> text("room_composer.upload.empty")
+        Refusal.FILE_TYPE_NOT_ALLOWED -> text("mobile.refusal.file_type_not_allowed")
+        Refusal.TOO_MANY_UPLOADS -> text("mobile.refusal.too_many_uploads")
         Refusal.OTHER -> text("mobile.refusal.other")
+    }
+
+    /** The device's storage failed (a download into the cache); never the path or the system's text. */
+    fun storage(failure: StorageFailure): LocalizedText = when (failure) {
+        StorageFailure.FULL -> text("room_timeline.dl_error_disk_full")
+        StorageFailure.DENIED -> text("room_timeline.dl_error_permission")
+        StorageFailure.OTHER -> text("room_timeline.dl_error_disk")
     }
 
     /** A wait under two minutes in seconds, a longer one in minutes, both rounded up. */

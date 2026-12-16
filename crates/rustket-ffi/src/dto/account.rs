@@ -577,6 +577,14 @@ pub enum AccountNotice {
     SecretsNotDeleted {
         error: ErrorInfo,
     },
+    /// An upload of room `rid` (of its thread `tmid`) failed while no handle
+    /// of that room or thread was open: it waits, `Failed`, in the uploads of
+    /// the next handle opened on it (`Room.uploads`, `on_uploads`), for
+    /// `retry_upload` or `discard_upload`. Raised once per failure.
+    UploadFailed {
+        rid: String,
+        tmid: Option<String>,
+    },
 }
 
 #[cfg(test)]

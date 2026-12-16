@@ -100,6 +100,16 @@
     <string name="mobile_add_server_version_unknown">Сервер не сообщает свою версию.</string>
     <string name="mobile_app_start_failed">Не удалось запустить приложение: %1$s</string>
     <string name="mobile_app_starting">Запуск…</string>
+    <string name="mobile_attach_button">Прикрепить файлы</string>
+    <string name="mobile_attach_camera">Камера</string>
+    <string name="mobile_attach_files">Файлы</string>
+    <string name="mobile_attach_no_app">На этом телефоне нет приложения для этого.</string>
+    <string name="mobile_attach_photos">Фото и видео</string>
+    <string name="mobile_audio_pause">Пауза</string>
+    <string name="mobile_audio_paused">Пауза</string>
+    <string name="mobile_audio_playing">Воспроизводится</string>
+    <string name="mobile_audio_position">Позиция воспроизведения</string>
+    <string name="mobile_audio_time">%2$s из %1$s</string>
     <string name="mobile_composer_cancel_edit">Отменить редактирование</string>
     <string name="mobile_composer_encrypted">В этой комнате включено сквозное шифрование: приложение пока не умеет отправлять зашифрованные сообщения.</string>
     <string name="mobile_composer_keep_editing">Продолжить редактирование</string>
@@ -151,6 +161,15 @@
     <string name="mobile_error_two_factor_attempts">Слишком много неверных кодов: отправленный ранее код больше не действует. Отправьте новый код и введите его.</string>
     <string name="mobile_error_unauthorized_other">Сервер отклонил вход.</string>
     <string name="mobile_error_unknown_server">Этого рабочего пространства больше нет в приложении.</string>
+    <string name="mobile_files_cancel_download">Отменить загрузку</string>
+    <string name="mobile_files_downloading">Загрузка: %1$s</string>
+    <string name="mobile_files_gone">Загруженного файла больше нет на этом телефоне.</string>
+    <string name="mobile_files_menu">Действия с файлом</string>
+    <string name="mobile_files_no_app">На этом телефоне нет приложения, которое открывает этот файл</string>
+    <string name="mobile_files_open_with">Открыть с помощью</string>
+    <string name="mobile_files_save">Сохранить на телефон</string>
+    <string name="mobile_files_save_failed">Не удалось сохранить файл.</string>
+    <string name="mobile_files_share">Поделиться</string>
     <string name="mobile_home_signed_in_as">Вы вошли как %1$s</string>
     <string name="mobile_link_auth_error">Браузер сообщил об ошибке входа: «%1$s»</string>
     <string name="mobile_link_browser_login_failed">Не удалось завершить вход через браузер: %1$s Начните вход заново.</string>
@@ -169,15 +188,20 @@
     <string name="mobile_menu_workspaces">Рабочие пространства</string>
     <string name="mobile_notice_browser_login_timeout">Вход в %1$s через браузер не был завершён вовремя. Начните вход заново.</string>
     <string name="mobile_notice_login_failed">Не удалось войти в %2$s: %1$s</string>
+    <string name="mobile_notice_show">Показать</string>
+    <string name="mobile_notice_upload_failed">Файл не отправлен.</string>
     <string name="mobile_preview_named">%1$s: %2$s</string>
     <string name="mobile_refusal_command_not_sent">Команды пока нельзя выполнять из этого приложения.</string>
     <string name="mobile_refusal_encrypted">Недоступно для зашифрованных сообщений.</string>
+    <string name="mobile_refusal_file_too_large">Этот файл слишком большой.</string>
+    <string name="mobile_refusal_file_type_not_allowed">Файлы этого типа сюда отправлять нельзя.</string>
     <string name="mobile_refusal_message_gone">Этого сообщения больше нет.</string>
     <string name="mobile_refusal_message_locked">Это сообщение больше нельзя изменить.</string>
     <string name="mobile_refusal_not_sent">Это сообщение ещё не отправлено.</string>
     <string name="mobile_refusal_other">Сервер отклонил это действие.</string>
     <string name="mobile_refusal_room_not_writable">Вы не можете писать в этой комнате.</string>
     <string name="mobile_refusal_threads_off">Треды на этом сервере отключены.</string>
+    <string name="mobile_refusal_too_many_uploads">Слишком много файлов ждут отправки.</string>
     <string name="mobile_refusal_unknown_emoji">Этот эмодзи недоступен на этом сервере.</string>
     <string name="mobile_room_add_this_reaction">Поставить эту реакцию</string>
     <string name="mobile_room_closed_gone">Комната недоступна: её удалили или вас в ней больше нет.</string>
@@ -204,6 +228,11 @@
     <string name="mobile_room_mark_thread">Есть непрочитанные сообщения в тредах</string>
     <string name="mobile_room_mark_unread">Есть непрочитанные сообщения</string>
     <string name="mobile_rooms_view_title">Вид списка комнат</string>
+    <string name="mobile_send_files_only_first">Не более %1$s файлов за раз: остальные не взяты.</string>
+    <string name="mobile_send_files_preparing">Подготовка…</string>
+    <string name="mobile_send_files_read_failed">Не удалось прочитать файл.</string>
+    <string name="mobile_send_files_remove">Убрать %1$s</string>
+    <string name="mobile_send_files_title">Отправка файлов</string>
     <string name="mobile_settings_read_rule">Отмечать комнаты прочитанными</string>
     <string name="mobile_settings_read_rule_on_open">При открытии</string>
     <string name="mobile_settings_read_rule_on_seen">Когда я увижу первое непрочитанное сообщение (как в Rocket.Chat)</string>
@@ -213,6 +242,14 @@
     <string name="mobile_thread_closed_gone">Этого треда больше нет.</string>
     <string name="mobile_thread_follow_bell">Подписка на тред</string>
     <string name="mobile_thread_list_failed">Не удалось загрузить треды</string>
+    <string name="mobile_uploads_cancel">Отменить отправку %1$s</string>
+    <string name="mobile_uploads_progress">Отправка: %1$s%%</string>
+    <string name="mobile_uploads_title">Отправляемые файлы</string>
+    <string name="mobile_uploads_waiting">Ждёт отправки</string>
+    <string name="mobile_video_unplayable">Это видео нельзя воспроизвести здесь; откройте его в другом приложении.</string>
+    <string name="mobile_viewer_not_a_picture">Этот файл нельзя показать здесь.</string>
+    <string name="mobile_viewer_toggle_bar">Показать или скрыть панель</string>
+    <string name="mobile_viewer_zoom">Увеличить или уменьшить</string>
     <string name="preview_attachment">Вложение</string>
     <string name="preview_audio">Аудио</string>
     <string name="preview_author">%1$s: %2$s</string>
@@ -271,6 +308,10 @@
         <item quantity="many">Сообщение может содержать не более %1$d символов.</item>
         <item quantity="other">Сообщение может содержать не более %1$d символов.</item>
     </plurals>
+    <string name="room_composer_upload_disabled">Загрузка файлов здесь отключена.</string>
+    <string name="room_composer_upload_empty">Файл пустой.</string>
+    <string name="room_composer_upload_message_hint">Необязательное сообщение к файлу</string>
+    <string name="room_composer_upload_too_large">Файл слишком большой (не более %1$s).</string>
     <string name="room_header_threads">Треды</string>
     <string name="room_panel_all">Все</string>
     <string name="room_panel_encrypted">Зашифрована</string>
@@ -310,11 +351,16 @@
         <item quantity="many">Ещё %1$d вложений не показано.</item>
         <item quantity="other">Ещё %1$d вложений не показано.</item>
     </plurals>
+    <string name="room_render_download">Скачать</string>
+    <string name="room_render_download_failed">Не удалось скачать: %1$s</string>
+    <string name="room_render_downloading">Загрузка: %1$s из %2$s</string>
     <string name="room_render_edited">(изменено)</string>
     <string name="room_render_file">Файл</string>
     <string name="room_render_file_removed">Файл удалён</string>
     <string name="room_render_jump_to_message">Перейти к сообщению</string>
+    <string name="room_render_open_file">Открыть файл</string>
     <string name="room_render_part_hidden">Часть сообщения слишком большая, чтобы её показать.</string>
+    <string name="room_render_play">Воспроизвести</string>
     <string name="room_render_role_leader">лидер</string>
     <string name="room_render_role_moderator">модератор</string>
     <string name="room_render_role_owner">владелец</string>
@@ -397,6 +443,10 @@
     <string name="room_timeline_delete_failed">Не удалось удалить сообщение</string>
     <string name="room_timeline_delete_title">Удалить сообщение?</string>
     <string name="room_timeline_discard">Удалить</string>
+    <string name="room_timeline_dl_error_disk">Не удалось записать файл</string>
+    <string name="room_timeline_dl_error_disk_full">Недостаточно места на диске</string>
+    <string name="room_timeline_dl_error_network">Ошибка сети</string>
+    <string name="room_timeline_dl_error_permission">Нет прав на запись файла</string>
     <string name="room_timeline_empty_title">Сообщений пока нет</string>
     <string name="room_timeline_history_failed">Не удалось загрузить ранние сообщения.</string>
     <string name="room_timeline_in_thread">Ответ в треде</string>
@@ -411,6 +461,8 @@
     <string name="room_timeline_more">Ещё</string>
     <string name="room_timeline_new_messages">Новых сообщений: %1$s</string>
     <string name="room_timeline_not_sent">Сообщение не отправлено</string>
+    <string name="room_timeline_open_failed">Не удалось открыть файл</string>
+    <string name="room_timeline_open_in_viewer">Открыть в просмотрщике</string>
     <string name="room_timeline_rc_thread_dot_all">Упоминать всех</string>
     <string name="room_timeline_rc_thread_dot_mention">Упоминает вас</string>
     <string name="room_timeline_rc_thread_dot_unread">Не прочитано</string>
@@ -432,6 +484,7 @@
         <item quantity="many">%1$d непрочитанных сообщений</item>
         <item quantity="other">%1$d непрочитанных сообщений</item>
     </plurals>
+    <string name="room_timeline_unsupported_media">Этот тип файла нельзя воспроизвести; сохраните его</string>
     <string name="room_timeline_yesterday">Вчера</string>
     <string name="search_clear">Очистить</string>
     <string name="settings_group_by_type">Группировать по типу</string>

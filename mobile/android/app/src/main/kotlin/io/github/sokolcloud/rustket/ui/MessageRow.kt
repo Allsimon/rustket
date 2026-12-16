@@ -74,6 +74,7 @@ import androidx.core.os.ConfigurationCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sokolcloud.rustket.R
 import io.github.sokolcloud.rustket.app.AppCore
+import io.github.sokolcloud.rustket.app.MediaPlace
 import io.github.sokolcloud.rustket.app.RowRules
 import io.github.sokolcloud.rustket.app.ThreadFocus
 import io.github.sokolcloud.rustket.app.ThreadRules
@@ -269,6 +270,8 @@ fun MessageLine(
                                 canGoTo,
                                 core.clock,
                                 onLongPress = openMenu,
+                                longPressLabel = menuLabel.takeIf { openMenu != null },
+                                media = remember(core, session) { MediaContext(core, MediaPlace(session.key, session.thread)) },
                             ),
                         )
                     }

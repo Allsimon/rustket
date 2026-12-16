@@ -401,6 +401,10 @@ impl Actor {
 /// all the same.
 impl Drop for Actor {
     fn drop(&mut self) {
+        // Its downloads end with `AccountStopped` and leave no part file.
+        self.shared
+            .downloads
+            .stop(super::download::Stop::AccountStopped);
         if let Some(b) = self.login.browser.as_mut() {
             b.mute();
             self.shared.set_browser_dropped();

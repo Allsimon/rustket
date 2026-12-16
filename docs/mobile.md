@@ -31,7 +31,7 @@ generated at build time and never committed (`crates/rustket-ffi/uniffi.toml`).
 | M0 | Library builds; `hello` from Swift and Kotlin; CI | Done. Both apps build; CI runs on pushes (`ci.yml` on the desktop hosts, `mobile.yml` for Android and the iOS simulator). On devices: the Android debug build with all 13 instrumented tests on a Samsung phone (Android 17), and the 7 XCTest cases of the M0 and M1 state on an iPhone 12 Pro (iOS 27.2), keychain backend `platform`. |
 | M1 | Core changes for mobile | Done. Secrets, directories and the User-Agent; the session runner, the session-event dispatcher, the sync driver, the server probe and deep-link rules, the browser-login helpers and the system message texts live in `rustket-core`. |
 | M2 | Facade: server, login, rooms, messages | Done: adding and removing servers, password and two-factor login, browser login and `rocketchat://` links, restoring saved accounts, the room list, open rooms (history, live messages, sending, reading, assets), sign-out, suspend, resume and network changes (below), tested against mock servers and live against the dev server. Android uses the server, login, lifecycle and link parts, the room list and open rooms (M3); the iOS app calls none of it yet. Android has the Flow adapters for the screens (`AccountFlows`, `RoomFlows`). |
-| M3 | Minimal UI | Android: the app's shell, adding a server, signing in (password, two-factor, browser login through a Custom Tab, account confirmation), the room list (sections, folding, search, avatars, how the list is shown, the connection strip), an account screen with sign-out and removing a server, and the room: its messages (rich text, system messages, attachments: pictures, files, quotes, cards, link previews; reactions with custom emoji, thread reply counts, delivery), replies with a quote, paging, reading under rule B with the unread bar, and the composer; message actions (the long-press menu: reply in thread, quote, reactions with the quick row and the picker, who reacted, copy text, copy link, edit, follow and unfollow the thread, delete); threads (a thread opened from its summary, from "Replied in a thread" at that reply, from the menu and from the thread list; its replies, paging and composer with "Also send to channel"; the bell; read by the facade's rule; the room's Threads button with its unread indicator and the thread list with its pills, search, follow bells and paging) ([README](../mobile/android/README.md), App structure, Threads). iOS: diagnostic screens only. |
+| M3 | Minimal UI | Android: the app's shell, adding a server, signing in (password, two-factor, browser login through a Custom Tab, account confirmation), the room list (sections, folding, search, avatars, how the list is shown, the connection strip), an account screen with sign-out and removing a server, and the room: its messages (rich text, system messages, attachments: pictures, files, quotes, cards, link previews; reactions with custom emoji, thread reply counts, delivery), replies with a quote, paging, reading under rule B with the unread bar, and the composer; message actions (the long-press menu: reply in thread, quote, reactions with the quick row and the picker, who reacted, copy text, copy link, edit, follow and unfollow the thread, delete); threads (a thread opened from its summary, from "Replied in a thread" at that reply, from the menu and from the thread list; its replies, paging and composer with "Also send to channel"; the bell; read by the facade's rule; the room's Threads button with its unread indicator and the thread list with its pills, search, follow bells and paging); pictures and files (`Account.download`: a picture full screen with zoom, a file opened, saved or shared through the app's provider, a sound played in its card, a video on its own screen; photos, the camera's pictures and files sent from the composer's attach button through a "Send files" sheet, with the uploads strip above the composer) ([README](../mobile/android/README.md), App structure, Threads, Pictures and files). iOS: diagnostic screens only. |
 | M4 | Offline cache | Planned. Suspend, resume and network changes are part of M2. |
 | M5 | Push notifications | Designed (below), not implemented. |
 
@@ -51,7 +51,9 @@ each error; this section is how the pieces fit.
 | `Room` | One open handle of a room: its timeline, sending, reading, acting on a message | `Account.open_room` |
 
 Foreign traits, implemented by the host: `AccountObserver` (`on_state`,
-`on_room_list`, `on_notice`), `RoomObserver` (`on_timeline`, `on_closed`),
+`on_room_list`, `on_notice`), `RoomObserver` (`on_timeline`, `on_closed`,
+`on_uploads`),
+`TransferListener` (`on_progress`, the progress of one `Account.download`),
 `HostSecretStore`, `LogSink`, and `ConnectionListener` (only for `ping`; an
 account's connection is in its state). Everything else is a record or an
 enum copied across: snapshots (`AccountSnapshot`, `RoomListSnapshot`,
@@ -85,7 +87,8 @@ Errors: `FfiError` (`Internal`, `InvalidArgument`, `Unsupported`,
 `Server`, `NoLoginInProgress`, `NotSignedIn`, `NotConnected`,
 `UnknownServer`, `UnknownRoom`, `ServerExists { server_id }`,
 `EncryptionRequired`, `MessageTooLong { max }`, `Cancelled`,
-`AccountStopped`, `CleartextNotAllowed`, `Refused { refusal }`) and `HostSecretStoreError`
+`AccountStopped`, `CleartextNotAllowed`, `Refused { refusal }`,
+`Storage { failure }` with `StorageFailure` `Full`, `Denied` or `Other`) and `HostSecretStoreError`
 (`Unavailable`, `Failure`). Inside records the same error travels as
 `ErrorInfo { kind, reason }`, `ErrorKind` being the variants without their
 text. Text fields are always named `reason`. `rocketchat::Error` maps to
@@ -279,7 +282,9 @@ authentication sheet), `AvatarChanged { username, user_id, rid, discussions }`
 the account's discussions of that room and theirs, whose pictures the server
 serves from the parent room while their URLs stay the same),
 `TokenNotSaved` (signed in, but the next start asks to sign in again),
-`SecretsNotDeleted` (signed out, the token's delete is retried later). A
+`SecretsNotDeleted` (signed out, the token's delete is retried later),
+`UploadFailed { rid, tmid }` (an upload failed while no handle of its room
+or thread was open: Sending files). A
 notice goes to the observer that is set when the callback thread delivers
 it, not when it is raised: one still queued when the observer is removed or
 replaced is lost or reaches the new one, one raised while none is set
@@ -650,6 +655,12 @@ the notice.
   the room is closed. The core keeps drafts in memory only: they go with
   the process, a sign-out and a sign-in; a host that must keep them across
   a process death saves its own copy and sets it again.
+- `RoomHeader.upload` (`UploadAvailability`): `Allowed`, `Off` (the server
+  takes no files, `FileUpload_Enabled`), `OffInDirectMessages`
+  (`FileUpload_Enabled_Direct` off and this is a direct message) or
+  `Blocked` (the room takes no messages from the user: `send` says why).
+  `RoomHeader.upload_max_bytes`: the server's `FileUpload_MaxFileSize`,
+  `None` without a limit (Sending files, below).
 - `RoomHeader.send` (`SendAvailability`): `Allowed`, or why the composer is
   disabled: `EncryptionRequired`, `NotJoined`, `Archived`, `Muted`,
   `ReadOnly`, `YouBlocked`, `BlockedByPartner`. `RoomHeader.can_react`:
@@ -1453,6 +1464,183 @@ the notice.
   server ended the session, or signed in again), its last call, at most
   once; not when the `Rustket` goes or the account fails.
 
+#### Downloads
+
+`Account.download(url, name, max_bytes, listener)` writes a file of the
+server into the host's cache directory and answers `DownloadedFile { path,
+content_type, size }` (`crates/rustket-ffi/src/account/download.rs`).
+`fetch_asset` stays for thumbnails, avatars and emoji (whole in memory, 8
+MiB at most); `download` is for opening, sharing, saving and playing a
+file, of any size the server allows.
+
+- The address rule, the signed-in and the cleartext checks and the error
+  texts are `fetch_asset`'s: this server's file and image routes only, the
+  `rc_*` parameters removed, no address in an error.
+- Where: `<cache_dir>/downloads/<account>/<key>/<file name>`. `<account>`
+  is the server id when it is 1 to 64 ASCII letters and digits (the ids the
+  core makes), else `x` and the hex of its SHA-256. `<file name>` is
+  `name` (an attachment's `name`), else the address's last path segment
+  percent-decoded, cut to 200 bytes keeping an extension of up to 16 bytes,
+  then cleaned by the core's `safe_file_name` (no separators, no leading
+  dots, no control or bidi characters; `download` when nothing is left). A
+  `name` over 4 KiB is `InvalidArgument` before anything reads it. `<key>`
+  is the hex of SHA-256 over the signed-in user's id (its length first),
+  the cleaned address, a zero byte and the file name: a file one user
+  downloaded is never answered to another, even when a removal failed.
+  Directories are made 0700, files 0600 (Unix modes).
+- The same address and name again answer from the disk without a request,
+  with the same `content_type` (kept beside the file in `.type`); the
+  file's modification time is set to now, so the start's sweep keeps it.
+  A file on the disk larger than `max_bytes` is `Refused { FileTooLarge }`.
+- The transfer streams into a part file (`.part-` and a random suffix,
+  created exclusively in `<key>`), flushed and renamed onto the file name.
+  No size limit and no deadline of the facade's own; the limit between
+  reads of the REST client stays (`Timeout`). With `max_bytes`, a
+  `Content-Length` above it is refused before the body is read, and a
+  body that passes it is stopped: `Refused { FileTooLarge }`.
+- Every way out but success removes the part file (a guard that removes on
+  drop, made on the blocking thread that creates the file, so that a
+  cancellation while that thread works drops it with the thread's result):
+  an error, the listener's refusal, a Kotlin cancellation (a read in
+  `runtime::run`, aborted), the account stopping (`AccountStopped`), a
+  sign-out (`NotSignedIn`).
+- Progress: `TransferListener.on_progress(done, total)` on the callback
+  thread `rustket-cb`, through a slot like the snapshots: `(0, total)` once
+  the server answered, then at most one call per 100 ms, coalesced (a slow
+  listener gets the newest count only and never slows the transfer), and
+  the final count, delivered before the call returns (also for an answer
+  from the disk). `total` is the `Content-Length`, `None` without one. An
+  error the listener returns stops the transfer: `Cancelled` (how a Swift
+  host cancels; a Kotlin host cancels the coroutine). The listener is
+  released on the callback thread, on every way out, and not called once
+  the call returned successfully; after an error, a call already running
+  on the callback thread may still end after the answer.
+- Disk failures: `Storage { failure }`, `Full` (no space, a quota),
+  `Denied` (permissions, a read-only file system) or `Other`; never the
+  path or the system's text.
+- At most four downloads of an account transfer at once; a fifth waits
+  its turn (cancellable, and stopped by a sign-out while it waits).
+- Removal: the account's download directory is removed at every sign-out
+  (the user's, one the server ended, `remove_server`) and when a login
+  signs in another user than the one the config saved (a login that wins
+  over a token read): one user's files are never answered from the disk to
+  another. A download in flight
+  then answers `NotSignedIn` (or `AccountStopped`) and leaves nothing:
+  once `logout` (or `remove_server`) returned and the calls in flight
+  ended, the directory holds no file. `logout` waits up to 10 s for that,
+  beside the revoke; a removal that takes longer ends a moment after the
+  last call answered. At `start`, on a blocking thread, a sweep removes
+  files not used for 24 hours, part files left behind (older than the
+  start) and the directories of servers the config no longer has. It
+  sweeps an account only when none of its downloads runs (else
+  the next start does), so a download waits at most for the sweep of its
+  own account's stale entries; it leaves the directory of a server added
+  since alone.
+- Order on the disk: each account has a download gate (an async
+  semaphore). A download holds one shared permit from the start until its
+  file is in place (network included), and each of its blocking file steps
+  holds it until the step has finished, also when the call was cancelled
+  meanwhile; the removal and the sweep take all permits and then do only
+  file work (the sweep also reads the config). A sign-out first moves the
+  account's cut (a `watch` channel), which every download in flight
+  watches, so they end at once and let the removal in; the removal's wait
+  is queued in the semaphore before the sign-out's handler returns, so a
+  download that asks later waits behind it (the semaphore is fair) and then
+  sees the new cut. The gate is taken with no other lock of the facade
+  held and never `secret_writes`.
+
+#### Sending files
+
+`Room.send_file(file, options)` sends a file into the handle's room, or into
+the thread of a thread handle, as the desktop's upload dialog does
+(`rooms.media`, then `rooms.mediaConfirm`; `crates/rustket-ffi/src/account/rooms/uploads.rs`).
+`FileToSend { path, name, mime }`: an absolute path of a regular file the
+app can read (a relative one is `InvalidArgument`; Android: copy a picked
+document into the cache first), the
+name the room shows (empty: the path's last component) and the type when
+the host knows it. `FileOptions { text, description }`: the message sent
+with the file (`msg`) and its caption (`description`). The call answers the
+upload's id once its row is in the uploads.
+
+- Refused with nothing registered (no request, no row), in this order:
+  `NotSignedIn`, `UnknownRoom` (after `detach`); `InvalidArgument` for an
+  empty or relative path, a path or name over 4 KiB; the room's refusals of a text
+  (`Refused { RoomNotWritable }`, `EncryptionRequired`, on a thread handle
+  `Refused { ThreadsOff }` or `{ MessageGone }`); `Refused { UploadsOff }`
+  (`RoomHeader.upload` `Off` or `OffInDirectMessages`); `text` as `send`
+  checks it (`Refused { CommandNotSent }`, `MessageTooLong`), `description`
+  against the same limit (`MessageTooLong`; the server's
+  `error-message-size-exceeded`); `Refused { TooManyUploads }` with 50
+  uploads of the account waiting, running or failed; `CleartextNotAllowed`.
+  Then the file is looked at on a blocking thread: not a regular file the
+  app can read is `InvalidArgument` (no path in the text), size 0
+  `Refused { FileEmpty }`, over `FileUpload_MaxFileSize`
+  `Refused { FileTooLarge }`, a type the server's lists refuse
+  `Refused { FileTypeNotAllowed }` (`mime` cleaned as an attachment's type
+  is, else the type of the name's extension: the core's `mime_for`, the
+  desktop's table). The core's `upload_block` and `direct_uploads_off` make
+  these decisions (`rustket_core::files`).
+- The name is cleaned as a downloaded file's (cut to 200 bytes keeping an
+  extension of up to 16 bytes, then `safe_file_name`). The text is trimmed
+  and an unclosed code block closed, as `send` does; the description is
+  trimmed. Not done, as for `send`: mention groups, the `@all`
+  confirmation. There is no "also to the room" for a thread's file: the
+  server's `sendFileMessage` checks the confirm body against a fixed list
+  (`msg`, `tmid`, `description`, ...) without `tshow` and would refuse it.
+- `Room.uploads()` and `RoomObserver.on_uploads(uploads)`: the uploads of
+  the handle's room or thread (a room handle does not list a thread's), as
+  `UploadRow { id, name, size, sent, state }` in queue order (a retried one
+  goes last). `state`: `Waiting` (two uploads of an account run at once,
+  the others wait in order), `Uploading`, `Failed { error }`. When its turn
+  comes, a waiting upload is checked again as `send_file` checked it (the
+  room's refusals, `UploadsOff`, the direct-message rule) and its file is
+  looked at again (still a regular file, never opened otherwise): a
+  refusal makes it `Failed` with that error and sends nothing (a room that
+  became end-to-end encrypted meanwhile never gets the file in plain
+  text), a file that became something else `Failed { InvalidArgument }`.
+  The same holds for a retried upload. `sent` moves by
+  whole percents of `size`, at most every 200 ms, and reaches `size` when
+  the whole file was handed to the connection (the server's answer may take
+  longer). Every handle gets a first list when it opens (empty when there is
+  none), then each change, coalesced like the timeline.
+- A finished upload leaves the list; its message comes as the server's
+  message (`rooms.mediaConfirm` answers it and the stream brings it too: it
+  shows once). A failed one stays `Failed { error }` (an `ErrorInfo`: the
+  server's refusals as `Refused` kinds, `error-file-upload-disabled` and
+  `error-direct-message-file-upload-not-allowed` as `UploadsOff`,
+  `error-file-too-large` as `FileTooLarge`, `error-invalid-file-type` as
+  `FileTypeNotAllowed`, `error-app-prevented` as `NotAllowed`;
+  `InvalidArgument` when the file can no longer be read; `Server`,
+  `Network`, `Timeout` (the watchdog: 60 s without progress, 120 s without
+  an answer) otherwise) until `retry_upload(id)` (both steps again, from the
+  same path, after the room checks of `send_file`) or `discard_upload(id)`.
+  A failure of the confirm step whose answer was lost (`Network`,
+  `Timeout`) may come after the server posted the file: a retry then posts
+  it a second time, as the desktop's does (the confirm carries no id of the
+  client's). Look at the timeline before offering a retry of such a row.
+  `cancel_upload(id)` stops a waiting or running upload and removes it (a
+  failed one too); a file whose message the server was already posting may
+  still appear. `cancel_upload` and `retry_upload` answer `InvalidArgument`
+  for an id the handle's list does not hold.
+- Uploads belong to the account, keyed by room and thread: they go on when
+  the handle is closed, and a handle opened later on the same room or
+  thread lists them at once. An upload that fails while no handle of its
+  room or thread is open raises `AccountNotice::UploadFailed { rid, tmid }`
+  once; it waits, failed, for the next handle. A sign-out (also one the
+  server ended), `remove_server` and the account's end stop every upload
+  and empty the lists, also of the handles they close; a suspension does
+  not (Lifecycle). The uploads of a room the account no longer has (left,
+  removed from it, deleted: its handles end with `on_closed(Gone)`) stop,
+  running ones aborted, and leave the lists; they no longer count toward
+  the 50, and raise no notice.
+- The facade only reads the host's file, never changes or deletes it. The
+  host may delete its copy once the upload's row has left the list (posted,
+  cancelled, discarded) or the account signed out; a failed upload reads it
+  again when retried.
+- Nothing of the file (path, name, type, text, description) reaches a log
+  line, an error text or a `Debug` output: the failure's log line names its
+  kind only, and `UploadRow`'s `Debug` leaves the name out.
+
 #### Refusals
 
 `FfiError::Refused { refusal }` (inside records `ErrorKind::Refused`): the
@@ -1475,9 +1663,15 @@ that would hide one. `Refusal`, with the sentence each wants:
 | `Encrypted` | the message is end-to-end encrypted and this version does not edit it or give its link | "Not available for encrypted messages." |
 | `ThreadsOff` | threads are turned off on the server (`Threads_enabled`): `open_thread`, a reply, a thread page, `follow_thread`, `thread_list` | "Threads are turned off on this server." |
 | `UnknownEmoji` | `react` with a reaction that is neither a key of the message nor an emoji of the server | "This emoji is not available on this server." |
+| `FileTooLarge` | `download`: the file is larger than the `max_bytes` the host passed; `send_file`: larger than `FileUpload_MaxFileSize` (`error-file-too-large`) | "This file is too large." |
+| `UploadsOff` | `send_file`, `retry_upload`: the server takes no files here (`FileUpload_Enabled`, or `FileUpload_Enabled_Direct` in a direct message; `RoomHeader.upload`) | "Files cannot be sent here." |
+| `FileEmpty` | `send_file`: the file is empty | "This file is empty." |
+| `FileTypeNotAllowed` | `send_file`: the server does not take files of this type (`error-invalid-file-type`) | "Files of this type cannot be sent here." |
+| `TooManyUploads` | `send_file`: the account has 50 uploads waiting, running or failed | "Too many files are waiting to be sent." |
 | `Other` | any other refusal of the server (a code without a kind of its own) | "The server refused this." |
 
-Where it applies: the errors of a send (`Delivery::Failed`), of a history
+Where it applies: the errors of a send (`Delivery::Failed`), of an upload
+(`UploadState::Failed`), of a history
 page (`history_error`, `load_older`), of `mark_read` and of the message
 actions (`FfiError::of_action` in `error.rs`). An answer of the server with an error
 body and a 4xx status there is `Refused`, never `Server` with its text, and
@@ -1870,13 +2064,96 @@ is cut or dropped, and the record says so. What a host adapts to:
 10. `RoomHeader.threads_unread` and `unread_threads` count no `tunread` id
     over 255 bytes (the core drops them).
 
+#### Changes for hosts in the files slice
+
+What a host adapts to after the slice that added files (downloads, then
+sending files):
+
+1. New call `Account.download(url, name, max_bytes, listener)` answering
+   `DownloadedFile { path, content_type, size }` (Downloads, above). Kotlin
+   `account.download(url, name, maxBytes, listener)` with nullable `name`,
+   `maxBytes` and `listener`; Swift `download(url:name:maxBytes:listener:)`.
+   Pass an attachment's `full_url` (else `url`) and its `name`.
+2. New foreign trait `TransferListener` with one method,
+   `on_progress(done, total) -> Result`; an error from it cancels the
+   download (Swift's way to cancel).
+3. `FfiError` and `ErrorKind` have a new variant `Storage { failure }` with
+   the new enum `StorageFailure` (`Full`, `Denied`, `Other`); `Refusal` has
+   a new kind `FileTooLarge`. An exhaustive `when`/`switch` over them breaks
+   until each has its sentence.
+4. Where a downloaded file may be opened from: `path` is inside
+   `HostDirs.cache_dir`, private to the app. Open it for reading, or hand
+   it to another app through the platform's sharing (Android: a
+   `FileProvider` URI for that path, read permission granted; iOS: the
+   share sheet or a document interaction with the URL). To save it where
+   the user picks, copy it. Never write to it, never keep the path for
+   later: the facade removes the file at a sign-out and, unused for 24
+   hours, at the next `start`; ask `download` again (it answers from the
+   disk while the file is there).
+5. Choose the viewer or decoder by `content_type`, never by the name's
+   extension; never hand an SVG to a decoder that renders it (as for
+   `fetch_asset`).
+6. The Android app keeps `fetch_asset` for thumbnails, avatars and emoji;
+   it must not open or share a file from bytes of `fetch_asset` (8 MiB at
+   most) any more.
+7. New calls of `Room` (Sending files, above): `send_file(file, options)`
+   answering the upload's id (Kotlin `room.sendFile(file, options)`, Swift
+   `sendFile(file:options:)`), `uploads()` (synchronous),
+   `cancel_upload(id)`, `retry_upload(id)` (both async), `discard_upload(id)`
+   (returns at once). New records `FileToSend { path, name, mime }` (`mime`
+   defaults to null), `FileOptions { text, description }` (both default to
+   null), `UploadRow { id, name, size, sent, state }`, enum `UploadState`
+   (`Waiting`, `Uploading`, `Failed { error }`).
+8. `RoomObserver` has a new method `on_uploads(uploads) -> Result`: every
+   implementation must add it (Kotlin and Swift fail to compile until then).
+   Each handle gets a first list (possibly empty) once open.
+9. `RoomHeader` has two new fields: `upload` (enum `UploadAvailability`:
+   `Allowed`, `Off`, `OffInDirectMessages`, `Blocked`) and
+   `upload_max_bytes` (nullable). Show the attach button only for `Allowed`
+   (for `Blocked` the composer is disabled anyway); refuse a picked file over
+   `upload_max_bytes` before copying it.
+10. `Refusal` has four more kinds: `UploadsOff`, `FileEmpty`,
+    `FileTypeNotAllowed`, `TooManyUploads` (and `FileTooLarge` now also
+    comes from `send_file` and from a failed upload's error). An exhaustive
+    `when`/`switch` breaks until each has its sentence (Refusals, above).
+11. `AccountNotice` has a new variant `UploadFailed { rid, tmid }`: tell the
+    user a file of that room (thread) was not sent; its row waits, failed,
+    in that room's uploads.
+12. What the host does with the file: pass a path it may read for as long
+    as the upload is listed (a copy of the picked document in its cache;
+    the facade never deletes it), delete the copy once the row has left the
+    list or the account signed out, and keep it for a failed row (a retry
+    reads it again). No "also to the room" for a thread's file.
+13. Uploads go on across `suspend`; a host that wants them to finish in the
+    background keeps the process alive its own way (Android: a foreground
+    service or WorkManager is a later decision; Lifecycle).
+14. A waiting upload is checked again when its turn comes (and a retry
+    too): a room that turned encrypted, read-only or without uploads
+    meanwhile, or a file that is no longer a regular file, turns the row
+    `Failed` with that error (`EncryptionRequired`, `Refused { ... }`,
+    `InvalidArgument`) without sending; show it as any failed row.
+15. The uploads of a room the account no longer has leave the lists
+    without a notice (the handle gets `on_closed(Gone)` after an empty
+    list); the host drops its copies of those files as for a cancelled
+    row.
+16. `FileToSend.path` must be absolute: a relative path is
+    `InvalidArgument`.
+17. A row `Failed` with `Network` or `Timeout` may already be posted (the
+    confirm's answer was lost): a retry posts the file again. Check the
+    timeline before offering the retry.
+18. A downloaded file is keyed by the signed-in user too: after another
+    user signed in on the account, the same address is downloaded again
+    (the earlier user's files are removed anyway).
+
 #### Signing out and removing a server
 
 - `logout(everywhere)`: allowed while `SignedIn`, `Suspended`, `Restoring`
   and `WaitingForSecrets`; `NotSignedIn` otherwise. The local part happens
   at once: the session ends, the account's secret keys are marked for
   deletion in the config (`pending_secret_deletions`) and the saved user is
-  forgotten, open rooms end with `on_closed(SignedOut)`, the state becomes
+  forgotten, the downloads in flight stop and the account's download
+  directory is removed (Downloads, above), the uploads stop and their lists
+  empty (Sending files, above), open rooms end with `on_closed(SignedOut)`, the state becomes
   `SignedOut` with no reason (no `SignedOut` notice) and the login options
   are fetched again. The token is revoked on the server when `everywhere` is
   true or it came from a login (otherwise, as for a personal access token,
@@ -1951,7 +2228,7 @@ desktop-only dependencies of `rustket-core`); the host passes `HostDirs`:
 
 | | config_dir | data_dir | cache_dir |
 |---|---|---|---|
-| Android | `<filesDir>/config` | `<filesDir>/data` | `<noBackupFilesDir>/cache` |
+| Android | `<filesDir>/config` | `<filesDir>/data` | `<cacheDir>/rustket` (the system may clear it; the provider serves its `downloads` and the app's own `outgoing`, the copies of files being sent) |
 | iOS | `<Application Support>/rustket` | `<Application Support>/rustket` | `<Caches>/rustket` |
 
 Config holds `config.toml`, data the per-server cache databases, cache what
@@ -2059,7 +2336,8 @@ encrypted with a key that never leaves the device.
   every call runs to the end.
 - **Cancelling stops the wait, not the work.** `runtime::run` aborts its
   task when the future is dropped: used only for reads (`probe_server`,
-  `server_info`, `ping`, `fetch_asset`, whose download stops) and for
+  `server_info`, `ping`, `fetch_asset` and `download`, whose transfer
+  stops; `download` removes its part file) and for
   waiting on a reply. `runtime::run_detached` runs on: `start`,
   `secrets_status`, `suspend`, `remove_server`; `handle_url` spawns its
   own task and answers through a channel, with the same effect.
@@ -2107,7 +2385,9 @@ encrypted with a key that never leaves the device.
   nested callbacks), but should return quickly: every other observer
   waits behind it. An error it returns is logged at debug level and
   ignored; a panic is caught. The other foreign traits are called on other
-  Rust threads, also never the UI thread: `ConnectionListener` on a
+  Rust threads, also never the UI thread: `TransferListener` on
+  `rustket-cb` too, through a slot (coalesced), never on a runtime worker
+  inside the transfer; `ConnectionListener` on a
   runtime worker inside `ping`; `LogSink` on one Rust thread, `rustket-log`
   (see Logging); `HostSecretStore` on the core's keyring thread
   `rustket-keyring`, where it may block (a blocking thread of the runtime
@@ -2130,7 +2410,7 @@ encrypted with a key that never leaves the device.
   other foreign callback may run on a thread while a `jni` attachment is
   live (today none does: the verifier's checks call no host code).
 - **Callbacks return `Result`.** Every method of a foreign-implemented trait
-  (`AccountObserver`, `RoomObserver`, `ConnectionListener`, `LogSink`,
+  (`AccountObserver`, `RoomObserver`, `TransferListener`, `ConnectionListener`, `LogSink`,
   `HostSecretStore`) returns a `Result`; with a unit return a throwing host
   implementation panics the Rust side.
 - **No synchronous lock held across a callback.** Observers and listeners are cloned out
@@ -2139,7 +2419,9 @@ encrypted with a key that never leaves the device.
   Synchronous locks guard only short sections: no `.await`, no logging (the
   sink itself runs on `rustket-log`; the rule keeps the sections short) and
   no host call inside them. The one async lock
-  serialises a token write and the purge around their secret-store calls.
+  serialises a token write and the purge around their secret-store calls;
+  besides it, each account's download gate (an async semaphore, Downloads)
+  orders the disk work of its downloads, taken with no other lock held.
   The core's `retry_keyring` follows the same rule (Secrets, Fallback).
 - **A login that succeeds is used or revoked.** A login superseded or
   cancelled while its request ran, a poll result that comes after its
@@ -2322,6 +2604,8 @@ request log, pushed stream events, killed sockets, a frozen reader):
 | `log_helper.rs` | The tests' log helper: a reading after the sink dropped lines fails and says so (a binary of its own: it drops lines on purpose) |
 | `stuck_writer.rs` | Suspend and resume with a close that hangs behind a DDP writer blocked on a full socket (8 MiB frames: a binary of its own, so that they do not slow the others) |
 | `signout.rs` | Logout and revoking, the purge with a failing store, removing a server |
+| `files.rs` | `Account.download`: the path's layout and modes (Unix), the account's credentials and not the address's, an answer from the disk (no request, the same type, the file marked as used), hostile names (separators, `..`, a bidi override, 300 Cyrillic letters cut with the extension, an empty name, over 4 KiB refused), foreign addresses (no request, no address in the error), signed out, `max_bytes` by `Content-Length`, by the body and on the disk, progress (`(0, total)` first, the final count last, before the answer), a refusing listener (`Cancelled`), a Kotlin cancellation and a body cut short (no part file), an unwritable directory (`Storage { Denied }`, Unix), four at once (the fifth asks once one ended; a sixth cancelled while it waits never asks), a sign-out during a transfer (`NotSignedIn`, no file left), the account stopping (`AccountStopped`), `remove_server`, the start's sweep |
+| `uploads.rs` | `Room.send_file`: every refusal with nothing registered (no request, no row; no path or name in an error), uploads off and off in a direct message (the header agrees), a file's row listed before the answer and showing the whole file sent while the server holds its answer, then gone, `msg` and `description` in the confirm body and no `tmid` or `tshow`, the message shown once (also when the stream brings it), a thread's file with `tmid` and only in the thread's list, failures of step 1 and step 2 (the row stays, a retry sends both steps, discard), the server's refusal codes as kinds, a file removed before a retry (`InvalidArgument`, no request; the host's file untouched), two at once (the others wait, start once one ends), cancel while waiting and while running (no request, nothing posted), a handle opened later lists the upload, `UploadFailed` once with no handle open, a sign-out stops the uploads (nothing posted after it, an empty list after the next sign-in), at most 50 unfinished, nothing of the file in a log line |
 | `mock_rc_session.rs` | The mock against a real `rocketchat` session |
 | `log_sink.rs` | `set_log_sink` under the real global dispatcher |
 
@@ -2339,7 +2623,11 @@ token and `remove_server`, a restore at start, a wrong password, a visible
 room marked read (rule A, and rule B after its first unread was reported),
 a quote reply (the server's quote attachment names the quoted id; a command
 refused) and an uploaded picture read back as an `Image` (made over REST)
-in rooms named `f1-…`, a thread opened, paged (60 replies) and replied in
+in rooms named `f1-…`, a picture (uploaded over REST) downloaded by
+`download` from its thumbnail and original addresses, again from the disk,
+and gone after the sign-out, and a small PNG sent by `send_file` (an `Image`
+whose original downloads to the same bytes) and a text file sent into a
+thread, in rooms named `f3-…`, a thread opened, paged (60 replies) and replied in
 (also to the room), a thread opened by a reply's id, and a thread marked
 read by call (the room header's `unread_threads` unlists it) in rooms named
 `f4-…`, a thread marked read by the facade once its rows were reported, and
@@ -3125,6 +3413,16 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
   A browser login started while suspended polls from the resume on.
 - **Cold start.** `start` restores each saved account from its stored token
   and runs the full initial load: `last_sync` is not persisted.
+- **Downloads.** `suspend` does not stop a download (the system decides how
+  long the process runs; the limit between reads fails a transfer the
+  system froze). A sign-out removes the account's download directory, and
+  `start` sweeps it once per `Rustket` (Downloads, above).
+- **Uploads.** `suspend` does not stop an upload either (it uses the
+  account's REST client, not the session): the system decides how long the
+  process runs, and the watchdog of `rocketchat` (60 s without progress,
+  120 s without an answer) fails a transfer the system froze, whose row then
+  waits, `Failed`, for `retry_upload`. A sign-out, `remove_server` and the
+  account's end stop every upload (Sending files, above).
 
 ## Open items and unverified points
 
@@ -3444,8 +3742,24 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
   the desktop uses for quotes, not with its mrkdwn), and a file
   of a message without attachments (`file`/`files` only: the desktop shows
   none either). The desktop bounds no text that comes as an `md` tree
-  (`blocks_for(md)`); the facade does (Sizes of a row). Downloading,
-  opening and sending files are later slices.
+  (`blocks_for(md)`); the facade does (Sizes of a row).
+- Files, not built: end-to-end encrypted files (`download` writes what the
+  server sends; the desktop decrypts while it writes; `send_file` is refused
+  `EncryptionRequired` in an encrypted room, the desktop encrypts), "also
+  to the room" for a thread's file (the server refuses `tshow` in the
+  confirm body), uploads of bytes without a file (a host writes a file
+  first), mention groups and the `@all` confirmation for a file's text, the
+  desktop's own rule for uploads in direct messages (the core's
+  `direct_uploads_off` exists; the desktop's attach button does not call
+  it yet), pictures of other
+  hosts (owner's decision), a transfer that resumes after a failure (a
+  failed download starts again from the beginning, a retried upload sends
+  both steps again). The start's sweep and
+  a server added at the same moment: the sweep reads the config again just
+  before it removes a directory it does not know, so only a download of a
+  server added in that instant could lose its directory. A file answered
+  from the disk is trusted as it is (its size and type file), not checked
+  against the server again.
 - Open questions, with the default the code implements: a way to trust a
   certificate (none); one account per server (yes: `ServerExists`); the
   browser-login return (the shared scheme, with the confirmation above); a

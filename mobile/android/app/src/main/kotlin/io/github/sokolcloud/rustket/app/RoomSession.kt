@@ -2,6 +2,8 @@ package io.github.sokolcloud.rustket.app
 
 import io.github.sokolcloud.rustket.RoomFlows
 import io.github.sokolcloud.rustket.ffi.Delivery
+import io.github.sokolcloud.rustket.ffi.FileOptions
+import io.github.sokolcloud.rustket.ffi.FileToSend
 import io.github.sokolcloud.rustket.ffi.ErrorKind
 import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.LocalizedText
@@ -16,7 +18,10 @@ import io.github.sokolcloud.rustket.ffi.SendOptions
 import io.github.sokolcloud.rustket.ffi.ThreadFilter
 import io.github.sokolcloud.rustket.ffi.ThreadListObserver
 import io.github.sokolcloud.rustket.ffi.TimelineSnapshot
+import io.github.sokolcloud.rustket.ffi.UploadRow
 import io.github.sokolcloud.rustket.ffi.WhoReacted
+import java.io.File
+import java.io.IOException
 import java.time.ZoneId
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -87,6 +92,21 @@ interface RoomHandle {
     /** Opens the room's thread list of [filter] and [text] (`Room.thread_list`). */
     suspend fun threadList(filter: ThreadFilter, text: String, observer: ThreadListObserver): ThreadListHandle
 
+    /** Sends the file at [path] as [name] (type [mime], or by the name's extension) with the message [text]; the upload's id. */
+    suspend fun sendFile(path: String, name: String, mime: String?, text: String?): String
+
+    /** Stops upload [id] and removes it from the list. */
+    suspend fun cancelUpload(id: String)
+
+    /** Sends the failed upload [id] again. */
+    suspend fun retryUpload(id: String)
+
+    /** Removes the failed upload [id] from the list. */
+    fun discardUpload(id: String)
+
+    /** The ids of the handle's uploads as last published (`Room.uploads()`). */
+    fun uploadIds(): List<String>
+
     /** Ends the handle: no callback starts afterwards; releases the object. */
     fun detach()
 }
@@ -129,6 +149,17 @@ class FfiRoomHandle(private val room: Room) : RoomHandle {
 
     override suspend fun threadList(filter: ThreadFilter, text: String, observer: ThreadListObserver): ThreadListHandle =
         FfiThreadListHandle(room.threadList(filter, text, observer))
+
+    override suspend fun sendFile(path: String, name: String, mime: String?, text: String?): String =
+        room.sendFile(FileToSend(path, name, mime), FileOptions(text = text))
+
+    override suspend fun cancelUpload(id: String) = room.cancelUpload(id)
+
+    override suspend fun retryUpload(id: String) = room.retryUpload(id)
+
+    override fun discardUpload(id: String) = room.discardUpload(id)
+
+    override fun uploadIds(): List<String> = room.uploads().map { it.id }
 
     override fun detach() {
         room.detach()
@@ -234,6 +265,12 @@ class RoomSession(
      * starts a new viewing, so the rows on screen are reported again ([ReconnectRules]).
      */
     private val online: Flow<AccountLink> = emptyFlow(),
+    /** The account's staged copies of uploads: a copy goes once its row left this handle's list. */
+    private val staged: StagedFiles = StagedFiles {},
+    /** Stages a picked item within the server's limit (off the main thread; [Staging.stage]). */
+    private val stage: suspend (PickedItem, Long?, () -> Boolean) -> StagedCopy = { _, _, _ -> throw IOException("no staging") },
+    /** Deletes a staged copy's directory (off the main thread). */
+    private val deleteCopy: (File) -> Unit = {},
 ) {
     private val flows = RoomFlows()
     private val lock = Any()
@@ -287,6 +324,39 @@ class RoomSession(
     /** A thread's "Also send to channel" box. */
     val alsoSend = AlsoSendBox()
 
+    /** Where this handle's uploads belong. */
+    val place: UploadPlace get() = UploadPlace(key.rid, thread?.tmid)
+
+    private val uploadBusyFlow = MutableStateFlow<Set<String>>(emptySet())
+    private val judgedFlow = MutableStateFlow(0L)
+
+    /** How many of the handle's lists the staged copies were judged by (for tests). */
+    internal val uploadsJudged: StateFlow<Long> = judgedFlow.asStateFlow()
+
+    /** Uploads whose cancel or retry has not answered yet (their buttons are off). */
+    val uploadBusy: StateFlow<Set<String>> = uploadBusyFlow.asStateFlow()
+
+    /** The camera's picture being taken, in its own staging directory; kept here across a rotation. */
+    val cameraTarget = java.util.concurrent.atomic.AtomicReference<StagedCopy?>(null)
+
+    /** The "Send files" sheet of this screen. */
+    val sheet = SendSheet(
+        scope = scope,
+        sendScope = appScope,
+        stage = stage,
+        send = { copy, text ->
+            val h = synchronized(lock) { handle.takeUnless { closed } } ?: throw FfiException.UnknownRoom()
+            h.sendFile(copy.file.absolutePath, copy.name, copy.mime, text)
+        },
+        taken = { id, copy -> staged.sent(id, place, copy.dir) },
+        problemOf = { e ->
+            val header = flows.timeline.value?.header
+            UploadText.of(ErrorText.info(e), header?.send, header?.uploadMaxBytes?.toSafeLong())
+        },
+        delete = deleteCopy,
+        log = log,
+    )
+
     /** What the user does with a message: the menu, reactions, who reacted, edit, delete, the link. */
     val actions = MessageActions(
         scope = scope,
@@ -306,6 +376,9 @@ class RoomSession(
 
     /** The latest timeline; null until the room is open. */
     val timeline: StateFlow<TimelineSnapshot?> get() = flows.timeline
+
+    /** The handle's uploads as the facade lists them ([RoomFlows.uploads]); null until the first list. */
+    val uploads: StateFlow<List<UploadRow>?> get() = flows.uploads
 
     /**
      * The list as drawn, computed off the main thread, with the unread bar's inputs judged
@@ -373,6 +446,23 @@ class RoomSession(
                         reportAgain()
                     }
                 }
+            }
+        }
+        scope.launch {
+            // The copies of rows that left the list go (sent, cancelled, discarded, or gone with the
+            // room), judged on the facade's list as last published, read after the mark.
+            flows.uploads.filterNotNull().collect {
+                val mark = staged.mark()
+                val h = synchronized(lock) { handle.takeUnless { closed } } ?: return@collect
+                val ids = try {
+                    h.uploadIds()
+                } catch (e: Exception) {
+                    // Released meanwhile (the room left): nothing to judge.
+                    log("uploads not read: ${e.javaClass.simpleName}")
+                    return@collect
+                }
+                staged.listed(place, mark, ids)
+                judgedFlow.value += 1
             }
         }
         scope.launch {
@@ -749,6 +839,41 @@ class RoomSession(
         if (!closed) handle?.discard(id)
     }
 
+    /** "Cancel" of an upload of the strip: nothing changes before the facade's list does. */
+    fun cancelUpload(id: String) = uploadCall(id, "cancel") { it.cancelUpload(id) }
+
+    /** "Retry" of a failed upload. */
+    fun retryUpload(id: String) = uploadCall(id, "retry") { it.retryUpload(id) }
+
+    /** "Discard" of a failed upload. */
+    fun discardUpload(id: String) = synchronized(lock) {
+        if (!closed) handle?.discardUpload(id)
+    }
+
+    /** One call on upload [id] at a time; a refusal is said, an id the list no longer holds (it finished meanwhile) is not. */
+    private fun uploadCall(id: String, what: String, call: suspend (RoomHandle) -> Unit) {
+        val h = synchronized(lock) { handle.takeUnless { closed } } ?: return
+        var taken = false
+        uploadBusyFlow.update { if (id in it) it else it + id.also { taken = true } }
+        if (!taken) return
+        appScope.launch {
+            try {
+                call(h)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: FfiException) {
+                log("upload $what refused: ${e.javaClass.simpleName}")
+                if (e !is FfiException.InvalidArgument && !synchronized(lock) { closed }) {
+                    post(SendText.failure(e, flows.timeline.value?.header?.send))
+                }
+            } catch (e: Exception) {
+                log("upload $what failed: ${e.javaClass.simpleName}")
+            } finally {
+                uploadBusyFlow.update { it - id }
+            }
+        }
+    }
+
     /**
      * "Mark read" of the unread bar. Without threads, as the desktop's bar: the phone cannot
      * show them, and nothing not on screen is marked read. The facade then waits for nothing
@@ -968,6 +1093,7 @@ class RoomSession(
             handle.also { handle = null }
         }
         actions.close()
+        sheet.close()
         h?.detach()
         scope.cancel()
     }
@@ -979,6 +1105,8 @@ class RoomSession(
         const val DRAFT_PAUSE_MS = 500L
     }
 }
+
+private fun ULong.toSafeLong(): Long = if (this > Long.MAX_VALUE.toULong()) Long.MAX_VALUE else toLong()
 
 /** Whether a failed row still is. */
 object RetryRules {

@@ -159,6 +159,9 @@ class PictureLoader<T : Any>(
                 throw e
             } catch (e: Exception) {
                 classify(e)
+            } catch (_: OutOfMemoryError) {
+                // A decode that could not get its memory: a failure, never the end of the process.
+                PictureFailure.LASTING
             }
             fail(key, epoch, self, failure)
             null
@@ -332,10 +335,17 @@ object PictureDecoding {
     /**
      * A message's picture of [fetched]: only a raster answer goes to [raster]; an SVG, no image
      * at all, or one Android cannot decode (or larger than [PictureRoutes.MAX_SIDE]) is
-     * [notRaster], shown as the file it is: trying it again would bring the same answer.
+     * [notRaster], shown as the file it is: trying it again would bring the same answer. So is
+     * one whose decode runs out of memory: it never ends the process.
      */
-    fun <T> image(fetched: Fetched, notRaster: T, raster: (Fetched) -> T?): T =
-        if (PictureRoutes.of(fetched.contentType) != PictureRoute.RASTER) notRaster else raster(fetched) ?: notRaster
+    fun <T> image(fetched: Fetched, notRaster: T, raster: (Fetched) -> T?): T {
+        if (PictureRoutes.of(fetched.contentType) != PictureRoute.RASTER) return notRaster
+        return try {
+            raster(fetched) ?: notRaster
+        } catch (_: OutOfMemoryError) {
+            notRaster
+        }
+    }
 }
 
 object PictureRoutes {

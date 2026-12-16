@@ -1,0 +1,495 @@
+package io.github.sokolcloud.rustket.ui
+
+import android.content.ActivityNotFoundException
+import android.content.ContentResolver
+import android.content.Context
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.rememberBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLocale
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.sokolcloud.rustket.R
+import io.github.sokolcloud.rustket.app.AppCore
+import io.github.sokolcloud.rustket.app.Decoding
+import io.github.sokolcloud.rustket.app.FileProblem
+import io.github.sokolcloud.rustket.app.FileSizes
+import io.github.sokolcloud.rustket.app.PickedItem
+import io.github.sokolcloud.rustket.app.PickedMeta
+import io.github.sokolcloud.rustket.app.PickedRules
+import io.github.sokolcloud.rustket.app.RoomSession
+import io.github.sokolcloud.rustket.app.SendKind
+import io.github.sokolcloud.rustket.app.SheetItem
+import io.github.sokolcloud.rustket.app.SheetLabel
+import io.github.sokolcloud.rustket.app.StagedCopy
+import io.github.sokolcloud.rustket.app.Staging
+import io.github.sokolcloud.rustket.app.UploadLine
+import io.github.sokolcloud.rustket.app.UploadStrip
+import io.github.sokolcloud.rustket.app.ViewerDecode
+import io.github.sokolcloud.rustket.app.ViewerRules
+import io.github.sokolcloud.rustket.app.text
+import io.github.sokolcloud.rustket.ffi.RoomHeader
+import java.io.File
+import java.io.FileInputStream
+import java.io.IOException
+import java.io.InputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * A picked item of another app's provider. Only a `content://` address of another app is read:
+ * a `file://` one, or one of this app's own provider, could name the app's private files.
+ */
+private class ContentPicked(private val resolver: ContentResolver, private val uri: Uri, private val ownAuthority: String) : PickedItem {
+    private fun check() {
+        if (!PickedRules.readable(uri.scheme, uri.authority, ownAuthority) || uri.host.equals(ownAuthority, ignoreCase = true)) {
+            throw IOException("not a content address")
+        }
+    }
+
+    override fun describe(): PickedMeta {
+        check()
+        var name: String? = null
+        var size: Long? = null
+        try {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val n = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val s = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (n >= 0 && !c.isNull(n)) name = c.getString(n)
+                    if (s >= 0 && !c.isNull(s)) size = c.getLong(s).takeIf { it >= 0 }
+                }
+            }
+        } catch (e: IllegalArgumentException) {
+            // A provider without these columns: the copy decides.
+        }
+        val type = try {
+            resolver.getType(uri)
+        } catch (e: IllegalArgumentException) {
+            null
+        }
+        return PickedMeta(name, type, size)
+    }
+
+    override fun open(): InputStream {
+        check()
+        return resolver.openInputStream(uri) ?: throw IOException("no stream")
+    }
+}
+
+/** What the attach sheet starts: the system's pickers and the camera, their answers going to the room's "Send files" sheet. */
+class Attach(val photos: () -> Unit, val camera: () -> Unit, val files: () -> Unit)
+
+/**
+ * The pickers of [session]'s screen, registered with the screen (not with the button, which
+ * may not be drawn when an answer comes back after a rotation): their items go to its sheet.
+ */
+@Composable
+fun rememberAttach(core: AppCore, session: RoomSession): Attach {
+    val context = LocalContext.current
+    val resolver = context.applicationContext.contentResolver
+    val authority = context.packageName + ".files"
+    val take: (List<Uri>) -> Unit = { uris ->
+        if (uris.isNotEmpty()) {
+            val max = session.timeline.value?.header?.uploadMaxBytes?.toSafeLong()
+            val left = session.sheet.add(uris.map { ContentPicked(resolver, it, authority) }, max)
+            if (left > 0) core.post(text("mobile.send_files.only_first", "count" to Staging.MAX_PICKED))
+        }
+    }
+    val photos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(Staging.MAX_PICKED), take)
+    val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), take)
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        val target = session.cameraTarget.getAndSet(null) ?: return@rememberLauncherForActivityResult
+        val max = session.timeline.value?.header?.uploadMaxBytes?.toSafeLong()
+        core.background {
+            val size = target.file.length()
+            if (ok && target.file.isFile && size > 0) {
+                session.sheet.addCopy(StagedCopy(target.file, target.name, target.mime, size), max)
+            } else {
+                core.deleteCopy(target.dir)
+            }
+        }
+    }
+    val scope = rememberCoroutineScope()
+    return remember(session, photos, files, camera) {
+        Attach(
+            photos = {
+                launchOr(core) {
+                    photos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                }
+            },
+            camera = {
+                // The file and its address are made off the main thread (disk work), the camera
+                // started back on it.
+                scope.launch {
+                    val prepared = withContext(Dispatchers.IO) { core.cameraFile()?.let { it to providerUri(context, it.file) } }
+                    val target = prepared?.first
+                    if (target == null) {
+                        core.post(text("mobile.send_files.read_failed"))
+                        return@launch
+                    }
+                    session.cameraTarget.getAndSet(target)?.let { core.deleteCopy(it.dir) }
+                    val uri = prepared.second
+                    if (uri == null || !launchOr(core) { camera.launch(uri) }) {
+                        session.cameraTarget.compareAndSet(target, null)
+                        core.deleteCopy(target.dir)
+                    }
+                }
+            },
+            files = { launchOr(core) { files.launch(arrayOf("*/*")) } },
+        )
+    }
+}
+
+/** Starts a picker; false (and the user is told) when no app takes it. */
+private fun launchOr(core: AppCore, launch: () -> Unit): Boolean = try {
+    launch()
+    true
+} catch (_: ActivityNotFoundException) {
+    core.post(text("mobile.attach.no_app"))
+    false
+}
+
+/** The provider's address of a staged file (the camera writes it); null outside the provider's paths. */
+private fun providerUri(context: Context, file: File): Uri? = try {
+    FileProvider.getUriForFile(context, context.packageName + ".files", file)
+} catch (_: IllegalArgumentException) {
+    null
+}
+
+private fun ULong.toSafeLong(): Long = if (this > Long.MAX_VALUE.toULong()) Long.MAX_VALUE else toLong()
+
+/** The attach button of the composer (48 dp); it opens the sheet of [AttachSheet]. */
+@Composable
+fun AttachButton(onClick: () -> Unit) {
+    IconButton(onClick = onClick) {
+        Icon(AppIcons.Attachment, contentDescription = str(R.string.mobile_attach_button))
+    }
+}
+
+/** "Photos and videos", "Camera", "Files". */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AttachSheet(attach: Attach, onDismiss: () -> Unit) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 8.dp)) {
+            AttachLine(AppIcons.Image, R.string.mobile_attach_photos) {
+                onDismiss()
+                attach.photos()
+            }
+            AttachLine(AppIcons.Camera, R.string.mobile_attach_camera) {
+                onDismiss()
+                attach.camera()
+            }
+            AttachLine(AppIcons.File, R.string.mobile_attach_files) {
+                onDismiss()
+                attach.files()
+            }
+        }
+    }
+}
+
+@Composable
+private fun AttachLine(icon: androidx.compose.ui.graphics.vector.ImageVector, label: Int, onClick: () -> Unit) {
+    TextButton(onClick = onClick, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(16.dp))
+            Text(str(label), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+        }
+    }
+}
+
+/** A size in the user's units, for a problem's sentence. */
+@Composable
+private fun problemText(problem: FileProblem): String {
+    val locale = LocalLocale.current.platformLocale
+    val resolver = LocalTexts.current
+    return remember(problem, locale, resolver) {
+        resolver.resolve(problem.sentence { FileSizes.format(it, locale, resolver::resolve) })
+    }
+}
+
+/**
+ * The "Send files" sheet ([io.github.sokolcloud.rustket.app.SendSheet]): each file with a small
+ * picture or its kind's mark, its name, size and remove button; one message field, whose text
+ * goes with the first file; Send. Full height (the keyboard comes up over a half sheet).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SendFilesSheet(session: RoomSession) {
+    val sheet = session.sheet
+    val state by sheet.state.collectAsStateWithLifecycle()
+    if (!state.open) return
+    val sending by rememberUpdatedState(state.sending)
+    // Full height or hidden (no half sheet under the keyboard); not closed while a send is under
+    // way: its answers belong to these files.
+    val sheetState = rememberBottomSheetState(
+        SheetValue.Hidden,
+        setOf(SheetValue.Hidden, SheetValue.Expanded),
+        confirmValueChange = { it != SheetValue.Hidden || !sending },
+    )
+    ModalBottomSheet(onDismissRequest = sheet::dismiss, sheetState = sheetState) {
+        Column(Modifier.fillMaxWidth().imePadding().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Text(
+                str(R.string.mobile_send_files_title),
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.padding(bottom = 8.dp).semantics { heading() },
+            )
+            LazyColumn(Modifier.weight(1f, fill = false)) {
+                items(state.items, key = { it.key }) { item -> SheetLine(item, enabled = !state.sending) { sheet.remove(item.key) } }
+            }
+            HorizontalDivider(Modifier.padding(vertical = 8.dp))
+            var value by remember(sheet) { mutableStateOf(TextFieldValue(state.text, TextRange(state.text.length))) }
+            // The sheet emptied the field (its text went with a file).
+            LaunchedEffect(state.text) { if (state.text != value.text) value = TextFieldValue(state.text, TextRange(state.text.length)) }
+            state.textProblem?.let { ErrorLine(problemText(it)) }
+            TextField(
+                value = value,
+                onValueChange = {
+                    value = it
+                    sheet.setText(it.text)
+                },
+                placeholder = { Text(tr(text("room_composer.upload.message_hint"))) },
+                maxLines = 4,
+                readOnly = state.sending,
+                shape = MaterialTheme.shapes.large,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            ) {
+                TextButton(onClick = sheet::dismiss, enabled = !state.sending) { Text(str(R.string.app_cancel)) }
+                Spacer(Modifier.width(8.dp))
+                Button(onClick = sheet::send, enabled = state.canSend) {
+                    if (state.sending) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(str(R.string.room_composer_send))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SheetLine(item: SheetItem, enabled: Boolean, onRemove: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 4.dp)) {
+        Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+            val copy = item.copy
+            val thumb = if (copy != null && Staging.thumbnail(item.mime)) thumbnail(copy.file, item.mime) else null
+            when {
+                item.copying -> CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                thumb != null -> Image(
+                    thumb,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(48.dp).clip(RoundedCornerShape(6.dp)),
+                )
+                else -> SendKindMark(item.kind)
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(name(item), style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            val problem = item.problem
+            when {
+                problem != null -> ErrorLine(problemText(problem))
+                item.copying && item.name.isNotEmpty() -> Small(str(R.string.mobile_send_files_preparing))
+                item.size != null -> Small(fileSize(item.size))
+            }
+        }
+        if (item.sending) {
+            Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+            }
+        } else {
+            IconButton(onClick = onRemove, enabled = enabled) {
+                Icon(AppIcons.Close, contentDescription = tr(text("mobile.send_files.remove", "name" to name(item))))
+            }
+        }
+    }
+}
+
+@Composable
+private fun name(item: SheetItem): String = when (item.label) {
+    SheetLabel.NAME -> item.name
+    SheetLabel.PREPARING -> str(R.string.mobile_send_files_preparing)
+    SheetLabel.FILE -> str(R.string.room_render_file)
+}
+
+@Composable
+private fun Small(text: String) {
+    Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+}
+
+@Composable
+private fun SendKindMark(kind: SendKind) {
+    val (icon, label) = when (kind) {
+        SendKind.IMAGE -> AppIcons.Image to R.string.preview_image
+        SendKind.VIDEO -> AppIcons.Play to R.string.preview_video
+        SendKind.AUDIO -> AppIcons.Audio to R.string.preview_audio
+        SendKind.OTHER -> AppIcons.File to R.string.preview_file
+    }
+    Icon(icon, contentDescription = str(label), tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(28.dp))
+}
+
+/**
+ * A small picture of a staged image, decoded off the main thread sampled down to about twice
+ * its 48 dp (bounds read first; one too large by [ViewerRules] or not decodable: none). Read
+ * through a stream (a gone file is the app's own failure, no platform log line with its path);
+ * out of memory: none; decoded after its line was left: recycled.
+ */
+@Composable
+private fun thumbnail(file: File, mime: String?): ImageBitmap? {
+    val target = with(LocalDensity.current) { 48.dp.roundToPx() } * 2
+    val bitmap by produceState<ImageBitmap?>(null, file, target) {
+        value = Decoding.keepOrFree<Held<ImageBitmap?>>(Dispatchers.IO, free = { it.value?.asAndroidBitmap()?.recycle() }) {
+            Held(
+                try {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    FileInputStream(file).use { BitmapFactory.decodeStream(it, null, bounds) }
+                    if (ViewerRules.plan(mime, bounds.outWidth, bounds.outHeight) is ViewerDecode.FileActions) {
+                        null
+                    } else {
+                        var sample = 1
+                        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= target) sample *= 2
+                        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+                        FileInputStream(file).use { BitmapFactory.decodeStream(it, null, options) }?.asImageBitmap()
+                    }
+                } catch (_: IOException) {
+                    null
+                } catch (_: OutOfMemoryError) {
+                    null
+                },
+            )
+        }.value
+    }
+    return bitmap
+}
+
+/** A nullable result of [Decoding.keepOrFree]. */
+private class Held<T>(val value: T)
+
+/**
+ * The uploads strip above the composer: per upload its name, a progress bar (turning while it
+ * waits) and Cancel, or, failed, its sentence with Retry and Discard. A bounded place that
+ * scrolls; it draws what the facade's list says ([UploadStrip]) and changes nothing before.
+ */
+@Composable
+fun UploadsStrip(session: RoomSession, header: RoomHeader?, maxHeightDp: Int) {
+    val rows by session.uploads.collectAsStateWithLifecycle()
+    val busy by session.uploadBusy.collectAsStateWithLifecycle()
+    val lines = remember(rows, header?.send, header?.uploadMaxBytes) {
+        UploadStrip.lines(rows, header?.send, header?.uploadMaxBytes?.toSafeLong())
+    }
+    if (lines.isEmpty()) return
+    val title = str(R.string.mobile_uploads_title)
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
+        Column(
+            Modifier
+                .heightIn(max = maxHeightDp.dp)
+                .verticalScroll(rememberScrollState())
+                .semantics { contentDescription = title }
+                .padding(vertical = 4.dp),
+        ) {
+            for (line in lines) UploadLineView(line, busy = line.id in busy, session)
+        }
+    }
+}
+
+@Composable
+private fun UploadLineView(line: UploadLine, busy: Boolean, session: RoomSession) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp)) {
+        Column(Modifier.weight(1f).padding(vertical = 4.dp)) {
+            Text(line.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val failed = line.failed
+            if (failed != null) {
+                ErrorLine(problemText(failed))
+            } else {
+                val progress = line.progress
+                val said = if (progress == null) {
+                    str(R.string.mobile_uploads_waiting)
+                } else {
+                    tr(text("mobile.uploads.progress", "percent" to (progress * 100).toInt()))
+                }
+                val m = Modifier.fillMaxWidth().padding(top = 4.dp).semantics { stateDescription = said }
+                if (progress == null) LinearProgressIndicator(modifier = m) else LinearProgressIndicator(progress = { progress }, modifier = m)
+            }
+        }
+        if (line.failed != null) {
+            TextButton(onClick = { session.retryUpload(line.id) }, enabled = !busy) { Text(str(R.string.room_timeline_retry)) }
+            TextButton(onClick = { session.discardUpload(line.id) }, enabled = !busy) { Text(str(R.string.room_timeline_discard)) }
+        } else {
+            IconButton(onClick = { session.cancelUpload(line.id) }, enabled = !busy) {
+                Icon(AppIcons.Close, contentDescription = tr(text("mobile.uploads.cancel", "name" to line.name)))
+            }
+        }
+    }
+}

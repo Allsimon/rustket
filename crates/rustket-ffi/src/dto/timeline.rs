@@ -166,6 +166,24 @@ pub struct RoomHeader {
     /// `unread_threads.contains(tmid)` tells that this thread is unread
     /// (among the first 50: one past them is not in the list).
     pub unread_threads: Vec<String>,
+    /// Whether a file may be sent here (`Room.send_file`), and why not.
+    pub upload: UploadAvailability,
+    /// The server's largest file in bytes (`FileUpload_MaxFileSize`);
+    /// `None` without a limit. A larger file is refused `FileTooLarge`.
+    pub upload_max_bytes: Option<u64>,
+}
+
+/// Whether the user can send a file into the room (`RoomHeader.upload`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum UploadAvailability {
+    Allowed,
+    /// The server takes no files (`FileUpload_Enabled`).
+    Off,
+    /// The server takes no files in direct messages
+    /// (`FileUpload_Enabled_Direct`), and this is one.
+    OffInDirectMessages,
+    /// The room takes no messages from the user: `send` says why.
+    Blocked,
 }
 
 /// The most ids [`RoomHeader::unread_threads`] lists.
@@ -881,6 +899,16 @@ pub(crate) fn header(
         None => SendAvailability::Allowed,
     };
     let (threads, threads_unread, unread_threads) = thread_header(ws, rid, scheme);
+    let upload = if send != SendAvailability::Allowed {
+        UploadAvailability::Blocked
+    } else if !ws.settings().file_upload_enabled() {
+        UploadAvailability::Off
+    } else if rustket_core::files::direct_uploads_off(ws, rid) {
+        UploadAvailability::OffInDirectMessages
+    } else {
+        UploadAvailability::Allowed
+    };
+    let upload_max_bytes = ws.settings().file_upload_max_size();
     let Some(entry) = ws.room(rid) else {
         // Not synced yet (a room opened from a link).
         return RoomHeader {
@@ -901,6 +929,8 @@ pub(crate) fn header(
             threads,
             threads_unread,
             unread_threads,
+            upload,
+            upload_max_bytes,
         };
     };
     // Drawn as the room-list row is (`room_list::item`), without the row's
@@ -944,6 +974,8 @@ pub(crate) fn header(
         threads,
         threads_unread,
         unread_threads,
+        upload,
+        upload_max_bytes,
     }
 }
 
@@ -2261,6 +2293,8 @@ mod tests {
                 threads: true,
                 threads_unread: None,
                 unread_threads: Vec::new(),
+                upload: UploadAvailability::Allowed,
+                upload_max_bytes: Some(104_857_600),
             }
         );
 
@@ -2379,6 +2413,8 @@ mod tests {
                 threads: true,
                 threads_unread: None,
                 unread_threads: Vec::new(),
+                upload: UploadAvailability::Blocked,
+                upload_max_bytes: Some(104_857_600),
             }
         );
     }

@@ -1,0 +1,1141 @@
+//! `Room.send_file` against the mock server of `support/mock_rc.rs`: the
+//! refusals (nothing registered), an upload's row from `Waiting` to gone and
+//! its message shown once, a thread's file, failures of either step with
+//! retry and discard, cancel while running and while waiting, two at once,
+//! the list of a handle opened later, the notice with no handle open, a
+//! sign-out during an upload, the server's refusals as kinds, a file removed
+//! or replaced before a retry, the room checks again at a start and a retry,
+//! uploads of a room that went, and nothing of the user's file in a log
+//! line.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rocketchat::RcDate;
+use rustket_ffi::{
+    AccountNotice, ErrorKind, FfiError, FileOptions, FileToSend, Refusal, Room, RoomClosedReason,
+    SendAvailability, UploadAvailability, UploadRow, UploadState,
+};
+use serde_json::{Value, json};
+use support::account::*;
+use support::mock_rc::{Gate, MockRc, Reply, Request, UID};
+use support::proxied;
+use support::rooms::*;
+
+/// How long something that must not happen is waited for.
+const WINDOW: Duration = Duration::from_millis(300);
+
+/// What the mock's upload routes answer, per request in order.
+#[derive(Default)]
+struct Up {
+    /// Gates of the next `rooms.media` requests (the answer is held).
+    media_holds: Mutex<VecDeque<Gate>>,
+    /// Answers of the next `rooms.media` requests instead of the stored file.
+    media_fails: Mutex<VecDeque<Reply>>,
+    /// Answers of the next `rooms.mediaConfirm` requests instead of the
+    /// message.
+    confirm_fails: Mutex<VecDeque<Reply>>,
+    next: AtomicUsize,
+}
+
+fn media_path(rid: &str) -> String {
+    format!("/api/v1/rooms.media/{rid}")
+}
+
+fn confirm_path(rid: &str) -> String {
+    format!("/api/v1/rooms.mediaConfirm/{rid}/f-{rid}")
+}
+
+impl Up {
+    /// The upload routes of `rids` on `mock`.
+    fn install(mock: &MockRc, rids: &[&str]) -> Arc<Self> {
+        let up = Arc::new(Self::default());
+        for rid in rids {
+            let (u, r) = (up.clone(), (*rid).to_owned());
+            mock.route_fn("POST", &media_path(rid), move |_| {
+                let reply = u.media_fails.lock().unwrap().pop_front().unwrap_or_else(|| {
+                    Reply::json(
+                        200,
+                        json!({"file": {"_id": format!("f-{r}"), "url": format!("/file-upload/f-{r}/x")},
+                               "success": true}),
+                    )
+                });
+                match u.media_holds.lock().unwrap().pop_front() {
+                    Some(g) => reply.held(&g),
+                    None => reply,
+                }
+            });
+            let (u, r) = (up.clone(), (*rid).to_owned());
+            mock.route_fn("POST", &confirm_path(rid), move |req| {
+                if let Some(fail) = u.confirm_fails.lock().unwrap().pop_front() {
+                    return fail;
+                }
+                let n = u.next.fetch_add(1, Ordering::SeqCst);
+                Reply::json(
+                    200,
+                    json!({"message": uploaded(&r, n, req), "success": true}),
+                )
+            });
+        }
+        up
+    }
+
+    fn hold(&self) -> Gate {
+        let g = Gate::new();
+        self.media_holds.lock().unwrap().push_back(g.clone());
+        g
+    }
+}
+
+/// The message the server makes of a confirmed file (REST dates).
+fn uploaded(rid: &str, n: usize, req: &Request) -> Value {
+    let body = req.json();
+    let now = RcDate::now().timestamp_millis();
+    let mut m = json!({
+        "_id": format!("m-up-{rid}-{n}"), "rid": rid,
+        "msg": body["msg"].as_str().unwrap_or_default(),
+        "ts": iso(now), "_updatedAt": iso(now),
+        "u": {"_id": UID, "username": "alice", "name": "Alice"},
+        "file": {"_id": format!("f-{rid}"), "name": "x", "type": "text/plain"},
+        "attachments": [{"title": "x", "type": "file", "title_link": format!("/file-upload/f-{rid}/x"),
+                          "description": body["description"]}],
+    });
+    if let Some(t) = body["tmid"].as_str() {
+        m["tmid"] = json!(t);
+    }
+    m
+}
+
+/// The same message as DDP sends it.
+fn live(m: &Value) -> Value {
+    let mut m = m.clone();
+    for key in ["ts", "_updatedAt"] {
+        let ms = RcDate::parse_iso(m[key].as_str().unwrap())
+            .unwrap()
+            .timestamp_millis();
+        m[key] = json!({ "$date": ms });
+    }
+    m
+}
+
+/// A file of `len` bytes named `name` in a fresh directory.
+fn host_file(name: &str, len: usize) -> PathBuf {
+    let dir = PathBuf::from(support::dirs("up-files").cache_dir);
+    let p = dir.join(name);
+    std::fs::write(&p, "u".repeat(len)).unwrap();
+    p
+}
+
+fn file(path: &Path, name: &str) -> FileToSend {
+    FileToSend {
+        path: path.to_string_lossy().into_owned(),
+        name: name.to_owned(),
+        mime: None,
+    }
+}
+
+fn send_file(room: &Arc<Room>, f: FileToSend, options: FileOptions) -> Result<String, FfiError> {
+    let r = room.clone();
+    call("send_file", async move { r.send_file(f, options).await })
+}
+
+fn plain(room: &Arc<Room>, path: &Path) -> Result<String, FfiError> {
+    send_file(room, file(path, "notes.txt"), FileOptions::default())
+}
+
+fn cancel(room: &Arc<Room>, id: &str) -> Result<(), FfiError> {
+    let (r, id) = (room.clone(), id.to_owned());
+    call("cancel_upload", async move { r.cancel_upload(id).await })
+}
+
+fn retry_up(room: &Arc<Room>, id: &str) -> Result<(), FfiError> {
+    let (r, id) = (room.clone(), id.to_owned());
+    call("retry_upload", async move { r.retry_upload(id).await })
+}
+
+fn state_of(rows: &[UploadRow], id: &str) -> Option<UploadState> {
+    rows.iter().find(|r| r.id == id).map(|r| r.state.clone())
+}
+
+fn failed_kind(rows: &[UploadRow], id: &str) -> Option<ErrorKind> {
+    match state_of(rows, id) {
+        Some(UploadState::Failed { error }) => Some(error.kind),
+        _ => None,
+    }
+}
+
+fn refused(refusal: Refusal) -> Result<String, FfiError> {
+    Err(FfiError::Refused { refusal })
+}
+
+fn medias(s: &Setup, rid: &str) -> usize {
+    s.mock.requests_to("POST", &media_path(rid)).len()
+}
+
+fn confirms(s: &Setup, rid: &str) -> Vec<Request> {
+    s.mock.requests_to("POST", &confirm_path(rid))
+}
+
+fn open_main(s: &Setup) -> (Arc<Room>, Arc<RoomRec>) {
+    let obs = RoomRec::new();
+    let room = open(&s.account, MAIN, &obs).unwrap();
+    (room, obs)
+}
+
+/// Every refusal of `send_file` answers its kind with nothing registered: no
+/// request, no row, no list with a row. Catches: a check after the
+/// registration, a path or a name in an error text.
+#[test]
+fn refusals_register_nothing() {
+    if proxied() {
+        return;
+    }
+    let s = setup_with("up-refusals", |m| {
+        m.set_setting("FileUpload_MaxFileSize", json!(10));
+        m.set_setting("Message_MaxAllowedSize", json!(20));
+    });
+    Up::install(&s.mock, &[MAIN, RO]);
+    let (room, obs) = open_main(&s);
+    let header = room.snapshot().header;
+    assert_eq!(header.upload, UploadAvailability::Allowed);
+    assert_eq!(header.upload_max_bytes, Some(10));
+    let ok = host_file("secret-ok-7c1.txt", 5);
+    let invalid = |r: Result<String, FfiError>| match r {
+        Err(FfiError::InvalidArgument { reason }) => {
+            assert!(!reason.contains("secret"), "{reason}");
+        }
+        other => panic!("expected InvalidArgument, got {other:?}"),
+    };
+    invalid(send_file(
+        &room,
+        file(Path::new(""), "a.txt"),
+        FileOptions::default(),
+    ));
+    let missing = ok.with_file_name("secret-missing-7c1.txt");
+    invalid(plain(&room, &missing));
+    invalid(plain(&room, ok.parent().unwrap()));
+    // A relative path, even to a file that exists (the package's manifest
+    // in the tests' working directory).
+    invalid(plain(&room, Path::new("Cargo.toml")));
+    invalid(send_file(
+        &room,
+        file(&ok, &"n".repeat(5000)),
+        FileOptions::default(),
+    ));
+    assert_eq!(
+        plain(&room, &host_file("empty.txt", 0)),
+        refused(Refusal::FileEmpty)
+    );
+    assert_eq!(
+        plain(&room, &host_file("big.txt", 11)),
+        refused(Refusal::FileTooLarge)
+    );
+    assert_eq!(
+        send_file(&room, file(&ok, "pic.svg"), FileOptions::default()),
+        refused(Refusal::FileTypeNotAllowed)
+    );
+    let mut svg = file(&ok, "pic.png");
+    svg.mime = Some("image/svg+xml".into());
+    assert_eq!(
+        send_file(&room, svg, FileOptions::default()),
+        refused(Refusal::FileTypeNotAllowed)
+    );
+    let text = |t: &str| FileOptions {
+        text: Some(t.into()),
+        description: None,
+    };
+    assert_eq!(
+        send_file(&room, file(&ok, "a.txt"), text("/leave secret")),
+        refused(Refusal::CommandNotSent)
+    );
+    assert_eq!(
+        send_file(&room, file(&ok, "a.txt"), text(&"x".repeat(21))),
+        Err(FfiError::MessageTooLong { max: 20 })
+    );
+    let long_description = FileOptions {
+        text: None,
+        description: Some("d".repeat(21)),
+    };
+    assert_eq!(
+        send_file(&room, file(&ok, "a.txt"), long_description),
+        Err(FfiError::MessageTooLong { max: 20 })
+    );
+    // A read-only room: the text send's answer.
+    let ro_obs = RoomRec::new();
+    let ro = open(&s.account, RO, &ro_obs).unwrap();
+    assert_eq!(ro.snapshot().header.upload, UploadAvailability::Blocked);
+    assert_eq!(plain(&ro, &ok), refused(Refusal::RoomNotWritable));
+    std::thread::sleep(WINDOW);
+    assert_eq!(medias(&s, MAIN) + medias(&s, RO), 0);
+    assert!(room.uploads().is_empty() && ro.uploads().is_empty());
+    assert!(
+        obs.seen.lock().unwrap().uploads.iter().all(Vec::is_empty),
+        "a list with a row"
+    );
+    // Signed out.
+    let a = s.account.clone();
+    assert_eq!(call("logout", async move { a.logout(false).await }), Ok(()));
+    let again = RoomRec::new();
+    assert!(open(&s.account, MAIN, &again).is_err());
+    assert!(matches!(
+        plain(&room, &ok),
+        Err(FfiError::UnknownRoom | FfiError::NotSignedIn)
+    ));
+}
+
+/// Uploads off, and off in direct messages: the header says it and
+/// `send_file` is refused `UploadsOff`. Catches: the direct-message rule
+/// missing, a header that allows what the call refuses.
+#[test]
+fn uploads_off_are_refused() {
+    if proxied() {
+        return;
+    }
+    let s = setup_with("up-off", |m| {
+        m.set_setting("FileUpload_Enabled", json!(false))
+    });
+    Up::install(&s.mock, &[MAIN]);
+    let (main_room, _obs) = open_main(&s);
+    assert_eq!(main_room.snapshot().header.upload, UploadAvailability::Off);
+    let ok = host_file("a.txt", 5);
+    assert_eq!(plain(&main_room, &ok), refused(Refusal::UploadsOff));
+
+    const DM: &str = "r-dm";
+    let s = setup_with("up-off-dm", |m| {
+        m.set_setting("FileUpload_Enabled_Direct", json!(false));
+        let mut subs = subscriptions();
+        subs.push(sub(DM, "d", 0, None));
+        let mut rooms = rooms();
+        rooms.push(room(DM, "d", json!({"usernames": ["alice", "bob"]})));
+        m.route(
+            "GET",
+            "/api/v1/subscriptions.get",
+            Reply::json(200, json!({"update": subs, "remove": [], "success": true})),
+        );
+        m.route(
+            "GET",
+            "/api/v1/rooms.get",
+            Reply::json(200, json!({"update": rooms, "remove": [], "success": true})),
+        );
+    });
+    Up::install(&s.mock, &[MAIN, DM]);
+    let dm_obs = RoomRec::new();
+    let dm = open(&s.account, DM, &dm_obs).unwrap();
+    assert_eq!(
+        dm.snapshot().header.upload,
+        UploadAvailability::OffInDirectMessages
+    );
+    assert_eq!(plain(&dm, &ok), refused(Refusal::UploadsOff));
+    let (main_room, _obs) = open_main(&s);
+    assert_eq!(
+        main_room.snapshot().header.upload,
+        UploadAvailability::Allowed
+    );
+    std::thread::sleep(WINDOW);
+    assert_eq!(medias(&s, DM), 0);
+}
+
+/// A file goes up: its row is listed before the answer, shows the whole file
+/// sent while the server holds its answer, and leaves the list; both steps
+/// carry what they should; the server's message shows once, also when the
+/// stream brings it too. Catches: an answer before the row, a progress that
+/// never reaches the end, a message shown twice, `msg` or `description`
+/// lost, a `tmid` on a room's file.
+#[test]
+fn a_file_goes_up_and_shows_once() {
+    if proxied() {
+        return;
+    }
+    let s = setup("up-happy");
+    let up = Up::install(&s.mock, &[MAIN]);
+    let (room, obs) = open_main(&s);
+    obs.wait_timeline("the first page", first_page);
+    let size = 300 * 1024;
+    let path = host_file("report.txt", size);
+    let gate = up.hold();
+    let options = FileOptions {
+        text: Some("  see the report  ".into()),
+        description: Some(" numbers ".into()),
+    };
+    let id = send_file(&room, file(&path, "report.txt"), options).unwrap();
+    let rows = room.uploads();
+    assert_eq!(rows.len(), 1, "listed before the answer");
+    assert_eq!(
+        (rows[0].id.as_str(), rows[0].name.as_str()),
+        (id.as_str(), "report.txt")
+    );
+    assert_eq!(rows[0].size, size as u64);
+    let media = s.mock.wait_request(|r| r.is("POST", &media_path(MAIN)));
+    assert!(media.body.len() >= size, "{}", media.body.len());
+    assert!(media.body.contains("filename=\"report.txt\""));
+    let rows = obs.wait_uploads("the whole file sent", |u| {
+        u.iter()
+            .any(|r| r.state == UploadState::Uploading && r.sent == size as u64)
+    });
+    assert_eq!(rows.len(), 1);
+    gate.open();
+    obs.wait_uploads("the row gone", <[UploadRow]>::is_empty);
+    let confirm = confirms(&s, MAIN);
+    assert_eq!(confirm.len(), 1);
+    let body = confirm[0].json();
+    assert_eq!(body["msg"], "see the report");
+    assert_eq!(body["description"], "numbers");
+    assert!(
+        body.get("tmid").is_none() && body.get("tshow").is_none(),
+        "{body}"
+    );
+    let mid = format!("m-up-{MAIN}-0");
+    obs.wait_timeline("the message", |t| is_sent(t, &mid));
+    push_message(&s.mock, live(&uploaded(MAIN, 0, &confirm[0])));
+    push_message(
+        &s.mock,
+        live_message(MAIN, "after-upload", T0 + 500_000, "next"),
+    );
+    let t = obs.wait_timeline("the next message", |t| row(t, "after-upload").is_some());
+    assert_eq!(t.rows.iter().filter(|r| r.id == mid).count(), 1);
+    assert!(room.uploads().is_empty());
+}
+
+/// A thread handle's file goes into the thread (`tmid`), and only the
+/// thread's handle lists it. Catches: a thread's file posted to the room.
+#[test]
+fn a_thread_file_goes_into_the_thread() {
+    if proxied() {
+        return;
+    }
+    let (s, _t) = thread_setup("up-thread");
+    let mut p = message(THREADS, "p1", T0 + 200_000, (BOB, "bob"), "parent");
+    p["tcount"] = json!(1);
+    p["tlm"] = json!(iso(T0 + 201_000));
+    p["replies"] = json!([BOB]);
+    let mut r = message(THREADS, "p1-r0", T0 + 201_000, (BOB, "bob"), "reply");
+    r["tmid"] = json!("p1");
+    let mut history = s.rooms.history.lock().unwrap();
+    let h = history.entry(THREADS.to_owned()).or_default();
+    h.push((T0 + 200_000, p));
+    h.push((T0 + 201_000, r));
+    drop(history);
+    let up = Up::install(&s.mock, &[THREADS]);
+    let room_obs = RoomRec::new();
+    let room = open(&s.account, THREADS, &room_obs).unwrap();
+    room_obs.wait_timeline("the room's first page", |t| row(t, "p1").is_some());
+    let obs = RoomRec::new();
+    let th = open_thread(&s.account, THREADS, "p1", &obs).unwrap();
+    let gate = up.hold();
+    let id = plain(&th, &host_file("t.txt", 10)).unwrap();
+    assert_eq!(th.uploads().len(), 1);
+    s.mock.wait_request(|r| r.is("POST", &media_path(THREADS)));
+    std::thread::sleep(WINDOW);
+    assert!(
+        room.uploads().is_empty(),
+        "the room lists the thread's file"
+    );
+    assert!(
+        room_obs
+            .seen
+            .lock()
+            .unwrap()
+            .uploads
+            .iter()
+            .all(Vec::is_empty),
+        "the room got the thread's file"
+    );
+    // The room handle does not know the thread's id.
+    assert!(cancel(&room, &id).is_err());
+    gate.open();
+    obs.wait_uploads("the row gone", <[UploadRow]>::is_empty);
+    let confirm = confirms(&s, THREADS);
+    assert_eq!(confirm[0].json()["tmid"], "p1");
+}
+
+/// A failure of step 1 and of step 2: the row stays `Failed` with the kind,
+/// `retry_upload` sends both steps again, `discard_upload` removes a failed
+/// one; the server's refusals map to kinds. Nothing of the file reaches a
+/// log line. Catches: a failed upload dropped, a retry of step 2 alone, a
+/// refusal as `Other`, the name, text or path in a log line.
+#[test]
+fn failures_stay_for_retry_or_discard() {
+    if proxied() {
+        return;
+    }
+    let logs = logs();
+    let s = setup("up-fail");
+    let up = Up::install(&s.mock, &[MAIN]);
+    let (room, obs) = open_main(&s);
+    let path = host_file("secret-dir-file.txt", 10);
+    let options = FileOptions {
+        text: Some("secret-text-41".into()),
+        description: Some("secret-description-41".into()),
+    };
+    // Step 1 fails (a server error).
+    up.media_fails.lock().unwrap().push_back(Reply::json(
+        500,
+        json!({"success": false, "error": "broken"}),
+    ));
+    let id = send_file(&room, file(&path, "secret-name-41.txt"), options.clone()).unwrap();
+    let rows = obs.wait_uploads("failed at step 1", |u| failed_kind(u, &id).is_some());
+    assert_eq!(failed_kind(&rows, &id), Some(ErrorKind::Server));
+    assert_eq!(medias(&s, MAIN), 1);
+    assert!(confirms(&s, MAIN).is_empty());
+    // Step 2 refuses: the server's code as a kind.
+    up.confirm_fails.lock().unwrap().push_back(Reply::json(
+        400,
+        json!({"success": false, "error": "File exceeds allowed size of bytes [error-file-too-large]",
+               "errorType": "error-file-too-large"}),
+    ));
+    retry_up(&room, &id).unwrap();
+    let rows = obs.wait_uploads("failed at step 2", |u| {
+        failed_kind(u, &id)
+            == Some(ErrorKind::Refused {
+                refusal: Refusal::FileTooLarge,
+            })
+    });
+    assert_eq!(rows.len(), 1);
+    assert_eq!(medias(&s, MAIN), 2, "a retry sends the file again");
+    assert_eq!(confirms(&s, MAIN).len(), 1);
+    // A retry that succeeds.
+    retry_up(&room, &id).unwrap();
+    obs.wait_uploads("the row gone", <[UploadRow]>::is_empty);
+    assert_eq!((medias(&s, MAIN), confirms(&s, MAIN).len()), (3, 2));
+    // Discard: a failed one goes (a waiting or running one stays:
+    // `two_run_at_once_and_cancel_stops_either`).
+    for (code, refusal) in [
+        ("error-invalid-file-type", Refusal::FileTypeNotAllowed),
+        ("error-file-upload-disabled", Refusal::UploadsOff),
+        (
+            "error-direct-message-file-upload-not-allowed",
+            Refusal::UploadsOff,
+        ),
+        ("error-app-prevented", Refusal::NotAllowed),
+    ] {
+        up.media_fails.lock().unwrap().push_back(Reply::json(
+            400,
+            json!({"success": false, "error": format!("secret-name-41.txt [{code}]"), "errorType": code}),
+        ));
+        let id = send_file(&room, file(&path, "secret-name-41.txt"), options.clone()).unwrap();
+        obs.wait_uploads(code, |u| {
+            failed_kind(u, &id) == Some(ErrorKind::Refused { refusal })
+        });
+        room.discard_upload(id.clone());
+        obs.wait_uploads("discarded", |u| state_of(u, &id).is_none());
+    }
+    assert_eq!(
+        retry_up(&room, "upload-unknown"),
+        Err(FfiError::InvalidArgument {
+            reason: "no upload of this room or thread has this id".into()
+        })
+    );
+    let lines = logs.flushed_since_start();
+    assert!(lines.iter().any(|l| l.contains("uploading a file failed")));
+    for secret in [
+        "secret-name-41",
+        "secret-text-41",
+        "secret-description-41",
+        "secret-dir-file",
+    ] {
+        assert!(!lines.iter().any(|l| l.contains(secret)), "{secret} logged");
+    }
+}
+
+/// A file removed before a retry fails again with `InvalidArgument` and no
+/// request; the facade never touches the host's file. Catches: a retry that
+/// sends something else, a facade that deletes the file.
+#[test]
+fn a_file_removed_before_a_retry_fails_again() {
+    if proxied() {
+        return;
+    }
+    let s = setup("up-removed");
+    let up = Up::install(&s.mock, &[MAIN]);
+    let (room, obs) = open_main(&s);
+    let path = host_file("gone.txt", 10);
+    up.media_fails
+        .lock()
+        .unwrap()
+        .push_back(Reply::json(500, json!({"success": false})));
+    let id = plain(&room, &path).unwrap();
+    obs.wait_uploads("failed", |u| failed_kind(u, &id).is_some());
+    assert!(path.exists(), "the facade removed the host's file");
+    std::fs::remove_file(&path).unwrap();
+    retry_up(&room, &id).unwrap();
+    obs.wait_uploads("failed again", |u| {
+        failed_kind(u, &id) == Some(ErrorKind::InvalidArgument)
+    });
+    std::thread::sleep(WINDOW);
+    assert_eq!(medias(&s, MAIN), 1);
+}
+
+/// Two uploads run at once, the third waits and starts once one ended; a
+/// waiting one and a running one are cancelled. Catches: more than two at
+/// once, a waiting one never started, a cancelled one that posts.
+#[test]
+fn two_run_at_once_and_cancel_stops_either() {
+    if proxied() {
+        return;
+    }
+    let s = setup("up-two");
+    let up = Up::install(&s.mock, &[MAIN]);
+    let (room, obs) = open_main(&s);
+    let path = host_file("q.txt", 10);
+    let gates = [up.hold(), up.hold(), up.hold()];
+    let ids: Vec<String> = (0..4).map(|_| plain(&room, &path).unwrap()).collect();
+    wait_until("two requests", || medias(&s, MAIN) == 2);
+    std::thread::sleep(WINDOW);
+    assert_eq!(medias(&s, MAIN), 2, "a third ran at once");
+    let rows = room.uploads();
+    let states: Vec<UploadState> = ids.iter().map(|id| state_of(&rows, id).unwrap()).collect();
+    assert_eq!(
+        states,
+        [
+            UploadState::Uploading,
+            UploadState::Uploading,
+            UploadState::Waiting,
+            UploadState::Waiting
+        ]
+    );
+    // Discarding a running or a waiting one changes nothing.
+    room.discard_upload(ids[1].clone());
+    room.discard_upload(ids[2].clone());
+    std::thread::sleep(WINDOW);
+    let after = room.uploads();
+    assert_eq!(
+        ids.iter()
+            .map(|id| state_of(&after, id))
+            .collect::<Vec<_>>(),
+        states.into_iter().map(Some).collect::<Vec<_>>(),
+        "a discard removed a running or waiting one"
+    );
+    // The fourth (waiting) is cancelled: it never asks.
+    cancel(&room, &ids[3]).unwrap();
+    // The first (running) is cancelled: its answer posts nothing.
+    cancel(&room, &ids[0]).unwrap();
+    // The third starts in its place.
+    wait_until("the third's request", || medias(&s, MAIN) == 3);
+    let rows = obs.wait_uploads("two left", |u| u.len() == 2);
+    assert_eq!(state_of(&rows, &ids[1]), Some(UploadState::Uploading));
+    gates[0].open();
+    gates[1].open();
+    gates[2].open();
+    obs.wait_uploads("all gone", <[UploadRow]>::is_empty);
+    std::thread::sleep(WINDOW);
+    assert_eq!(medias(&s, MAIN), 3, "the cancelled waiting one asked");
+    assert_eq!(
+        confirms(&s, MAIN).len(),
+        2,
+        "the cancelled running one posted"
+    );
+    assert_eq!(
+        cancel(&room, &ids[0]),
+        Err(FfiError::InvalidArgument {
+            reason: "no upload of this room or thread has this id".into()
+        })
+    );
+}
+
+/// An upload outlives its handle: a handle opened later lists it at once;
+/// one that fails with no handle open raises `UploadFailed` once and waits,
+/// failed, for the next handle. Catches: uploads that end with the handle,
+/// a late handle without the list, a missing or repeated notice.
+#[test]
+fn uploads_outlive_the_handle() {
+    if proxied() {
+        return;
+    }
+    let s = setup("up-outlive");
+    let up = Up::install(&s.mock, &[MAIN]);
+    let (room, _obs) = open_main(&s);
+    let gate = up.hold();
+    let id = plain(&room, &host_file("o.txt", 10)).unwrap();
+    s.mock.wait_request(|r| r.is("POST", &media_path(MAIN)));
+    room.detach();
+    let obs = RoomRec::new();
+    let later = open(&s.account, MAIN, &obs).unwrap();
+    assert_eq!(
+        state_of(&later.uploads(), &id),
+        Some(UploadState::Uploading),
+        "listed when the handle is opened"
+    );
+    let first = obs.wait("the first list", |s| s.uploads.first().cloned());
+    assert_eq!(state_of(&first, &id), Some(UploadState::Uploading));
+    later.detach();
+    // It fails with no handle open: one notice.
+    up.confirm_fails
+        .lock()
+        .unwrap()
+        .push_back(Reply::json(500, json!({"success": false})));
+    gate.open();
+    s.rec.wait("the notice", |seen| {
+        seen.notices
+            .iter()
+            .any(|n| {
+                *n == AccountNotice::UploadFailed {
+                    rid: MAIN.into(),
+                    tmid: None,
+                }
+            })
+            .then_some(())
+    });
+    std::thread::sleep(WINDOW);
+    let notices = s.rec.seen.lock().unwrap().notices.clone();
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|n| matches!(n, AccountNotice::UploadFailed { .. }))
+            .count(),
+        1
+    );
+    let obs = RoomRec::new();
+    let again = open(&s.account, MAIN, &obs).unwrap();
+    assert!(failed_kind(&again.uploads(), &id).is_some());
+}
+
+/// A sign-out during an upload stops it: the step-1 answer that comes later
+/// posts nothing, and the next sign-in starts with no uploads. Catches: an
+/// upload that goes on with the old session.
+#[test]
+fn sign_out_stops_the_uploads() {
+    if proxied() {
+        return;
+    }
+    let s = setup("up-signout");
+    let up = Up::install(&s.mock, &[MAIN]);
+    let (room, obs) = open_main(&s);
+    let gate = up.hold();
+    plain(&room, &host_file("s.txt", 10)).unwrap();
+    s.mock.wait_request(|r| r.is("POST", &media_path(MAIN)));
+    let a = s.account.clone();
+    assert_eq!(call("logout", async move { a.logout(false).await }), Ok(()));
+    obs.wait("closed", |seen| (!seen.closed.is_empty()).then_some(()));
+    gate.open();
+    std::thread::sleep(WINDOW);
+    assert!(confirms(&s, MAIN).is_empty(), "posted after the sign-out");
+    sign_in(&s.account, &s.rec);
+    let obs = RoomRec::new();
+    let again = open(&s.account, MAIN, &obs).unwrap();
+    assert!(again.uploads().is_empty());
+    assert!(
+        obs.wait("the first list", |s| s.uploads.first().cloned())
+            .is_empty()
+    );
+}
+
+/// More than 50 unfinished uploads are refused `TooManyUploads`. Catches: an
+/// unbounded list.
+#[test]
+fn fifty_unfinished_at_most() {
+    if proxied() {
+        return;
+    }
+    let s = setup("up-fifty");
+    let up = Up::install(&s.mock, &[MAIN]);
+    let (room, obs) = open_main(&s);
+    let path = host_file("f.txt", 10);
+    for _ in 0..50 {
+        up.media_fails
+            .lock()
+            .unwrap()
+            .push_back(Reply::json(500, json!({"success": false})));
+    }
+    for _ in 0..50 {
+        plain(&room, &path).unwrap();
+    }
+    assert_eq!(plain(&room, &path), refused(Refusal::TooManyUploads));
+    let rows = obs.wait_uploads("fifty failed", |u| {
+        u.len() == 50
+            && u.iter()
+                .all(|r| matches!(r.state, UploadState::Failed { .. }))
+    });
+    room.discard_upload(rows[0].id.clone());
+    obs.wait_uploads("one discarded", |u| u.len() == 49);
+    up.media_fails.lock().unwrap().clear();
+    plain(&room, &path).unwrap();
+}
+
+/// `send_file` answers once the row is listed: right after each call,
+/// `uploads()` of that handle holds its id (the first two held by the
+/// server, the others waiting). Catches: an answer before the list is
+/// published.
+#[test]
+fn send_file_answers_after_the_row_is_listed() {
+    if proxied() {
+        return;
+    }
+    let s = setup("up-listed");
+    let up = Up::install(&s.mock, &[MAIN]);
+    let (room, _obs) = open_main(&s);
+    let gates = [up.hold(), up.hold()];
+    let path = host_file("l.txt", 10);
+    for _ in 0..10 {
+        let id = plain(&room, &path).unwrap();
+        assert!(
+            state_of(&room.uploads(), &id).is_some(),
+            "not listed when send_file answered"
+        );
+    }
+    for g in &gates {
+        g.open();
+    }
+}
+
+/// An end-to-end encrypted room refuses a file as it refuses a text, with
+/// nothing registered. Catches: an upload that skips the encryption check.
+#[test]
+fn an_encrypted_room_refuses_a_file() {
+    if proxied() {
+        return;
+    }
+    let s = setup_with("up-enc", |m| m.set_setting("E2E_Enable", json!(true)));
+    Up::install(&s.mock, &[ENC]);
+    let obs = RoomRec::new();
+    let room = open(&s.account, ENC, &obs).unwrap();
+    assert_eq!(room.snapshot().header.upload, UploadAvailability::Blocked);
+    let p = host_file("e.txt", 5);
+    assert_eq!(plain(&room, &p), Err(FfiError::EncryptionRequired));
+    std::thread::sleep(WINDOW);
+    assert_eq!(medias(&s, ENC), 0);
+    assert!(room.uploads().is_empty());
+}
+
+/// A thread handle refuses a file whose parent is gone (`MessageGone`) and,
+/// once threads are turned off, `ThreadsOff`; nothing registered. Catches:
+/// an upload that skips the thread's checks.
+#[test]
+fn a_thread_handle_refuses_a_file_when_the_thread_cannot_take_it() {
+    if proxied() {
+        return;
+    }
+    let (s, t) = thread_setup("up-thread-refused");
+    let mut p = message(THREADS, "p1", T0 + 200_000, (BOB, "bob"), "parent");
+    p["tcount"] = json!(1);
+    p["tlm"] = json!(iso(T0 + 201_000));
+    p["replies"] = json!([BOB]);
+    let mut r = message(THREADS, "p1-r0", T0 + 201_000, (BOB, "bob"), "reply");
+    r["tmid"] = json!("p1");
+    let mut history = s.rooms.history.lock().unwrap();
+    let h = history.entry(THREADS.to_owned()).or_default();
+    h.push((T0 + 200_000, p));
+    h.push((T0 + 201_000, r));
+    drop(history);
+    Up::install(&s.mock, &[THREADS]);
+    let room_obs = RoomRec::new();
+    let room = open(&s.account, THREADS, &room_obs).unwrap();
+    room_obs.wait_timeline("the room's first page", |t| row(t, "p1").is_some());
+    let obs = RoomRec::new();
+    let th = open_thread(&s.account, THREADS, "p1", &obs).unwrap();
+    obs.wait_timeline("the thread's first page", |t| row(t, "p1-r0").is_some());
+    let file = host_file("t.txt", 10);
+    // The parent is deleted (its fetch afterwards refused).
+    t.message_reply.lock().unwrap().insert(
+        "p1".into(),
+        Reply::raw(403, "text/html", "<html>proxy</html>"),
+    );
+    s.mock.stream(
+        "stream-notify-room",
+        &format!("{THREADS}/deleteMessage"),
+        json!([{"_id": "p1"}]),
+    );
+    obs.wait_timeline("the parent gone", |t| {
+        t.thread.as_ref().is_some_and(|i| i.parent_error.is_some())
+    });
+    assert_eq!(plain(&th, &file), refused(Refusal::MessageGone));
+    // Threads turned off on the server.
+    s.mock.stream(
+        "stream-notify-all",
+        "public-settings-changed",
+        json!(["updated", {"_id": "Threads_enabled", "value": false}]),
+    );
+    room_obs.wait_timeline("threads off", |t| !t.header.threads);
+    assert_eq!(plain(&th, &file), refused(Refusal::ThreadsOff));
+    std::thread::sleep(WINDOW);
+    assert_eq!(medias(&s, THREADS), 0);
+    assert!(th.uploads().is_empty() && room.uploads().is_empty());
+}
+
+/// Sixty `send_file` calls at once: exactly fifty are registered, the files
+/// being looked at counted with the registered ones. Catches: checks in
+/// flight not counted (more than fifty would be registered).
+#[test]
+fn checks_in_flight_count_toward_the_fifty() {
+    if proxied() {
+        return;
+    }
+    let s = setup("up-sixty");
+    let up = Up::install(&s.mock, &[MAIN]);
+    let (room, _obs) = open_main(&s);
+    let gates = [up.hold(), up.hold()];
+    let p = host_file("s.txt", 5);
+    let threads: Vec<_> = (0..60)
+        .map(|_| {
+            let room = room.clone();
+            let p = p.clone();
+            std::thread::spawn(move || plain(&room, &p))
+        })
+        .collect();
+    let results: Vec<_> = threads.into_iter().map(join_within).collect();
+    let ok = results.iter().filter(|r| r.is_ok()).count();
+    let too_many = results
+        .iter()
+        .filter(|r| **r == refused(Refusal::TooManyUploads))
+        .count();
+    for g in &gates {
+        g.open();
+    }
+    assert_eq!((ok, too_many), (50, 10));
+}
+
+/// A failure while a handle of the room is open raises no notice: the row
+/// shows it. Catches: a notice raised for every failure.
+#[test]
+fn no_notice_while_a_handle_is_open() {
+    if proxied() {
+        return;
+    }
+    let s = setup("up-notice");
+    let up = Up::install(&s.mock, &[MAIN]);
+    let (room, obs) = open_main(&s);
+    up.media_fails
+        .lock()
+        .unwrap()
+        .push_back(Reply::json(500, json!({"success": false})));
+    let id = plain(&room, &host_file("n.txt", 5)).unwrap();
+    obs.wait_uploads("failed", |u| failed_kind(u, &id).is_some());
+    std::thread::sleep(WINDOW);
+    let notices = s.rec.seen.lock().unwrap().notices.clone();
+    assert!(
+        !notices
+            .iter()
+            .any(|n| matches!(n, AccountNotice::UploadFailed { .. })),
+        "{notices:?}"
+    );
+}
+
+/// `retry_upload` runs the room checks of `send_file`: a room that became
+/// read-only refuses it, and nothing is sent. Catches: a retry without the
+/// room checks.
+#[test]
+fn a_retry_in_a_room_that_became_read_only_is_refused() {
+    if proxied() {
+        return;
+    }
+    let s = setup("up-retry-ro");
+    let up = Up::install(&s.mock, &[MAIN]);
+    let (room, obs) = open_main(&s);
+    up.media_fails
+        .lock()
+        .unwrap()
+        .push_back(Reply::json(500, json!({"success": false})));
+    let id = plain(&room, &host_file("r.txt", 5)).unwrap();
+    obs.wait_uploads("failed", |u| failed_kind(u, &id).is_some());
+    s.mock.stream(
+        "stream-notify-user",
+        &format!("{UID}/rooms-changed"),
+        json!(["updated", room_event(MAIN, json!({"ro": true}))]),
+    );
+    obs.wait_timeline("read-only", |t| {
+        t.header.upload == UploadAvailability::Blocked
+    });
+    assert_eq!(
+        retry_up(&room, &id),
+        Err(FfiError::Refused {
+            refusal: Refusal::RoomNotWritable
+        })
+    );
+    std::thread::sleep(WINDOW);
+    assert_eq!(medias(&s, MAIN), 1);
+}
+
+/// `cancel_upload` on a failed row removes it, as `discard_upload` does.
+/// Catches: a cancel that refuses or keeps a failed row.
+#[test]
+fn cancel_removes_a_failed_upload() {
+    if proxied() {
+        return;
+    }
+    let s = setup("up-cancel-failed");
+    let up = Up::install(&s.mock, &[MAIN]);
+    let (room, obs) = open_main(&s);
+    up.media_fails
+        .lock()
+        .unwrap()
+        .push_back(Reply::json(500, json!({"success": false})));
+    let id = plain(&room, &host_file("c.txt", 5)).unwrap();
+    obs.wait_uploads("failed", |u| failed_kind(u, &id).is_some());
+    assert_eq!(cancel(&room, &id), Ok(()));
+    assert!(state_of(&room.uploads(), &id).is_none());
+    assert!(cancel(&room, &id).is_err());
+}
+
+/// A waiting upload is checked again when its turn comes: the room became
+/// end-to-end encrypted (and, separately, uploads were turned off) while it
+/// waited behind two running ones; once those end, its row is `Failed` with
+/// that kind and it never reaches the server. Catches: a start without the
+/// room checks (the file would go up in plain text).
+#[test]
+fn a_waiting_upload_is_checked_again_at_its_start() {
+    if proxied() {
+        return;
+    }
+    for encrypted in [true, false] {
+        let s = setup_with(
+            if encrypted {
+                "up-wait-enc"
+            } else {
+                "up-wait-off"
+            },
+            |m| m.set_setting("E2E_Enable", json!(true)),
+        );
+        let up = Up::install(&s.mock, &[MAIN]);
+        let (room, obs) = open_main(&s);
+        obs.wait_timeline("the first page", first_page);
+        let gates = [up.hold(), up.hold()];
+        let path = host_file("w.txt", 10);
+        let ids: Vec<String> = (0..3).map(|_| plain(&room, &path).unwrap()).collect();
+        wait_until("two requests", || medias(&s, MAIN) == 2);
+        if encrypted {
+            s.mock.stream(
+                "stream-notify-user",
+                &format!("{UID}/rooms-changed"),
+                json!(["updated", room_event(MAIN, json!({"encrypted": true}))]),
+            );
+            obs.wait_timeline("encrypted", |t| {
+                t.header.send == SendAvailability::EncryptionRequired
+            });
+        } else {
+            s.mock.stream(
+                "stream-notify-all",
+                "public-settings-changed",
+                json!(["updated", {"_id": "FileUpload_Enabled", "value": false}]),
+            );
+            obs.wait_timeline("uploads off", |t| {
+                t.header.upload == UploadAvailability::Off
+            });
+        }
+        assert_eq!(
+            state_of(&room.uploads(), &ids[2]),
+            Some(UploadState::Waiting)
+        );
+        for g in &gates {
+            g.open();
+        }
+        let expected = if encrypted {
+            ErrorKind::EncryptionRequired
+        } else {
+            ErrorKind::Refused {
+                refusal: Refusal::UploadsOff,
+            }
+        };
+        let rows = obs.wait_uploads("the third failed", |u| failed_kind(u, &ids[2]).is_some());
+        assert_eq!(failed_kind(&rows, &ids[2]), Some(expected), "{encrypted}");
+        std::thread::sleep(WINDOW);
+        assert_eq!(medias(&s, MAIN), 2, "the third was sent");
+    }
+}
+
+/// The uploads of a room the account no longer has stop and go: the
+/// running ones are aborted (their answers post nothing), the waiting ones
+/// never start, the closed handle's list is empty, and they no longer count
+/// toward the fifty. Catches: uploads of a gone room kept, started, or
+/// counted.
+#[test]
+fn uploads_of_a_room_that_went_stop() {
+    if proxied() {
+        return;
+    }
+    let s = setup("up-gone");
+    let up = Up::install(&s.mock, &[QUIET, MAIN]);
+    let quiet_obs = RoomRec::new();
+    let quiet = open(&s.account, QUIET, &quiet_obs).unwrap();
+    let (main_room, _main_obs) = open_main(&s);
+    let gates = [up.hold(), up.hold()];
+    let path = host_file("g.txt", 10);
+    for _ in 0..50 {
+        plain(&quiet, &path).unwrap();
+    }
+    wait_until("two requests", || medias(&s, QUIET) == 2);
+    assert_eq!(plain(&main_room, &path), refused(Refusal::TooManyUploads));
+    s.mock.stream(
+        "stream-notify-user",
+        &format!("{UID}/subscriptions-changed"),
+        json!(["removed", sub_event(QUIET)]),
+    );
+    quiet_obs.wait("on_closed", |s| s.closed.first().copied());
+    assert_eq!(quiet_obs.closed(), [RoomClosedReason::Gone]);
+    assert!(quiet.uploads().is_empty());
+    // No longer counted: a file of another room is taken and runs.
+    let id = plain(&main_room, &path).unwrap();
+    // `uploads()` holds the row once `send_file` answered, so "gone" means
+    // posted.
+    wait_until("the row gone", || {
+        state_of(&main_room.uploads(), &id).is_none()
+    });
+    assert_eq!(medias(&s, MAIN), 1);
+    for g in &gates {
+        g.open();
+    }
+    std::thread::sleep(WINDOW);
+    assert_eq!(
+        medias(&s, QUIET),
+        2,
+        "a waiting upload of the gone room started"
+    );
+    assert!(confirms(&s, QUIET).is_empty(), "an aborted upload posted");
+}
+
+/// The file is looked at again before an upload starts: a path that became
+/// a FIFO or a directory before a retry fails the row `InvalidArgument` at
+/// once (never an open that waits) and frees its running slot. Catches: an
+/// open before the look (the row would hang `Uploading` on a FIFO).
+#[cfg(unix)]
+#[test]
+fn a_file_replaced_by_a_fifo_or_a_directory_fails_at_its_start() {
+    if proxied() {
+        return;
+    }
+    let s = setup("up-fifo");
+    let up = Up::install(&s.mock, &[MAIN]);
+    let (room, obs) = open_main(&s);
+    for fifo in [true, false] {
+        let p = host_file(if fifo { "fifo.txt" } else { "dir.txt" }, 5);
+        up.media_fails
+            .lock()
+            .unwrap()
+            .push_back(Reply::json(500, json!({"success": false})));
+        let id = plain(&room, &p).unwrap();
+        obs.wait_uploads("failed", |u| failed_kind(u, &id).is_some());
+        std::fs::remove_file(&p).unwrap();
+        if fifo {
+            let made = std::process::Command::new("mkfifo")
+                .arg(&p)
+                .status()
+                .unwrap();
+            assert!(made.success());
+        } else {
+            std::fs::create_dir(&p).unwrap();
+        }
+        let medias_before = medias(&s, MAIN);
+        retry_up(&room, &id).unwrap();
+        obs.wait_uploads("failed again", |u| {
+            failed_kind(u, &id) == Some(ErrorKind::InvalidArgument)
+        });
+        assert_eq!(medias(&s, MAIN), medias_before, "{fifo}");
+        room.discard_upload(id.clone());
+        obs.wait_uploads("discarded", |u| state_of(u, &id).is_none());
+    }
+    // Both slots are free: two files run at once.
+    let gates = [up.hold(), up.hold()];
+    let ok = host_file("ok.txt", 5);
+    let before = medias(&s, MAIN);
+    plain(&room, &ok).unwrap();
+    plain(&room, &ok).unwrap();
+    wait_until("two requests", || medias(&s, MAIN) == before + 2);
+    for g in &gates {
+        g.open();
+    }
+}

@@ -849,19 +849,28 @@ pub(super) fn logged_in(actor: &mut Actor, client: RestClient, r: LoginResult) -
             // The secrets of this account are in use again; the token of the
             // account it replaces is not.
             c.clear_secret_deletions(&account_secret_keys(&sid, &uid));
-            old.filter(|o| *o != uid)
+            let same = old.as_deref() == Some(uid.as_str());
+            let key = old
+                .filter(|o| *o != uid)
                 .map(|old| secret_key(&sid, &old))
-                .filter(|key| c.mark_secret_deletion(key))
+                .filter(|key| c.mark_secret_deletion(key));
+            (same, key)
         })
     });
-    match edited {
+    match &edited {
         Some(Err(e)) => {
             tracing::warn!(server = %sid, error = %e, "the account was not recorded in the config");
         }
-        Some(Ok(Some(key))) => {
+        Some(Ok((_, Some(key)))) => {
+            let key = key.clone();
             actor.with_app(|app| signout::request_purge(app, Some((&actor.shared, vec![key]))));
         }
         _ => {}
+    }
+    // The downloads of another user (or of a user not known to be this one)
+    // are not this user's to read: removed, as at a sign-out.
+    if !matches!(edited, Some(Ok((true, _)))) {
+        drop(super::download::signed_out(actor));
     }
     let ended = actor.login.end_for_sign_in();
     actor.reset_workspace();

@@ -100,6 +100,16 @@
     <string name="mobile_add_server_version_unknown">El servidor no indica su versión.</string>
     <string name="mobile_app_start_failed">No se pudo iniciar la aplicación: %1$s</string>
     <string name="mobile_app_starting">Iniciando…</string>
+    <string name="mobile_attach_button">Adjuntar archivos</string>
+    <string name="mobile_attach_camera">Cámara</string>
+    <string name="mobile_attach_files">Archivos</string>
+    <string name="mobile_attach_no_app">Ninguna aplicación de este teléfono puede hacerlo.</string>
+    <string name="mobile_attach_photos">Fotos y vídeos</string>
+    <string name="mobile_audio_pause">Pausar</string>
+    <string name="mobile_audio_paused">En pausa</string>
+    <string name="mobile_audio_playing">Reproduciendo</string>
+    <string name="mobile_audio_position">Posición de reproducción</string>
+    <string name="mobile_audio_time">%2$s de %1$s</string>
     <string name="mobile_composer_cancel_edit">Cancelar la edición</string>
     <string name="mobile_composer_encrypted">Esta sala tiene cifrado de extremo a extremo: la aplicación todavía no puede enviar mensajes cifrados.</string>
     <string name="mobile_composer_keep_editing">Seguir editando</string>
@@ -147,6 +157,15 @@
     <string name="mobile_error_two_factor_attempts">Demasiados códigos incorrectos: el código enviado antes ya no sirve. Envía un código nuevo e introdúcelo.</string>
     <string name="mobile_error_unauthorized_other">El servidor rechazó el inicio de sesión.</string>
     <string name="mobile_error_unknown_server">Este espacio de trabajo ya no está en la aplicación.</string>
+    <string name="mobile_files_cancel_download">Cancelar la descarga</string>
+    <string name="mobile_files_downloading">Descargando %1$s</string>
+    <string name="mobile_files_gone">El archivo descargado ya no está en este teléfono.</string>
+    <string name="mobile_files_menu">Acciones del archivo</string>
+    <string name="mobile_files_no_app">Ninguna aplicación de este teléfono abre este archivo</string>
+    <string name="mobile_files_open_with">Abrir con</string>
+    <string name="mobile_files_save">Guardar en el teléfono</string>
+    <string name="mobile_files_save_failed">No se pudo guardar el archivo.</string>
+    <string name="mobile_files_share">Compartir</string>
     <string name="mobile_home_signed_in_as">Sesión iniciada como %1$s</string>
     <string name="mobile_link_auth_error">El navegador informó de un error de inicio de sesión: «%1$s»</string>
     <string name="mobile_link_browser_login_failed">No se pudo completar el inicio de sesión desde el navegador: %1$s Empieza de nuevo.</string>
@@ -165,15 +184,20 @@
     <string name="mobile_menu_workspaces">Espacios de trabajo</string>
     <string name="mobile_notice_browser_login_timeout">El inicio de sesión en %1$s desde el navegador no se completó a tiempo. Empieza de nuevo.</string>
     <string name="mobile_notice_login_failed">No se pudo iniciar sesión en %2$s: %1$s</string>
+    <string name="mobile_notice_show">Mostrar</string>
+    <string name="mobile_notice_upload_failed">No se envió un archivo.</string>
     <string name="mobile_preview_named">%1$s: %2$s</string>
     <string name="mobile_refusal_command_not_sent">Todavía no se pueden ejecutar comandos desde esta aplicación.</string>
     <string name="mobile_refusal_encrypted">No disponible para mensajes cifrados.</string>
+    <string name="mobile_refusal_file_too_large">Este archivo es demasiado grande.</string>
+    <string name="mobile_refusal_file_type_not_allowed">Aquí no se pueden enviar archivos de este tipo.</string>
     <string name="mobile_refusal_message_gone">Este mensaje ya no existe.</string>
     <string name="mobile_refusal_message_locked">Este mensaje ya no se puede cambiar.</string>
     <string name="mobile_refusal_not_sent">Este mensaje no se ha enviado.</string>
     <string name="mobile_refusal_other">El servidor lo rechazó.</string>
     <string name="mobile_refusal_room_not_writable">No puedes escribir en esta sala.</string>
     <string name="mobile_refusal_threads_off">Los hilos están desactivados en este servidor.</string>
+    <string name="mobile_refusal_too_many_uploads">Hay demasiados archivos esperando para enviarse.</string>
     <string name="mobile_refusal_unknown_emoji">Este emoji no está disponible en este servidor.</string>
     <string name="mobile_room_add_this_reaction">Añadir esta reacción</string>
     <string name="mobile_room_closed_gone">La sala ya no está disponible: se eliminó o ya no eres miembro.</string>
@@ -200,6 +224,11 @@
     <string name="mobile_room_mark_thread">Mensajes no leídos en hilos</string>
     <string name="mobile_room_mark_unread">Mensajes no leídos</string>
     <string name="mobile_rooms_view_title">Vista de la lista de salas</string>
+    <string name="mobile_send_files_only_first">Como máximo %1$s archivos a la vez: los demás no se tomaron.</string>
+    <string name="mobile_send_files_preparing">Preparando…</string>
+    <string name="mobile_send_files_read_failed">No se pudo leer este archivo.</string>
+    <string name="mobile_send_files_remove">Quitar %1$s</string>
+    <string name="mobile_send_files_title">Enviar archivos</string>
     <string name="mobile_settings_read_rule">Marcar las salas como leídas</string>
     <string name="mobile_settings_read_rule_on_open">Al abrirlas</string>
     <string name="mobile_settings_read_rule_on_seen">Cuando haya visto el primer mensaje no leído (como en Rocket.Chat)</string>
@@ -209,6 +238,14 @@
     <string name="mobile_thread_closed_gone">Este hilo ya no existe.</string>
     <string name="mobile_thread_follow_bell">Seguimiento del hilo</string>
     <string name="mobile_thread_list_failed">No se pudieron cargar los hilos</string>
+    <string name="mobile_uploads_cancel">Cancelar el envío de %1$s</string>
+    <string name="mobile_uploads_progress">Enviando: %1$s%%</string>
+    <string name="mobile_uploads_title">Archivos en envío</string>
+    <string name="mobile_uploads_waiting">Esperando para enviarse</string>
+    <string name="mobile_video_unplayable">Este vídeo no se puede reproducir aquí; ábrelo con otra aplicación.</string>
+    <string name="mobile_viewer_not_a_picture">Este archivo no se puede mostrar aquí.</string>
+    <string name="mobile_viewer_toggle_bar">Mostrar u ocultar los controles</string>
+    <string name="mobile_viewer_zoom">Acercar o alejar</string>
     <string name="preview_attachment">Adjunto</string>
     <string name="preview_audio">Audio</string>
     <string name="preview_author">%1$s: %2$s</string>
@@ -266,6 +303,10 @@
         <item quantity="many">Los mensajes pueden tener como máximo %1$d caracteres.</item>
         <item quantity="other">Los mensajes pueden tener como máximo %1$d caracteres.</item>
     </plurals>
+    <string name="room_composer_upload_disabled">La subida de archivos está desactivada aquí.</string>
+    <string name="room_composer_upload_empty">El archivo está vacío.</string>
+    <string name="room_composer_upload_message_hint">Mensaje opcional con el archivo</string>
+    <string name="room_composer_upload_too_large">El archivo es demasiado grande (máximo %1$s).</string>
     <string name="room_header_threads">Hilos</string>
     <string name="room_panel_all">Todos</string>
     <string name="room_panel_encrypted">Cifrada</string>
@@ -302,11 +343,16 @@
         <item quantity="many">%1$d adjuntos más no se muestran.</item>
         <item quantity="other">%1$d adjuntos más no se muestran.</item>
     </plurals>
+    <string name="room_render_download">Descargar</string>
+    <string name="room_render_download_failed">Error en la descarga: %1$s</string>
+    <string name="room_render_downloading">Descargando %1$s de %2$s</string>
     <string name="room_render_edited">(editado)</string>
     <string name="room_render_file">Archivo</string>
     <string name="room_render_file_removed">Archivo eliminado</string>
     <string name="room_render_jump_to_message">Ir al mensaje</string>
+    <string name="room_render_open_file">Abrir archivo</string>
     <string name="room_render_part_hidden">Parte de este mensaje es demasiado grande para mostrarla.</string>
+    <string name="room_render_play">Reproducir</string>
     <string name="room_render_role_leader">líder</string>
     <string name="room_render_role_moderator">moderador</string>
     <string name="room_render_role_owner">propietario</string>
@@ -389,6 +435,10 @@
     <string name="room_timeline_delete_failed">No se pudo eliminar el mensaje</string>
     <string name="room_timeline_delete_title">¿Eliminar el mensaje?</string>
     <string name="room_timeline_discard">Descartar</string>
+    <string name="room_timeline_dl_error_disk">No se pudo escribir el archivo</string>
+    <string name="room_timeline_dl_error_disk_full">No hay suficiente espacio en disco</string>
+    <string name="room_timeline_dl_error_network">Error de red</string>
+    <string name="room_timeline_dl_error_permission">Sin permiso para escribir el archivo</string>
     <string name="room_timeline_empty_title">Aún no hay mensajes</string>
     <string name="room_timeline_history_failed">No se pudieron cargar los mensajes anteriores.</string>
     <string name="room_timeline_in_thread">Respondió en un hilo</string>
@@ -403,6 +453,8 @@
     <string name="room_timeline_more">Más</string>
     <string name="room_timeline_new_messages">Mensajes nuevos: %1$s</string>
     <string name="room_timeline_not_sent">Mensaje no enviado</string>
+    <string name="room_timeline_open_failed">No se pudo abrir el archivo</string>
+    <string name="room_timeline_open_in_viewer">Abrir en el visor de imágenes</string>
     <string name="room_timeline_rc_thread_dot_all">Mencionar a todos</string>
     <string name="room_timeline_rc_thread_dot_mention">Te menciona</string>
     <string name="room_timeline_rc_thread_dot_unread">No leído</string>
@@ -422,6 +474,7 @@
         <item quantity="many">%1$d mensajes sin leer</item>
         <item quantity="other">%1$d mensajes sin leer</item>
     </plurals>
+    <string name="room_timeline_unsupported_media">Este tipo de archivo no se puede reproducir aquí; guárdalo</string>
     <string name="room_timeline_yesterday">Ayer</string>
     <string name="search_clear">Borrar</string>
     <string name="settings_group_by_type">Agrupar por tipo</string>

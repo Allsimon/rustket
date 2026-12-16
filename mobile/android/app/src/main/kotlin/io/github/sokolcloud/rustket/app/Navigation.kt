@@ -54,6 +54,12 @@ data class NavState(
      * open: [ScreenRules.normal]). Not saved: after a process death the account screen shows.
      */
     val notices: String? = null,
+    /**
+     * A picture or video on its own screen, over the room or thread it was opened from (only
+     * while that is on screen: [ScreenRules.normal]). Not saved: after a process death the room
+     * (or thread) shows.
+     */
+    val media: OpenMedia? = null,
 )
 
 /**
@@ -132,6 +138,12 @@ sealed interface Screen {
     /** The app's third-party notices, over the account screen. */
     data class Notices(val serverId: String) : Screen
 
+    /** A picture full screen, over its room or thread. */
+    data class Viewer(val media: OpenMedia) : Screen
+
+    /** A video's player, over its room or thread. */
+    data class Video(val media: OpenMedia) : Screen
+
     data class Failed(val serverId: String, val error: ErrorInfo) : Screen
 
     data object Diagnostics : Screen
@@ -145,8 +157,23 @@ object ScreenRules {
     fun normal(nav: NavState): NavState {
         var n = if (nav.thread == null || nav.thread.room == nav.room) nav else nav.copy(thread = null)
         if (n.threadList != null && n.threadList.room != n.room) n = n.copy(threadList = null)
+        if (n.media != null && !mediaOver(n, n.media)) n = n.copy(media = null)
         return if (n.notices == null || n.notices == n.accountScreen) n else n.copy(notices = null)
     }
+
+    /**
+     * Whether [media] is over the screen [nav] shows: its room with its thread, or its room
+     * alone (no thread, no thread list in front), with no account screen over it.
+     */
+    private fun mediaOver(nav: NavState, media: OpenMedia): Boolean =
+        nav.room == media.room &&
+            nav.accountScreen == null &&
+            nav.thread == media.thread &&
+            (media.thread != null || nav.threadList == null)
+
+    /** [nav] with [media] over its room or thread, while that is on screen. */
+    fun openMedia(nav: NavState, media: OpenMedia): NavState =
+        if (nav.media == null && mediaOver(nav, media)) nav.copy(media = media) else nav
 
     /** The thread [nav] holds open (over its room), null when none. */
     fun thread(nav: NavState): OpenThread? = normal(nav).thread
@@ -208,6 +235,10 @@ object ScreenRules {
             is AccountPhase.SignedOut -> Screen.Login(id)
             AccountPhase.SignedIn, AccountPhase.Suspended -> when {
                 nav.accountScreen == id -> if (nav.notices == id) Screen.Notices(id) else Screen.Account(id)
+                nav.room?.serverId == id && nav.media != null && mediaOver(nav, nav.media) -> when (nav.media.kind) {
+                    MediaKind.PICTURE -> Screen.Viewer(nav.media)
+                    MediaKind.VIDEO -> Screen.Video(nav.media)
+                }
                 nav.room?.serverId == id -> nav.thread?.takeIf { it.room == nav.room }
                     ?.let { Screen.Thread(id, it.rid, it.id, it.tmid) }
                     ?: nav.threadList?.takeIf { it.room == nav.room }?.let { Screen.ThreadList(id, it.rid) }
@@ -232,6 +263,7 @@ object ScreenRules {
         is Screen.ThreadList -> nav.copy(threadList = null, thread = null)
         is Screen.Account -> nav.copy(accountScreen = null, notices = null)
         is Screen.Notices -> nav.copy(notices = null)
+        is Screen.Viewer, is Screen.Video -> nav.copy(media = null)
         // The account's own screens and the start: back leaves the app, as from a home screen.
         Screen.Starting, is Screen.StartFailed, is Screen.Restoring, is Screen.WaitingForSecrets,
         is Screen.Login, is Screen.Home, is Screen.Failed,

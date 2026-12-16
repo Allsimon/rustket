@@ -156,9 +156,27 @@ directory, i.e. `sdk.dir` or `ANDROID_HOME` and `ndkVersion`, unless it is alrea
   the notes on what the core cut),
   `RoomReadingTest` (rows on screen and their reports, paging, staying in place, the unread bar, the
   jump), `RoomSessionTest` (the open room over a fake handle: visibility, detaching once, sending,
-  retry and discard, mark read, the jump, a new epoch, the core's draft), `AttachmentsTest` (each
+  retry and discard, mark read, the jump, a new epoch, the core's draft, the uploads beside the timeline), `AttachmentsTest` (each
   attachment kind to what is drawn, with missing fields, the nesting, a picture's place, sizes, the
-  bounds of a row's texts), `RoomReplyTest` (the quote bar's state, what a send passes on, each refusal's
+  bounds of a row's texts, a file's address), `DownloadsTest` (one request per address for two
+  askers, progress from another thread, cancel and its late progress, a failure kept until asked
+  again, the errors' sentences, sign-out, a file the facade removed), `MediaRulesTest` (what a
+  tap on each attachment kind does in each state, the type handed to another app, the viewer's
+  decode rules and sampling, a decoder that fails or runs out of memory, a decode freed after its
+  screen was left, the viewer's download caps, a picture shown as a file, the addresses the app
+  reads, what happens to a save's document, its zoom arithmetic, the viewer's and player's place in the
+  navigation, when a sound's screen is left for good), `AudioControllerTest` (the player's
+  states through a fake: download first, play, pause, seek, another sound, the screen left, a
+  failed download, a file that does not play, the audio focus, its loss given back and a play on
+  after it), `UploadsTest` (a picked item's
+  name, type and size limit known and unknown, a lying size and an endless stream, a failed or
+  stopped copy, names that try to leave their directory, the start sweep, when a staged copy is
+  deleted, the strip from an uploads list, the attach button by header state, the text's
+  refusals), `SendSheetTest` (staging in order and at most ten, refused and unreadable items with
+  their names, a provider that throws a runtime exception,
+  remove, send in order with the text on the first file, a refusal kept, a refusal of the text, the
+  sheet ending during a send, a copy deleted when its row leaves a room's list, the strip's
+  buttons), `RoomReplyTest` (the quote bar's state, what a send passes on, each refusal's
   sentence, a tap on a quote), `MessageActionsTest` (the menu from an action list, its wait and
   `MessageGone`, a chip's tap, the quick row and the picker, who reacted, the editing state and each
   outcome of a save, the draft and reply kept aside, the leave question, delete, the link and the
@@ -226,13 +244,132 @@ the list comes into view. The list stays open under a thread opened from it, kee
 and comes back with its pill and search text after a process death. Not there yet: a
 notification that opens a thread.
 
+## Pictures and files
+
+Files come through `Account.download` (`docs/mobile.md`, Downloads): the facade writes them into
+`<cacheDir>/rustket/downloads/…` and answers the path and the server's `content_type`; the app
+never writes there, never keeps a path (it asks again; the same call answers from the disk), and
+hands a file to another app only through its `FileProvider` (authority `<applicationId>.files`,
+not exported, paths limited to `rustket/downloads` and `rustket/outgoing` in
+`res/xml/file_paths.xml`): a `content://` address with a read grant for the one receiver, never a
+`file://` address or a write grant.
+
+- `app/Downloads` (one per account, owned by `AppCore`, so it outlives a rotation): one download
+  per address whoever asks, its state as a flow (idle, running with `done`/`total`, done with the
+  file, failed with the error's sentence: `DownloadErrors`), cancel, a failure tried again only
+  on a tap; everything dropped at sign-out and when the account is removed. The facade's progress
+  calls arrive on its callback thread and only set the flow's value, and only for the download
+  that is current. `ui/Files` (`rememberFileActor`) runs a file's action once its download is
+  done (kept across a rotation).
+- A message's picture: a tap (also while it loads) opens the viewer (`Screen.Viewer`,
+  `NavState.media` over the room or thread; `ui/ViewerScreen`); a failed one is tried again on a
+  tap; a picture shown as a file in its place (an SVG, a type the app does not decode) acts as a
+  file card: a tap downloads it and opens it with another app, its three-dot button has Save to
+  phone, Share and "Open with" (`PictureTap.FILE`, `FileMenu`); it is never decoded by the app.
+  The viewer shows the timeline's thumbnail at once and replaces it with the original once
+  `download(full_url, name, 64 MiB)` is done and decoded, with progress meanwhile and a failure
+  with a retry; its Save, Share and "Open with" download the original without that cap
+  (`ViewerRules.cap`: the cap is for decoding only). Decoding (`ViewerRules.decode`) goes by the
+  download's `content_type` with `PictureRoutes`' rules (SVG and non-images are never decoded:
+  the file's actions instead), then by the bounds read first (`inJustDecodeBounds`: over
+  10 000 px a side or 100 million pixels is not decoded), sampled down by powers of two so that
+  neither side passes 4096 px. GIF and WebP play through `ImageDecoder` from API 28, still below.
+  A decode that runs out of memory (here, in the send sheet's small pictures and in the
+  timeline's loader) shows the file instead and never ends the process; the file is read through
+  a stream, so a file that went is the app's own sentence with a new download, never a platform
+  log line with its path; a decode that ends after its screen was left is recycled
+  (`Decoding.keepOrFree`). Pinch zoom up to 8×, pan inside the edges, a double tap between
+  fitted and 2.5× (`ZoomRules`); a tap hides and shows the bar (name, Save, Share, "Open with");
+  the status-bar and navigation-bar icons are light over the black screen (the video's too) and
+  given back as they were on leaving; Back closes it; the bitmap is freed when it is left. Not
+  restored after a process death (the room is).
+- A file card (`ui/FileCards`): a tap downloads it (a ring with the progress; a tap cancels) and
+  opens it: `ACTION_VIEW` with the type `FileTypes.forOtherApp` gives (the download's
+  `content_type`, else the extension's from `MimeTypeMap`, else `application/octet-stream`); the
+  system picks or asks; with no app at all the app says so and offers Save. A second tap on a
+  downloaded file opens it without a request. A long press is the message's, as anywhere else on
+  the row (its menu: reply, react, delete), also for TalkBack; the file's own menu is on the
+  three-dot button: "Save to phone" (the system's create-document picker, then a copy off the
+  main thread; when there is nothing to copy into the document it made, after a process death or
+  a download that went, or the copy fails, the document is deleted and the user told; a file
+  the user chose to overwrite that nothing was written into is left as it was, and an overwrite
+  cuts the old file first: `SaveRules`),
+  "Share" (an `ACTION_SEND` chooser), "Open with" (a chooser); the viewer and the player have the
+  same three. `TapRules` decides what a tap does.
+- A sound (`FileMedia.Audio`): the card is a player (play and pause, a seek bar at least 48 dp
+  high, position and length), of one size in every state: the seek row is drawn, disabled, before
+  the sound is ready, and a failure takes its place. `app/Audio` (`AudioController`, behind `SoundEngine` and `AudioFocus`; the platform's
+  `MediaPlayer` and `AudioManager` in `Sound.kt`): the first play downloads the file, then plays
+  it from the disk; one sound at a time; the audio focus is asked for and given back, its loss
+  (for good or for a while) pauses and gives the request back, a regain plays nothing by itself
+  (the user taps), and a new request first gives back an older one; it stops when its room or thread screen is left for good (`MediaPlace.kept`), when the
+  app goes to the background and at sign-out. A file the platform cannot play says so and keeps
+  the file's menu.
+- A video (`FileMedia.Video`): the card shows a play mark, the name and the size; a tap downloads
+  it and opens `Screen.Video` (`ui/VideoScreen`: a `VideoView` with the platform's controls, the
+  file's three actions in its bar, the position kept across a rotation; Back closes and stops
+  it; the video fitted to the screen with its aspect kept, in both orientations). A file the
+  platform cannot play says so and offers "Open with"; a file that went offers a new download.
+
+Sending (`app/Uploads`, `app/SendSheet`, `ui/SendFiles`):
+
+- The attach button (left of the composer's field, in a room and a thread) shows only while the
+  header's `upload` is `Allowed`, the user may write and no message is being edited
+  (`AttachRules`). It opens a sheet: "Photos and videos" (the system's photo picker, at most 10),
+  "Camera" (`TakePicture` into a new file of the outgoing directory through the provider; no
+  camera permission is declared or asked), "Files" (`OpenMultipleDocuments`, any type, the first
+  10 taken). The pickers are registered with the screen, so an answer after a rotation finds them.
+- Staging (`Staging`): each picked item is copied off the main thread into
+  `<cacheDir>/rustket/outgoing/<random>/<name>`. Only `content://` addresses of other apps are
+  read (never `file://`, never the app's own provider, also not as `content://0@<authority>`:
+  `PickedRules`, by host). What the provider says is not trusted: the
+  name is its last part without control or direction characters, at most 200 bytes with its
+  extension (a missing one comes from the type: "image.jpg"), checked to stay in its directory;
+  the type is passed on only when well formed (else the facade goes by the extension). A size
+  known to be over `RoomHeader.upload_max_bytes` is refused before the copy; the copy writes at
+  most the limit (2 GiB without one) and is stopped and removed one byte past it, so a size that
+  lies or a stream that never ends writes nothing more; both say the limit in the user's units.
+  A provider that fails, a runtime exception included, fails only its item ("This file could not
+  be read."). An item refused before or during its copy keeps its name in the sheet ("Preparing…"
+  only while it is copied without one, a neutral "File" when none is known).
+- The "Send files" sheet (`SendSheet`, kept by the room's session, so a rotation keeps its files
+  and text; full height): each file with a small picture (a raster image decoded sampled down,
+  never an SVG) or its kind's mark, its name, size and remove button; one message field, whose
+  text goes with the first file the facade takes (there is no "Also send to channel" for
+  files); Send calls `send_file` once per file, in order, one at a time. A refused file stays
+  with its sentence and the others go; a refusal of the text (too long, a slash command) stops
+  there with the text kept; the sheet closes once every file went. Not closed while a send is
+  under way; after a process death it is gone (its copies are swept, below).
+- The uploads strip above the composer and its bars (a bounded place that scrolls), also where the
+  user may not write now: per `UploadRow` its name, a progress bar (turning while `Waiting`) and
+  Cancel; a failed one its sentence with Retry and Discard. It draws what `on_uploads` says and
+  changes nothing before (`UploadStrip`).
+- The copies (`StagedFiles`, one per account in `AppCore`): a copy the facade took is deleted once
+  its row has left the list of its room or thread (sent, cancelled, discarded, or gone with the
+  room) and never before (a retry reads it again): a list from a handle opened after the send is
+  complete, a copy sent through the open handle goes only after a list held it and a later one does
+  not. All of an account's copies go at a sign-out and when it is removed; a copy removed from the
+  sheet, or left in it when its screen is left, at once. At start, once the accounts are restored,
+  the outgoing directories no upload lists that are older than a day are removed (a file that
+  finished while its room was not open stays until then, or until that room opens again).
+- `AccountNotice.UploadFailed` (a file failed while its room was not open) shows "A file was not
+  sent." with "Show", which opens the room (or the thread over it), where the failed row waits.
+
+Not there yet: sharing into Rustket from another app, uploads that go on after the system stops
+the app (a foreground service), end-to-end encrypted files, pictures of other hosts (link
+previews, integration cards: not loaded, the owner's decision), a pager through a room's
+pictures, recording a voice message. Audio and video are downloaded whole before they play, and
+the app strips no EXIF (the server's setting does).
+
 ## App structure
 
 - `RustketApp` calls `NativeBridge.initTls(applicationContext)` (plain JNI, needed by
   rustls-platform-verifier before any TLS), routes Rust logs to logcat (`AndroidLogSink`:
   Debug in debug builds, Info in release), and creates the process-wide `Rustket` with
-  `KeystoreSecretStore` and the directories `files/config`, `files/data` and
-  `no_backup/cache`.
+  `KeystoreSecretStore` and the directories `files/config`, `files/data` and `cache/rustket`
+  (the system's cache: it may clear it, Settings counts it as cache, and the file provider
+  serves the downloads and the copies of files being sent, `rustket/outgoing`, from it; the
+  `no_backup/cache` of earlier builds is removed at start).
 - `KeystoreSecretStore`: one AES-256-GCM AndroidKeyStore key (StrongBox when available, no
   user authentication), entries in the private SharedPreferences file `rustket_secrets`.
   Backups are off: the key never leaves the device.
@@ -279,9 +416,10 @@ notification that opens a thread.
   attachments to a model with bounded texts (`app/Attachments`: `MessageModels`, kept per row
   revision). Attachments (`ui/Attachments`): a picture in a place reserved from its claimed size
   (`ImageBox`, as the desktop's `fit_size`), so nothing moves when it arrives; an SVG, a non-image
-  answer or one Android cannot decode shows as a file in that place, a failed download says so and
+  answer or one Android cannot decode (or runs out of memory) shows as a file in that place, a failed download says so and
   a tap retries (an answer that cannot be shown, too large for the facade or not a picture, shows
-  the file there instead, without a retry); a file card with its kind's mark, name, size in the user's units and extension; a
+  the file there instead, without a retry), and a tap on a picture opens the viewer (Pictures and
+  files); a file card with its kind's mark, name, size in the user's units and extension; a
   quote with author, time, text and its own attachments, tappable (to the quoted message) only when
   that message is a row of the open timeline; an integration's card and a link preview with their link through the safe path; a
   removed file as one quiet line. Reactions show custom emoji as pictures (an empty place of the

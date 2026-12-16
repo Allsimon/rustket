@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What the provider io.github.sokolcloud.rustket.files may hand out: only the core's downloads
+     (<cacheDir>/rustket/downloads, the facade's download directory) and the app's copies of
+     files being sent (<cacheDir>/rustket/outgoing). Nothing wider. -->
+<paths>
+    <cache-path name="downloads" path="rustket/downloads/" />
+    <cache-path name="outgoing" path="rustket/outgoing/" />
+</paths>

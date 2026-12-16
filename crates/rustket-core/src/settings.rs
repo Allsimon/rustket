@@ -161,6 +161,11 @@ impl Settings {
     pub fn file_upload_enabled(&self) -> bool {
         self.bool_or("FileUpload_Enabled", true)
     }
+    /// Uploads into direct messages (`FileUpload_Enabled_Direct`, on by
+    /// default as in Rocket.Chat).
+    pub fn file_upload_direct_enabled(&self) -> bool {
+        self.bool_or("FileUpload_Enabled_Direct", true)
+    }
     /// Bytes; `None` or negative = unlimited. Rocket.Chat's default (100 MiB)
     /// applies when the setting is missing.
     pub fn file_upload_max_size(&self) -> Option<u64> {

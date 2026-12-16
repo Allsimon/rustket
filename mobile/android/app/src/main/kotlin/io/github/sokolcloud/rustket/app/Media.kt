@@ -1,0 +1,357 @@
+package io.github.sokolcloud.rustket.app
+
+import java.io.FileNotFoundException
+import java.io.IOException
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.cancellation.CancellationException
+import kotlin.math.max
+import kotlin.math.min
+import kotlinx.coroutines.withContext
+
+/** What a media screen shows. */
+enum class MediaKind { PICTURE, VIDEO }
+
+/**
+ * A picture or a video on its own screen, over the room or thread it was opened from ([room],
+ * [thread]): [url] is the file's address (a picture's `full_url`), [name] its shown name;
+ * a picture's [thumb] and [box] are the timeline's, shown at once. Not kept across a process
+ * death (the room is).
+ */
+data class OpenMedia(
+    val room: OpenRoom,
+    val thread: OpenThread?,
+    val kind: MediaKind,
+    val url: String,
+    val name: String?,
+    val thumb: String? = null,
+    val box: ImageBox? = null,
+) {
+    val serverId: String get() = room.serverId
+
+    override fun toString(): String = "OpenMedia(kind=$kind)"
+}
+
+/** A file of account [serverId] at download address [url], shown as [name]. */
+data class FileRef(val serverId: String, val url: String, val name: String?) {
+    override fun toString(): String = "FileRef"
+}
+
+/** What the user does with a downloaded file (the card's menu, the viewer's and player's bars). */
+enum class FileAction { OPEN, OPEN_WITH, SAVE, SHARE }
+
+/** Where a picture, file or sound was tapped: the room screen, or a thread screen over it. */
+data class MediaPlace(val room: OpenRoom, val thread: OpenThread?) {
+    /** Whether this place is still on screen, or under what is ([nav]): a room or thread not left for good. */
+    fun kept(nav: NavState): Boolean = nav.room == room && (thread == null || ScreenRules.thread(nav) == thread)
+}
+
+/** The type handed to another app with a file: never a text of the message. */
+object FileTypes {
+    const val OCTET = "application/octet-stream"
+
+    private val TYPE = Regex("^[a-z0-9][a-z0-9!#$&^_.+-]{0,62}/[a-z0-9][a-z0-9!#$&^_.+-]{0,62}$")
+
+    /**
+     * The download's [contentType]; when that is missing or [OCTET], the type [byExtension]
+     * (the platform's `MimeTypeMap`) gives for [name]'s extension; else [OCTET].
+     */
+    fun forOtherApp(contentType: String?, name: String?, byExtension: (String) -> String?): String {
+        contentType?.lowercase(Locale.ROOT)?.takeIf { it != OCTET && TYPE.matches(it) }?.let { return it }
+        val ext = extension(name) ?: return OCTET
+        return byExtension(ext)?.lowercase(Locale.ROOT)?.takeIf { TYPE.matches(it) } ?: OCTET
+    }
+
+    /** [name]'s extension in lower case, as `MimeTypeMap` takes it; null without a short one. */
+    fun extension(name: String?): String? {
+        val dot = name?.lastIndexOf('.') ?: return null
+        if (dot <= 0 || dot == name.length - 1) return null
+        return name.substring(dot + 1).takeIf { e -> e.length <= 16 && e.all { it.isLetterOrDigit() } }?.lowercase(Locale.ROOT)
+    }
+}
+
+/** What a tap on a file card does. */
+enum class CardTap {
+    /** Nothing: the card has no address. */
+    NONE,
+
+    /** Download it, then open it (a video: on its screen). */
+    DOWNLOAD,
+
+    /** Stop the download that runs. */
+    CANCEL,
+
+    /** Open the downloaded file in another app. */
+    OPEN_FILE,
+
+    /** Show the downloaded video on its screen. */
+    OPEN_VIDEO,
+
+    /** Play or pause the sound (the player downloads it first). */
+    AUDIO,
+}
+
+/** How a message's picture is drawn in its place. */
+enum class PictureShown { LOADING, BITMAP, FILE, FAILED }
+
+/** What a tap on a message's picture does. */
+enum class PictureTap {
+    VIEWER,
+    RETRY,
+    NONE,
+
+    /** A picture shown as a file in its place: what a tap on a file card does ([TapRules.card]). */
+    FILE,
+}
+
+/** The file menu (the three-dot button) of a file card and of a picture shown as a file. */
+object FileMenu {
+    val actions: List<FileAction> = listOf(FileAction.SAVE, FileAction.SHARE, FileAction.OPEN_WITH)
+}
+
+object TapRules {
+    /**
+     * A file card of [kind] with download address [url] (null: none), its download [state];
+     * [fileThere]: a done download's file is still on the disk.
+     */
+    fun card(kind: FileKind, url: String?, state: DownloadState, fileThere: Boolean): CardTap = when {
+        url == null -> CardTap.NONE
+        kind == FileKind.AUDIO -> CardTap.AUDIO
+        state is DownloadState.Running -> CardTap.CANCEL
+        state is DownloadState.Done && fileThere -> if (kind == FileKind.VIDEO) CardTap.OPEN_VIDEO else CardTap.OPEN_FILE
+        else -> CardTap.DOWNLOAD
+    }
+
+    /**
+     * A message's picture: loading or shown opens the viewer; a failed one is tried again (as
+     * before); one shown as a file in its place (an SVG, not an image) is a file card: a tap
+     * downloads it and opens it with another app, never decoded by this app.
+     */
+    fun picture(shown: PictureShown, hasOriginal: Boolean): PictureTap = when (shown) {
+        PictureShown.LOADING, PictureShown.BITMAP -> if (hasOriginal) PictureTap.VIEWER else PictureTap.NONE
+        PictureShown.FAILED -> PictureTap.RETRY
+        PictureShown.FILE -> PictureTap.FILE
+    }
+
+    /** A pending "open when downloaded" is carried out once the download is done. */
+    fun openWhenDone(pending: Boolean, state: DownloadState): Boolean = pending && state is DownloadState.Done
+}
+
+/** How the viewer treats a downloaded file, by its content type and then its bounds. */
+sealed interface ViewerDecode {
+    /** Not a raster picture (an SVG, a document, a picture too large): the file's actions instead. */
+    data object FileActions : ViewerDecode
+
+    /** Decode it with [sample] as `inSampleSize`; [animated]: try the animated decoder first (API 28+). */
+    data class Decode(val sample: Int, val animated: Boolean) : ViewerDecode
+}
+
+object ViewerRules {
+    /** The longest side the viewer decodes to. */
+    const val MAX_DECODED = 4096
+
+    /** A picture claiming more pixels is not decoded. */
+    const val MAX_PIXELS = 100_000_000L
+
+    /** The original the viewer downloads to decode is at most this large. */
+    const val MAX_BYTES = 64L shl 20
+
+    /**
+     * The most a download of the viewer may bring: [MAX_BYTES] for the one it decodes ([action]
+     * null); none for Save, Share and "Open with", which want the original whatever its size.
+     */
+    fun cap(action: FileAction?): Long? = if (action == null) MAX_BYTES else null
+
+    /**
+     * [contentType]'s file decoded for the viewer through [decoder]: by its type first (never an
+     * SVG, never what is not a picture), then by its bounds ([plan]). One the decoder cannot
+     * read, too large, or that runs out of memory is [fileOnly] (its actions); a file no longer
+     * on the disk is [gone]. Nothing of it ends the process.
+     */
+    fun <T : Any> decode(contentType: String?, decoder: ViewerDecoder<T>, fileOnly: T, gone: T): T {
+        if (!decodable(contentType)) return fileOnly
+        return try {
+            if (!decoder.exists()) return gone
+            val (w, h) = decoder.bounds() ?: return fileOnly
+            val plan = plan(contentType, w, h) as? ViewerDecode.Decode ?: return fileOnly
+            decoder.decode(plan) ?: fileOnly
+        } catch (_: FileNotFoundException) {
+            gone
+        } catch (_: IOException) {
+            fileOnly
+        } catch (_: OutOfMemoryError) {
+            fileOnly
+        }
+    }
+
+    /** Whether a [contentType] may go to a decoder at all ([PictureRoutes]: never an SVG, never a non-image). */
+    fun decodable(contentType: String?): Boolean = PictureRoutes.of(contentType) == PictureRoute.RASTER
+
+    /** Types that may move: played where the platform can, still below. */
+    fun animated(contentType: String?): Boolean = contentType == "image/gif" || contentType == "image/webp"
+
+    /**
+     * What to do with a picture of [contentType] whose header claims [width]×[height] (from
+     * `inJustDecodeBounds`): a side over [PictureRoutes.MAX_SIDE], more than [MAX_PIXELS] or no
+     * size at all is not decoded; otherwise sampled down by powers of two until neither side
+     * passes [MAX_DECODED].
+     */
+    fun plan(contentType: String?, width: Int, height: Int): ViewerDecode {
+        if (!decodable(contentType)) return ViewerDecode.FileActions
+        if (width <= 0 || height <= 0) return ViewerDecode.FileActions
+        if (width > PictureRoutes.MAX_SIDE || height > PictureRoutes.MAX_SIDE) return ViewerDecode.FileActions
+        if (width.toLong() * height > MAX_PIXELS) return ViewerDecode.FileActions
+        return ViewerDecode.Decode(sample(width, height), animated(contentType))
+    }
+
+    /** The smallest power of two that brings both sides (rounded up, as decoders do) to [MAX_DECODED] or less. */
+    fun sample(width: Int, height: Int): Int {
+        var s = 1
+        while ((max(width, height) + s - 1) / s > MAX_DECODED) s *= 2
+        return s
+    }
+}
+
+/** The platform's decoder of one downloaded file for [ViewerRules.decode] (a fake in tests). */
+interface ViewerDecoder<T : Any> {
+    /** Whether the file is still on the disk. */
+    fun exists(): Boolean
+
+    /** Its width and height from the header, without decoding it; null when unreadable. */
+    fun bounds(): Pair<Int, Int>?
+
+    /** The picture decoded as [plan] says; null when it cannot be. */
+    fun decode(plan: ViewerDecode.Decode): T?
+}
+
+object Decoding {
+    /**
+     * [decode] run on [context] (a blocking decode): its result is returned, or, when the caller
+     * was cancelled meanwhile (the screen left), handed to [free] (a bitmap recycled) instead of
+     * being dropped to the garbage collector.
+     */
+    suspend fun <T : Any> keepOrFree(context: CoroutineContext, free: (T) -> Unit, decode: () -> T): T {
+        val made = AtomicReference<T?>(null)
+        try {
+            return withContext(context) { decode().also { made.set(it) } }
+        } catch (e: CancellationException) {
+            made.getAndSet(null)?.let(free)
+            throw e
+        }
+    }
+}
+
+/** What happens to the document the system's "create document" screen made for a "Save to phone". */
+enum class SaveStep {
+    /** No document (the user cancelled), or the copy went through: nothing more. */
+    NONE,
+
+    /** Copy the downloaded file into it. */
+    COPY,
+
+    /** Delete the document and say the file could not be saved: never an empty file left without a word. */
+    DISCARD,
+}
+
+object SaveRules {
+    /**
+     * The screen answered: [target] whether it made a document; [pending] whether this process
+     * still knows which file to copy (a process death forgets it); [fileThere] whether that
+     * file is still downloaded and on the disk.
+     */
+    fun answer(target: Boolean, pending: Boolean, fileThere: Boolean): SaveStep = when {
+        !target -> SaveStep.NONE
+        pending && fileThere -> SaveStep.COPY
+        else -> SaveStep.DISCARD
+    }
+
+    /** After the copy: one that failed (halfway, too) leaves no partial document. */
+    fun afterCopy(copied: Boolean): SaveStep = if (copied) SaveStep.NONE else SaveStep.DISCARD
+
+    /**
+     * Whether a document that is not kept is deleted: one the copy opened ([written]: cut or
+     * half written) and one that is [empty] (the picker just made it). A file the user chose to
+     * overwrite that nothing was written into stays as it was.
+     */
+    fun deletes(written: Boolean, empty: Boolean): Boolean = written || empty
+}
+
+/** Which picked addresses the app reads. */
+object PickedRules {
+    /**
+     * Only a `content://` address of another app: not a `file://` one, nor one of the app's own
+     * provider [own] (which could name its private files), also when its authority carries a
+     * user id (`content://0@<own>/…`: the resolver strips it). Compared by host, case ignored.
+     */
+    fun readable(scheme: String?, authority: String?, own: String): Boolean {
+        if (scheme != "content") return false
+        val host = authority?.substringAfterLast('@')?.substringBefore(':') ?: return false
+        return host.isNotEmpty() && !host.equals(own, ignoreCase = true)
+    }
+}
+
+/**
+ * A zoom of the viewer: [scale] times the fitted size, moved by [x], [y] (pixels, from the
+ * centre, as a graphics layer's translation with its origin at the centre).
+ */
+data class Zoom(val scale: Float = 1f, val x: Float = 0f, val y: Float = 0f) {
+    val zoomed: Boolean get() = scale > 1.001f
+}
+
+/** The viewer's zoom arithmetic: pinch from the fitted size up to [MAX]×, a double tap to [DOUBLE]×, the pan inside the edges. */
+object ZoomRules {
+    const val MAX = 8f
+    const val DOUBLE = 2.5f
+
+    /** The picture of [w]×[h] fitted into a box of [boxW]×[boxH] (never grown past the box), as width and height. */
+    fun fitted(w: Float, h: Float, boxW: Float, boxH: Float): Pair<Float, Float> {
+        if (w <= 0f || h <= 0f || boxW <= 0f || boxH <= 0f) return 0f to 0f
+        val s = min(boxW / w, boxH / h)
+        return w * s to h * s
+    }
+
+    /** The furthest a picture of fitted size [fitW]×[fitH] at [scale] may move from the centre, per axis. */
+    fun limits(scale: Float, fitW: Float, fitH: Float, boxW: Float, boxH: Float): Pair<Float, Float> =
+        max(0f, (fitW * scale - boxW) / 2f) to max(0f, (fitH * scale - boxH) / 2f)
+
+    /** [z] moved back inside the edges: no empty band beside a picture wider than the box, a smaller one centred. */
+    fun clamp(z: Zoom, fitW: Float, fitH: Float, boxW: Float, boxH: Float): Zoom {
+        val (lx, ly) = limits(z.scale, fitW, fitH, boxW, boxH)
+        // + 0f: no negative zero.
+        return z.copy(x = z.x.coerceIn(-lx, lx) + 0f, y = z.y.coerceIn(-ly, ly) + 0f)
+    }
+
+    /**
+     * A pinch and pan: [factor] around the fingers' centre ([cx], [cy], in the box's pixels from
+     * its top left), then moved by [panX], [panY]; the scale stays within 1 and [MAX] and the
+     * picture inside its edges.
+     */
+    fun gesture(
+        z: Zoom,
+        factor: Float,
+        panX: Float,
+        panY: Float,
+        cx: Float,
+        cy: Float,
+        fitW: Float,
+        fitH: Float,
+        boxW: Float,
+        boxH: Float,
+    ): Zoom {
+        val scale = (z.scale * factor).coerceIn(1f, MAX)
+        val k = scale / z.scale
+        // The point under the fingers stays under them: q - c = k * (q - c - t) + t'.
+        val qx = cx - boxW / 2f
+        val qy = cy - boxH / 2f
+        val x = qx - k * (qx - z.x) + panX
+        val y = qy - k * (qy - z.y) + panY
+        return clamp(Zoom(scale, x, y), fitW, fitH, boxW, boxH)
+    }
+
+    /** A double tap at [cx], [cy]: back to the fitted size when zoomed, else [DOUBLE]× around the tap. */
+    fun doubleTap(z: Zoom, cx: Float, cy: Float, fitW: Float, fitH: Float, boxW: Float, boxH: Float): Zoom {
+        if (z.zoomed) return Zoom()
+        return gesture(Zoom(), DOUBLE, 0f, 0f, cx, cy, fitW, fitH, boxW, boxH)
+    }
+}

@@ -21,6 +21,7 @@ import io.github.sokolcloud.rustket.ffi.TextSpan
 import io.github.sokolcloud.rustket.ffi.ThreadInfo
 import io.github.sokolcloud.rustket.ffi.ThreadSummary
 import io.github.sokolcloud.rustket.ffi.TimelineSnapshot
+import io.github.sokolcloud.rustket.ffi.UploadAvailability
 
 fun span(
     text: String,
@@ -89,7 +90,12 @@ fun header(
     unreadThreads: List<String> = emptyList(),
     threadsUnread: Indicator? = null,
     threads: Boolean = true,
-) = RoomHeader("room", RoomKind.Channel, "https://chat.example.com/avatar/room/R", null, send, true, null, threads, threadsUnread, unreadThreads)
+    upload: UploadAvailability = UploadAvailability.ALLOWED,
+    uploadMaxBytes: ULong? = null,
+) = RoomHeader(
+    "room", RoomKind.Channel, "https://chat.example.com/avatar/room/R", null, send, true, null, threads, threadsUnread, unreadThreads,
+    upload, uploadMaxBytes,
+)
 
 fun timeline(
     vararg rows: MessageRow,

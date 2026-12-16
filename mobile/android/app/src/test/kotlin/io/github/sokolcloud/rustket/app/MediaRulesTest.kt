@@ -1,0 +1,331 @@
+package io.github.sokolcloud.rustket.app
+
+import io.github.sokolcloud.rustket.ffi.AccountPhase
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import kotlinx.coroutines.launch
+import org.junit.Test
+
+/** What a tap on each attachment does, the type handed to another app, the viewer's decode rules, its zoom and its screen. */
+class MediaRulesTest {
+    private val running = DownloadState.Running(1, 10)
+    private val done = DownloadState.Done(LocalFile("/c/f", "application/pdf", 10))
+    private val failed = DownloadState.Failed(text("app.error"))
+
+    @Test
+    fun aTapOnAFileCardInEachState() {
+        for (kind in FileKind.entries) {
+            for (state in listOf(DownloadState.Idle, running, done, failed)) {
+                assertEquals(CardTap.NONE, TapRules.card(kind, null, state, fileThere = true))
+            }
+        }
+        // A file: download, cancel, open; a removed file is downloaded again; a failed one tried again.
+        assertEquals(CardTap.DOWNLOAD, TapRules.card(FileKind.OTHER, "u", DownloadState.Idle, false))
+        assertEquals(CardTap.CANCEL, TapRules.card(FileKind.OTHER, "u", running, false))
+        assertEquals(CardTap.OPEN_FILE, TapRules.card(FileKind.OTHER, "u", done, true))
+        assertEquals(CardTap.DOWNLOAD, TapRules.card(FileKind.OTHER, "u", done, false))
+        assertEquals(CardTap.DOWNLOAD, TapRules.card(FileKind.OTHER, "u", failed, false))
+        // A video opens its screen once here.
+        assertEquals(CardTap.DOWNLOAD, TapRules.card(FileKind.VIDEO, "u", DownloadState.Idle, false))
+        assertEquals(CardTap.CANCEL, TapRules.card(FileKind.VIDEO, "u", running, false))
+        assertEquals(CardTap.OPEN_VIDEO, TapRules.card(FileKind.VIDEO, "u", done, true))
+        // A sound is the player's in every state (it downloads first).
+        for (state in listOf(DownloadState.Idle, running, done, failed)) {
+            assertEquals(CardTap.AUDIO, TapRules.card(FileKind.AUDIO, "u", state, true))
+        }
+    }
+
+    @Test
+    fun aTapOnAPicture() {
+        assertEquals(PictureTap.VIEWER, TapRules.picture(PictureShown.BITMAP, hasOriginal = true))
+        assertEquals(PictureTap.VIEWER, TapRules.picture(PictureShown.LOADING, hasOriginal = true))
+        // As before: a failed one is tried again.
+        assertEquals(PictureTap.RETRY, TapRules.picture(PictureShown.FAILED, hasOriginal = true))
+        assertEquals(PictureTap.NONE, TapRules.picture(PictureShown.BITMAP, hasOriginal = false))
+    }
+
+    @Test
+    fun aPictureShownAsAFileActsAsAFileCard() {
+        // An SVG or an unknown type in the picture's place: the file card's tap, with or without an original.
+        assertEquals(PictureTap.FILE, TapRules.picture(PictureShown.FILE, hasOriginal = true))
+        assertEquals(PictureTap.FILE, TapRules.picture(PictureShown.FILE, hasOriginal = false))
+        // Which is: download and open with another app, cancel while it downloads, open once here.
+        assertEquals(CardTap.DOWNLOAD, TapRules.card(FileKind.OTHER, "u", DownloadState.Idle, false))
+        assertEquals(CardTap.CANCEL, TapRules.card(FileKind.OTHER, "u", running, false))
+        assertEquals(CardTap.OPEN_FILE, TapRules.card(FileKind.OTHER, "u", done, true))
+        // Its menu is the file card's: Save to phone, Share, Open with.
+        assertEquals(listOf(FileAction.SAVE, FileAction.SHARE, FileAction.OPEN_WITH), FileMenu.actions)
+    }
+
+    @Test
+    fun theViewerCapsOnlyTheDownloadItDecodes() {
+        assertEquals(ViewerRules.MAX_BYTES, ViewerRules.cap(null))
+        for (action in FileAction.entries) assertNull("$action", ViewerRules.cap(action))
+    }
+
+    /** A decoder whose steps answer or throw as set. */
+    private class FakeDecoder(
+        val there: Boolean = true,
+        val bounds: () -> Pair<Int, Int>? = { 800 to 600 },
+        val decode: (ViewerDecode.Decode) -> String? = { "picture/${it.sample}" },
+    ) : ViewerDecoder<String> {
+        override fun exists() = there
+
+        override fun bounds() = bounds.invoke()
+
+        override fun decode(plan: ViewerDecode.Decode) = decode.invoke(plan)
+    }
+
+    private fun viewer(type: String?, d: FakeDecoder) = ViewerRules.decode(type, d, "file", "gone")
+
+    @Test
+    fun aDecodeThatRunsOutOfMemoryIsTheFileNotTheEndOfTheProcess() {
+        assertEquals("picture/1", viewer("image/png", FakeDecoder()))
+        assertEquals("picture/2", viewer("image/png", FakeDecoder(bounds = { 8000 to 10 })))
+        // Out of memory in the decode or in reading the header: the file's actions.
+        assertEquals("file", viewer("image/png", FakeDecoder(decode = { throw OutOfMemoryError("pixels") })))
+        assertEquals("file", viewer("image/gif", FakeDecoder(bounds = { throw OutOfMemoryError() })))
+        // Not decodable, unreadable, too large, refused by its type: the file.
+        assertEquals("file", viewer("image/png", FakeDecoder(decode = { null })))
+        assertEquals("file", viewer("image/png", FakeDecoder(decode = { throw java.io.IOException("broken") })))
+        assertEquals("file", viewer("image/png", FakeDecoder(bounds = { null })))
+        assertEquals("file", viewer("image/png", FakeDecoder(bounds = { 20_000 to 10 })))
+        assertEquals("file", viewer("image/svg+xml", FakeDecoder(decode = { throw AssertionError("an SVG decoded") })))
+        // A file that went: its own answer, also when it goes between the steps.
+        assertEquals("gone", viewer("image/png", FakeDecoder(there = false)))
+        assertEquals("gone", viewer("image/png", FakeDecoder(decode = { throw java.io.FileNotFoundException() })))
+    }
+
+    @Test
+    fun aDecodeThatEndsAfterItsScreenWasLeftIsFreed() = kotlinx.coroutines.runBlocking<Unit> {
+        val freed = java.util.concurrent.CopyOnWriteArrayList<String>()
+        // Kept when nobody left.
+        assertEquals("kept", Decoding.keepOrFree(kotlinx.coroutines.Dispatchers.Default, { freed += it }) { "kept" })
+        assertEquals(emptyList<String>(), freed.toList())
+        // Left while it decodes: freed once it ends, not returned.
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val job = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default).launch {
+            Decoding.keepOrFree(kotlinx.coroutines.Dispatchers.IO, { freed += it }) {
+                entered.countDown()
+                release.await()
+                "late"
+            }
+            freed += "returned"
+        }
+        assertTrue(entered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        job.cancel()
+        release.countDown()
+        job.join()
+        assertEquals(listOf("late"), freed.toList())
+    }
+
+    @Test
+    fun onlyAnotherAppsContentAddressIsRead() {
+        val own = "io.github.sokolcloud.rustket.files"
+        assertTrue(PickedRules.readable("content", "com.android.providers.media.documents", own))
+        assertFalse(PickedRules.readable("file", "", own))
+        assertFalse(PickedRules.readable("content", null, own))
+        assertFalse(PickedRules.readable("content", own, own))
+        // A user id before the host still names the app's own provider.
+        assertFalse(PickedRules.readable("content", "0@$own", own))
+        assertFalse(PickedRules.readable("content", "10@IO.github.sokolcloud.rustket.FILES", own))
+        assertFalse(PickedRules.readable("content", "0@$own:80", own))
+    }
+
+    @Test
+    fun aSaveNeverLeavesAnEmptyOrPartialDocumentWithoutAWord() {
+        // Cancelled: no document, nothing to do.
+        assertEquals(SaveStep.NONE, SaveRules.answer(target = false, pending = true, fileThere = true))
+        assertEquals(SaveStep.NONE, SaveRules.answer(target = false, pending = false, fileThere = false))
+        assertEquals(SaveStep.COPY, SaveRules.answer(target = true, pending = true, fileThere = true))
+        // The process died while the screen was open, or the download went: the document goes.
+        assertEquals(SaveStep.DISCARD, SaveRules.answer(target = true, pending = false, fileThere = false))
+        assertEquals(SaveStep.DISCARD, SaveRules.answer(target = true, pending = true, fileThere = false))
+        // A copy that failed (halfway too) is not left behind.
+        assertEquals(SaveStep.DISCARD, SaveRules.afterCopy(copied = false))
+        assertEquals(SaveStep.NONE, SaveRules.afterCopy(copied = true))
+    }
+
+    @Test
+    fun aFileChosenToOverwriteThatNothingWasWrittenIntoIsNotDeleted() {
+        // The picker's new, empty document and one the copy opened go.
+        assertTrue(SaveRules.deletes(written = false, empty = true))
+        assertTrue(SaveRules.deletes(written = true, empty = false))
+        // An existing file the user picked, untouched: it stays as it was.
+        assertFalse(SaveRules.deletes(written = false, empty = false))
+    }
+
+    @Test
+    fun anActionWaitsForItsDownload() {
+        assertFalse(TapRules.openWhenDone(true, running))
+        assertTrue(TapRules.openWhenDone(true, done))
+        assertFalse(TapRules.openWhenDone(false, done))
+        assertFalse(TapRules.openWhenDone(true, failed))
+    }
+
+    @Test
+    fun theTypeHandedToAnotherApp() {
+        val map = mapOf("pdf" to "application/pdf", "png" to "image/png", "evil" to "text/html; x")
+        val byExt: (String) -> String? = { map[it] }
+        assertEquals("application/pdf", FileTypes.forOtherApp("application/pdf", "x.png", byExt))
+        // The download's type is lower-cased; a missing or generic one gives way to the extension's.
+        assertEquals("image/png", FileTypes.forOtherApp("IMAGE/PNG", null, byExt))
+        assertEquals("application/pdf", FileTypes.forOtherApp(null, "Report.PDF", byExt))
+        assertEquals("image/png", FileTypes.forOtherApp(FileTypes.OCTET, "a.png", byExt))
+        // Nothing usable: the generic type; never a malformed one.
+        assertEquals(FileTypes.OCTET, FileTypes.forOtherApp(null, "noext", byExt))
+        assertEquals(FileTypes.OCTET, FileTypes.forOtherApp(null, "a.evil", byExt))
+        assertEquals(FileTypes.OCTET, FileTypes.forOtherApp("text/html\nx", ".hidden", byExt))
+        assertEquals(FileTypes.OCTET, FileTypes.forOtherApp("*/*", null, byExt))
+        assertEquals(FileTypes.OCTET, FileTypes.forOtherApp(null, null, byExt))
+        assertEquals("pdf", FileTypes.extension("a.b.PDF"))
+        assertNull(FileTypes.extension("a."))
+        assertNull(FileTypes.extension("a.tar/../x"))
+    }
+
+    @Test
+    fun theViewerDecodesOnlyRasterPicturesWithinItsBounds() {
+        // By type: never an SVG, never what is not a picture; an unknown type only by the raster decoder.
+        assertEquals(ViewerDecode.FileActions, ViewerRules.plan("image/svg+xml", 100, 100))
+        assertEquals(ViewerDecode.FileActions, ViewerRules.plan("application/pdf", 100, 100))
+        assertEquals(ViewerDecode.FileActions, ViewerRules.plan("text/html", 100, 100))
+        assertEquals(ViewerDecode.Decode(1, false), ViewerRules.plan(null, 100, 100))
+        assertEquals(ViewerDecode.Decode(1, false), ViewerRules.plan("image/jpeg", 4096, 3000))
+        // Moving pictures where the platform can.
+        assertEquals(ViewerDecode.Decode(1, true), ViewerRules.plan("image/gif", 10, 10))
+        assertEquals(ViewerDecode.Decode(1, true), ViewerRules.plan("image/webp", 10, 10))
+        // By bounds: no size, a side over 10 000 px, more than 100 million pixels.
+        assertEquals(ViewerDecode.FileActions, ViewerRules.plan("image/png", 0, 100))
+        assertEquals(ViewerDecode.FileActions, ViewerRules.plan("image/png", -1, -1))
+        assertEquals(ViewerDecode.FileActions, ViewerRules.plan("image/png", 10_001, 10))
+        assertEquals(ViewerDecode.FileActions, ViewerRules.plan("image/png", 10, 10_001))
+        // The largest it decodes: 10 000 px a side, 100 million pixels, sampled by 4.
+        assertEquals(ViewerDecode.Decode(4, false), ViewerRules.plan("image/png", 10_000, 10_000))
+        assertEquals(ViewerDecode.Decode(4, false), ViewerRules.plan("image/png", 10_000, 10))
+    }
+
+    @Test
+    fun samplingKeepsBothSidesWithinTheLimit() {
+        assertEquals(1, ViewerRules.sample(4096, 4096))
+        assertEquals(2, ViewerRules.sample(4097, 10))
+        assertEquals(2, ViewerRules.sample(10, 8192))
+        assertEquals(4, ViewerRules.sample(8193, 8193))
+        for (w in listOf(1, 4095, 4096, 4097, 5000, 8191, 8192, 8193, 9999, 10_000)) {
+            val s = ViewerRules.sample(w, 7)
+            assertTrue("$w", (w + s - 1) / s <= ViewerRules.MAX_DECODED)
+            // The smallest such: half of it would not do.
+            if (s > 1) assertTrue("$w", (w + s / 2 - 1) / (s / 2) > ViewerRules.MAX_DECODED)
+        }
+    }
+
+    // A 2000×1000 picture fitted into a 1000×1000 box: 1000×500.
+    private val fitW = 1000f
+    private val fitH = 500f
+    private val box = 1000f
+
+    @Test
+    fun fittingNeverGrowsPastTheBox() {
+        assertEquals(1000f to 500f, ZoomRules.fitted(2000f, 1000f, box, box))
+        assertEquals(500f to 1000f, ZoomRules.fitted(100f, 200f, box, box))
+        assertEquals(0f to 0f, ZoomRules.fitted(0f, 10f, box, box))
+    }
+
+    @Test
+    fun pinchStaysBetweenFittedAndEightTimes() {
+        val center = box / 2
+        val big = ZoomRules.gesture(Zoom(), 100f, 0f, 0f, center, center, fitW, fitH, box, box)
+        assertEquals(ZoomRules.MAX, big.scale)
+        val small = ZoomRules.gesture(Zoom(2f), 0.01f, 0f, 0f, center, center, fitW, fitH, box, box)
+        assertEquals(Zoom(), small)
+        // Around the centre nothing moves.
+        assertEquals(Zoom(2f, 0f, 0f), ZoomRules.gesture(Zoom(), 2f, 0f, 0f, center, center, fitW, fitH, box, box))
+    }
+
+    @Test
+    fun thePointUnderTheFingersStaysThere() {
+        // Doubling around a point 100 px right of the centre: that point stays, the picture moves left.
+        val z = ZoomRules.gesture(Zoom(), 2f, 0f, 0f, box / 2 + 100, box / 2, fitW, fitH, box, box)
+        assertEquals(-100f, z.x)
+        assertEquals(0f, z.y)
+    }
+
+    @Test
+    fun thePanStaysInsideTheEdges() {
+        // At 2×: 2000×1000 in a 1000×1000 box: 500 px each way across, none up or down.
+        assertEquals(500f to 0f, ZoomRules.limits(2f, fitW, fitH, box, box))
+        val z = ZoomRules.gesture(Zoom(2f), 1f, 900f, 300f, 0f, 0f, fitW, fitH, box, box)
+        assertEquals(Zoom(2f, 500f, 0f), z)
+        val back = ZoomRules.gesture(z, 1f, -2000f, -300f, 0f, 0f, fitW, fitH, box, box)
+        assertEquals(Zoom(2f, -500f, 0f), back)
+        // At 4×: 2000 px tall, 500 px up and down.
+        assertEquals(Zoom(4f, 1500f, -500f), ZoomRules.clamp(Zoom(4f, 3000f, -3000f), fitW, fitH, box, box))
+        // Fitted: centred, no pan.
+        assertEquals(Zoom(), ZoomRules.gesture(Zoom(), 1f, 300f, 300f, 0f, 0f, fitW, fitH, box, box))
+    }
+
+    @Test
+    fun aDoubleTapTogglesBetweenFittedAndTwoAndAHalf() {
+        val zoomed = ZoomRules.doubleTap(Zoom(), box / 2, box / 2, fitW, fitH, box, box)
+        assertEquals(Zoom(ZoomRules.DOUBLE, 0f, 0f), zoomed)
+        assertEquals(Zoom(), ZoomRules.doubleTap(zoomed, 10f, 10f, fitW, fitH, box, box))
+        // Near an edge: around the tap, but inside the edges (2500 wide: 750 each way).
+        val corner = ZoomRules.doubleTap(Zoom(), 0f, 0f, fitW, fitH, box, box)
+        assertEquals(ZoomRules.DOUBLE, corner.scale)
+        assertEquals(750f, corner.x)
+        assertEquals(125f, corner.y)
+        // Any zoom above the fitted size goes back.
+        assertEquals(Zoom(), ZoomRules.doubleTap(Zoom(7f, 3f, 3f), 0f, 0f, fitW, fitH, box, box))
+    }
+
+    private val room = OpenRoom("a", "R")
+    private val thread = OpenThread("a", "R", "T")
+    private val picture = OpenMedia(room, null, MediaKind.PICTURE, "https://chat/file-upload/1/x.png", "x.png")
+
+    private fun decide(nav: NavState) = ScreenRules.decide(StartState.Started, nav, listOf("a"), AccountPhase.SignedIn, debug = false)
+
+    @Test
+    fun theViewerAndThePlayerOverTheirRoomOrThread() {
+        val inRoom = ScreenRules.openMedia(NavState(selected = "a", room = room), picture)
+        assertEquals(Screen.Viewer(picture), decide(inRoom))
+        assertEquals(NavState(selected = "a", room = room), ScreenRules.back(inRoom, decide(inRoom)))
+        val video = picture.copy(kind = MediaKind.VIDEO, thread = thread)
+        val inThread = ScreenRules.openMedia(NavState(selected = "a", room = room, thread = thread), video)
+        assertEquals(Screen.Video(video), decide(inThread))
+        // Back to the thread it was opened from.
+        assertEquals(Screen.Thread("a", "R", "T"), decide(ScreenRules.back(inThread, decide(inThread))!!))
+        // Not over another room or thread, nor over a list in front.
+        assertNull(ScreenRules.openMedia(NavState(selected = "a", room = OpenRoom("a", "X")), picture).media)
+        assertNull(ScreenRules.openMedia(NavState(selected = "a", room = room, thread = thread), picture).media)
+        assertNull(ScreenRules.openMedia(NavState(selected = "a", room = room, threadList = OpenThreadList("a", "R")), picture).media)
+        // The room left (a link to another room): the viewer goes with it.
+        assertNull(ScreenRules.normal(inRoom.copy(room = OpenRoom("a", "X"))).media)
+        assertNull(ScreenRules.normal(inThread.copy(thread = null)).media)
+        // Never saved: after a process death the room shows.
+        assertEquals(Screen.Room("a", "R"), decide(SavedNav.of(inRoom).applyTo(NavState())))
+    }
+
+    @Test
+    fun aPlaceIsKeptUntilItsScreenIsLeftForGood() {
+        val inRoom = MediaPlace(room, null)
+        val inThread = MediaPlace(room, thread)
+        val nav = NavState(selected = "a", room = room)
+        assertTrue(inRoom.kept(nav))
+        assertFalse(inThread.kept(nav))
+        assertTrue(inRoom.kept(nav.copy(thread = thread)))
+        assertTrue(inThread.kept(nav.copy(thread = thread)))
+        assertTrue(inRoom.kept(nav.copy(media = picture)))
+        assertFalse(inRoom.kept(nav.copy(room = null)))
+        assertFalse(inRoom.kept(nav.copy(room = OpenRoom("b", "R"))))
+    }
+
+    @Test
+    fun soundTimes() {
+        assertEquals("0:00", AudioTimes.format(0))
+        assertEquals("0:00", AudioTimes.format(-5))
+        assertEquals("1:05", AudioTimes.format(65_999))
+        assertEquals("1:02:03", AudioTimes.format(3_723_000))
+    }
+}
