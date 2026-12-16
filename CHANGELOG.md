@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-17
+
 ### Changed
 
 - A realtime update whose content passes the reading limit (512 MiB of
@@ -1046,7 +1048,8 @@ First public release.
 - Auth tokens and end-to-end encryption keys are kept in the desktop keyring,
   with a warned-about private file fallback when no keyring is available.
 
-[Unreleased]: https://github.com/sokolcloud/rustket/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/sokolcloud/rustket/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/sokolcloud/rustket/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/sokolcloud/rustket/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/sokolcloud/rustket/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/sokolcloud/rustket/compare/v0.3.2...v0.4.0
