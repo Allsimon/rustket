@@ -5140,7 +5140,7 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
   administrator sets, and read-only for broadcast rooms. The 5-second
   bound and the newer copy that stands are as for the room actions
   (Details slice, below).
-- Search-all slice: the Android and iOS apps use none of it yet. Not in
+- Search-all slice: the iOS app uses none of it yet. Not in
   this slice: a local search, encrypted rooms (counted only), the
   desktop's query builder, a server-wide search's paging past its 100
   hits (a `cut` group opens the room's own search). The bound of 1,000
@@ -5163,7 +5163,7 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
   `rustket_core::e2e::outgoing::slash_commands_blocked` as the desktop
   does (no command where the room must stay encrypted).
 
-- Details slice: the Android and iOS apps use none of it yet. The room's
+- Details slice: the iOS app uses none of it yet. The room's
   topic, announcement and description, and a user's bio, cross as plain
   text with their line breaks: rendering them as rich text (links,
   mentions, emoji, as the desktop renders them as messages) is a later
@@ -5195,7 +5195,7 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
   - A selection in the notices covers only the blocks on screen (Compose's
     lazy list).
 
-- Find slice: the Android and iOS apps use none of it yet. Not in this
+- Find slice: the iOS app uses none of it yet. Not in this
   version: making teams and discussions (`teams.create`,
   `rooms.createDiscussion`) and encrypted rooms. Message search in a
   room came with the search slice (below); across rooms it is not there
@@ -5221,7 +5221,7 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
   makes is encrypted: `im.create` takes no flag, and this version cannot
   read it yet (next to "encrypted rooms" above).
 
-- Search slice: the Android and iOS apps use none of it yet. Not in this
+- Search slice: the iOS app uses none of it yet. Not in this
   version: searching all rooms at once (the desktop's paced search view,
   over `rocketchatSearch.search` and `chat.search` per room), and searching
   an encrypted room (the desktop searches only what the server holds and
