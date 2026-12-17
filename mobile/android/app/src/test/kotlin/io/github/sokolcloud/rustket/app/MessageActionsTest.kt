@@ -3,6 +3,7 @@ package io.github.sokolcloud.rustket.app
 import io.github.sokolcloud.rustket.await
 import io.github.sokolcloud.rustket.ffi.BlockKind
 import io.github.sokolcloud.rustket.ffi.Delivery
+import io.github.sokolcloud.rustket.ffi.EncryptedReason
 import io.github.sokolcloud.rustket.ffi.ErrorInfo
 import io.github.sokolcloud.rustket.ffi.ErrorKind
 import io.github.sokolcloud.rustket.ffi.FfiException
@@ -51,7 +52,7 @@ class MessageActionsTest {
     @After
     fun stop() = scope.cancel()
 
-    private fun actions(handle: () -> RoomHandle? = { room }, send: SendAvailability? = SendAvailability.ALLOWED) =
+    private fun actions(handle: () -> RoomHandle? = { room }, send: SendAvailability? = SendAvailability.Allowed) =
         MessageActions(scope, appScope, handle, composer, { posted += it }, {}, { send }, now::get)
 
     private fun model(row: io.github.sokolcloud.rustket.ffi.MessageRow) = MessageModels.of(row, null)
@@ -168,7 +169,7 @@ class MessageActionsTest {
             assertEquals(row.id, MenuState.Closed, a.menu.value)
         }
         assertTrue("never asked", room.calls.none { it.startsWith("actions:") })
-        assertTrue(MenuRules.mayAct(message("x", 1, body = MessageBody.Encrypted)))
+        assertTrue(MenuRules.mayAct(message("x", 1, body = MessageBody.Encrypted(EncryptedReason.LOCKED))))
         // Sent, but the facade lists nothing now: "Copy text" alone, or no menu.
         room.actionsAnswer = { emptyList() }
         val row = message("m", 1)
@@ -381,7 +382,7 @@ class MessageActionsTest {
         assertFalse("unchanged", s.editing!!.changed)
         assertTrue("an emptied text may be saved (it asks to delete)", s.copy(text = "").canSend)
         // A send cannot start while editing: the button saves.
-        assertNull(composer.begin(SendAvailability.ALLOWED))
+        assertNull(composer.begin(SendAvailability.Allowed))
         composer.type("new text")
         assertTrue(composer.state.value.editing!!.changed)
         composer.type("old text\nsecond line")
@@ -404,7 +405,7 @@ class MessageActionsTest {
 
     @Test
     fun aRefusedSourceSaysWhyAndLeavesTheComposer() = runBlocking<Unit> {
-        val a = actions(send = SendAvailability.READ_ONLY)
+        val a = actions(send = SendAvailability.ReadOnly)
         composer.type("draft")
         for ((e, sentence) in listOf(
             FfiException.Refused(Refusal.MESSAGE_LOCKED) to text("mobile.refusal.message_locked"),
@@ -536,7 +537,7 @@ class MessageActionsTest {
         // A refused send meanwhile goes back to the draft aside.
         val c = Composer()
         c.type("to send")
-        val out = c.begin(SendAvailability.ALLOWED)
+        val out = c.begin(SendAvailability.Allowed)
         assertNotNull(out)
         c.beginEdit("m", "src", "src")
         c.refused(text("mobile.refusal.other"))
@@ -663,7 +664,7 @@ class MessageActionsTest {
         // Which bodies count as cut: only a text the core cut.
         assertTrue(ClipboardRules.cut(cutRich(block(BlockKind.Paragraph, 0, span("start")))))
         assertFalse(ClipboardRules.cut(plain("whole")))
-        assertFalse(ClipboardRules.cut(MessageBody.Encrypted))
+        assertFalse(ClipboardRules.cut(MessageBody.Encrypted(EncryptedReason.LOCKED)))
     }
 
     // Sentences

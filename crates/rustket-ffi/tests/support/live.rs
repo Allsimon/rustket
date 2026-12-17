@@ -111,6 +111,15 @@ pub fn block<F: std::future::Future>(what: &str, fut: F) -> F::Output {
     })
 }
 
+/// [`block`] with its own limit (key generation in the test build).
+pub fn block_for<F: std::future::Future>(what: &str, limit: Duration, fut: F) -> F::Output {
+    rt().block_on(async {
+        tokio::time::timeout(limit, fut)
+            .await
+            .unwrap_or_else(|_| panic!("timed out: {what}"))
+    })
+}
+
 /// Polls a facade future as a foreign executor would (its own thread and
 /// current-thread runtime), failing after [`LIVE_WAIT`].
 pub fn call<F>(what: &str, fut: F) -> F::Output

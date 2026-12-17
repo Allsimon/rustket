@@ -27,11 +27,11 @@ data class JoinBarModel(
 object JoinRules {
     /**
      * The bar for [header], or null when the composer shows: only while the header says the user
-     * is not a member (`SendAvailability.NOT_JOINED`); a join that succeeded shows the composer
+     * is not a member (`SendAvailability.NotJoined`); a join that succeeded shows the composer
      * only once the header says so.
      */
     fun bar(header: RoomHeader?, busy: Boolean, error: LocalizedText?): JoinBarModel? {
-        if (header == null || header.send != SendAvailability.NOT_JOINED) return null
+        if (header == null || header.send != SendAvailability.NotJoined) return null
         val offer = header.join
         return JoinBarModel(offer != null, offer?.codeRequired == true, busy && offer != null, error.takeIf { offer != null })
     }
@@ -45,7 +45,7 @@ object JoinRules {
      * to join where the room offers it, else that it cannot be read. Null otherwise.
      */
     fun unreadable(snapshot: TimelineSnapshot?): LocalizedText? {
-        if (snapshot == null || snapshot.header.send != SendAvailability.NOT_JOINED) return null
+        if (snapshot == null || snapshot.header.send != SendAvailability.NotJoined) return null
         if (snapshot.firstPageLoaded || snapshot.loadingBefore || snapshot.historyError != null) return null
         return if (snapshot.header.join != null) text("mobile.join.to_read") else text("mobile.join.cannot_read")
     }

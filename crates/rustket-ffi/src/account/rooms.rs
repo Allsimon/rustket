@@ -513,6 +513,8 @@ struct Key {
     scheme: IndicatorScheme,
     /// `OpenRoom::threads_rev`.
     threads_rev: u64,
+    /// `E2eState::rev`: the header's encryption and send state.
+    e2e_rev: u64,
 }
 
 /// An open room. One with no room handle is "kept": it stays open for its
@@ -1786,6 +1788,13 @@ pub(super) fn lists_followed(
     lists::followed(actor, rid, tmid, follow, parent);
 }
 
+/// The keys of `rooms` (every room for `None`) or the account's state
+/// changed: the rows of their thread lists whose parent was not decrypted
+/// are read again.
+pub(super) fn lists_reread(actor: &mut Actor, rooms: Option<&std::collections::BTreeSet<String>>) {
+    lists::reread(actor, rooms);
+}
+
 /// The room of room handle `handle` (`UnknownRoom` for a thread handle).
 fn handle_rid(actor: &Actor, handle: u64) -> Result<String, FfiError> {
     match actor.rooms.handles.get(&handle) {
@@ -1893,7 +1902,7 @@ fn quote_links(
                 && shown(m)
                 && !m.is_system()
                 && m.t.as_deref() != Some("rm")
-                && !(m.is_encrypted() && !rustket_core::e2e::shown::is_decrypted(m))
+                && crate::dto::encryption::readable(&actor.e2e.shown, m)
                 && !ws.is_ephemeral(rid, &m.id)
         })
         .map(|(_, m)| m.id.as_str())
@@ -2872,6 +2881,7 @@ fn publish(actor: &mut Actor) {
     .map(|area| actor.ws.revision(area));
     let presence = actor.ws.revision(Dirty::PRESENCE);
     let list_names = actor.ws.use_real_names(real_names);
+    let e2e_rev = actor.e2e.rev;
     let empty = HashMap::new();
     let now = Instant::now();
     let ws = &actor.ws;
@@ -2883,6 +2893,8 @@ fn publish(actor: &mut Actor) {
         let failed = rs.failed.get(rid).unwrap_or(&empty);
         let common = threads::Common {
             epoch: actor.epoch,
+            e2e_rev,
+            shown: &actor.e2e.shown,
             revisions,
             presence: if direct { presence } else { 0 },
             real_names,
@@ -2915,6 +2927,7 @@ fn publish(actor: &mut Actor) {
             first_unread_id: readings.get(rid).and_then(|r| r.1.clone()),
             scheme,
             threads_rev: room.threads_rev,
+            e2e_rev,
         };
         if room.key.as_ref() != Some(&key) {
             let snapshot = dto::snapshot(
@@ -2929,6 +2942,7 @@ fn publish(actor: &mut Actor) {
                     reading: key.reading,
                     first_unread_id: key.first_unread_id.clone(),
                     scheme,
+                    shown: &actor.e2e.shown,
                 },
                 &mut room.excerpts,
             );

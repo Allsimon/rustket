@@ -7,14 +7,19 @@
 //! per version of its parent, when its page arrives or when a newer copy
 //! comes through `Changes::parents` (T2); a publish copies the rows and adds
 //! the unread marks of the room's subscription (T3). No row is added or
-//! moved after its page.
+//! moved after its page. A page and a new copy are decrypted with the
+//! account's `Shown` before their rows are built; a row whose parent is
+//! encrypted and not decrypted keeps that parent, read again when the
+//! room's keys or the account's state change ([`reread`]), and only then.
 
 use std::collections::HashMap;
 
 use rustket_core::Workspace;
+use rustket_core::e2e::shown::{self, Shown};
 use rustket_core::indicators::ThreadMarks;
 
 use super::*;
+use crate::dto::encryption;
 use crate::dto::text::MAX_LINE;
 use crate::dto::thread_list::{self as tl, MAX_LIST_THREADS, ThreadListRow, ThreadListSnapshot};
 use crate::dto::timeline::{ThreadMark, author_of};
@@ -63,6 +68,9 @@ struct Entry {
     /// The author's name with real names, when it differs from the row's
     /// (bounded as the row's); picked at each publish.
     real_name: Option<String>,
+    /// The parent as the server sent it, while it is encrypted and not
+    /// decrypted: read again when it may decrypt ([`reread`]).
+    undecrypted: Option<Box<Message>>,
 }
 
 impl Entry {
@@ -95,17 +103,56 @@ fn not_older(new: Option<i64>, old: Option<i64>) -> bool {
     }
 }
 
-/// The entry of parent `m`: its row with both of its author's names (the
-/// preview names nobody, see [`tl::list_row`]), so that a change of the
-/// real-names preference needs no copy of the parent.
-fn entry(ws: &Workspace, url: &ServerUrl, m: &Message) -> Entry {
-    let row = tl::list_row(ws, url, m, false);
+/// The entry of parent `m` (processed by `shown`; `raw`: the server's copy
+/// of it): its row with both of its author's names (the preview names
+/// nobody, see [`tl::list_row`]), so that a change of the real-names
+/// preference needs no copy of the parent.
+fn entry(ws: &Workspace, url: &ServerUrl, shown: &Shown, m: &Message, raw: &Message) -> Entry {
+    let row = tl::list_row(ws, url, m, false, shown);
     let real = author_of(m, ws, url, true).name;
+    let waits = m.is_encrypted() && !shown::is_stub(m) && !encryption::readable(shown, m);
     Entry {
         stamp: stamp(m),
         cut: m.bounded.replies_total.is_some(),
         real_name: (real != row.author.name).then_some(real),
         row,
+        undecrypted: waits.then(|| Box::new(raw.clone())),
+    }
+}
+
+/// The entry of parent `raw` (the server's copy), decrypted first.
+fn entry_of(ws: &Workspace, url: &ServerUrl, shown: &Shown, raw: &Message) -> Entry {
+    if !raw.is_encrypted() && raw.t.as_deref() != Some("message_pinned_e2e") {
+        return entry(ws, url, shown, raw, raw);
+    }
+    let mut m = raw.clone();
+    encryption::process_list(shown, ws, url, std::slice::from_mut(&mut m));
+    entry(ws, url, shown, &m, raw)
+}
+
+/// Rows of the lists of `rooms` (every room for `None`) whose parent was
+/// encrypted and not decrypted are built again once it decrypts. Work: one
+/// pass over such rows, only after a key or state change.
+pub(super) fn reread(actor: &mut Actor, rooms: Option<&std::collections::BTreeSet<String>>) {
+    let (ws, url, shown) = (&actor.ws, &actor.url, &actor.e2e.shown);
+    for (rid, room) in &mut actor.rooms.rooms {
+        if room.lists.is_empty() || rooms.is_some_and(|r| !r.contains(rid)) {
+            continue;
+        }
+        for l in room.lists.values_mut() {
+            for e in &mut l.rows {
+                let Some(raw) = e.undecrypted.take() else {
+                    continue;
+                };
+                let next = entry_of(ws, url, shown, &raw);
+                if next.undecrypted.is_none() {
+                    *e = next;
+                    l.dirty = true;
+                } else {
+                    e.undecrypted = Some(raw);
+                }
+            }
+        }
     }
 }
 
@@ -265,6 +312,7 @@ pub(super) fn page_done(
     let waiters = std::mem::take(&mut l.waiters);
     let outcome = match result {
         Ok(page) => {
+            let decrypting = &actor.e2e.shown;
             let shown = dto::shown_filter(ws, rid);
             for m in &page.items {
                 if l.rows.len() >= MAX_LIST_THREADS {
@@ -275,7 +323,8 @@ pub(super) fn page_done(
                     continue;
                 }
                 l.index.insert(m.id.clone(), l.rows.len());
-                l.rows.push(entry(ws, url, m));
+                // Outside the workspace: decrypted here, before its row.
+                l.rows.push(entry_of(ws, url, decrypting, m));
             }
             l.offset += page.raw_len as u64;
             l.total = page.total;
@@ -310,7 +359,7 @@ pub(super) fn changed(actor: &mut Actor, rid: &str, changes: &Changes) {
     {
         return;
     }
-    let (ws, url) = (&actor.ws, &actor.url);
+    let (ws, url, decrypting) = (&actor.ws, &actor.url, &actor.e2e.shown);
     let shown = dto::shown_filter(ws, rid);
     let Some(room) = actor.rooms.rooms.get_mut(rid) else {
         return;
@@ -325,12 +374,14 @@ pub(super) fn changed(actor: &mut Actor, rid: &str, changes: &Changes) {
             if !not_older(stamp(m), l.rows[i].stamp) {
                 continue;
             }
-            let e = built.get_or_insert_with(|| entry(ws, url, m));
+            // The server's copy, applied before the batch's pass.
+            let e = built.get_or_insert_with(|| entry_of(ws, url, decrypting, m));
             l.rows[i] = Entry {
                 stamp: e.stamp,
                 cut: e.cut,
                 row: e.row.clone(),
                 real_name: e.real_name.clone(),
+                undecrypted: e.undecrypted.clone(),
             };
             l.dirty = true;
         }
@@ -359,7 +410,7 @@ pub(super) fn followed(
     {
         return;
     }
-    let (ws, url) = (&actor.ws, &actor.url);
+    let (ws, url, decrypting) = (&actor.ws, &actor.url, &actor.e2e.shown);
     let Some(room) = actor.rooms.rooms.get_mut(rid) else {
         return;
     };
@@ -369,7 +420,7 @@ pub(super) fn followed(
         };
         let e = &mut l.rows[i];
         match parent.filter(|p| not_older(stamp(p), e.stamp)) {
-            Some(p) => *e = entry(ws, url, p),
+            Some(p) => *e = entry_of(ws, url, decrypting, p),
             None => tl::followed(&mut e.row, url, &me, follow, e.cut),
         }
         l.dirty = true;

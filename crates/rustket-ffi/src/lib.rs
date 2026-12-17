@@ -65,6 +65,9 @@ pub use dto::details::{
     FileKind, FileRow, FileShape, FilesPage, FilesQuery, MemberRow, MembersPage, MembersQuery,
     MessageListKind, RoomActions, RoomDetails, UserCard, UserRef,
 };
+pub use dto::encryption::{
+    EncryptedBody, EncryptedMark, EncryptedReason, EncryptionBlock, RoomEncryption, RoomKeyState,
+};
 pub use dto::find::{
     DirectoryKind, DirectoryPage, DirectoryQuery, DirectoryRow, DirectoryRowKind, DirectorySort,
     FindResults, FoundPerson, FoundRoom, NameCheck, NewRoom, RoomTarget, UserRow,

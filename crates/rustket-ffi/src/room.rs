@@ -256,6 +256,7 @@ impl Room {
                 upload_max_bytes: None,
                 join: None,
                 details_digest: 0,
+                encryption: crate::dto::encryption::RoomEncryption::OFF,
             },
             rows: Vec::new(),
             has_more_before: false,

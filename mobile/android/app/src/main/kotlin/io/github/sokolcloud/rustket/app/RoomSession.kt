@@ -493,7 +493,7 @@ class RoomSession(
     val fromTarget: Boolean get() = opened != null
 
     /** The room is a preview now: the facade's header says the user is not a member. */
-    val preview: Boolean get() = flows.timeline.value?.header?.send == SendAvailability.NOT_JOINED
+    val preview: Boolean get() = flows.timeline.value?.header?.send == SendAvailability.NotJoined
 
     /** Joining the room of a preview (the bar in place of the composer). */
     val joining = JoinAction(scope, { synchronized(lock) { handle.takeUnless { closed } } }, log)

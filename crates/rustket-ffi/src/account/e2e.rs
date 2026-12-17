@@ -20,6 +20,20 @@
 //! their own and are answered once the state that shows the outcome is
 //! published (`rooms::answer`).
 //!
+//! Reading ([`decrypt`]): in the same step, after the manager is fed and
+//! before the offline cache's pass and anything is published, the encrypted
+//! messages of the rooms the batch changed, and of the rooms that still
+//! wait (their keys changed, a quote they want arrived, every room with
+//! encrypted messages when the account's state changed), are decrypted in
+//! place through the account's one [`Shown`], kept for the actor's life (a
+//! resume does not make the rows of before unverified). So the cache stores
+//! ciphertext only, rows are built from decrypted messages and a held
+//! caller is answered after the state that shows them. A message is
+//! decrypted once per version (the record of `Shown`); a pass visits only
+//! the rooms it is given. Quotes found nowhere are fetched as the desktop
+//! fetches them (at most 6 at once, a failed one again after a minute, 1024
+//! kept), only while a manager runs (the session's client).
+//!
 //! Secrets: the manager writes the private key and a generated passphrase
 //! through [`GuardedStore`], which holds `AppShared::secret_writes` around
 //! each write and refuses it once the account signed out since the manager
@@ -29,14 +43,16 @@
 //! `encryption_passphrase`. No passphrase or key in a log line, an error
 //! text or a snapshot: failures are kinds.
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rocketchat::e2e::{RoomE2eKeyRequest, Zeroizing};
-use rocketchat::models::{Room, RoomType, Setting, Subscription};
+use rocketchat::models::{Message, Room, RoomType, Setting, Subscription};
 use rocketchat::session::ChangeKind;
 use rocketchat::{RcDate, SessionEvent};
+use rustket_core::e2e::shown::{Shown, WantedQuote};
 use rustket_core::e2e::status::{self, PendingPassphrase};
 use rustket_core::e2e::{
     AccountE2eState, E2E_SETTING_IDS, E2eConfig, E2eEvent, E2eFailureKind, E2eManager,
@@ -52,6 +68,7 @@ use super::lifecycle;
 use super::rooms::answer;
 use crate::FfiError;
 use crate::dto::account::{AccountPhase, Encryption, EncryptionFailure};
+use crate::dto::text::MAX_ID_LEN;
 use crate::error::Refusal;
 
 /// Commands of the encryption calls. No `Debug`: `Unlock` carries a
@@ -103,6 +120,12 @@ pub(crate) enum E2eDone {
     Settings {
         epoch: u64,
         result: rocketchat::Result<Vec<Setting>>,
+    },
+    /// A quoted message found nowhere was fetched (`chat.getMessage`).
+    Quote {
+        generation: u64,
+        id: String,
+        result: Box<rocketchat::Result<Message>>,
     },
 }
 
@@ -189,7 +212,37 @@ pub(super) struct E2eState {
     /// The fetch of the E2E settings while they are unknown.
     settings_fetch: Option<AbortHandle>,
     settings_failures: u32,
+    /// The account's decryption of shown messages and its record, for the
+    /// actor's life.
+    pub(super) shown: Shown,
+    /// Rooms whose messages are processed again in the next batch.
+    waiting: BTreeSet<String>,
+    /// The next batch processes every room with encrypted messages.
+    all: bool,
+    /// Grows with every change of the manager or its state: snapshots that
+    /// show the encryption (a room's header) are built again.
+    pub(super) rev: u64,
+    quotes: QuoteFetches,
 }
+
+/// Quoted messages found nowhere: fetched, kept for the passes.
+#[derive(Default)]
+struct QuoteFetches {
+    /// Fetched messages by id (at most [`MAX_QUOTE_CACHE`]).
+    cache: HashMap<String, Message>,
+    /// Ids in flight, with the rooms whose messages quote them.
+    asked: HashMap<String, Vec<String>>,
+    /// Ids whose fetch failed, and when.
+    failed: HashMap<String, Instant>,
+    tasks: Vec<AbortHandle>,
+}
+
+/// Quote fetches running at once (the desktop's).
+const MAX_QUOTE_FETCHES: usize = 6;
+/// Delay before a failed quote fetch is tried again.
+const QUOTE_RETRY: Duration = Duration::from_secs(60);
+/// Fetched quotes kept, and failures remembered (each starts over beyond).
+const MAX_QUOTE_CACHE: usize = 1024;
 
 /// The secret store the manager writes through: `set` holds the app's
 /// `secret_writes` (on the blocking thread `E2eSecrets` runs it on, with no
@@ -274,6 +327,134 @@ pub(super) fn after_batch(actor: &mut Actor) {
     }
     actor.e2e.seen_sync = actor.ws.last_sync();
     fetch_settings(actor);
+    decrypt(actor);
+}
+
+/// Decrypts in place the encrypted messages of the rooms this batch
+/// changed (rooms, timelines, threads) and of the rooms that wait; quotes
+/// found nowhere are fetched; the thread lists of the rooms that waited
+/// read their undecrypted parents again. No pass over every room unless the
+/// account's state changed.
+fn decrypt(actor: &mut Actor) {
+    let all = std::mem::take(&mut actor.e2e.all);
+    let waited = std::mem::take(&mut actor.e2e.waiting);
+    let mut rooms = waited.clone();
+    {
+        let ws = &actor.ws;
+        let changes = ws.pending_changes();
+        rooms.extend(changes.rooms.iter().cloned());
+        rooms.extend(changes.timelines.iter().cloned());
+        rooms.extend(
+            changes
+                .threads
+                .iter()
+                .filter_map(|t| ws.thread(t).map(|th| th.rid().to_owned())),
+        );
+        if all {
+            rooms.extend(ws.rooms_with_timelines());
+            rooms.extend(ws.rooms().iter().filter_map(|(rid, e)| {
+                let last = e.room.as_ref()?.last_message.as_deref()?;
+                (last.is_encrypted() || last.t.as_deref() == Some("message_pinned_e2e"))
+                    .then(|| rid.clone())
+            }));
+        }
+    }
+    if rooms.is_empty() {
+        return;
+    }
+    let rooms: Vec<String> = rooms.into_iter().collect();
+    let st = &actor.e2e;
+    let (_, wanted) = st.shown.process_rooms(
+        &mut actor.ws,
+        &actor.url,
+        &st.quotes.cache,
+        crate::dto::encryption::hooks(),
+        &rooms,
+    );
+    fetch_quotes(actor, wanted);
+    if all {
+        super::rooms::lists_reread(actor, None);
+    } else if !waited.is_empty() {
+        super::rooms::lists_reread(actor, Some(&waited));
+    }
+}
+
+/// Fetches the quotes a pass found nowhere, as the desktop does: at most
+/// [`MAX_QUOTE_FETCHES`] at once, a failed one not again within
+/// [`QUOTE_RETRY`]; only while a manager runs (the session's client: none
+/// while suspended), and only ids an address may carry.
+fn fetch_quotes(actor: &mut Actor, wanted: Vec<WantedQuote>) {
+    if wanted.is_empty() || actor.e2e.running.is_none() {
+        return;
+    }
+    let Some(rest) = actor.session.handle.as_ref().map(|h| h.rest().clone()) else {
+        return;
+    };
+    let (tx, generation) = (actor.done_tx.clone(), actor.e2e.generation);
+    let now = Instant::now();
+    let q = &mut actor.e2e.quotes;
+    q.tasks.retain(|t| !t.is_finished());
+    for w in wanted {
+        if w.id.is_empty() || w.id.len() > MAX_ID_LEN {
+            continue;
+        }
+        if let Some(rooms) = q.asked.get_mut(&w.id) {
+            for r in w.rooms {
+                if !rooms.contains(&r) {
+                    rooms.push(r);
+                }
+            }
+            continue;
+        }
+        if q.failed
+            .get(&w.id)
+            .is_some_and(|t| now.duration_since(*t) < QUOTE_RETRY)
+        {
+            continue;
+        }
+        if q.asked.len() >= MAX_QUOTE_FETCHES {
+            break;
+        }
+        q.asked.insert(w.id.clone(), w.rooms);
+        let (rest, tx, id) = (rest.clone(), tx.clone(), w.id);
+        let task = tokio::spawn(async move {
+            let result = Box::new(rest.get_message(&id).await);
+            let _ = tx.send(Done::E2e(E2eDone::Quote {
+                generation,
+                id,
+                result,
+            }));
+        });
+        q.tasks.push(task.abort_handle());
+    }
+}
+
+/// A quote fetch ended: a fetched message is kept for the passes, and the
+/// rooms that quote it are processed again.
+fn quote_fetched(actor: &mut Actor, id: String, result: rocketchat::Result<Message>) {
+    let q = &mut actor.e2e.quotes;
+    let Some(rooms) = q.asked.remove(&id) else {
+        return;
+    };
+    match result {
+        Ok(m) => {
+            if q.cache.len() >= MAX_QUOTE_CACHE {
+                q.cache.clear();
+            }
+            q.failed.remove(&id);
+            q.cache.insert(id, m);
+        }
+        Err(_) => {
+            // Neither the id nor the server's words.
+            tracing::debug!(server = %actor.sid, "a quoted message is not available");
+            if q.failed.len() >= MAX_QUOTE_CACHE {
+                q.failed.clear();
+            }
+            q.failed.insert(id, Instant::now());
+        }
+    }
+    actor.e2e.shown.keys_changed();
+    actor.e2e.waiting.extend(rooms);
 }
 
 /// Makes the manager when the account is signed in, the session is up, the
@@ -336,6 +517,7 @@ fn start(actor: &mut Actor) {
         tasks: [worker, forward],
         session: actor.session.generation,
     });
+    st.rev += 1;
     queue_start(actor);
     tracing::debug!(server = %actor.sid, "end-to-end encryption started");
 }
@@ -425,6 +607,7 @@ pub(super) fn stop(actor: &mut Actor) {
     if let Some(t) = st.settings_fetch.take() {
         t.abort();
     }
+    st.rev += 1;
     st.settings = None;
     st.start_failures = 0;
     st.manual_retry_only = false;
@@ -449,6 +632,10 @@ fn stop_running(st: &mut E2eState) -> bool {
     };
     r.mgr.stop();
     for t in r.tasks {
+        t.abort();
+    }
+    // Quote fetches are traffic of the session: they end with it.
+    for t in std::mem::take(&mut st.quotes).tasks {
         t.abort();
     }
     st.generation += 1;
@@ -655,18 +842,31 @@ pub(super) fn done(actor: &mut Actor, done: E2eDone) {
             started(actor, failure);
         }
         // The account's state is read from the manager when it is
-        // published; the rooms' events are for the reading of the rows.
+        // published; what may decrypt now is processed again in this batch:
+        // every room with encrypted messages after a change of the
+        // account's state (or lost events), a room after its keys changed.
         E2eDone::Event { generation, event } => {
             if generation != actor.e2e.generation {
                 return;
             }
-            let kind = match &event {
-                Some(E2eEvent::AccountState(_)) => "account",
-                Some(E2eEvent::RoomState { .. }) => "room",
-                Some(E2eEvent::KeysChanged { .. }) => "keys",
-                None => "lagged",
-            };
-            tracing::trace!(server = %actor.sid, kind, "e2e event");
+            let st = &mut actor.e2e;
+            st.rev += 1;
+            st.shown.keys_changed();
+            match event {
+                Some(E2eEvent::AccountState(_)) | None => st.all = true,
+                Some(E2eEvent::RoomState { rid, .. } | E2eEvent::KeysChanged { rid, .. }) => {
+                    st.waiting.insert(rid);
+                }
+            }
+        }
+        E2eDone::Quote {
+            generation,
+            id,
+            result,
+        } => {
+            if generation == actor.e2e.generation {
+                quote_fetched(actor, id, *result);
+            }
         }
         E2eDone::Unlocked {
             generation,
@@ -730,6 +930,7 @@ pub(super) fn done(actor: &mut Actor, done: E2eDone) {
 /// failed; the `encryption_retry` callers of the starts done are answered.
 fn started(actor: &mut Actor, failure: Option<StartFailure>) {
     actor.e2e.starts_done += 1;
+    actor.e2e.rev += 1;
     let failed = actor
         .e2e
         .running

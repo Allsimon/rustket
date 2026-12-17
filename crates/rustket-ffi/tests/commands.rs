@@ -276,7 +276,7 @@ fn a_room_encrypted_while_the_call_waits_is_refused_at_its_turn() {
         json!(["updated", room_event(MAIN, json!({"encrypted": true}))]),
     );
     obs.wait_timeline("encrypted", |t| {
-        t.header.send == SendAvailability::EncryptionRequired
+        matches!(t.header.send, SendAvailability::EncryptionRequired { .. })
     });
     gate.open();
     assert_eq!(rx.recv_timeout(WAIT), Ok(Err(FfiError::EncryptionRequired)));

@@ -23,7 +23,7 @@ object AttachRules {
      * otherwise), and no message is being edited.
      */
     fun shown(upload: UploadAvailability, send: SendAvailability, editing: Boolean): Boolean =
-        upload == UploadAvailability.ALLOWED && send == SendAvailability.ALLOWED && !editing
+        upload == UploadAvailability.ALLOWED && send == SendAvailability.Allowed && !editing
 }
 
 /** What is wrong with a file to send: a sentence, or "too large" with the limit in the user's units (drawn by the screen). */

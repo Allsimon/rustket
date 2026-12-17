@@ -220,7 +220,7 @@ object RowTexts {
 
     /** The placeholder of a body that is not text; null for text and system messages. */
     fun placeholder(body: MessageBody): LocalizedText? = when (body) {
-        MessageBody.Encrypted -> text("preview.encrypted")
+        is MessageBody.Encrypted -> text("preview.encrypted")
         MessageBody.Removed -> text("room_render.sys.rm")
         is MessageBody.Rich, is MessageBody.System -> null
     }

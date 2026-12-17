@@ -161,6 +161,11 @@ need moves from `crates/rustket` into `rustket-core` in separate desktop-first c
 - Links, login URLs, credential tokens, auth tokens, passwords and two-factor codes never reach
   a snapshot, an error text, a `Debug` output or a log line (no `Debug` derive on types that
   carry them); the `no_*_in_*` and `*_never_reaches_*` tests check it.
+- Whether an encrypted message is shown decrypted is decided only by the account's own `Shown`
+  (`dto::encryption::readable`, `Shown::is_decrypted`), never by the core's nonce-only
+  `shown::is_decrypted` or a marker field: a server copy can carry marker fields, and two accounts
+  of one process must not verify each other's copies. Pages outside the workspace are decrypted
+  (`dto::encryption::process_list`) before their rows are built.
 - Every string of a snapshot (timeline, room list, account state) that a member of a server can
   make arbitrarily long is bounded where its record is built: names and one-line texts with
   `dto::text::label` (`MAX_LABEL`, `MAX_LINE`); ids against `MAX_ID_LEN`, never cut (a longer

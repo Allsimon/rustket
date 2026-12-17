@@ -13,7 +13,7 @@ use std::fmt;
 use rocketchat::ServerUrl;
 use rocketchat::models::{Message, md};
 use rustket_core::Workspace;
-
+use rustket_core::e2e::shown::Shown;
 use rustket_core::room_list::RoomListItem;
 
 use super::find::RoomTarget;
@@ -285,20 +285,22 @@ pub(crate) fn group(
 /// [`SEARCH_PAGE`], each built once; system messages, messages the timeline
 /// would not show, messages of another room and ids longer than
 /// [`MAX_ID_LEN`] are left out. Each kept hit reads at most
-/// [`SOURCE_CHARS`] of its text; a message left out is not read.
+/// [`SOURCE_CHARS`] of its text; a message left out is not read. `shown`:
+/// the account's decryption, when the page was processed with it.
 pub(crate) fn hits(
     ws: &Workspace,
     url: &ServerUrl,
     rid: &str,
     messages: &[Message],
     real_names: bool,
+    decrypting: Option<&Shown>,
 ) -> Vec<SearchHit> {
     let shown = shown_filter(ws, rid);
     messages
         .iter()
         .filter(|m| listed(m, rid, &shown))
         .take(SEARCH_PAGE as usize)
-        .map(|m| hit(ws, url, m, real_names))
+        .map(|m| hit(ws, url, m, real_names, decrypting))
         .collect()
 }
 
@@ -314,9 +316,17 @@ pub(crate) fn listed(m: &Message, rid: &str, shown: &impl Fn(&Message) -> bool) 
 }
 
 /// The record of hit `m` (a message [`listed`] keeps), read once: at most
-/// [`SOURCE_CHARS`] of its text.
-pub(crate) fn hit(ws: &Workspace, url: &ServerUrl, m: &Message, real_names: bool) -> SearchHit {
-    let text = if m.is_encrypted() {
+/// [`SOURCE_CHARS`] of its text. An encrypted message has no text unless
+/// `shown` (the account's) decrypted it.
+pub(crate) fn hit(
+    ws: &Workspace,
+    url: &ServerUrl,
+    m: &Message,
+    real_names: bool,
+    shown: Option<&Shown>,
+) -> SearchHit {
+    let readable = shown.map_or(!m.is_encrypted(), |s| super::encryption::readable(s, m));
+    let text = if !readable {
         String::new()
     } else {
         label(&one_line_source(m, SOURCE_CHARS), MAX_LINE)

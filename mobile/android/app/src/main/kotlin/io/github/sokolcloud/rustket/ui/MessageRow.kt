@@ -217,7 +217,7 @@ fun MessageLine(
     val hasText = when (row.body) {
         is MessageBody.Rich -> model.body.orEmpty().any { b -> b.runs.any { it.text.isNotEmpty() } }
         is MessageBody.System -> true
-        MessageBody.Encrypted, MessageBody.Removed -> false
+        is MessageBody.Encrypted, MessageBody.Removed -> false
     }
     val mayAct = MenuRules.mayAct(row)
     val pending = row.delivery == Delivery.Sending

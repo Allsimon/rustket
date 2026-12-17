@@ -1005,7 +1005,7 @@ fn a_waiting_upload_is_checked_again_at_its_start() {
                 json!(["updated", room_event(MAIN, json!({"encrypted": true}))]),
             );
             obs.wait_timeline("encrypted", |t| {
-                t.header.send == SendAvailability::EncryptionRequired
+                matches!(t.header.send, SendAvailability::EncryptionRequired { .. })
             });
         } else {
             s.mock.stream(

@@ -84,7 +84,7 @@ pub(super) fn quote_target(
     let Some(m) = item else {
         return Ok(None);
     };
-    if !crate::dto::timeline::shows_text(m) {
+    if !crate::dto::timeline::shows_text(&actor.e2e.shown, m) {
         return Ok(None);
     }
     let cx = AttachmentContext {

@@ -40,7 +40,7 @@ object MenuRules {
      * is the app's own: "Copy text" for a row with text.
      */
     fun mayAct(row: MessageRow): Boolean =
-        row.delivery == Delivery.Sent && !row.ephemeral && (row.body is MessageBody.Rich || row.body == MessageBody.Encrypted)
+        row.delivery == Delivery.Sent && !row.ephemeral && (row.body is MessageBody.Rich || row.body is MessageBody.Encrypted)
 
     /**
      * The menu's entries for the facade's [actions] (in its order), with the app's "Copy text"

@@ -16,14 +16,14 @@ import kotlinx.coroutines.flow.update
 object SendText {
     /** Why the composer is replaced by a line; null when the user may send. */
     fun blocked(send: SendAvailability): LocalizedText? = when (send) {
-        SendAvailability.ALLOWED -> null
-        SendAvailability.ENCRYPTION_REQUIRED -> text("mobile.composer.encrypted")
-        SendAvailability.NOT_JOINED -> text("room_composer.block.not_subscribed")
-        SendAvailability.ARCHIVED -> text("room_composer.block.archived")
-        SendAvailability.MUTED -> text("room_composer.block.muted")
-        SendAvailability.READ_ONLY -> text("room_composer.block.read_only")
-        SendAvailability.YOU_BLOCKED -> text("room_composer.block.you_blocked")
-        SendAvailability.BLOCKED_BY_PARTNER -> text("room_composer.block.blocked")
+        SendAvailability.Allowed -> null
+        is SendAvailability.EncryptionRequired -> text("mobile.composer.encrypted")
+        SendAvailability.NotJoined -> text("room_composer.block.not_subscribed")
+        SendAvailability.Archived -> text("room_composer.block.archived")
+        SendAvailability.Muted -> text("room_composer.block.muted")
+        SendAvailability.ReadOnly -> text("room_composer.block.read_only")
+        SendAvailability.YouBlocked -> text("room_composer.block.you_blocked")
+        SendAvailability.BlockedByPartner -> text("room_composer.block.blocked")
     }
 
     /**
@@ -390,7 +390,7 @@ class Composer {
      */
     fun begin(send: SendAvailability): Outgoing? = synchronized(this) {
         val s = flow.value
-        if (send != SendAvailability.ALLOWED || s.editing != null || !s.canSend) return null
+        if (send != SendAvailability.Allowed || s.editing != null || !s.canSend) return null
         inFlight = s.text
         inFlightQuotes = s.quotes
         replace("", s.copy(sending = true, error = null, quotes = emptyList()))

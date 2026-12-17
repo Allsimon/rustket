@@ -14,8 +14,9 @@ use rustket_core::ServerId;
 use rustket_core::e2e::{pending_passphrase_secret, private_key_secret};
 use rustket_core::secrets::SERVICE;
 use rustket_ffi::{
-    Account, AccountPhase, AccountSnapshot, Encryption, EncryptionFailure, FfiError, HostDirs,
-    Refusal, Rustket, SignedOutReason,
+    Account, AccountPhase, AccountSnapshot, EncryptedMark, EncryptedReason, Encryption,
+    EncryptionFailure, FfiError, HostDirs, MessageBody, MessageRow, Refusal, Rustket,
+    SignedOutReason, TimelineSnapshot,
 };
 use serde_json::{Value, json};
 use support::account::*;
@@ -709,4 +710,733 @@ fn pending_passphrase_while_the_store_is_locked() {
     wait_encryption(&rec, "the keys again", Encryption::PassphraseToSave);
     assert_eq!(logout(&account), Ok(()));
     assert_eq!(pending(&account), Err(FfiError::NotSignedIn));
+}
+
+// Reading: encrypted messages decrypted on this device (`docs/mobile.md`,
+// "Reading encrypted rooms").
+
+/// The interop room key (`room_kid`), which `node_wrapped` wraps for the
+/// interop public key.
+fn room_key() -> rocketchat::e2e::RoomKey {
+    rocketchat::e2e::RoomKey::from_jwk_str(field("room_kid"), &field("room_key")).unwrap()
+}
+
+/// The envelope of `text` under `key`.
+fn envelope(key: &rocketchat::e2e::RoomKey, text: &str) -> Value {
+    key.encrypt_json(&json!({ "msg": text })).unwrap().to_json()
+}
+
+/// Bob's encrypted message `id` of `ENC` with `text` under the room key.
+fn encrypted(id: &str, ts: i64, text: &str) -> Value {
+    encrypted_with(&room_key(), id, ts, text)
+}
+
+fn encrypted_with(key: &rocketchat::e2e::RoomKey, id: &str, ts: i64, text: &str) -> Value {
+    let mut m = support::rooms::message(ENC, id, ts, (support::rooms::BOB, "bob"), "");
+    m["t"] = json!("e2e");
+    m["e2e"] = json!("pending");
+    m["content"] = envelope(key, text);
+    m
+}
+
+/// `ENC` keyed: the room names the interop key's id, the subscription holds
+/// the key wrapped for the interop public key when `wrapped`; `room_extra`
+/// merged into the room (its `lastMessage`).
+fn keyed(mock: &MockRc, wrapped: bool, room_extra: Value) {
+    let mut sub = support::rooms::subscription(ENC);
+    if wrapped {
+        sub["E2EKey"] = json!(field("node_wrapped"));
+    }
+    let subs = support::rooms::subscriptions_with(sub);
+    let rooms: Vec<Value> = support::rooms::rooms()
+        .into_iter()
+        .map(|mut r| {
+            if r["_id"] == ENC {
+                r["e2eKeyId"] = json!(field("room_kid"));
+                for (k, v) in room_extra.as_object().unwrap() {
+                    r[k] = v.clone();
+                }
+            }
+            r
+        })
+        .collect();
+    mock.route(
+        "GET",
+        "/api/v1/subscriptions.get",
+        Reply::json(200, json!({"update": subs, "remove": [], "success": true})),
+    );
+    mock.route(
+        "GET",
+        "/api/v1/rooms.get",
+        Reply::json(200, json!({"update": rooms, "remove": [], "success": true})),
+    );
+}
+
+/// `ENC`'s history in the store: `messages` with their `ts`.
+fn history(rooms: &RoomsMock, messages: Vec<Value>) {
+    let h = messages
+        .into_iter()
+        .map(|m| {
+            let ts = rocketchat::RcDate::parse_iso(m["ts"].as_str().unwrap())
+                .unwrap()
+                .timestamp_millis();
+            (ts, m)
+        })
+        .collect();
+    rooms.history.lock().unwrap().insert(ENC.to_owned(), h);
+}
+
+fn enc_row<'a>(t: &'a TimelineSnapshot, id: &str) -> Option<&'a MessageRow> {
+    support::rooms::row(t, id)
+}
+
+/// Row `id` shows `text` as a decrypted message.
+fn shows_decrypted(t: &TimelineSnapshot, id: &str, text: &str) -> bool {
+    enc_row(t, id).is_some_and(|r| {
+        r.encrypted == Some(EncryptedMark::Decrypted)
+            && matches!(r.body, MessageBody::Rich { .. })
+            && format!("{:?}", r.body).contains(text)
+    })
+}
+
+fn encrypted_reason(t: &TimelineSnapshot, id: &str) -> Option<EncryptedReason> {
+    match enc_row(t, id)?.body {
+        MessageBody::Encrypted { reason } => Some(reason),
+        _ => None,
+    }
+}
+
+/// The texts of `t` (a snapshot's `Debug` shows only their lengths).
+fn texts(t: &rustket_ffi::LocalizedText) -> String {
+    let mut out = t.key.clone();
+    for a in &t.args {
+        match &a.value {
+            rustket_ffi::TextValue::Text { value } => out.push_str(value),
+            rustket_ffi::TextValue::Localized { value } => out.push_str(&texts(value)),
+            rustket_ffi::TextValue::Count { .. } => {}
+        }
+        out.push(' ');
+    }
+    out
+}
+
+/// The preview of `rid` in `list` as text (its key and texts).
+fn room_preview(list: &rustket_ffi::RoomListSnapshot, rid: &str) -> Option<String> {
+    list.sections
+        .iter()
+        .flat_map(|s| &s.rooms)
+        .find(|r| r.rid == rid)
+        .map(|r| r.preview.as_ref().map_or(String::new(), |p| texts(&p.text)))
+}
+
+/// Every preview text of every list in `lists`.
+fn all_previews(lists: &[rustket_ffi::RoomListSnapshot]) -> String {
+    lists
+        .iter()
+        .flat_map(|l| &l.sections)
+        .flat_map(|s| &s.rooms)
+        .filter_map(|r| r.preview.as_ref())
+        .map(|p| texts(&p.text))
+        .collect()
+}
+
+/// Every row preview text of every thread list in `lists`.
+fn all_thread_previews(lists: &[rustket_ffi::ThreadListSnapshot]) -> String {
+    lists
+        .iter()
+        .flat_map(|l| &l.rows)
+        .map(|r| texts(&r.preview.text))
+        .collect()
+}
+
+/// Locked before the passphrase: the rows say so, the header shows the
+/// prompt and the composer why it cannot send. A wrong passphrase changes
+/// nothing; the right one turns the rows and the room list's preview into
+/// text marked decrypted (the call answered after the state that shows the
+/// keys). The plaintext never reaches the log. Seen red: with the batch's
+/// decryption step removed the rows stay `Locked` (the wait times out).
+#[test]
+fn encrypted_rows_turn_into_text_after_the_passphrase() {
+    use rustket_ffi::{
+        EncryptedBody, EncryptionBlock, RoomEncryption, RoomKeyState, SendAvailability,
+    };
+    use support::rooms::{RoomRec, T0, open};
+
+    if proxied() {
+        return;
+    }
+    let logs = logs();
+    let (mock, rooms) = mock(true);
+    let last = encrypted("e-2", T0 + 2_000, "the second secret");
+    keyed(&mock, true, json!({ "lastMessage": last.clone() }));
+    history(
+        &rooms,
+        vec![encrypted("e-1", T0 + 1_000, "the first secret"), last],
+    );
+    let store = Arc::new(HostStore::default());
+    let s = signed_in(&mock, "e2e-read-unlock", &store);
+    wait_encryption(
+        &s.rec,
+        "the passphrase prompt",
+        Encryption::PassphraseNeeded { last_wrong: false },
+    );
+    let obs = RoomRec::new();
+    let room = open(&s.account, ENC, &obs).unwrap();
+    let locked = obs.wait_timeline("locked rows", |t| {
+        encrypted_reason(t, "e-1") == Some(EncryptedReason::Locked)
+            && encrypted_reason(t, "e-2") == Some(EncryptedReason::Locked)
+    });
+    assert_eq!(
+        locked.header.encryption,
+        RoomEncryption {
+            encrypted: true,
+            key: RoomKeyState::Locked,
+            body: Some(EncryptedBody::EnterPassphrase),
+        }
+    );
+    assert_eq!(
+        locked.header.send,
+        SendAvailability::EncryptionRequired {
+            block: EncryptionBlock::Locked
+        }
+    );
+    assert!(enc_row(&locked, "e-1").unwrap().encrypted.is_none());
+    let list = s.account.room_list();
+    assert!(
+        !room_preview(&list, ENC).unwrap().contains("secret"),
+        "{list:?}"
+    );
+
+    assert_eq!(
+        refused(unlock(&s.account, "not the passphrase")),
+        Refusal::EncryptionPassphraseWrong
+    );
+    let t = room.snapshot();
+    assert_eq!(encrypted_reason(&t, "e-1"), Some(EncryptedReason::Locked));
+
+    assert_eq!(unlock(&s.account, &passphrase()), Ok(()));
+    assert_eq!(s.account.state().encryption, Encryption::Ready);
+    let open_rows = obs.wait_timeline("decrypted rows", |t| {
+        shows_decrypted(t, "e-1", "the first secret")
+            && shows_decrypted(t, "e-2", "the second secret")
+    });
+    assert_eq!(
+        open_rows.header.encryption,
+        RoomEncryption {
+            encrypted: true,
+            key: RoomKeyState::Ready,
+            body: None,
+        }
+    );
+    assert_eq!(
+        open_rows.header.send,
+        SendAvailability::EncryptionRequired {
+            block: EncryptionBlock::NotBuilt
+        }
+    );
+    s.rec.wait_list("the decrypted preview", |l| {
+        room_preview(l, ENC).is_some_and(|p| p.contains("the second secret"))
+    });
+
+    // The log, flushed up to a marker line.
+    tracing::info!("encryption-read-marker");
+    let deadline = std::time::Instant::now() + support::mock_rc::WAIT;
+    let logged = loop {
+        let lines = logs.flushed_since_start();
+        if lines.iter().any(|l| l.contains("encryption-read-marker")) {
+            break lines;
+        }
+        assert!(std::time::Instant::now() < deadline, "the marker line");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    for l in &logged {
+        assert!(!l.contains("secret"), "plaintext in the log: {l}");
+    }
+    room.detach();
+}
+
+/// A room whose key arrives after the rows: `Waiting` (the account holds
+/// its keys), then text once the subscription brings the key. Seen red:
+/// with the room's key event not queueing the room again the rows stay
+/// `Waiting`.
+#[test]
+fn a_room_key_arriving_later_turns_waiting_rows_into_text() {
+    use rustket_ffi::RoomKeyState;
+    use support::rooms::{RoomRec, T0, open};
+
+    if proxied() {
+        return;
+    }
+    let (mock, rooms) = mock(true);
+    keyed(&mock, false, json!({}));
+    history(&rooms, vec![encrypted("w-1", T0 + 1_000, "late secret")]);
+    let store = Arc::new(HostStore::default());
+    let s = signed_in_with(&mock, "e2e-read-late", &store, |sid| cache_key(&store, sid));
+    wait_encryption(&s.rec, "the keys", Encryption::Ready);
+    let obs = RoomRec::new();
+    let room = open(&s.account, ENC, &obs).unwrap();
+    let waiting = obs.wait_timeline("a waiting row", |t| {
+        encrypted_reason(t, "w-1") == Some(EncryptedReason::Waiting)
+    });
+    assert_ne!(waiting.header.encryption.key, RoomKeyState::Ready);
+
+    let mut sub = support::rooms::sub_event(ENC);
+    sub["E2EKey"] = json!(field("node_wrapped"));
+    mock.stream(
+        "stream-notify-user",
+        &format!("{UID}/subscriptions-changed"),
+        json!(["updated", sub]),
+    );
+    let t = obs.wait_timeline("the row decrypted", |t| {
+        shows_decrypted(t, "w-1", "late secret")
+    });
+    assert_eq!(t.header.encryption.key, RoomKeyState::Ready);
+    room.detach();
+}
+
+/// Messages outside the room's timeline are decrypted before their rows:
+/// a thread list's parent, the thread's replies, the pinned and starred
+/// pages, and a quote of a message found nowhere (fetched once). Seen red:
+/// with the list page not processed the pinned hit has no text; with the
+/// quote fetch removed the quote keeps no text.
+#[test]
+fn thread_lists_pages_and_quotes_decrypt() {
+    use rustket_ffi::{MessageListKind, ThreadFilter};
+    use support::details::{DetailsRoutes, message_list, page};
+    use support::rooms::{ListRec, RoomRec, T0, ThreadRoutes, open, open_thread, thread_list};
+
+    if proxied() {
+        return;
+    }
+    let (mock, rooms) = mock(true);
+    keyed(&mock, true, json!({}));
+    let threads = ThreadRoutes::install(&mock, &rooms);
+    let details = DetailsRoutes::install(&mock);
+    let mut parent = encrypted("p-1", T0 + 1_000, "parent secret");
+    parent["tcount"] = json!(1);
+    parent["tlm"] = json!(support::rooms::iso(T0 + 2_000));
+    parent["replies"] = json!([UID]);
+    let mut reply = encrypted("p-2", T0 + 2_000, "reply secret");
+    reply["tmid"] = json!("p-1");
+    let quoting = encrypted(
+        "q-1",
+        T0 + 3_000,
+        &format!("[ ]({}/group/enc?msg=hidden-1) about that", mock.url()),
+    );
+    history(&rooms, vec![parent, reply, quoting]);
+    // The quoted message is in no page of the room.
+    rooms.history.lock().unwrap().insert(
+        "r-elsewhere".to_owned(),
+        vec![(T0, encrypted("hidden-1", T0, "hidden secret"))],
+    );
+    let store = Arc::new(HostStore::default());
+    let s = signed_in_with(&mock, "e2e-read-lists", &store, |sid| {
+        cache_key(&store, sid)
+    });
+    wait_encryption(&s.rec, "the keys", Encryption::Ready);
+    let obs = RoomRec::new();
+    let room = open(&s.account, ENC, &obs).unwrap();
+    obs.wait_timeline("the quote decrypted", |t| {
+        shows_decrypted(t, "q-1", "about that")
+            && enc_row(t, "q-1")
+                .is_some_and(|r| format!("{:?}", r.attachments).contains("hidden secret"))
+    });
+    assert_eq!(
+        mock.requests_to("GET", "/api/v1/chat.getMessage")
+            .iter()
+            .filter(|r| r.query_param("msgId").as_deref() == Some("hidden-1"))
+            .count(),
+        1
+    );
+    drop(threads);
+
+    let lobs = ListRec::new();
+    let list = thread_list(&room, ThreadFilter::All, "", &lobs).unwrap();
+    lobs.wait_list("the parent decrypted", |l| {
+        l.rows
+            .iter()
+            .any(|r| r.id == "p-1" && texts(&r.preview.text).contains("parent secret"))
+    });
+    drop(list);
+
+    let tobs = RoomRec::new();
+    let thread = open_thread(&s.account, ENC, "p-1", &tobs).unwrap();
+    tobs.wait_timeline("the reply decrypted", |t| {
+        shows_decrypted(t, "p-2", "reply secret")
+    });
+    thread.detach();
+
+    let mut pinned = encrypted("pin-1", T0 + 4_000, "pinned secret");
+    pinned["pinned"] = json!(true);
+    details.pinned.push(page("messages", vec![pinned.clone()]));
+    let hits = message_list(&room, MessageListKind::Pinned, 0)
+        .unwrap()
+        .hits;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].text, "pinned secret");
+    details.starred.push(page("messages", vec![pinned]));
+    let hits = message_list(&room, MessageListKind::Starred, 0)
+        .unwrap()
+        .hits;
+    assert_eq!(hits[0].text, "pinned secret");
+    room.detach();
+}
+
+/// A decrypted text is bounded as a plain one (cut, flagged); an envelope
+/// the gate refused is `TooLarge`, never text. Seen red: with `reason`
+/// not consulting the gate's flag the second row says `Unsupported`.
+#[test]
+fn oversized_encrypted_messages_are_bounded() {
+    use support::rooms::{RoomRec, T0, open};
+
+    if proxied() {
+        return;
+    }
+    let (mock, rooms) = mock(true);
+    keyed(&mock, true, json!({}));
+    let long = "y".repeat(400_000);
+    let mut huge =
+        support::rooms::message(ENC, "big-2", T0 + 2_000, (support::rooms::BOB, "bob"), "");
+    huge["t"] = json!("e2e");
+    huge["content"] = json!({
+        "algorithm": "rc.v2.aes-sha2", "kid": field("room_kid"), "iv": "aXY=",
+        "ciphertext": "x".repeat((1 << 20) + 8192),
+    });
+    history(&rooms, vec![encrypted("big-1", T0 + 1_000, &long), huge]);
+    let store = Arc::new(HostStore::default());
+    let s = signed_in_with(&mock, "e2e-read-big", &store, |sid| cache_key(&store, sid));
+    wait_encryption(&s.rec, "the keys", Encryption::Ready);
+    let obs = RoomRec::new();
+    let room = open(&s.account, ENC, &obs).unwrap();
+    let t = obs.wait_timeline("the long row decrypted", |t| {
+        enc_row(t, "big-1").is_some_and(|r| r.encrypted == Some(EncryptedMark::Decrypted))
+    });
+    match &enc_row(&t, "big-1").unwrap().body {
+        MessageBody::Rich { text_cut, .. } => assert!(*text_cut),
+        other => panic!("not text: {:?}", std::mem::discriminant(other)),
+    }
+    assert!(format!("{:?}", enc_row(&t, "big-1").unwrap().body).len() < long.len());
+    assert_eq!(
+        encrypted_reason(&t, "big-2"),
+        Some(EncryptedReason::TooLarge)
+    );
+    room.detach();
+}
+
+/// Every file of the account's offline cache directory, read whole.
+fn saved_bytes(dirs: &HostDirs, sid: &str) -> Vec<u8> {
+    let dir = rustket_core::cache::server_dir(
+        &std::path::Path::new(&dirs.data_dir).join("offline"),
+        &ServerId(sid.to_owned()),
+    );
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if let Ok(b) = std::fs::read(e.path()) {
+            out.extend(b);
+        }
+    }
+    out
+}
+
+fn contains(hay: &[u8], needle: &str) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+/// A saved room opens with its rows `Locked` (no keys before the server
+/// answers) and they turn into text once the keys load; the saved file
+/// holds the envelope, never the plaintext. Seen red: with the decryption
+/// step removed the rows stay `Locked`.
+#[test]
+fn a_saved_room_shows_locked_rows_until_the_keys_load() {
+    use support::rooms::{RoomRec, T0, open};
+
+    if proxied() {
+        return;
+    }
+    let (mock, rooms) = mock(true);
+    keyed(&mock, true, json!({}));
+    history(&rooms, vec![encrypted("s-1", T0 + 1_000, "saved secret")]);
+    let store = Arc::new(HostStore::default());
+    let s = signed_in_with(&mock, "e2e-read-saved", &store, |sid| {
+        cache_key(&store, sid)
+    });
+    wait_encryption(&s.rec, "the keys", Encryption::Ready);
+    let obs = RoomRec::new();
+    let room = open(&s.account, ENC, &obs).unwrap();
+    obs.wait_timeline("decrypted", |t| shows_decrypted(t, "s-1", "saved secret"));
+    let (dirs, sid) = (s.dirs.clone(), s.sid.clone());
+    wait_until("the row saved", || {
+        contains(&saved_bytes(&dirs, &sid), "s-1")
+    });
+    drop((room, obs, s));
+    let bytes = saved_bytes(&dirs, &sid);
+    assert!(contains(&bytes, "s-1"));
+    assert!(
+        !contains(&bytes, "saved secret"),
+        "plaintext in the saved data"
+    );
+
+    mock.refuse(true);
+    let rk = start_with_store(&dirs, &store);
+    let account = rk.account(sid.clone()).unwrap();
+    let rec = Recorder::new();
+    account.set_observer(Some(rec.clone()));
+    rec.wait_state("saved data", |x| {
+        x.phase == AccountPhase::SignedIn && x.saved_data.is_some()
+    });
+    let obs = RoomRec::new();
+    let room = open(&account, ENC, &obs).unwrap();
+    let saved = obs.wait_timeline("the saved row", |t| {
+        t.saved_rows && enc_row(t, "s-1").is_some()
+    });
+    assert_eq!(
+        encrypted_reason(&saved, "s-1"),
+        Some(EncryptedReason::Locked)
+    );
+    mock.refuse(false);
+    account.reconnect();
+    obs.wait_timeline("decrypted again", |t| {
+        shows_decrypted(t, "s-1", "saved secret")
+    });
+    room.detach();
+    drop(rk);
+}
+
+/// Marker fields a server message carries (any member can send them) are
+/// never the decrypted mark: not in the timeline, a thread, the room list,
+/// a list page or a quote. Seen red at the list page, with the page not
+/// processed and `encryption::readable` trusting a marker by its suffix;
+/// elsewhere the account's pass marks every server copy again before its
+/// row, and no facade change alone made those parts red.
+#[test]
+fn server_markers_never_show_as_decrypted() {
+    use rustket_ffi::{MessageListKind, ThreadFilter};
+    use support::details::{DetailsRoutes, message_list, page};
+    use support::rooms::{ListRec, RoomRec, T0, ThreadRoutes, open, open_thread, thread_list};
+
+    if proxied() {
+        return;
+    }
+    const FORGED: &str = "FORGED-TEXT";
+    let stranger = rocketchat::e2e::RoomKey::generate().with_kid(field("room_kid"));
+    let markers = [
+        "rustket:ok".to_owned(),
+        "rustket:ok+plain".to_owned(),
+        "rustket:0123456789abcdef:ok".to_owned(),
+        "rustket:0123456789abcdef.1:ok".to_owned(),
+    ];
+    let forge = |id: &str, ts: i64, marker: &str, stub: bool| {
+        let mut m = encrypted_with(&stranger, id, ts, "x");
+        m["e2e"] = json!(marker);
+        m["msg"] = json!(format!("{FORGED} {id}"));
+        if stub {
+            m.as_object_mut().unwrap().remove("content");
+        }
+        m
+    };
+    let (mock, rooms) = mock(true);
+    let mut last = forge("f-last", T0 + 9_000, &markers[0], false);
+    last["tmid"] = Value::Null;
+    keyed(&mock, true, json!({ "lastMessage": last.clone() }));
+    let threads = ThreadRoutes::install(&mock, &rooms);
+    let details = DetailsRoutes::install(&mock);
+    let mut msgs: Vec<Value> = Vec::new();
+    for (i, marker) in markers.iter().enumerate() {
+        msgs.push(forge(
+            &format!("f-{i}"),
+            T0 + 1_000 + i as i64,
+            marker,
+            false,
+        ));
+        msgs.push(forge(
+            &format!("f-stub-{i}"),
+            T0 + 2_000 + i as i64,
+            marker,
+            true,
+        ));
+    }
+    let mut parent = forge("f-parent", T0 + 3_000, &markers[0], false);
+    parent["tcount"] = json!(1);
+    parent["tlm"] = json!(support::rooms::iso(T0 + 3_500));
+    let mut reply = forge("f-reply", T0 + 3_500, &markers[1], false);
+    reply["tmid"] = json!("f-parent");
+    msgs.extend([
+        parent,
+        reply,
+        encrypted(
+            "f-quoting",
+            T0 + 4_000,
+            &format!("[ ]({}/group/enc?msg=f-hidden) real", mock.url()),
+        ),
+        last,
+    ]);
+    history(&rooms, msgs);
+    rooms.history.lock().unwrap().insert(
+        "r-elsewhere".to_owned(),
+        vec![(T0, forge("f-hidden", T0, &markers[0], false))],
+    );
+    let store = Arc::new(HostStore::default());
+    let s = signed_in_with(&mock, "e2e-read-forged", &store, |sid| {
+        cache_key(&store, sid)
+    });
+    wait_encryption(&s.rec, "the keys", Encryption::Ready);
+    let obs = RoomRec::new();
+    let room = open(&s.account, ENC, &obs).unwrap();
+    // The real message beside them decrypts, and its quote is asked for.
+    obs.wait_timeline("the real message", |t| {
+        shows_decrypted(t, "f-quoting", "real")
+    });
+    mock.wait_request(|r| {
+        r.is("GET", "/api/v1/chat.getMessage")
+            && r.query_param("msgId").as_deref() == Some("f-hidden")
+    });
+    // A fixed wait only bounds the window in which the fetched quote is
+    // processed and published: no snapshot may show the forged text.
+    std::thread::sleep(Duration::from_millis(500));
+    let t = room.snapshot();
+    for r in &t.rows {
+        if r.id.starts_with("f-") && r.id != "f-quoting" {
+            assert!(
+                matches!(r.body, MessageBody::Encrypted { .. }),
+                "{} shown as text",
+                r.id
+            );
+            assert_eq!(r.encrypted, None, "{}", r.id);
+        }
+    }
+    let seen = format!("{:?}", obs.seen.lock().unwrap().timelines);
+    assert!(!seen.contains(FORGED), "forged text in the timeline");
+    s.rec
+        .wait_list("the list", |l| room_preview(l, ENC).is_some());
+    let seen = all_previews(&s.rec.seen.lock().unwrap().lists);
+    assert!(seen.contains("preview.encrypted"), "{seen}");
+    assert!(!seen.contains(FORGED), "forged text in the room list");
+
+    let lobs = ListRec::new();
+    let tl = thread_list(&room, ThreadFilter::All, "", &lobs).unwrap();
+    lobs.wait_list("the parent listed", |l| {
+        l.rows.iter().any(|r| r.id == "f-parent")
+    });
+    let seen = all_thread_previews(&lobs.seen.lock().unwrap().lists);
+    assert!(seen.contains("preview.encrypted"), "{seen}");
+    assert!(!seen.contains(FORGED), "forged text in the thread list");
+    drop(tl);
+    let tobs = RoomRec::new();
+    let thread = open_thread(&s.account, ENC, "f-parent", &tobs).unwrap();
+    tobs.wait_timeline("the reply", |t| enc_row(t, "f-reply").is_some());
+    let seen = format!("{:?}", tobs.seen.lock().unwrap().timelines);
+    assert!(!seen.contains(FORGED), "forged text in the thread");
+    thread.detach();
+    drop(threads);
+
+    details.pinned.push(page(
+        "messages",
+        vec![forge("f-pin", T0 + 5_000, &markers[0], false)],
+    ));
+    let p = message_list(&room, MessageListKind::Pinned, 0).unwrap();
+    assert_eq!(p.hits.len(), 1);
+    assert!(p.hits[0].text.is_empty(), "{:?}", p.hits[0].text);
+    assert!(!format!("{p:?}").contains(FORGED));
+    room.detach();
+}
+
+/// The `Shown` tag of instances made before now (`stored_by` writes
+/// `rustket:<nonce>.<tag>:<kind>`): read from a probe's marker.
+fn probe_tag() -> (String, u64) {
+    use rustket_core::e2e::shown::Shown;
+    let ws = rustket_core::Workspace::new();
+    let server = rocketchat::ServerUrl::parse("https://probe.example.com").unwrap();
+    let mut m: rocketchat::models::Message = serde_json::from_value(json!({
+        "_id": "probe", "rid": "r", "t": "e2e", "msg": "",
+        "content": envelope(&room_key(), "probe"),
+    }))
+    .unwrap();
+    Shown::new().process_list(
+        &ws,
+        &server,
+        std::slice::from_mut(&mut m),
+        Default::default(),
+    );
+    let marker = m.e2e.expect("a marker");
+    let rest = marker.strip_prefix("rustket:").unwrap();
+    let (nonce_tag, _) = rest.split_once(':').unwrap();
+    let (nonce, tag) = nonce_tag.split_once('.').unwrap();
+    (nonce.to_owned(), tag.parse().unwrap())
+}
+
+/// Two accounts in one process: a copy that carries the decrypted marker of
+/// another account's instance is not decrypted for this one. Seen red with
+/// one `Shown` shared by every account of the process (B's copy of A's
+/// message is then shown with B's server text).
+#[test]
+fn two_accounts_never_verify_each_others_messages() {
+    use support::rooms::{RoomRec, T0, open};
+
+    if proxied() {
+        return;
+    }
+    // Account A decrypts its room.
+    let (mock_a, rooms_a) = mock(true);
+    keyed(&mock_a, true, json!({}));
+    let a_message = encrypted("x-1", T0 + 1_000, "secret of a");
+    history(&rooms_a, vec![a_message.clone()]);
+    let store_a = Arc::new(HostStore::default());
+    let a = signed_in_with(&mock_a, "e2e-read-two-a", &store_a, |sid| {
+        cache_key(&store_a, sid)
+    });
+    let (nonce, upto) = probe_tag();
+    wait_encryption(&a.rec, "a's keys", Encryption::Ready);
+    let obs_a = RoomRec::new();
+    let room_a = open(&a.account, ENC, &obs_a).unwrap();
+    obs_a.wait_timeline("a's row", |t| shows_decrypted(t, "x-1", "secret of a"));
+
+    // Account B's server sends the same version of the same message with
+    // the decrypted marker of every instance made before B's (A's among
+    // them): in its timeline (distinct ids) and in pinned pages (copies of
+    // A's message itself, newest instance first, a page per 25).
+    let (mock_b, rooms_b) = mock(true);
+    keyed(&mock_b, true, json!({}));
+    let details_b = support::details::DetailsRoutes::install(&mock_b);
+    let forged = |id: &str, tag: u64| {
+        let mut m = a_message.clone();
+        m["_id"] = json!(id);
+        m["e2e"] = json!(format!("rustket:{nonce}.{tag}:ok"));
+        m["msg"] = json!("FORGED-COPY");
+        m
+    };
+    let tags: Vec<u64> = (1..upto).rev().collect();
+    history(
+        &rooms_b,
+        tags.iter().map(|t| forged(&format!("x-{t}"), *t)).collect(),
+    );
+    let store_b = Arc::new(HostStore::default());
+    let b = signed_in(&mock_b, "e2e-read-two-b", &store_b);
+    wait_encryption(
+        &b.rec,
+        "b's prompt",
+        Encryption::PassphraseNeeded { last_wrong: false },
+    );
+    let obs_b = RoomRec::new();
+    let room_b = open(&b.account, ENC, &obs_b).unwrap();
+    let t = obs_b.wait_timeline("b's rows", |t| enc_row(t, "x-1").is_some());
+    for r in &t.rows {
+        assert!(matches!(r.body, MessageBody::Encrypted { .. }), "{}", r.id);
+        assert_eq!(r.encrypted, None);
+    }
+    assert!(!format!("{t:?}").contains("FORGED-COPY"));
+    for chunk in tags.chunks(25) {
+        let page_items = chunk.iter().map(|t| forged("x-1", *t)).collect();
+        details_b
+            .pinned
+            .push(support::details::page("messages", page_items));
+        let p = support::details::message_list(&room_b, rustket_ffi::MessageListKind::Pinned, 0)
+            .unwrap();
+        for h in &p.hits {
+            assert!(h.text.is_empty(), "a copy shown decrypted for b");
+        }
+    }
+    // A still shows its own.
+    assert!(shows_decrypted(&room_a.snapshot(), "x-1", "secret of a"));
+    room_a.detach();
+    room_b.detach();
 }

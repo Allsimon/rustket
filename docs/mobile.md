@@ -734,8 +734,13 @@ the notice.
   `RoomHeader.upload_max_bytes`: the server's `FileUpload_MaxFileSize`,
   `None` without a limit (Sending files, below).
 - `RoomHeader.send` (`SendAvailability`): `Allowed`, or why the composer is
-  disabled: `EncryptionRequired`, `NotJoined`, `Archived`, `Muted`,
-  `ReadOnly`, `YouBlocked`, `BlockedByPartner`. `RoomHeader.can_react`:
+  disabled: `EncryptionRequired { block }`, `NotJoined`, `Archived`, `Muted`,
+  `ReadOnly`, `YouBlocked`, `BlockedByPartner`. `block` (`EncryptionBlock`)
+  says what an encrypted room waits for, as the desktop's composer says it:
+  `SettingsUnknown`, `RoomUnknown`, `Locked` (the passphrase), `WaitingKeys`
+  (the room's key), `Unavailable`, `NotBuilt` (the keys are there, this
+  version does not encrypt). `RoomHeader.encryption` (`RoomEncryption`):
+  End-to-end encryption, below. `RoomHeader.can_react`:
   whether reaction chips may be tapped (a member, not muted, and in a
   read-only room only where reacting is allowed: the core's `can_react`).
 - `MessageBody`: `Rich { text, text_cut }` (a flat `RichText`: blocks with a
@@ -744,9 +749,13 @@ the notice.
   `text_cut`: the text is only the beginning of the message's text (the
   core keeps at most 1 MiB of it, a row less: Sizes of a row): add a note
   under the body, and a copy of it holds only the beginning),
-  `System { text }` (a `LocalizedText`), `Encrypted` (not decrypted, or an
-  encrypted message whose envelope was too large to keep, however it is
-  marked: a placeholder; such a row has no attachments), `Removed`.
+  `System { text }` (a `LocalizedText`), `Encrypted { reason }` (not
+  decrypted: a placeholder with the reason, End-to-end encryption, below;
+  such a row has no attachments), `Removed`. `MessageRow.encrypted`
+  (`EncryptedMark`) is set on a row decrypted on this device:
+  `Decrypted`, or `DecryptedPlaintextEdited` (the server's copy also
+  carries plain text, an edit made by a client that does not encrypt);
+  `None` on every other row.
   A text too large for the row is cut (Sizes of a row, below). System types
   hidden by the server's or the room's settings, `command` messages, and
   messages whose id is longer than 255 bytes are not in `rows`; a sender
@@ -3415,8 +3424,9 @@ session); a resume makes a new one, which loads the keys again from the
 device without asking. While suspended nothing of it runs. It loads or
 creates the user's key pair, unlocks the server's key backup with the
 person's encryption passphrase, keeps every room's keys and hands a room's
-key to members who ask for it (`{rid}/e2e.keyRequest`). This version does
-not decrypt messages yet: encrypted rows stay `MessageBody::Encrypted`.
+key to members who ask for it (`{rid}/e2e.keyRequest`). Messages are
+decrypted on the device (Reading encrypted rooms, below); this version
+sends nothing encrypted.
 
 `AccountSnapshot.encryption` (`Encryption`):
 
@@ -3470,8 +3480,59 @@ write of a manager made before a sign-out is refused (it takes the lock of
 the token writes and compares the sign-out count). No passphrase, key or
 server text reaches a snapshot, an error, a `Debug` output or a log line.
 
-Not built yet: decrypting and encrypting messages, encrypted files, the
-key reset, the room key reset, read receipts of encrypted rooms.
+##### Reading encrypted rooms
+
+After each batch of the account's inputs, before the offline cache saves
+anything and before a snapshot is published, the encrypted messages of the
+rooms the batch changed are decrypted in place with the account's own
+`Shown` (the core's record of what it decrypted, kept for the account's
+life): a message is decrypted once per version. Rooms whose keys changed,
+rooms waiting for a quoted message and, after a change of the account's
+key state, every room with encrypted messages are done again in the next
+batch; nothing else is visited. Pages outside the room's timeline (a thread
+list's page, `message_list`'s pages, a quoted message fetched for a quote)
+are decrypted before their rows are built. A quote of a message found
+nowhere is fetched as the desktop fetches it (at most 6 at once, a failed
+one not again within a minute, 1024 kept), only while a session runs.
+So a host that waits for the state after `encryption_unlock` then sees the
+rows turn into text as each room's key arrives; nothing has to be asked.
+
+What a host reads:
+
+- `MessageBody::Encrypted { reason }` (`EncryptedReason`): `Locked` (the
+  account's keys are not loaded: ask for the passphrase, or wait for
+  `Loading`), `Waiting` (the room's key has not arrived yet), `NoKey` (no
+  key of this device opens it), `KeyError` (the key does not open it),
+  `Unsupported` (a format this version cannot read, or nothing to decrypt),
+  `TooLarge` (its encrypted part was larger than the app keeps). Show a
+  placeholder; `Waiting` and `Locked` change by themselves.
+- `MessageRow.encrypted`: the mark of a decrypted row (a small lock). A
+  decrypted message is bounded as a plain one (Sizes of a row); its
+  encrypted files show their names, never an address (this version does
+  not open them).
+- `RoomHeader.encryption` (`RoomEncryption { encrypted, key, body }`):
+  `encrypted` the room is end-to-end encrypted (show a lock in the header);
+  `key` (`RoomKeyState`): `Off` (not encrypted, or the server has
+  encryption off), `Locked` (the account's keys are not loaded),
+  `Establishing`, `WaitingKeys`, `Ready`, `Failed`; `body`
+  (`EncryptedBody`), when set, what the room's body shows above its rows:
+  `EnterPassphrase`, `SavePassphrase` (the account's state says the rest),
+  `WaitingKeys`.
+- The room list's preview, a thread list's row, a thread's title, a
+  `tshow` row's excerpt and a `message_list` hit show a decrypted message's
+  text, and the encrypted placeholder (`preview.encrypted`, an empty hit
+  text) for one that is not. `search` and `search_all` hits of encrypted
+  messages stay without text (the server cannot search them).
+
+A message is shown decrypted only when this account's `Shown` decrypted
+that version of it: marker fields a server message carries (any member can
+send them) and the marks of another account of the same process never
+count. The offline cache saves the envelope, never the plaintext: a saved
+room shows its rows `Locked` until the keys load.
+
+Not built yet: encrypting messages and files, opening encrypted files, the
+key reset, the room key reset, read receipts of encrypted rooms, search in
+encrypted rooms.
 
 #### Refusals
 

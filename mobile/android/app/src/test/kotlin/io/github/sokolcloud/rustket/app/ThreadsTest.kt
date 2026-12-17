@@ -186,7 +186,7 @@ class ThreadsTest {
         handle.publish(timeline(message("r1", 2), thread = info(default = true), unreadThreads = listOf("P")))
         s.alsoSend.checked.await("box from the facade") { it }
         s.composer.edit("hi", s.composer.state.value.version, 2, 2)
-        s.send(s.composer, SendAvailability.ALLOWED)
+        s.send(s.composer, SendAvailability.Allowed)
         waitUntil("sent") { "send:hi|also" in handle.calls }
         s.close()
     }
