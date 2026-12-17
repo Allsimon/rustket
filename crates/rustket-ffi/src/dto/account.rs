@@ -397,6 +397,9 @@ pub struct AccountSnapshot {
     /// nothing saved is shown (signed out, no saved data).
     #[uniffi(default)]
     pub saved_data: Option<SavedData>,
+    /// The registration of the device's push token with this server
+    /// (`Rustket.set_push_token`).
+    pub push: crate::dto::push::PushState,
 }
 
 /// What [`AccountSnapshot::saved_data`] shows.

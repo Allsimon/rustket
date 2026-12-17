@@ -17,7 +17,8 @@
 //! `rooms` (open rooms), `find` (finding people and rooms), `search`
 //! (searching the messages of every room), `own` (the own status and the
 //! queue of the own writes), `profile` (the own profile and avatar),
-//! `credentials` (the own e-mail address and password), `lifecycle`
+//! `credentials` (the own e-mail address and password), `push` (the
+//! registration of the device's push token), `lifecycle`
 //! (reconnect, shutdown, suspend and resume), `signout` (signing out,
 //! a session the server ended, purging the secrets of signed-out accounts,
 //! removing a server), `session` (the session runner and sync), `view`
@@ -35,6 +36,7 @@ pub(crate) mod lifecycle;
 pub(crate) mod login;
 pub(crate) mod own;
 pub(crate) mod profile;
+pub(crate) mod push;
 mod reading;
 pub(crate) mod restore;
 pub(crate) mod rooms;
@@ -406,6 +408,7 @@ impl AccountShared {
             login: None,
             abilities: Abilities::default(),
             saved_data: None,
+            push: crate::dto::push::PushState::default(),
         }
     }
 }

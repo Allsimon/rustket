@@ -28,6 +28,7 @@ use super::find::{self, FindCmd, FindDone, FindState};
 use super::lifecycle::{self, LifeCmd, LifeDone, LifeState};
 use super::login::{self, LoginCmd, LoginDone, LoginState};
 use super::own::{self, OwnCmd, OwnDone, OwnState};
+use super::push::{self, PushAcct, PushCmd, PushDone};
 use super::restore::{self, RestoreCmd, RestoreDone, RestoreState, StartMode};
 use super::rooms::{self, RoomCmd, RoomDone, RoomsState};
 use super::search::{self, SearchCmd, SearchDone, SearchState};
@@ -53,6 +54,7 @@ pub(crate) enum Cmd {
     Find(FindCmd),
     Search(SearchCmd),
     Own(OwnCmd),
+    Push(PushCmd),
     Life(LifeCmd),
     View(ViewCmd),
     Restore(RestoreCmd),
@@ -71,6 +73,7 @@ pub(crate) enum Done {
     Find(FindDone),
     Search(SearchDone),
     Own(OwnDone),
+    Push(PushDone),
     Restore(RestoreDone),
     Life(LifeDone),
     Cache(CacheDone),
@@ -122,6 +125,8 @@ pub(super) struct Actor {
     pub(super) search: SearchState,
     /// The own status's writes (`own`).
     pub(super) own: OwnState,
+    /// The device's push token and its registration (`push`).
+    pub(super) push: PushAcct,
     pub(super) life: LifeState,
     pub(super) view: ViewState,
     /// The offline cache (`cache`).
@@ -183,6 +188,7 @@ pub(super) fn spawn(
         find: FindState::default(),
         search: SearchState::default(),
         own: OwnState::default(),
+        push: PushAcct::new(app.push.token()),
         life: LifeState::new(app.net.is_suspended()),
         view: ViewState::new(shared.filter()),
         cache: CacheState::default(),
@@ -303,6 +309,7 @@ impl Actor {
             Input::Cmd(Cmd::Find(c)) => find::handle(self, c),
             Input::Cmd(Cmd::Search(c)) => search::handle(self, c),
             Input::Cmd(Cmd::Own(c)) => own::handle(self, c),
+            Input::Cmd(Cmd::Push(c)) => push::handle(self, c),
             Input::Cmd(Cmd::Life(c)) => return lifecycle::handle(self, c),
             Input::Cmd(Cmd::View(c)) => view::handle(self, c),
             Input::Cmd(Cmd::Restore(c)) => restore::handle(self, c),
@@ -316,6 +323,7 @@ impl Actor {
             Input::Done(Done::Find(d)) => find::done(self, d),
             Input::Done(Done::Search(d)) => search::done(self, d),
             Input::Done(Done::Own(d)) => own::done(self, d),
+            Input::Done(Done::Push(d)) => push::done(self, d),
             Input::Done(Done::Restore(d)) => restore::done(self, d),
             Input::Done(Done::SignOut(d)) => signout::done(self, d),
             Input::Done(Done::Life(d)) => lifecycle::done(self, d),
@@ -394,6 +402,7 @@ impl Actor {
                 Abilities::default()
             },
             saved_data: cache::saved_data(self),
+            push: push::state(self),
         }
     }
 
@@ -425,6 +434,7 @@ impl Actor {
         find::workspace_replaced(self);
         search::workspace_replaced(self);
         own::workspace_replaced(self);
+        push::workspace_replaced(self);
         self.epoch += 1;
         self.ws = Workspace::new();
         self.timers.abort_all();
@@ -841,6 +851,7 @@ pub(super) mod tests {
             find: FindState::default(),
             search: SearchState::default(),
             own: OwnState::default(),
+            push: PushAcct::new(app.push.token()),
             life: LifeState::default(),
             view: ViewState::new(shared.filter()),
             cache: CacheState::default(),

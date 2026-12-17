@@ -158,9 +158,9 @@ need moves from `crates/rustket` into `rustket-core` in separate desktop-first c
   are made only by `account::session::client` and its sessions start only in `session::start`,
   both of which check it (a refused start and a suspension drop the account's client); a new
   path that turns a server address into traffic checks it too.
-- Links, login URLs, credential tokens, auth tokens, passwords and two-factor codes never reach
-  a snapshot, an error text, a `Debug` output or a log line (no `Debug` derive on types that
-  carry them); the `no_*_in_*` and `*_never_reaches_*` tests check it.
+- Links, login URLs, credential tokens, auth tokens, the device's push token, passwords and
+  two-factor codes never reach a snapshot, an error text, a `Debug` output or a log line (no
+  `Debug` derive on types that carry them); the `no_*_in_*` and `*_never_reaches_*` tests check it.
 - Every string of a snapshot (timeline, room list, account state) that a member of a server can
   make arbitrarily long is bounded where its record is built: names and one-line texts with
   `dto::text::label` (`MAX_LABEL`, `MAX_LINE`); ids against `MAX_ID_LEN`, never cut (a longer

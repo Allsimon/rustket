@@ -1,0 +1,568 @@
+//! The device's push token (`Rustket.set_push_token`, `clear_push_token`),
+//! its registration by a signed-in account (`AccountSnapshot.push`) and an
+//! incoming push (`Rustket.push_note`), against the mock server of
+//! `support/mock_rc.rs`. The reading of a push's data over a table of
+//! hostile maps is a unit test (`src/push.rs`).
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rustket_ffi::{
+    Account, AccountPhase, FfiError, LoginOutcome, PushNoteKind, PushStatus, PushTokenKind, Rustket,
+};
+use serde_json::{Value, json};
+use support::account::*;
+use support::mock_rc::{Gate, MockRc, Reply, UID};
+use support::{block_on_foreign, proxied};
+
+const TOKEN_PATH: &str = "/api/v1/push.token";
+const INFO_PATH: &str = "/api/v1/push.info";
+const APP: &str = "rustket-test";
+
+/// Bounds a window in which something must not happen.
+const QUIET_WINDOW: Duration = Duration::from_millis(400);
+
+/// The answers `POST push.token` gets in turn; a success after them.
+type Answers = Arc<Mutex<VecDeque<Reply>>>;
+
+fn registered_reply(value: &str) -> Reply {
+    Reply::json(
+        200,
+        json!({"result": {"_id": "r1", "token": {"gcm": value}, "appName": APP,
+                          "userId": UID, "enabled": true}, "success": true}),
+    )
+}
+
+/// Routes `push.token` (POST: the scripted answers, then a success that
+/// echoes the token; DELETE: a success) and `push.info` (the official
+/// gateway).
+fn push_routes(mock: &MockRc) -> Answers {
+    let answers: Answers = Arc::default();
+    let a = answers.clone();
+    mock.route_fn("POST", TOKEN_PATH, move |r| {
+        let next = a.lock().unwrap().pop_front();
+        next.unwrap_or_else(|| registered_reply(r.json()["value"].as_str().unwrap_or("")))
+    });
+    mock.route(
+        "DELETE",
+        TOKEN_PATH,
+        Reply::json(200, json!({"success": true})),
+    );
+    mock.route(
+        "GET",
+        INFO_PATH,
+        Reply::json(
+            200,
+            json!({"pushGatewayEnabled": true, "defaultPushGateway": true, "success": true}),
+        ),
+    );
+    answers
+}
+
+struct Setup {
+    mock: MockRc,
+    rk: Arc<Rustket>,
+    account: Arc<Account>,
+    rec: Arc<Recorder>,
+    answers: Answers,
+}
+
+/// A started `Rustket` on a mock with the push routes; `prepare` runs
+/// before the sign-in (skipped when `sign_in` is false). `None` when a
+/// proxy hides the mock.
+fn setup(name: &str, signed_in: bool, prepare: impl FnOnce(&MockRc)) -> Option<Setup> {
+    if proxied() {
+        return None;
+    }
+    let mock = MockRc::start();
+    let answers = push_routes(&mock);
+    prepare(&mock);
+    let (rk, account, _dirs) = account_on(&mock, name);
+    let rec = Recorder::new();
+    account.set_observer(Some(rec.clone()));
+    if signed_in {
+        sign_in(&account, &rec);
+    }
+    Some(Setup {
+        mock,
+        rk,
+        account,
+        rec,
+        answers,
+    })
+}
+
+impl Setup {
+    fn set(&self, value: &str) {
+        self.rk
+            .set_push_token(PushTokenKind::Fcm, value.to_owned(), APP.to_owned())
+            .unwrap();
+    }
+
+    fn status(&self) -> PushStatus {
+        self.account.state().push.status
+    }
+
+    /// Waits until the account's latest state has `status`.
+    fn wait_status(&self, status: PushStatus) {
+        wait_until(&format!("push status {status:?}"), || {
+            self.status() == status
+        });
+    }
+
+    /// The values the `POST push.token` requests carried, in order.
+    fn posted(&self) -> Vec<String> {
+        self.mock
+            .requests_to("POST", TOKEN_PATH)
+            .iter()
+            .map(|r| r.json()["value"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    fn deleted(&self) -> Vec<Value> {
+        self.mock
+            .requests_to("DELETE", TOKEN_PATH)
+            .iter()
+            .map(support::mock_rc::Request::json)
+            .collect()
+    }
+
+    fn wait_posts(&self, n: usize) {
+        wait_until(&format!("{n} registrations"), || self.posted().len() >= n);
+    }
+
+    fn answer_next(&self, reply: Reply) {
+        self.answers.lock().unwrap().push_back(reply);
+    }
+
+    fn suspend(&self) {
+        let rk = self.rk.clone();
+        block_on_foreign(async move { rk.suspend().await }).unwrap();
+    }
+
+    /// Resumes and waits until the resumed session is online and synced.
+    fn resume(&self) {
+        let from = self.rec.seen.lock().unwrap().states.len();
+        self.rk.resume();
+        self.rec.wait("online after the resume", |s| {
+            s.states[from..].iter().find(|x| online(x)).cloned()
+        });
+    }
+
+    fn logout(&self) {
+        let a = self.account.clone();
+        block_on_foreign(async move { a.logout(false).await }).unwrap();
+        wait_until("signed out", || {
+            matches!(self.account.state().phase, AccountPhase::SignedOut { .. })
+        });
+    }
+}
+
+fn quiet() {
+    std::thread::sleep(QUIET_WINDOW);
+}
+
+fn server_error(body: Value) -> Reply {
+    Reply::json(500, body)
+}
+
+/// A token set while signed in is registered at once, with its kind, value
+/// and app name in the body; the gateway hint is read once afterwards.
+/// Seen red with `drive` not called from `token_changed`.
+#[test]
+fn a_token_is_registered_at_once_with_a_session() {
+    let Some(s) = setup("push-at-once", true, |_| {}) else {
+        return;
+    };
+    assert_eq!(s.status(), PushStatus::NoToken);
+    s.set("tok-a");
+    s.wait_status(PushStatus::Registered);
+    let post = &s.mock.requests_to("POST", TOKEN_PATH)[0];
+    assert_eq!(
+        post.json(),
+        json!({"type": "gcm", "value": "tok-a", "appName": APP})
+    );
+    assert!(!post.query.contains("tok-a") && !post.path.contains("tok-a"));
+    wait_until("the gateway hint", || {
+        s.account.state().push.official_gateway == Some(true)
+    });
+    // The same token again changes nothing.
+    s.set("tok-a");
+    quiet();
+    assert_eq!(s.posted(), ["tok-a"]);
+    assert_eq!(s.mock.requests_to("GET", INFO_PATH).len(), 1);
+}
+
+/// A token set while signed out waits (`Waiting`) and is registered at the
+/// session start that follows the sign-in. Seen red with `session_synced`
+/// not called from `session::sync_done`.
+#[test]
+fn a_token_set_before_the_sign_in_is_registered_at_the_session_start() {
+    let Some(s) = setup("push-before", false, |_| {}) else {
+        return;
+    };
+    s.set("tok-a");
+    s.wait_status(PushStatus::Waiting);
+    quiet();
+    assert!(s.posted().is_empty());
+    sign_in(&s.account, &s.rec);
+    s.wait_status(PushStatus::Registered);
+    assert_eq!(s.posted(), ["tok-a"]);
+}
+
+/// A session start registers the token again, except within an hour of
+/// this login's registration of the same token (the injected clock). Seen
+/// red with `fresh` always false (a second POST at the first resume).
+#[test]
+fn a_session_start_registers_again_after_an_hour() {
+    let Some(s) = setup("push-hour", true, |_| {}) else {
+        return;
+    };
+    s.set("tok-a");
+    s.wait_status(PushStatus::Registered);
+    s.suspend();
+    s.resume();
+    quiet();
+    assert_eq!(s.posted().len(), 1, "registered again within the hour");
+    assert_eq!(s.status(), PushStatus::Registered);
+    s.account
+        .advance_push_clock_for_tests(Duration::from_secs(3600));
+    s.suspend();
+    s.resume();
+    s.wait_posts(2);
+    s.wait_status(PushStatus::Registered);
+    assert_eq!(s.posted(), ["tok-a", "tok-a"]);
+}
+
+/// A token that changes while a registration is in flight is registered
+/// after it, once; the state ends `Registered` for the new token. Seen red
+/// with `drive` not called after a registration's answer.
+#[test]
+fn a_token_changed_in_flight_is_registered_after_it() {
+    let gate = Gate::new();
+    let Some(s) = setup("push-in-flight", true, |_| {}) else {
+        return;
+    };
+    s.answer_next(registered_reply("tok-a").held(&gate));
+    s.set("tok-a");
+    s.wait_posts(1);
+    s.set("tok-b");
+    quiet();
+    assert_eq!(s.posted().len(), 1, "two registrations in flight");
+    gate.open();
+    s.wait_posts(2);
+    s.wait_status(PushStatus::Registered);
+    quiet();
+    assert_eq!(s.posted(), ["tok-a", "tok-b"]);
+}
+
+/// The answer of a registration sent before a sign-out changes nothing:
+/// signed out, the account waits; signed in as another user, whose own
+/// registration has not been answered, the state is not `Registered`.
+/// Seen red with the epoch check of `finish` removed.
+#[test]
+fn a_late_answer_of_an_earlier_login_changes_nothing() {
+    let gate = Gate::new();
+    let Some(s) = setup("push-late", true, |_| {}) else {
+        return;
+    };
+    s.answer_next(registered_reply("tok-a").held(&gate));
+    s.set("tok-a");
+    s.wait_posts(1);
+    s.logout();
+    s.mock.set_user("OtherUser1234567");
+    s.answer_next(Reply::hang());
+    assert_eq!(login(&s.account, "bob", "pw"), Ok(LoginOutcome::SignedIn));
+    s.wait_posts(2);
+    gate.open();
+    quiet();
+    assert_eq!(s.status(), PushStatus::Waiting);
+    assert_eq!(s.posted().len(), 2);
+}
+
+/// Signed out after a registration, the account waits; the next login
+/// registers again (the server removed the record with the login: no
+/// `DELETE` is sent). Seen red with `workspace_replaced` keeping the mark.
+#[test]
+fn a_new_login_registers_again_and_a_sign_out_sends_nothing() {
+    let Some(s) = setup("push-relogin", true, |_| {}) else {
+        return;
+    };
+    s.set("tok-a");
+    s.wait_status(PushStatus::Registered);
+    s.logout();
+    s.wait_status(PushStatus::Waiting);
+    sign_in(&s.account, &s.rec);
+    s.wait_posts(2);
+    s.wait_status(PushStatus::Registered);
+    assert!(s.deleted().is_empty());
+}
+
+/// A failed registration is tried once more after the retry delay while
+/// the session lives; a second failure waits for the next session start.
+/// Seen red with no retry timer armed in `failed`.
+#[test]
+fn a_failure_is_retried_once_in_the_session() {
+    let Some(s) = setup("push-retry", true, |_| {}) else {
+        return;
+    };
+    s.account
+        .set_push_retry_delay_for_tests(Duration::from_millis(50));
+    s.answer_next(server_error(json!({"success": false, "error": "boom"})));
+    s.answer_next(server_error(json!({"success": false, "error": "boom"})));
+    s.set("tok-a");
+    s.wait_posts(2);
+    s.wait_status(PushStatus::Failed);
+    quiet();
+    assert_eq!(s.posted().len(), 2, "retried more than once");
+    // The next session start tries again.
+    s.suspend();
+    s.resume();
+    s.wait_posts(3);
+    s.wait_status(PushStatus::Registered);
+}
+
+/// A failure whose retry would come after the session ended is not
+/// retried; the next session start registers. Not seen red by one
+/// mutation: the retry's timer goes with the suspension (`actor.timers`),
+/// its generation and number checks guard it besides, and `sendable` finds
+/// no session; this test needs all of them removed.
+#[test]
+fn no_retry_after_the_session_ended() {
+    let Some(s) = setup("push-retry-ended", true, |_| {}) else {
+        return;
+    };
+    s.account
+        .set_push_retry_delay_for_tests(Duration::from_millis(300));
+    s.answer_next(server_error(json!({"success": false, "error": "boom"})));
+    s.set("tok-a");
+    s.wait_status(PushStatus::Failed);
+    s.suspend();
+    std::thread::sleep(Duration::from_millis(300));
+    quiet();
+    assert_eq!(s.posted().len(), 1, "retried while suspended");
+    s.resume();
+    s.wait_posts(2);
+    s.wait_status(PushStatus::Registered);
+}
+
+/// A 401 or a 403 is not retried in the session.
+/// Seen red with `refused` always false.
+#[test]
+fn a_refusal_is_not_retried() {
+    for (status, body) in [
+        (
+            401,
+            json!({"status": "error", "message": "You must be logged in to do this."}),
+        ),
+        (403, json!({"success": false, "error": "forbidden"})),
+    ] {
+        let Some(s) = setup("push-refused", true, |_| {}) else {
+            return;
+        };
+        s.account
+            .set_push_retry_delay_for_tests(Duration::from_millis(20));
+        s.answer_next(Reply::json(status, body));
+        s.set("tok-a");
+        s.wait_status(PushStatus::Failed);
+        quiet();
+        assert_eq!(s.posted().len(), 1, "a {status} was retried");
+    }
+}
+
+/// While suspended nothing is sent; the resume's session start registers.
+/// Seen red with the suspension and session checks of `sendable` removed
+/// (either alone suffices: the suspension ends the session).
+#[test]
+fn nothing_is_sent_while_suspended() {
+    let Some(s) = setup("push-suspended", true, |_| {}) else {
+        return;
+    };
+    s.suspend();
+    s.set("tok-a");
+    s.wait_status(PushStatus::Waiting);
+    quiet();
+    assert!(s.posted().is_empty());
+    s.resume();
+    s.wait_status(PushStatus::Registered);
+    assert_eq!(s.posted(), ["tok-a"]);
+}
+
+/// With `Push_enable` off nothing is registered: `ServerOff`.
+/// Seen red with `server_off` false.
+#[test]
+fn a_server_without_push_registers_nothing() {
+    let Some(s) = setup("push-off", true, |m| {
+        m.set_setting("Push_enable", json!(false))
+    }) else {
+        return;
+    };
+    s.set("tok-a");
+    s.wait_status(PushStatus::ServerOff);
+    quiet();
+    assert!(s.posted().is_empty());
+}
+
+/// A clear with a session removes the token from the server once; without
+/// one nothing is sent, and the resume registers nothing. Both end
+/// `NoToken`. Seen red with the removal left out of `drive`.
+#[test]
+fn a_clear_removes_the_token_with_a_session_only() {
+    let Some(s) = setup("push-clear", true, |_| {}) else {
+        return;
+    };
+    s.set("tok-a");
+    s.wait_status(PushStatus::Registered);
+    s.rk.clear_push_token();
+    s.wait_status(PushStatus::NoToken);
+    wait_until("the removal", || s.deleted().len() == 1);
+    assert_eq!(s.deleted()[0], json!({"token": "tok-a"}));
+
+    s.set("tok-b");
+    s.wait_status(PushStatus::Registered);
+    s.suspend();
+    s.rk.clear_push_token();
+    s.wait_status(PushStatus::NoToken);
+    s.resume();
+    quiet();
+    assert_eq!(s.deleted().len(), 1, "a removal without a session");
+    assert_eq!(s.posted(), ["tok-a", "tok-b"]);
+}
+
+/// Bad arguments are refused and change nothing. Seen red with the length
+/// check of `check_arg` removed.
+#[test]
+fn bad_arguments_change_nothing() {
+    let Some(s) = setup("push-args", true, |_| {}) else {
+        return;
+    };
+    let set = |value: String, app: String| s.rk.set_push_token(PushTokenKind::Apns, value, app);
+    for (value, app) in [
+        (String::new(), APP.to_owned()),
+        ("t".to_owned(), String::new()),
+        ("t".repeat(4097), APP.to_owned()),
+        ("t".to_owned(), "a".repeat(257)),
+    ] {
+        assert!(matches!(
+            set(value, app),
+            Err(FfiError::InvalidArgument { .. })
+        ));
+    }
+    quiet();
+    assert_eq!(s.status(), PushStatus::NoToken);
+    assert!(s.posted().is_empty());
+    set("t".repeat(4096), "a".repeat(256)).unwrap();
+    s.wait_status(PushStatus::Registered);
+    assert_eq!(
+        s.mock.requests_to("POST", TOKEN_PATH)[0].json()["type"],
+        "apn"
+    );
+}
+
+/// The token never reaches a log line, a state, an error text or a
+/// `Debug` output: a registration that succeeds, one whose error answer
+/// echoes it, a removal, and refused arguments that carry it. Seen red
+/// with the token's value added to the success's log line.
+#[test]
+fn the_token_never_reaches_a_log_a_state_or_an_error() {
+    const MARKER: &str = "push-marker-Zq81Xv";
+    let logs = logs();
+    let Some(s) = setup("push-secret", true, |_| {}) else {
+        return;
+    };
+    s.answer_next(Reply::json(
+        400,
+        json!({"success": false, "error": format!("bad token {MARKER}"),
+               "message": format!("bad token {MARKER}")}),
+    ));
+    s.set(MARKER);
+    s.wait_status(PushStatus::Failed);
+    let other = format!("{MARKER}-2");
+    s.set(&other);
+    s.wait_status(PushStatus::Registered);
+    s.rk.clear_push_token();
+    wait_until("the removal", || !s.deleted().is_empty());
+    let errors: Vec<String> = [
+        s.rk.set_push_token(PushTokenKind::Fcm, MARKER.repeat(1000), APP.to_owned()),
+        s.rk.set_push_token(PushTokenKind::Fcm, MARKER.to_owned(), MARKER.repeat(100)),
+    ]
+    .into_iter()
+    .map(|r| {
+        let e = r.unwrap_err();
+        format!("{e} {e:?}")
+    })
+    .collect();
+    for e in &errors {
+        assert!(!e.contains(MARKER), "{e}");
+    }
+    let states = format!("{:?}", s.rec.seen.lock().unwrap().states);
+    assert!(!states.contains(MARKER));
+    assert!(!format!("{:?}", s.account.state()).contains(MARKER));
+    assert!(!format!("{:?}", s.rk.accounts()).contains(MARKER));
+    let lines = logs.flushed_since_start();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("push token registration failed")),
+        "the failure was not logged at all"
+    );
+    for l in &lines {
+        assert!(!l.contains(MARKER), "{l}");
+    }
+}
+
+/// `push_note` through the `Rustket`: a message for the configured account
+/// (found by the server address and its user), while suspended and right
+/// after a restart, before the account is restored. Seen red with the
+/// config's servers not matched.
+#[test]
+fn a_push_names_the_configured_account() {
+    let Some(s) = setup("push-note", true, |_| {}) else {
+        return;
+    };
+    let sid = s.account.server_id();
+    let data = |user: Option<&str>| {
+        let mut m = HashMap::from([
+            (
+                "ejson".to_owned(),
+                json!({"host": format!("{}/", s.mock.url()), "rid": "r1", "type": "d",
+                       "messageId": "m1", "notificationType": "message",
+                       "sender": {"_id": "u2", "username": "bob", "name": "Bob"}})
+                .to_string(),
+            ),
+            ("title".to_owned(), "Bob".to_owned()),
+            ("message".to_owned(), "hello".to_owned()),
+            ("notId".to_owned(), "-42".to_owned()),
+        ]);
+        if let Some(u) = user {
+            m.insert("userId".to_owned(), u.to_owned());
+        }
+        m
+    };
+    let note = s.rk.push_note(data(Some(UID))).unwrap();
+    assert_eq!(note.account_id.as_deref(), Some(sid.as_str()));
+    assert_eq!(note.kind, PushNoteKind::Message);
+    assert_eq!(note.text.as_deref(), Some("hello"));
+    assert_eq!(note.group, -42);
+    assert!(s.rk.push_note(data(Some("SomeoneElse12345"))).is_none());
+    s.suspend();
+    assert_eq!(
+        s.rk.push_note(data(None)).unwrap().account_id.as_deref(),
+        Some(sid.as_str())
+    );
+    let dirs = s.rk.dirs();
+    drop(s.account);
+    drop(s.rk);
+    let rk = Rustket::with_memory_secrets(dirs).unwrap();
+    let r = rk.clone();
+    block_on_foreign(async move { r.start().await }).unwrap();
+    assert_eq!(
+        rk.push_note(data(Some(UID))).unwrap().account_id.as_deref(),
+        Some(sid.as_str())
+    );
+}

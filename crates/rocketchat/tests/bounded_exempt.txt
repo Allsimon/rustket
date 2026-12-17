@@ -270,6 +270,7 @@ crates/rocketchat/src/rest/livechat.rs: RestClient::livechat_clear_room_priority
 crates/rocketchat/src/rest/livechat.rs: RestClient::livechat_cancel_email_transcript  1  SERVER  DELETE livechat/transcript/:rid: answers success only
 crates/rocketchat/src/rest/livechat.rs: RestClient::delete_canned_response  1  SERVER  DELETE canned-responses/:_id: answers success only
 crates/rocketchat/src/rest/mod.rs: RestClient::post_ok  1  GAP  every action's answer (its many callers: chat.delete, room and member actions, livechat actions, …) is parsed whole into a Value (to JSON_BODY_MAX) only to see `success`, then dropped; answers hold what members set (chat.delete answers the sender's username and name, room actions a room record); a check of `success` that does not build the value would close it for every caller
+crates/rocketchat/src/rest/push.rs: RestClient::push_token_remove  1  SERVER  DELETE push.token of the caller's own device token: answers success only (a 404 when it held none)
 crates/rocketchat/src/rest/rooms.rs: RestClient::dm_set_blocked  1  SERVER  the blockUser / unblockUser method over method.call (servers before im.blockUser; the newer path is post_ok): the method answers true
 crates/rocketchat/src/rest/users.rs: RestClient::users_set_avatar  1  SERVER  users.setAvatar: answers success only
 

@@ -540,6 +540,7 @@ fn remember_username(actor: &Actor) {
 fn sync_done(actor: &mut Actor, error: Option<&rocketchat::Error>) {
     if error.is_none() {
         lifecycle::caught_up(actor);
+        super::push::session_synced(actor);
     }
     match actor.session.driver.finished(error) {
         After::Idle => actor.session.clear_retry(),

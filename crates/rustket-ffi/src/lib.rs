@@ -37,6 +37,7 @@ mod links;
 mod logging;
 pub mod message_search;
 mod notify;
+mod push;
 pub mod room;
 mod runtime;
 mod secrets;
@@ -78,6 +79,7 @@ pub use dto::people::{
     IgnoreAction, InviteFailure, InviteLink, InviteOutcome, InviteStop, MAX_INVITES, MemberAction,
     MemberActions, MuteAction, RoleAction,
 };
+pub use dto::push::{PushNote, PushNoteKind, PushState, PushStatus, PushTokenKind};
 pub use dto::rich::{BlockKind, EmojiRef, MentionKind, MentionRef, RichText, TextBlock, TextSpan};
 pub use dto::room_list::{
     BadgeVariant, FoldedMark, Indicator, PreviewKind, RoomKind, RoomListPrefs, RoomListSnapshot,
@@ -192,8 +194,8 @@ pub struct Rustket {
 ///
 /// Lock order: `accounts`, then an account's actor link, then the config and
 /// the snapshot slots. Nothing takes `accounts` while holding another of them.
-/// `removing`, `purge`, `links` and `offline`'s busy directories
-/// (`OfflineShared::lock`) are leaves: nothing else is taken while one is
+/// `removing`, `purge`, `links`, `push`'s token and `offline`'s busy
+/// directories (`OfflineShared::lock`) are leaves: nothing else is taken while one is
 /// held. `offline`'s is held only for its map's own short operations: nothing
 /// under it logs, awaits, calls the host or drops a foreign object (a saved
 /// state is applied without it). The download gate of an account (`account::download`, an async
@@ -238,6 +240,8 @@ pub(crate) struct AppShared {
     /// The accounts' offline caches, under `HostDirs.data_dir`'s `offline`
     /// (`account::cache`).
     pub(crate) offline: Arc<account::cache::OfflineShared>,
+    /// The device's push token the host gave (`push`).
+    pub(crate) push: push::PushShared,
 }
 
 impl Rustket {
@@ -275,6 +279,7 @@ impl Rustket {
             cache_dir: PathBuf::from(&dirs.cache_dir),
             swept: AtomicBool::new(false),
             offline: account::cache::OfflineShared::new(Path::new(&dirs.data_dir).join("offline")),
+            push: push::PushShared::default(),
         });
         Ok(Arc::new(Self {
             dirs,

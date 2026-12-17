@@ -33,7 +33,7 @@ generated at build time and never committed (`crates/rustket-ffi/uniffi.toml`).
 | M2 | Facade: server, login, rooms, messages | Done: adding and removing servers, password and two-factor login, browser login and `rocketchat://` links, restoring saved accounts, the room list, open rooms (history, live messages, sending, reading, assets), sign-out, suspend, resume and network changes (below), tested against mock servers and live against the dev server. Android uses the server, login, lifecycle and link parts, the room list and open rooms (M3); the iOS app calls none of it yet. Android has the Flow adapters for the screens (`AccountFlows`, `RoomFlows`). |
 | M3 | Minimal UI | Android: the app's shell, adding a server, signing in (password, two-factor, browser login through a Custom Tab, account confirmation), the room list (sections, folding, search, avatars, how the list is shown, the connection strip), an account screen with sign-out and removing a server, and the room: its messages (rich text, system messages, attachments: pictures, files, quotes, cards, link previews; reactions with custom emoji, thread reply counts, delivery), replies with a quote, paging, reading under rule B with the unread bar, and the composer; message actions (the long-press menu: reply in thread, quote, reactions with the quick row and the picker, who reacted, copy text, copy link, edit, follow and unfollow the thread, delete); threads (a thread opened from its summary, from "Replied in a thread" at that reply, from the menu and from the thread list; its replies, paging and composer with "Also send to channel"; the bell; read by the facade's rule; the room's Threads button with its unread indicator and the thread list with its pills, search, follow bells and paging); pictures and files (`Account.download`: a picture full screen with zoom, a file opened, saved or shared through the app's provider, a sound played in its card, a video on its own screen; photos, the camera's pictures and files sent from the composer's attach button through a "Send files" sheet, with the uploads strip above the composer) ([README](../mobile/android/README.md), App structure, Threads, Pictures and files). iOS: diagnostic screens only. |
 | M4 | Offline cache | Done for Android. The facade saves each signed-in account's state, room list and recent messages on the device, shows the state and the room list at a cold start before the server answers (`AccountSnapshot.saved_data`), shows a room's or a thread's saved messages until its first page arrives (`TimelineSnapshot.saved_rows`), writes what is shown at a suspension, and deletes the saved data at every sign-out, at another user's sign-in and at the removal of the server (Offline cache, below). The Android app shows the saved room list and the saved messages with a strip that says so, and nothing is marked read from them (`mobile/android/README.md`, Saved data). Not built: sending later what was written offline, saved pictures, the thread list's data, search in saved messages, encryption of the saved data, a connection line on a room that shows live rows (Open items). iOS has no screens yet. Suspend, resume and network changes are part of M2. |
-| M5 | Push notifications | Designed (below), not implemented. |
+| M5 | Push notifications | Client side in Rust built: the device's token registered by every signed-in account (`set_push_token`, `AccountSnapshot.push`) and an incoming push read for display (`push_note`) (Push notifications, below). Not built: the Android and iOS code, id-only text, decryption, actions. |
 
 ### The facade today
 
@@ -263,7 +263,7 @@ the resume), so from then on the account sends nothing.
 
 #### Account state
 
-`AccountSnapshot { revision, server_id, phase, connection, sync, me, login, abilities, saved_data }`
+`AccountSnapshot { revision, server_id, phase, connection, sync, me, login, abilities, saved_data, push }`
 is published whole on every change; `Account.state()` returns the latest,
 which exists from the moment the handle does. `revision` grows with every
 snapshot of the account, also across a restart of its actor.
@@ -5443,72 +5443,122 @@ release:
   check then finds no update). A guard in the updater (only tags `v` +
   digit, or a longer list) is a separate decision.
 
-## Push notifications (M5, designed)
+## Push notifications
 
-Facts that constrain the design (Rocket.Chat 8.9.1 server code,
-`apps/meteor/server/api/v1/push.ts`, `server/lib/notifications/push/`):
+### What is built (the client side in Rust)
 
-- **The official gateway** (`https://gateway.rocket.chat`) holds only
-  Rocket.Chat's own APNs and Firebase credentials, so it delivers only to the
-  official apps (closed source; near certain, not verified). Gateway mode, the
-  default or a custom URL, needs cloud registration and the privacy terms;
-  only the first URL of `Push_gateway` is used, and the choice between gateway
-  and native is global for all tokens.
-- **Native mode** takes an APNs certificate, key and passphrase only, not a
-  `.p8` token key; sandbox or production is global (`Push_production`); the
-  APNs topic is the token's `appName`. FCM uses the HTTP v1 API with a service
-  account. Native FCM always adds a `notification {title, body}` block, so a
-  backgrounded Android app gets the message shown by the system and its
-  `FirebaseMessagingService` is not called: no decryption on Android without
-  data-only messages.
-- **`POST push.token`** takes `{type: 'apn'|'gcm', value, appName, id?,
-  voipToken?}`. The token is bound to the hashed auth token of the session, so
-  it is registered after every login and on every token rotation, and removed
-  with `DELETE push.token {token}` before logout. `appName` must equal the
-  bundle id on iOS (the APNs topic). The server keeps one document per
-  `{token, appName}` and per auth token: one account per server per device.
-  The client cannot read whether the server's pushes will reach it.
-- **The payload** (`ejson`) carries `host`, `messageId`,
-  `notificationType`, `rid`, `sender`, `senderName`, `type`, `name`,
-  `messageType`, `tmid`, and for E2E rooms the ciphertext (`msg`,
-  `content`). The title and text (truncated to 65 and 240 characters; the
-  placeholder "Encrypted message" for E2E rooms) travel outside `ejson`:
-  `aps.alert` on iOS, the FCM `notification` block on Android. `notId` is the
-  APNs `thread-id` on iOS and a separate FCM data key on Android.
-- **`push.get?id=`** is needed only in the id-only mode
-  (`Push_request_content_from_server`, an enterprise setting); Community
-  Edition always sends the content.
-- **The room key** must come from `subscriptions.getOne?roomId=`: the cache
-  strips room keys and the user's E2E keys from what it stores.
+The facade registers the device's push token with every signed-in account's
+server and reads an incoming push for display. No Android, iOS or Firebase
+code yet: the host hands in the token and the push's data map.
 
-Two server-side options:
+- **`Rustket.set_push_token(kind, value, app_name)`**: `kind` is `Fcm` or
+  `Apns`; `app_name` is the name the push gateway routes by (the APNs topic,
+  the bundle id, on iOS). Kept in memory only: give it again at every start
+  and whenever the platform renews it. An empty or over-long value (more
+  than 4096 bytes) or app name (more than 256) is `InvalidArgument` and
+  changes nothing. **`Rustket.clear_push_token()`** forgets it. Both return
+  at once; neither waits for a server. The token is treated as the auth
+  token is: never in a snapshot, an error text, a `Debug` output or a log
+  line.
+- **`AccountSnapshot.push: PushState { status, official_gateway }`**:
+  `status` is `NoToken` (no token given, or cleared), `ServerOff` (the
+  server's public setting `Push_enable` is off: nothing is registered),
+  `Waiting` (a token, but no session yet, or a registration under way or
+  due), `Registered` or `Failed` (the last attempt failed; the next one as
+  below). `official_gateway` is `Some(true)` when the server sends through
+  Rocket.Chat's own gateway, which delivers only to Rocket.Chat's own apps:
+  the host can tell the user that this server's pushes will not reach this
+  app; `None` while not known. `set_push_token`'s effect shows there once
+  the account's actor took it (wait for the state, not for the call).
+- **The rules of a registration** (`POST push.token`, per account, in its
+  actor): at every session start (the first sync of a session that
+  completes, when the server's settings are known), with a token and
+  `Push_enable` not off, the token is registered, unless this login
+  registered the same token less than an hour ago in this process; a token
+  that differs from the registered one is registered at once with a session,
+  otherwise at the next session start; one request in flight per account,
+  and a token that changed meanwhile is registered after it; an answer of an
+  earlier login changes nothing. A failure is tried once more 60 seconds
+  later while the session lives, then at the next session start; a 401 or
+  403 is not retried in the session. A cleared token is removed from the
+  server once, best effort, by an account with a session (`DELETE
+  push.token`); without one nothing is sent. A sign-out sends nothing (the
+  server removes the login's record) and the next login registers again.
+  Nothing is sent while the app is suspended; the resume's session start
+  registers (within the hour only when the token or the login changed).
+  After a registration, once per session, `push.info` gives
+  `official_gateway`; its failure leaves it as it was.
+- **`Rustket.push_note(data) -> PushNote?`**: synchronous, no network, no
+  session started; works while suspended and before the accounts are
+  restored (after `start`: it reads the configured servers as `accounts()`
+  does). It is the one place that decides which account a push is for: the
+  account whose server address equals the push's `host` (normalised as an
+  added server's address is); with a `userId` key the account's user must
+  be that one; without it the only account on that server (two accounts on
+  one server: `None`). `None` too for data over 8 KiB, an `ejson` that is
+  not a JSON object or whose `host` is no server address (one with
+  credentials in it included), a server no account has, and a map without
+  `ejson` that has neither a title nor a text. Every string is bounded where
+  the record is built (names and the title as labels of 300 characters, the
+  text as one line of 1000, ids over 255 bytes absent); an escaped lone
+  surrogate in `ejson` reads as U+FFFD. What a host does with each kind:
+  - `Message`: show `title` and `text` (the server's, already shortened by
+    it; for an encrypted room, `encrypted` is true and the text is the
+    server's placeholder), group by `group` (the server's `notId`, the same
+    for every push of one room) or by `room_id`, and open the account's
+    room (`thread_id` for a thread reply) on a tap.
+  - `IdOnly` (`message-id-only`: the server's setting, or a gateway that
+    shortened a large push): only `account_id`, `message_id` and the room
+    when sent; show a generic notice for the account (the text is not
+    fetched yet).
+  - `Plain` (a push without `ejson`, such as the server's test push): show
+    `title` and `text`; there is no account.
 
-1. **Native mode with Rustket's credentials.** Works, but the server then
-   serves only Rustket: official apps' tokens are rejected and deleted. Every
-   admin would hold Rustket's APNs certificate (renewed yearly), and Android
-   still gets no background decryption (the `notification` block). It suits
-   organisations that build their own Rustket with their own identifiers,
-   which must therefore be configurable at build time.
-2. **A forwarding gateway** set as `Push_gateway`: it passes other apps'
-   requests to the official gateway unchanged, routes Rustket's (APNs by
-   topic; FCM by trying Rustket's Firebase project first or a token registry)
-   and can send data-only FCM messages. It still needs cloud registration and
-   sees titles, texts and E2E ciphertext of every workspace using it unless
-   id-only mode is on.
+### Facts that still constrain the design
 
-Planned light entry point for the iOS notification service extension and the
-Android FCM service: a small separate facade (`resolve_push(ejson, env)`,
-reply and mark-read later) with REST only, no DDP, no sync and no cache
-database. It reads the config to match the payload's `host` to a server,
-reads the auth token and the E2E private key from the shared secret store
-(the iOS keychain access group with the after-first-unlock policy; on Android
-it initialises the secret store and `initTls` itself, since the service may
-cold-start the process), fetches the room key, decrypts, and falls back to the
-server's title and text on any error or near its deadline: on iOS the
-notification content's title and body (`aps.alert`), on Android
-`RemoteMessage.notification` (a data-only message from a forwarding gateway
-has to carry them as data keys). Memory use in the
-iOS extension has to be measured on a device.
+Verified on Rocket.Chat 8.9.1 (`apps/meteor/server/api/v1/push.ts`,
+`server/services/push/`, `packages/models/src/models/PushToken.ts`, and
+live against the dev server):
+
+- `POST push.token {type, value, appName}` ties the record to the caller's
+  login (the hashed auth token). The server keeps one record per login and
+  one per `{token, appName}`: a second registration by the same login
+  replaces the login's record; registering a token that another login holds
+  takes that record over (the same record id). **A logout removes the
+  login's record** (the server watches the user's login tokens and removes
+  records whose login is gone), so a token is registered again after every
+  login and no removal is needed before a logout.
+- `DELETE push.token {token}` removes **the user's** records with that
+  token string, whichever of the user's logins holds them; it answers 404
+  when there was none.
+- `push.info` answers `pushGatewayEnabled` (`Push_enable`) and
+  `defaultPushGateway` (whether `Push_gateway` is Rocket.Chat's own
+  gateway). `Push_enable` is a public setting.
+- The official gateway holds only Rocket.Chat's own APNs and Firebase
+  credentials, so it delivers only to the official apps. Rustket's pushes
+  come through Rustket's own gateway set as the server's `Push_gateway`
+  (another branch), which delivers data-only Firebase messages.
+- The data map of a push: `ejson` (a JSON object: `host`, `rid`, `type`,
+  `name`, `messageId`, `tmid`, `messageType`, `notificationType`, `sender
+  {_id, username, name}`, `senderName`), `title`, `message`, `notId`,
+  `msgcnt`, `soundname`, `image`, `style` and, from a later gateway
+  version, `userId`. **The short form** (`notificationType`
+  `message-id-only`) carries only `host` and `messageId` in `ejson` and no
+  title or text: the server sends it when its id-only setting is on, and a
+  gateway sends it when a full push is too large for the platform.
+
+### Not built
+
+- Fetching an id-only push's text (`push.get?id=`).
+- Decrypting an encrypted room's push (the room key from
+  `subscriptions.getOne`, the user's private key from the secret store).
+- Reply and mark-read actions from a notification.
+- The light start of the facade for a cold-started push service (the
+  Android FCM service, the iOS notification service extension): today the
+  host starts the `Rustket` and calls `start` before `push_note` can find an
+  account.
+- The Android and iOS code: Firebase, the notification channels, showing
+  and grouping, opening the room on a tap.
 
 ## Localisation
 
@@ -5728,6 +5778,11 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
 
 ## Open items and unverified points
 
+- Push notifications: of two accounts on one server on one device only the
+  one that registered last gets pushes (the server keeps one record per
+  token and app name; a per-account app name would lift it). The record of
+  an account removed without reaching the server stays until its login
+  ends, and its pushes are dropped by `push_note` (no account matches).
 - Own password and e-mail: when the user's authenticator or e-mailed codes
   were switched off on another device and this device's own record is
   stale, the server answers "wrong code" for the method sent, and the
