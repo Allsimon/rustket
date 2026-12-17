@@ -50,6 +50,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sokolcloud.rustket.R
 import io.github.sokolcloud.rustket.app.AccountEntry
 import io.github.sokolcloud.rustket.app.AppCore
+import io.github.sokolcloud.rustket.app.CredentialKind
+import io.github.sokolcloud.rustket.app.CredentialRules
 import io.github.sokolcloud.rustket.app.KindIcon
 import io.github.sokolcloud.rustket.app.ProfileInput
 import io.github.sokolcloud.rustket.app.ProfileModel
@@ -66,8 +68,8 @@ import io.github.sokolcloud.rustket.ffi.OwnProfile
  * The own profile ([ProfileModel]): the avatar with "Choose a picture" (the system's photo
  * picker; the picture is sent as picked) and "Use default"; name, nickname and bio as the facade
  * gives them (an input when editable, disabled when locked, read-only when cut), each with the
- * facade's check of what was typed under it; the user name and the e-mail shown, not edited;
- * Save and Discard. Every control takes a tap only while no write runs and the facade can send.
+ * facade's check of what was typed under it; the user name shown, not edited; the e-mail and the
+ * password, each changed in [CredentialSheet]; Save and Discard. Every control takes a tap only while no write runs and the facade can send.
  * Back with unsaved edits asks first ([AppCore.backFrom]).
  */
 @Composable
@@ -109,6 +111,8 @@ fun ProfileScreen(core: AppCore, entry: AccountEntry, me: Me?, padding: PaddingV
             },
         )
     }
+    // The sheet that changes the password or the e-mail (a secure window over this screen).
+    CredentialSheet(core, entry)
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -121,6 +125,8 @@ private fun Body(core: AppCore, serverId: String, model: ProfileModel, state: Pr
     if (ProfileRules.allLocked(profile)) Quiet(str(R.string.account_profile_locked))
     for (input in ProfileInput.entries) FieldPart(model, state, profile, input, enabled)
     ReadOnlyPart(profile)
+    EmailPart(core, serverId, state, profile, enabled)
+    PasswordPart(core, serverId, state, profile, enabled)
     if (state.busy == ProfileWrite.SAVE) Busy(str(R.string.mobile_profile_saving))
     state.said?.takeIf { it.write == ProfileWrite.SAVE }?.let { Said(it) }
     // Wraps at a large font scale instead of pushing a button off the screen.
@@ -260,7 +266,7 @@ private fun FieldPart(model: ProfileModel, state: ProfileState, profile: OwnProf
     }
 }
 
-/** The user name (changed elsewhere) and the e-mail with whether it is verified: shown, not edited. */
+/** The user name: shown, changed elsewhere. */
 @Composable
 private fun ReadOnlyPart(profile: OwnProfile) {
     profile.username?.let { name ->
@@ -270,13 +276,39 @@ private fun ReadOnlyPart(profile: OwnProfile) {
             Quiet(str(R.string.mobile_profile_username_elsewhere))
         }
     }
-    profile.email?.let { email ->
-        Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}) {
-            Caption(str(R.string.account_email))
+}
+
+/** The e-mail with whether it is verified, and "Change e-mail" where the server allows it (else the "locked" line). */
+@Composable
+private fun EmailPart(core: AppCore, serverId: String, state: ProfileState, profile: OwnProfile, enabled: Boolean) {
+    Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}) {
+        Caption(str(R.string.account_email))
+        profile.email?.let { email ->
             Text(email.address, style = MaterialTheme.typography.bodyLarge)
             Quiet(str(if (email.verified) R.string.account_email_verified else R.string.account_email_unverified))
         }
+        if (!CredentialRules.offered(profile, CredentialKind.EMAIL)) Quiet(tr(CredentialRules.lockedText(CredentialKind.EMAIL)))
     }
+    if (CredentialRules.offered(profile, CredentialKind.EMAIL)) {
+        OutlinedButton(onClick = { core.openCredentials(serverId, CredentialKind.EMAIL) }, enabled = enabled, modifier = Modifier.heightIn(min = 48.dp)) {
+            Text(str(R.string.mobile_profile_change_email))
+        }
+    }
+    if (state.busy == ProfileWrite.EMAIL) Busy(str(R.string.mobile_profile_changing_email))
+}
+
+/** "Change password" where the server allows it, else the "locked" line (also for an account without a password here). */
+@Composable
+private fun PasswordPart(core: AppCore, serverId: String, state: ProfileState, profile: OwnProfile, enabled: Boolean) {
+    Caption(str(R.string.account_change_password))
+    if (CredentialRules.offered(profile, CredentialKind.PASSWORD)) {
+        OutlinedButton(onClick = { core.openCredentials(serverId, CredentialKind.PASSWORD) }, enabled = enabled, modifier = Modifier.heightIn(min = 48.dp)) {
+            Text(str(R.string.mobile_profile_change_password))
+        }
+    } else {
+        Quiet(tr(CredentialRules.lockedText(CredentialKind.PASSWORD)))
+    }
+    if (state.busy == ProfileWrite.PASSWORD) Busy(str(R.string.mobile_profile_changing_password))
 }
 
 @Composable

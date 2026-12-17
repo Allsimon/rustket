@@ -136,6 +136,10 @@ class AccountEntry internal constructor(
     /** The own profile's screen ([ProfileModel]): in memory for the life of the process. */
     lateinit var profile: ProfileModel
         internal set
+
+    /** The profile screen's sheet that changes the own password or e-mail ([CredentialModel]): in memory only. */
+    lateinit var credentials: CredentialModel
+        internal set
     internal val jobs = mutableListOf<Job>()
 
     /** Whether the last login this app started here was a browser login (for its timeout). */
@@ -246,6 +250,8 @@ class AppCore(
     private val statusCalls: (Account) -> StatusCalls = StatusCalls::of,
     /** The facade's own-profile calls of an account (tests answer them). */
     private val profileCalls: (Account) -> ProfileCalls = ProfileCalls::of,
+    /** The facade's own password and e-mail calls of an account (tests answer them). */
+    private val credentialCalls: (Account) -> CredentialCalls = CredentialCalls::of,
     /** The device's time zone now (read at each use: it may change while the app runs). */
     private val zone: () -> ZoneId = ZoneId::systemDefault,
 ) {
@@ -494,7 +500,13 @@ class AppCore(
                 // The status sheet belongs to its account screen.
                 for (e in accountsFlow.value) if (!StatusSheetRules.onScreen(nav, e.serverId)) e.status.close()
                 // The profile's model lives while its screen is open (the screen opens it when drawn).
-                for (e in accountsFlow.value) if (!ProfileRules.onScreen(nav, e.serverId)) e.profile.close()
+                for (e in accountsFlow.value) {
+                    if (!ProfileRules.onScreen(nav, e.serverId)) {
+                        // Its sheet goes with it (what was typed there too); a change under way goes on.
+                        e.credentials.close()
+                        e.profile.close()
+                    }
+                }
                 // So does the invite link's sheet (the link goes with it).
                 inviteLinkFlow.value?.let { l -> if (l.over != nav && navFlow.value != l.over) closeInviteLink(l) }
             }
@@ -1739,6 +1751,16 @@ class AppCore(
         if (entry.profile.answerDiscard(discard)) back(Screen.Profile(serverId))
     }
 
+    /** The sheet that changes the own password or e-mail of [serverId], over its profile screen. */
+    fun openCredentials(serverId: String, kind: CredentialKind) {
+        val entry = entry(serverId) ?: return
+        if (ProfileRules.onScreen(navFlow.value, serverId)) entry.credentials.open(kind)
+    }
+
+    fun closeCredentials(serverId: String) {
+        entry(serverId)?.credentials?.close()
+    }
+
     /** "Choose a picture" answered with [item]: copied and sent as the avatar of [serverId]. */
     fun pickAvatar(serverId: String, item: PickedItem) {
         entry(serverId)?.profile?.pickAvatar(item)
@@ -2125,6 +2147,14 @@ class AppCore(
             post = ::post,
             log = log,
         )
+        entry.credentials = CredentialModel(
+            credentialCalls(account),
+            entry.profile,
+            scope,
+            actionScope = scope,
+            post = ::post,
+            log = log,
+        )
         // The search starts closed: a filter the facade kept (a search open when the process
         // ended) is cleared.
         entry.filter.now("")
@@ -2158,6 +2188,7 @@ class AppCore(
     private fun closeEntry(entry: AccountEntry) {
         entry.jobs.forEach { it.cancel() }
         entry.status.close()
+        entry.credentials.close()
         entry.profile.close()
         entry.downloads.drop()
         entry.staged.dropAll()

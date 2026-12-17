@@ -322,7 +322,21 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   each refusal's sentence with the edits kept, the unknown answer kept and nothing sent again,
   nothing sent by a reopened or restored model, a profile changed underneath, a picture over
   the limit refused before any call, the copy deleted after each answer, `avatar.change`,
-  `NotSignedIn` and `NotConnected`, "Discard them?" and a failure after leaving posted).
+  `NotSignedIn` and `NotConnected`, "Discard them?" and a failure after leaving posted),
+  `ProfileCoreTest` and `StatusCoreTest` (`AppCore`'s own wiring of the profile screen and the
+  status sheet over a real `Rustket` with fake facade calls: the avatar's copies under
+  `outgoing/avatar-*` and their sweep, the reads on a state change, the models closed with their
+  screens), `CredentialRulesTest` (the password and e-mail sheet's rules: each factor's prompt,
+  the proof sent, the policy's rules marked by the facade's check and absent while it is not
+  known, the check's errors at their fields, Submit exactly as decided, each outcome, the
+  snackbars, a locked section, no secret in a `toString`, the sheet's source keeping nothing in a
+  saved state and being a secure window), `CredentialModelTest` (its model over a fake facade and
+  the real profile model: no code asked without a tap and one per tap, the check per change, one
+  change per tap with the shown factor, one call at a time with the profile's writes, each
+  outcome, another factor read again, the unknown answer sending nothing again, closing not
+  stopping a change, a restored model empty, no secret in a state, a log line or a snackbar),
+  `CredentialCoreTest` (`AppCore`'s wiring: the sheet only over its profile screen and closed with
+  it while a change goes on and is said, nothing of it in the saved navigation or a new core).
 - `LiveFlowTest` walks the app's path through `AccountFlows` and `RoomFlows` against the dev
   server: alice signs in, a private room made over REST appears, a message is sent and one from
   bob arrives, older pages, read, `use {}`/`detach()`, `onClosed`, suspend and resume, sign-out,

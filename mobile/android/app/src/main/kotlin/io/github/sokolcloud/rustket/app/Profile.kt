@@ -52,8 +52,8 @@ interface ProfileCalls {
 /** A field of the form. */
 enum class ProfileInput { NAME, NICKNAME, BIO }
 
-/** A write of the profile screen: what the user tapped. */
-enum class ProfileWrite { SAVE, AVATAR, RESET }
+/** A write of the profile screen: what the user tapped (PASSWORD and EMAIL: the credentials' sheet, [CredentialModel]). */
+enum class ProfileWrite { SAVE, AVATAR, RESET, PASSWORD, EMAIL }
 
 /** What the user typed into each field; null: untouched (the field shows the stored value). Never written out. */
 data class ProfileForm(val name: String? = null, val nickname: String? = null, val bio: String? = null) {
@@ -154,6 +154,8 @@ object ProfileRules {
             ProfileWrite.SAVE -> text("account.saved")
             ProfileWrite.AVATAR -> text("account.avatar_updated")
             ProfileWrite.RESET -> text("account.avatar_reset_done")
+            ProfileWrite.PASSWORD -> text("mobile.profile.password_changed")
+            ProfileWrite.EMAIL -> text("account.verification_sent")
         },
         error = false,
     )
@@ -165,7 +167,7 @@ object ProfileRules {
      * answer is not known ([ProfileSaid.unsure]): the app never sends it again by itself.
      */
     fun errorText(write: ProfileWrite, e: Throwable): ProfileSaid {
-        val avatar = write != ProfileWrite.SAVE
+        val avatar = write == ProfileWrite.AVATAR || write == ProfileWrite.RESET
         val kind = (e as? FfiException)?.let { ErrorText.info(it).kind }
         fun refused(t: LocalizedText) = ProfileSaid(write, t, error = true)
         return when {
@@ -196,8 +198,8 @@ object ProfileRules {
     /** [said] as a notice once the screen is closed: a refusal says what did not change. */
     fun notice(said: ProfileSaid): LocalizedText = when {
         said.unsure -> said.text
-        said.write == ProfileWrite.SAVE -> text("mobile.profile.failed_why", "why" to said.text)
-        else -> text("mobile.profile.avatar_failed_why", "why" to said.text)
+        said.write == ProfileWrite.AVATAR || said.write == ProfileWrite.RESET -> text("mobile.profile.avatar_failed_why", "why" to said.text)
+        else -> text("mobile.profile.failed_why", "why" to said.text)
     }
 
     /** The sentence of a profile that could not be read: signed out, the own record not there yet, or another failure. */
@@ -319,6 +321,34 @@ class ProfileModel(
                 Result.failure(e)
             }
             finish(ProfileWrite.SAVE, answer.exceptionOrNull(), answer.getOrNull())
+        }
+    }
+
+    /**
+     * A change of the credentials' sheet takes the one write slot of this screen: true when it may
+     * be sent now ([takesATap]); the slot is [write]'s until [endCredential].
+     */
+    internal fun beginCredential(write: ProfileWrite): Boolean = synchronized(lock) {
+        val s = stateFlow.value
+        if (!takesATap(s)) return false
+        stateFlow.value = s.copy(busy = write)
+        true
+    }
+
+    /** [write] answered; [saved]: the profile it returned (the newest: a read asked before it is dropped). The form stays. */
+    internal fun endCredential(write: ProfileWrite, saved: OwnProfile?): Unit = synchronized(lock) {
+        val s = stateFlow.value
+        if (s.busy != write) return
+        if (saved == null) {
+            stateFlow.value = s.copy(busy = null)
+            return
+        }
+        reads++
+        readJob?.cancel()
+        stateFlow.value = if (s.open) {
+            s.copy(busy = null, profile = saved, loading = false, readFailure = null, check = check(s.form, saved))
+        } else {
+            s.copy(busy = null, profile = saved)
         }
     }
 
