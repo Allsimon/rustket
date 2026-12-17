@@ -393,13 +393,35 @@ impl AccountCache {
         dir: Option<&Path>,
         purged: &mut PurgedDirs,
     ) -> OpenOutcome {
-        let current =
-            self.opening.as_deref() == Some(user.as_str()) && signed_in == Some(user.as_str());
-        if !current {
+        if !self.open_is_current(&user, signed_in) {
             return OpenOutcome::Stale {
                 destroy: purged.stale_open(dir, result),
             };
         }
+        self.install(ws, user, result)
+    }
+
+    /// Whether the result of an open for `user` is current: the state is
+    /// opening for `user` and `user` is the account's user now
+    /// (`signed_in`). A result that is not current goes to
+    /// [`PurgedDirs::stale_open`].
+    pub fn open_is_current(&self, user: &str, signed_in: Option<&str>) -> bool {
+        self.opening.as_deref() == Some(user) && signed_in == Some(user)
+    }
+
+    /// [`Self::opened`]'s current branch, for a caller that keeps the
+    /// [`PurgedDirs`] behind a lock it must not hold while the cached state
+    /// is applied: call it only after [`Self::open_is_current`] answered
+    /// true for the same result (and give a result that is not current to
+    /// [`PurgedDirs::stale_open`]). A failure is remembered; a success is
+    /// installed, written in full at the next live pass, and its cached
+    /// state is applied to `ws` when it holds anything.
+    pub fn install(
+        &mut self,
+        ws: &mut Workspace,
+        user: String,
+        result: Result<Opened, String>,
+    ) -> OpenOutcome {
         self.opening = None;
         let o = match result {
             Ok(o) => o,

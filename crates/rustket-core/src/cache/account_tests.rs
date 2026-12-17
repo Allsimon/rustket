@@ -1159,3 +1159,126 @@ fn a_late_open_before_the_purge_reported_needs_both_reports() {
         assert!(fx.purged.0.is_empty());
     }
 }
+
+/// A caller that keeps `PurgedDirs` behind a lock: `open_is_current`, then
+/// `install` or `PurgedDirs::stale_open`, decides as `opened` does.
+#[tokio::test(flavor = "multi_thread")]
+async fn install_after_open_is_current_decides_as_opened() {
+    fn finish(
+        split: bool,
+        c: &mut AccountCache,
+        ws: &mut Workspace,
+        signed_in: Option<&str>,
+        r: Result<Opened, String>,
+        dir: &Path,
+        purged: &mut PurgedDirs,
+    ) -> OpenOutcome {
+        if !split {
+            return c.opened(ws, UID.into(), signed_in, r, Some(dir), purged);
+        }
+        if c.open_is_current(UID, signed_in) {
+            c.install(ws, UID.into(), r)
+        } else {
+            OpenOutcome::Stale {
+                destroy: purged.stale_open(Some(dir), r),
+            }
+        }
+    }
+    fn kind(o: &OpenOutcome) -> String {
+        match o {
+            OpenOutcome::Stale { destroy } => format!("stale {}", destroy.is_some()),
+            OpenOutcome::Failed(e) => format!("failed {e}"),
+            OpenOutcome::Ready(r) => format!("ready {}", r.shown),
+        }
+    }
+
+    let mut seen = Vec::new();
+    for split in [false, true] {
+        let mut out = Vec::new();
+        // Current, a success with saved rooms.
+        let mut fx = Fx::new();
+        CacheDb::open(&fx.dir, UID)
+            .unwrap()
+            .0
+            .write(Batch {
+                full: Some(Box::new(cached_rooms(&["a"]))),
+                ..Default::default()
+            })
+            .unwrap();
+        let (mut ws, mut c) = (Workspace::new(), AccountCache::default());
+        let r = fx.open(&mut c).await;
+        let o = finish(
+            split,
+            &mut c,
+            &mut ws,
+            Some(UID),
+            r,
+            &fx.dir,
+            &mut fx.purged,
+        );
+        out.push(format!(
+            "{} open={} opening={} shown={}",
+            kind(&o),
+            c.is_open(),
+            c.is_opening(),
+            ws.from_cache() && ws.room("a").is_some()
+        ));
+        // Current, a failure.
+        let (mut ws, mut c) = (Workspace::new(), AccountCache::default());
+        let Pass::Open(_) = c.pass(&fx.base, &fx.sid, Some(UID), None, &fx.purged) else {
+            panic!("asks to open");
+        };
+        let o = finish(
+            split,
+            &mut c,
+            &mut ws,
+            Some(UID),
+            Err("disk".into()),
+            &fx.dir,
+            &mut fx.purged,
+        );
+        out.push(format!("{} failed={}", kind(&o), c.open_failed()));
+        // Stale: signed out meanwhile.
+        let (mut ws, mut c) = (Workspace::new(), AccountCache::default());
+        let r = fx.open(&mut c).await;
+        let o = finish(split, &mut c, &mut ws, None, r, &fx.dir, &mut fx.purged);
+        out.push(format!("{} open={}", kind(&o), c.is_open()));
+        // Stale: purged while opening (its deletion is handed back).
+        let mut c = AccountCache::default();
+        let r = fx.open(&mut c).await;
+        let job = std::mem::take(&mut c).into_purge(fx.dir.clone(), &mut fx.purged);
+        let o = finish(
+            split,
+            &mut c,
+            &mut ws,
+            Some(UID),
+            r,
+            &fx.dir,
+            &mut fx.purged,
+        );
+        out.push(format!("{} busy={}", kind(&o), fx.purged.busy(&fx.dir)));
+        if let OpenOutcome::Stale {
+            destroy: Some(late),
+        } = o
+        {
+            let (dir, r) = late.run().await;
+            r.unwrap();
+            fx.purged.deleted(&dir);
+        }
+        let (dir, r) = job.run().await;
+        r.unwrap();
+        fx.purged.deleted(&dir);
+        assert!(fx.purged.0.is_empty());
+        seen.push(out);
+    }
+    assert_eq!(seen[0], seen[1]);
+    assert_eq!(
+        seen[0],
+        [
+            "ready true open=true opening=false shown=true",
+            "failed disk failed=true",
+            "stale false open=false",
+            "stale true busy=true",
+        ]
+    );
+}
