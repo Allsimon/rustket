@@ -285,6 +285,15 @@ class ProfileModel(
         stateFlow.value = ProfileState(profile = s.profile, busy = s.busy)
     }
 
+    /**
+     * The navigation's collector: closes the model unless [shown] (read under the lock, against the
+     * navigation as it is now). The screen opens the model when drawn ([open], under the same
+     * lock), so a late pass for an older state cannot close the model the screen opened since.
+     */
+    fun closeUnless(shown: () -> Boolean): Unit = synchronized(lock) {
+        if (!shown()) close()
+    }
+
     /** The account's state changed: an open screen reads the profile again. */
     fun stateChanged(): Unit = synchronized(lock) {
         if (stateFlow.value.open) read()

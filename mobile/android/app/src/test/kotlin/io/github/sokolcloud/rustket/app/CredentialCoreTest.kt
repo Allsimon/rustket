@@ -18,6 +18,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -113,13 +114,8 @@ class CredentialCoreTest {
 
     private suspend fun profileOpen(core: AppCore, entry: AccountEntry) {
         core.openProfile(entry.serverId)
-        // The navigation's collector closes the profile's model for a navigation state without
-        // the screen; one it handles late (an earlier state) can close the model just opened. The
-        // screen's call is repeated until the model is open and read (reported with this test).
-        waitUntil("profile read") {
-            core.showProfile(entry.serverId)
-            entry.profile.state.value.let { it.open && it.profile != null }
-        }
+        core.showProfile(entry.serverId)
+        entry.profile.state.await("profile read") { it.open && it.profile != null }
     }
 
     @Test
@@ -145,9 +141,7 @@ class CredentialCoreTest {
         val said = core.messages.await("said") { list -> list.any { it.text.key == "mobile.profile.password_maybe" } }
         assertEquals(1, said.count { it.text.key == "mobile.profile.password_maybe" })
         assertEquals(1, sent.get())
-        // The sheet's own close. The profile's model is closed by the same navigation change, just
-        // after the sheet: wait for it, or that close could land after the screen opens again.
-        entry.profile.state.await("profile closed") { !it.open }
+        // The sheet's own close.
         profileOpen(core, entry)
         entry.profile.state.await("slot free") { it.busy == null }
         core.openCredentials(entry.serverId, CredentialKind.EMAIL)
@@ -177,5 +171,55 @@ class CredentialCoreTest {
         assertNull(s.kind)
         assertTrue("the form came back", s.form == CredentialForm())
         for (l in logs) for (m in marks) assertFalse("a secret in a log line", l.contains(m))
+    }
+
+    @Test
+    fun aLatePassOfTheNavigationDoesNotCloseWhatTheScreenOpenedSince() = runBlocking<Unit> {
+        val (core, entry) = started()
+        profileOpen(core, entry)
+        // The collector's pass for a state without the profile screen is held at its first close.
+        val entered = CompletableDeferred<Unit>()
+        val release = java.util.concurrent.CountDownLatch(1)
+        val once = java.util.concurrent.atomic.AtomicBoolean()
+        entry.credentials.closing = {
+            if (once.compareAndSet(false, true)) {
+                entered.complete(Unit)
+                release.await(10, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        }
+        try {
+            core.back(Screen.Profile(entry.serverId))
+            withTimeout(10_000) { entered.await() }
+            // Meanwhile the screen is back and drawn: its model is (still) open.
+            core.openProfile(entry.serverId)
+            core.showProfile(entry.serverId)
+        } finally {
+            release.countDown()
+        }
+        holds("the model the screen opened was closed by a late pass") { entry.profile.state.value.open }
+        entry.credentials.closing = null
+        core.openCredentials(entry.serverId, CredentialKind.EMAIL)
+        entry.credentials.state.await("open") { it.kind == CredentialKind.EMAIL && it.profile != null }
+    }
+
+    @Test
+    fun removingTheAccountClosesItsSheet() = runBlocking<Unit> {
+        val (core, entry) = started()
+        profileOpen(core, entry)
+        core.openCredentials(entry.serverId, CredentialKind.PASSWORD)
+        entry.credentials.state.await("open") { it.kind != null && it.profile != null }
+        entry.credentials.type(CredentialField.NEW_PASSWORD, "Secret-123")
+        core.removeServer(entry.serverId)
+        val s = entry.credentials.state.await("closed") { it.kind == null }
+        assertTrue("the form stayed", s.form == CredentialForm())
+    }
+
+    /** [condition] holds for the whole of a short window (something must not happen). */
+    private fun holds(what: String, condition: () -> Boolean) {
+        val until = System.nanoTime() + 300_000_000
+        while (System.nanoTime() < until) {
+            assertTrue(what, condition())
+            Thread.sleep(10)
+        }
     }
 }

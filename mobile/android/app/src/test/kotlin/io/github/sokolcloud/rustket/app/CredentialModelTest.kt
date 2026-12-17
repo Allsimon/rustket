@@ -24,6 +24,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.future.asCompletableFuture
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -80,6 +81,8 @@ class CredentialModelTest {
     @Volatile private var codeError: FfiException? = null
     @Volatile private var saveGate: CompletableDeferred<Unit>? = null
     @Volatile private var lastCheck: Pair<String, String>? = null
+    @Volatile private var profileError: FfiException? = null
+    private val readGates = java.util.concurrent.ConcurrentLinkedQueue<CompletableDeferred<Unit>>()
 
     @After
     fun stop() {
@@ -90,7 +93,13 @@ class CredentialModelTest {
     private val calls = object : CredentialCalls {
         override suspend fun profile(): OwnProfile {
             profileReads.incrementAndGet()
-            return current
+            // What this read answers is taken when it is asked; a queued gate holds it, also through
+            // a cancellation (as a facade call that has already run), so that its late answer is seen.
+            val answer = current
+            val failure = profileError
+            readGates.poll()?.asCompletableFuture()?.get(10, java.util.concurrent.TimeUnit.SECONDS)
+            failure?.let { throw it }
+            return answer
         }
 
         override suspend fun passwordPolicy(): PasswordPolicy {
@@ -349,6 +358,7 @@ class CredentialModelTest {
         typePassword(c)
         c.type(CredentialField.PROOF, "pw")
         assertFalse(c.canSubmit())
+        assertEquals("mobile.profile.saving", CredentialRules.heldBack(c.state.value, p.state.value)?.key)
         c.submit()
         holds("held back by the save") { sent.size == 1 }
         save.complete(Unit)
@@ -628,5 +638,185 @@ class CredentialModelTest {
         c.state.await("answered") { !it.sending && it.fieldError != null }
         cleanNow()
         assertTrue(logs.any { it.contains("change failed") })
+    }
+
+    @Test
+    fun theNewPasswordIsSentAsTyped() = runBlocking<Unit> {
+        val (_, c) = models()
+        opened(c, CredentialKind.PASSWORD)
+        typePassword(c, "  Secret-123 ")
+        c.submit()
+        c.state.await("closed") { it.kind == null }
+        same("new password, spaces and all", "  Secret-123 ", sent.single().value)
+    }
+
+    @Test
+    fun aFactorChangeFoundByTheReReadEmptiesWhatWasTypedMeanwhile() = runBlocking<Unit> {
+        current = credProfile(CredentialFactor.TOTP)
+        val (_, c) = models()
+        opened(c, CredentialKind.PASSWORD)
+        typePassword(c)
+        c.type(CredentialField.PROOF, "123456")
+        val reread = CompletableDeferred<Unit>()
+        changeAnswer = {
+            current = credProfile(CredentialFactor.PASSWORD)
+            readGates += reread
+            throw FfiException.Refused(Refusal.SECOND_FACTOR_REQUIRED)
+        }
+        c.submit()
+        c.state.await("reading again") { !it.sending && it.loading && it.again }
+        // Typed into the old prompt while the profile is read again: never sent with the new factor.
+        assertTrue(c.type(CredentialField.PROOF, "654321"))
+        reread.complete(Unit)
+        val s = c.state.await("new factor") { !it.loading && it.factor == CredentialFactor.PASSWORD }
+        assertEquals("", s.form.proof)
+        assertFalse(c.canSubmit())
+    }
+
+    @Test
+    fun noCodeIsAskedWhileTheProfileIsReadAgainOrAChangeIsSent() = runBlocking<Unit> {
+        current = credProfile(CredentialFactor.EMAIL)
+        val (_, c) = models()
+        opened(c, CredentialKind.EMAIL)
+        c.requestCode()
+        c.state.await("sent") { it.code == CodeStep.SENT }
+        c.type(CredentialField.ADDRESS, "new@example.org")
+        c.type(CredentialField.PROOF, "111111")
+        val gate = CompletableDeferred<Unit>().also { changeGate = it }
+        c.submit()
+        waitUntil("sent") { sent.size == 1 }
+        c.requestCode()
+        holds("no code while a change is sent") { codeRequests.get() == 1 }
+        // The change answers that the factor is another one: the profile is read again.
+        val reread = CompletableDeferred<Unit>()
+        changeAnswer = {
+            readGates += reread
+            throw FfiException.Refused(Refusal.SECOND_FACTOR_REQUIRED)
+        }
+        gate.complete(Unit)
+        c.state.await("reading again") { !it.sending && it.loading }
+        c.requestCode()
+        holds("no code while the profile is read again") { codeRequests.get() == 1 }
+        reread.complete(Unit)
+        c.state.await("read") { !it.loading }
+        c.requestCode()
+        waitUntil("a code now") { codeRequests.get() == 2 }
+    }
+
+    @Test
+    fun aReadOfAnEarlierVisitIsIgnored() = runBlocking<Unit> {
+        current = credProfile(CredentialFactor.PASSWORD)
+        val (_, c) = models()
+        val first = CompletableDeferred<Unit>()
+        val second = CompletableDeferred<Unit>()
+        readGates += first
+        c.open(CredentialKind.EMAIL)
+        waitUntil("first read") { profileReads.get() == 1 }
+        c.close()
+        current = credProfile(CredentialFactor.TOTP)
+        readGates += second
+        c.open(CredentialKind.EMAIL)
+        waitUntil("second read") { profileReads.get() == 2 }
+        second.complete(Unit)
+        c.state.await("read") { !it.loading && it.factor == CredentialFactor.TOTP }
+        first.complete(Unit)
+        holds("the earlier visit's read is ignored") { c.state.value.factor == CredentialFactor.TOTP }
+    }
+
+    @Test
+    fun aCodeRefusedForAnotherFactorReadsTheProfileAgain() = runBlocking<Unit> {
+        current = credProfile(CredentialFactor.EMAIL)
+        val (_, c) = models()
+        opened(c, CredentialKind.EMAIL)
+        current = credProfile(CredentialFactor.PASSWORD)
+        codeError = FfiException.InvalidArgument("x")
+        c.requestCode()
+        val s = c.state.await("new prompt") { !it.loading && it.factor == CredentialFactor.PASSWORD }
+        assertTrue(s.again)
+        assertEquals(CodeStep.NOT_SENT, s.code)
+    }
+
+    @Test
+    fun anEmptiedPasswordSaysRequiredAndTheFieldsKeepTheirBound() = runBlocking<Unit> {
+        current = credProfile(CredentialFactor.TOTP)
+        val (_, c) = models()
+        opened(c, CredentialKind.PASSWORD)
+        assertNull(CredentialRules.error(c.state.value, CredentialField.NEW_PASSWORD))
+        c.type(CredentialField.NEW_PASSWORD, "a")
+        c.type(CredentialField.NEW_PASSWORD, "")
+        assertEquals("account.err_required", CredentialRules.error(c.state.value, CredentialField.NEW_PASSWORD)!!.key)
+        // Typing stops at the bound: 1,024 units for a password, 64 for a code.
+        c.type(CredentialField.NEW_PASSWORD, "x".repeat(2000))
+        assertEquals(CredentialRules.MAX_PASSWORD, c.state.value.form.newPassword.length)
+        c.type(CredentialField.PROOF, "1".repeat(100))
+        assertEquals(CredentialRules.MAX_CODE, c.state.value.form.proof.length)
+        c.close()
+        current = credProfile(CredentialFactor.PASSWORD)
+        opened(c, CredentialKind.EMAIL)
+        c.type(CredentialField.PROOF, "p".repeat(2000))
+        assertEquals(CredentialRules.MAX_PASSWORD, c.state.value.form.proof.length)
+    }
+
+    @Test
+    fun aCurrentPasswordOverTheFacadesLimitIsSaidAtItsField() = runBlocking<Unit> {
+        current = credProfile(CredentialFactor.PASSWORD)
+        val (_, c) = models()
+        opened(c, CredentialKind.PASSWORD)
+        typePassword(c)
+        // 600 units, 1,200 bytes of UTF-8: within the field's bound, over the facade's.
+        c.type(CredentialField.PROOF, "\u00e9".repeat(600))
+        changeAnswer = { throw FfiException.InvalidArgument("x") }
+        c.submit()
+        val s = c.state.await("answered") { !it.sending && it.fieldError != null }
+        assertEquals(CredentialField.PROOF, s.fieldError!!.first)
+        assertEquals("mobile.profile.password_too_long", s.fieldError!!.second.key)
+    }
+
+    @Test
+    fun theAccountsEndAfterAChangeWasSentMayHaveChangedIt() = runBlocking<Unit> {
+        val (_, c) = models()
+        opened(c, CredentialKind.PASSWORD)
+        typePassword(c)
+        changeAnswer = { throw FfiException.AccountStopped() }
+        c.submit()
+        val s = c.state.await("answered") { !it.sending && it.said != null }
+        assertEquals("mobile.error.account_stopped", s.said!!.key)
+        assertEquals("mobile.profile.password_maybe", s.maybe!!.key)
+        // Closed meanwhile: the snackbar says it may have changed, not that it did not.
+        c.close()
+        val gate = CompletableDeferred<Unit>().also { changeGate = it }
+        opened(c, CredentialKind.PASSWORD)
+        typePassword(c)
+        c.submit()
+        waitUntil("sent") { sent.size == 2 }
+        c.close()
+        gate.complete(Unit)
+        waitUntil("said") { posted.isNotEmpty() }
+        assertEquals("mobile.profile.password_maybe", posted.single().key)
+    }
+
+    @Test
+    fun aFailedReReadHoldsTheChangeBackSaysWhyAndRetryReadsAgain() = runBlocking<Unit> {
+        current = credProfile(CredentialFactor.PASSWORD)
+        val (p, c) = models()
+        opened(c, CredentialKind.PASSWORD)
+        typePassword(c)
+        c.type(CredentialField.PROOF, "pw")
+        changeAnswer = {
+            profileError = FfiException.NotConnected()
+            throw FfiException.Refused(Refusal.SECOND_FACTOR_REQUIRED)
+        }
+        c.submit()
+        val s = c.state.await("read failed") { !it.sending && !it.loading && it.readFailure != null }
+        // The old profile stays, but the change does not take a tap, and the line says why.
+        c.type(CredentialField.PROOF, "pw")
+        assertFalse(c.canSubmit())
+        assertEquals(s.readFailure, CredentialRules.heldBack(c.state.value, p.state.value))
+        profileError = null
+        current = credProfile(CredentialFactor.TOTP)
+        c.retryRead()
+        val again = c.state.await("read") { !it.loading && it.readFailure == null && it.factor == CredentialFactor.TOTP }
+        assertNull(CredentialRules.heldBack(again, p.state.value))
+        holds("sent once") { sent.size == 1 }
     }
 }

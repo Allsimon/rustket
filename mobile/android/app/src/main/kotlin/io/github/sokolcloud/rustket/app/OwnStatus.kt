@@ -258,6 +258,14 @@ class OwnStatusModel(
         stateFlow.update { it.copy(open = false, loading = false) }
     }
 
+    /**
+     * The navigation's collector: closes the sheet unless [shown] (read under the lock, against the
+     * navigation as it is now), so that a late pass for an older state cannot close a sheet opened since.
+     */
+    fun closeUnless(shown: () -> Boolean) = synchronized(lock) {
+        if (!shown()) close()
+    }
+
     /** The account's state changed: an open sheet reads its options again. */
     fun stateChanged() = synchronized(lock) {
         if (stateFlow.value.open) read()

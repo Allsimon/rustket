@@ -248,6 +248,16 @@ class CredentialRulesTest {
         }
         assertEquals(CredentialField.NEW_PASSWORD, o(p, CredentialFactor.NONE, FfiException.InvalidArgument("x")).field)
         assertEquals("mobile.admin.not_connected", o(p, CredentialFactor.NONE, FfiException.NotConnected()).text.key)
+        // The proof over the facade's limit: at its own field, not at the new password.
+        CredentialRules.outcome(p, CredentialFactor.PASSWORD, FfiException.InvalidArgument("x"), proofTooLong = true).let {
+            assertEquals(CredentialField.PROOF, it.field)
+            assertEquals("mobile.profile.password_too_long", it.text.key)
+        }
+        // The account's end while a change ran: it may have been applied.
+        o(e, CredentialFactor.NONE, FfiException.AccountStopped()).let {
+            assertEquals("mobile.error.account_stopped", it.text.key)
+            assertTrue(it.unsure)
+        }
         o(p, CredentialFactor.NONE, FfiException.NotSignedIn()).let {
             assertEquals("mobile.error.not_signed_in", it.text.key)
             // A change sent before the sign-out may have been applied.
@@ -313,9 +323,57 @@ class CredentialRulesTest {
         val path = "src/main/kotlin/io/github/sokolcloud/rustket/ui/CredentialSheet.kt"
         val file = listOf(java.io.File(path), java.io.File("app/$path")).firstOrNull { it.isFile } ?: error("$path not found")
         val source = file.readText()
-        for (saved in listOf("rememberSaveable", "rememberTextFieldState", "Saver", "SavedStateHandle", "Log.", "Clipboard")) {
+        for (saved in listOf("rememberTextFieldState", "SavedStateHandle", "Log.", "Clipboard", "SaveableStateHolder")) {
             assertFalse("$saved in the credentials sheet", source.contains(saved))
         }
+        // A saved value, or a saver, only under a name of this short list (none of them a secret).
+        val allowed = setOf<String>()
+        val saved = Regex("""val\s+(\w+)[^\n=]*=\s*rememberSaveable|(\w*Saver\w*)""").findAll(source)
+            .map { m -> m.groupValues[1].ifEmpty { m.groupValues[2] } }
+            .toList()
+        val unknown = saved.filter { it !in allowed }
+        assertTrue("a saved value or a saver outside the allowed names: $unknown", unknown.isEmpty())
+        // Any other use of rememberSaveable (not assigned to a named value) is refused as well.
+        val uses = Regex("rememberSaveable").findAll(source).count()
+        val named = Regex("""val\s+\w+[^\n=]*=\s*rememberSaveable""").findAll(source).count()
+        assertEquals(named, uses)
+        // Every remember-style call is one of these (a helper of another file that saves would need a new name here).
+        val remembers = setOf("remember", "rememberScrollState", "rememberSheetState", "rememberUpdatedState", "rememberCoroutineScope")
+        val code = source.replace(Regex("""/\*[\s\S]*?\*/"""), "").replace(Regex("""//[^\n]*"""), "")
+        val called = Regex("""\b(remember\w*)\s*[({]""").findAll(code).map { it.groupValues[1] }.toSet()
+        assertTrue("remember calls outside the allowed list: ${called - remembers}", (called - remembers).isEmpty())
         assertTrue(source.contains("securePolicy = SecureFlagPolicy.SecureOn"))
+    }
+
+    @Test
+    fun aCodeIsAPlainFieldWithAOneTimeCodeHintAndOnlyPasswordsAreSecure() {
+        val proof = CredentialField.PROOF
+        assertEquals(InputKind.NEW_PASSWORD, CredentialRules.input(CredentialField.NEW_PASSWORD, CredentialFactor.TOTP))
+        assertEquals(InputKind.NEW_PASSWORD, CredentialRules.input(CredentialField.CONFIRM, null))
+        assertEquals(InputKind.ADDRESS, CredentialRules.input(CredentialField.ADDRESS, CredentialFactor.EMAIL))
+        assertEquals(InputKind.CURRENT_PASSWORD, CredentialRules.input(proof, CredentialFactor.PASSWORD))
+        assertEquals(InputKind.EMAIL_CODE, CredentialRules.input(proof, CredentialFactor.EMAIL))
+        assertEquals(InputKind.APP_CODE, CredentialRules.input(proof, CredentialFactor.TOTP))
+        assertEquals(setOf(InputKind.NEW_PASSWORD, InputKind.CURRENT_PASSWORD), InputKind.entries.filter(CredentialRules::secure).toSet())
+        // No password hint on a code or the address: a password manager never offers a password there.
+        for (k in listOf(InputKind.APP_CODE, InputKind.EMAIL_CODE, InputKind.ADDRESS)) {
+            assertFalse(k.name, CredentialRules.autofillHint(k).contains("assword"))
+        }
+        assertEquals("2faAppOTPCode", CredentialRules.autofillHint(InputKind.APP_CODE))
+        assertEquals("emailOTPCode", CredentialRules.autofillHint(InputKind.EMAIL_CODE))
+        assertEquals("newPassword", CredentialRules.autofillHint(InputKind.NEW_PASSWORD))
+        assertEquals("password", CredentialRules.autofillHint(InputKind.CURRENT_PASSWORD))
+        // The keyboards: the password keyboard for passwords; the login screen's for codes; e-mail for the address.
+        assertEquals(Keys.PASSWORD, CredentialRules.keys(InputKind.NEW_PASSWORD))
+        assertEquals(Keys.PASSWORD, CredentialRules.keys(InputKind.CURRENT_PASSWORD))
+        assertEquals(Keys.NUMBER, CredentialRules.keys(InputKind.EMAIL_CODE))
+        assertEquals(Keys.ASCII, CredentialRules.keys(InputKind.APP_CODE))
+        assertEquals(Keys.EMAIL, CredentialRules.keys(InputKind.ADDRESS))
+        // The bounds.
+        assertEquals(1024, CredentialRules.maxLength(InputKind.NEW_PASSWORD))
+        assertEquals(1024, CredentialRules.maxLength(InputKind.CURRENT_PASSWORD))
+        assertEquals(64, CredentialRules.maxLength(InputKind.APP_CODE))
+        assertEquals(64, CredentialRules.maxLength(InputKind.EMAIL_CODE))
+        assertNull(CredentialRules.maxLength(InputKind.ADDRESS))
     }
 }

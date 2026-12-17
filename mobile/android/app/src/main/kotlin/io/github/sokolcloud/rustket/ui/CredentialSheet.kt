@@ -15,7 +15,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.maxLength
 import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
@@ -31,9 +33,11 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -63,6 +67,8 @@ import io.github.sokolcloud.rustket.app.CredentialKind
 import io.github.sokolcloud.rustket.app.CredentialModel
 import io.github.sokolcloud.rustket.app.CredentialRules
 import io.github.sokolcloud.rustket.app.CredentialState
+import io.github.sokolcloud.rustket.app.Keys
+import io.github.sokolcloud.rustket.app.ProfileState
 import io.github.sokolcloud.rustket.app.RuleLine
 import io.github.sokolcloud.rustket.ffi.CredentialFactor
 import io.github.sokolcloud.rustket.ffi.FieldState
@@ -79,8 +85,9 @@ import io.github.sokolcloud.rustket.ffi.OwnProfile
  *
  * A secure window (no screenshot, no Recents thumbnail), as the invite link's sheet. What is
  * typed is held by the model only (in memory: kept over a rotation, gone after a process death);
- * the fields' own states are remembered, never saved. The password, confirmation, current
- * password and code fields are secure fields, which offer no copy or cut.
+ * the fields' own states are remembered, never saved. The password, confirmation and current
+ * password fields are secure fields, which offer no copy or cut; a code and the address are
+ * plain fields (a code as on the login screen), each with its own autofill hint.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -112,32 +119,38 @@ fun CredentialSheet(core: AppCore, entry: AccountEntry) {
             )
             val profile = s.profile
             when {
-                profile != null -> SheetBody(model, s, kind, profile, CredentialRules.canSubmit(s, entry.profile.takesATap(screen)))
-                s.readFailure != null -> ErrorLine(tr(s.readFailure!!))
+                profile != null -> SheetBody(model, s, kind, profile, screen, CredentialRules.canSubmit(s, entry.profile.takesATap(screen)))
+                s.readFailure != null -> ReadFailure(model, s)
                 else -> LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 16.dp))
             }
         }
     }
 }
 
+/** The profile could not be read: why, and "Retry". */
 @Composable
-private fun SheetBody(model: CredentialModel, s: CredentialState, kind: CredentialKind, profile: OwnProfile, canSubmit: Boolean) {
+private fun ReadFailure(model: CredentialModel, s: CredentialState) {
+    ErrorLine(tr(s.readFailure ?: return))
+    TextButton(onClick = model::retryRead, enabled = !s.loading, modifier = Modifier.heightIn(min = 48.dp)) { Text(str(R.string.login_retry)) }
+}
+
+@Composable
+private fun SheetBody(model: CredentialModel, s: CredentialState, kind: CredentialKind, profile: OwnProfile, screen: ProfileState, canSubmit: Boolean) {
     if (CredentialRules.rights(profile, kind) != FieldState.EDITABLE) {
         Quiet(tr(CredentialRules.lockedText(kind)))
         return
     }
-    if (!profile.canSend) Quiet(str(R.string.mobile_invite_not_connected))
     val enabled = !s.sending
     val factor = s.factor
     val submit = { if (canSubmit) model.submit() }
     when (kind) {
         CredentialKind.PASSWORD -> {
-            Input(model, s, CredentialField.NEW_PASSWORD, str(R.string.account_new_password), enabled, secret = true, startShown = false, ContentType.NewPassword, KeyboardType.Password, ImeAction.Next, submit)
-            Input(model, s, CredentialField.CONFIRM, str(R.string.account_confirm_password), enabled, secret = true, startShown = false, ContentType.NewPassword, KeyboardType.Password, ImeAction.Next, submit)
+            Input(model, s, CredentialField.NEW_PASSWORD, str(R.string.account_new_password), enabled, ImeAction.Next, submit)
+            Input(model, s, CredentialField.CONFIRM, str(R.string.account_confirm_password), enabled, ImeAction.Next, submit)
             Rules(CredentialRules.rules(s.policy, s.check))
         }
         CredentialKind.EMAIL -> {
-            Input(model, s, CredentialField.ADDRESS, str(R.string.mobile_profile_new_email), enabled, secret = false, startShown = true, ContentType.EmailAddress, KeyboardType.Email, ImeAction.Next, submit)
+            Input(model, s, CredentialField.ADDRESS, str(R.string.mobile_profile_new_email), enabled, ImeAction.Next, submit)
             Quiet(str(R.string.account_email_change_hint))
         }
     }
@@ -154,25 +167,11 @@ private fun SheetBody(model: CredentialModel, s: CredentialState, kind: Credenti
             s.codeSaid?.let { ErrorLine(tr(it)) }
         }
         if (CredentialRules.showsProof(factor, s.code)) {
-            val password = factor == CredentialFactor.PASSWORD
-            Input(
-                model,
-                s,
-                CredentialField.PROOF,
-                tr(CredentialRules.proofLabel(factor)),
-                enabled,
-                secret = true,
-                // A code is shown as typed (it can be hidden); the current password is hidden.
-                startShown = !password,
-                if (password) ContentType.Password else null,
-                when (factor) {
-                    CredentialFactor.PASSWORD -> KeyboardType.Password
-                    CredentialFactor.EMAIL -> KeyboardType.Number
-                    else -> KeyboardType.Ascii
-                },
-                ImeAction.Done,
-                submit,
-            )
+            // Its own field per factor: a prompt for another factor starts empty and, for the
+            // current password, hidden.
+            key(factor) {
+                Input(model, s, CredentialField.PROOF, tr(CredentialRules.proofLabel(factor)), enabled, ImeAction.Done, submit)
+            }
         }
     }
     if (s.again) ErrorLine(str(R.string.mobile_refusal_second_factor_required))
@@ -182,15 +181,23 @@ private fun SheetBody(model: CredentialModel, s: CredentialState, kind: Credenti
     if (s.sending) {
         Busy(str(if (kind == CredentialKind.PASSWORD) R.string.mobile_profile_changing_password else R.string.mobile_profile_changing_email))
     }
+    // Why the button is off though the form may be complete: never off without a reason on screen.
+    if (s.readFailure != null) {
+        ReadFailure(model, s)
+    } else {
+        CredentialRules.heldBack(s, screen)?.let { Quiet(tr(it)) }
+    }
     Button(onClick = submit, enabled = canSubmit, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
         Text(str(if (kind == CredentialKind.PASSWORD) R.string.mobile_profile_change_password else R.string.mobile_profile_change_email))
     }
 }
 
 /**
- * One field of the sheet. Its text state is remembered (never saved) and seeded from the model,
- * which holds the text: the model's value wins (a proof emptied after a wrong code, a keystroke
- * it did not take). [secret]: a secure field (no copy, no cut) with a show toggle.
+ * One field of the sheet, as [CredentialRules.input] makes it: a secure field (no copy, no cut,
+ * hidden with a show toggle) for a password, a plain one for a code or the address; its keyboard,
+ * autofill hint and bound from the same rules. Its text state is remembered (never saved) and
+ * seeded from the model, which holds the text: the model's value wins (a proof emptied after a
+ * wrong code, a keystroke it did not take).
  */
 @Composable
 private fun Input(
@@ -199,17 +206,14 @@ private fun Input(
     field: CredentialField,
     label: String,
     enabled: Boolean,
-    secret: Boolean,
-    startShown: Boolean,
-    autofill: ContentType?,
-    keyboard: KeyboardType,
     ime: ImeAction,
     onDone: () -> Unit,
 ) {
+    val kind = CredentialRules.input(field, s.factor)
     val value = s.form.of(field)
-    val state = remember(field) { TextFieldState(value) }
-    var shown by remember(field) { mutableStateOf(startShown) }
-    LaunchedEffect(value) { if (state.text.toString() != value) state.setTextAndPlaceCursorAtEnd(value) }
+    val state = remember(field, kind) { TextFieldState(value) }
+    var shown by remember(field, kind) { mutableStateOf(false) }
+    LaunchedEffect(state, value) { if (state.text.toString() != value) state.setTextAndPlaceCursorAtEnd(value) }
     LaunchedEffect(state) {
         snapshotFlow { state.text.toString() }.collect { t ->
             val held = model.state.value.form.of(field)
@@ -218,18 +222,26 @@ private fun Input(
     }
     val error = CredentialRules.error(s, field)?.let { tr(it) }
     val supporting: (@Composable () -> Unit)? = error?.let { { Text(it, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }
-    // The label is the field's own; the error is read with it; the autofill hint where there is one.
+    // The label is the field's own; the error is read with it; the hint overrides a secure field's own "password".
+    val hint = ContentType(CredentialRules.autofillHint(kind))
     val modifier = Modifier.fillMaxWidth().semantics {
-        autofill?.let { contentType = it }
+        contentType = hint
         if (error != null) error(error)
     }
+    // Typing stops at the bound (the model keeps to it as well).
+    val bound = CredentialRules.maxLength(kind)?.let { InputTransformation.maxLength(it) }
     val options = KeyboardOptions(
         capitalization = KeyboardCapitalization.None,
         autoCorrectEnabled = false,
-        keyboardType = keyboard,
+        keyboardType = when (CredentialRules.keys(kind)) {
+            Keys.PASSWORD -> KeyboardType.Password
+            Keys.NUMBER -> KeyboardType.Number
+            Keys.ASCII -> KeyboardType.Ascii
+            Keys.EMAIL -> KeyboardType.Email
+        },
         imeAction = ime,
     )
-    if (secret) {
+    if (CredentialRules.secure(kind)) {
         OutlinedSecureTextField(
             state = state,
             modifier = modifier,
@@ -238,6 +250,7 @@ private fun Input(
             trailingIcon = { ShowToggle(shown) { shown = it } },
             supportingText = supporting,
             isError = error != null,
+            inputTransformation = bound,
             textObfuscationMode = if (shown) TextObfuscationMode.Visible else TextObfuscationMode.RevealLastTyped,
             keyboardOptions = options,
             onKeyboardAction = { if (ime == ImeAction.Done) onDone() else it() },
@@ -250,9 +263,10 @@ private fun Input(
             label = { Text(label) },
             supportingText = supporting,
             isError = error != null,
+            inputTransformation = bound,
             lineLimits = TextFieldLineLimits.SingleLine,
             keyboardOptions = options,
-            onKeyboardAction = { it() },
+            onKeyboardAction = { if (ime == ImeAction.Done) onDone() else it() },
         )
     }
 }

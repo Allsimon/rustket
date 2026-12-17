@@ -55,6 +55,12 @@ interface CredentialCalls {
     }
 }
 
+/** How a field of the sheet takes text: its security, keyboard, autofill hint and bound follow from it. */
+enum class InputKind { NEW_PASSWORD, CURRENT_PASSWORD, APP_CODE, EMAIL_CODE, ADDRESS }
+
+/** The keyboard of a field (mapped to Compose's `KeyboardType` by the sheet). */
+enum class Keys { PASSWORD, NUMBER, ASCII, EMAIL }
+
 /** What the sheet changes: one of the two per visit. */
 enum class CredentialKind { PASSWORD, EMAIL }
 
@@ -108,6 +114,71 @@ data class CredentialOutcome(
 )
 
 object CredentialRules {
+    /** The most UTF-16 code units of a password field (the facade takes 1,024 bytes of UTF-8 at most). */
+    const val MAX_PASSWORD = 1024
+
+    /** The most UTF-16 code units of a code field. */
+    const val MAX_CODE = 64
+
+    /** How [field] takes text while the change needs [factor]. */
+    fun input(field: CredentialField, factor: CredentialFactor?): InputKind = when (field) {
+        CredentialField.NEW_PASSWORD, CredentialField.CONFIRM -> InputKind.NEW_PASSWORD
+        CredentialField.ADDRESS -> InputKind.ADDRESS
+        CredentialField.PROOF -> when (factor) {
+            CredentialFactor.PASSWORD -> InputKind.CURRENT_PASSWORD
+            CredentialFactor.EMAIL -> InputKind.EMAIL_CODE
+            else -> InputKind.APP_CODE
+        }
+    }
+
+    /**
+     * Whether the field is a secure one (obfuscated, no copy or cut, a show toggle): passwords only.
+     * A code is a plain field, shown as typed, as on the login screen: a secure field tells autofill
+     * it takes a password, and a saved password must never go out as a code.
+     */
+    fun secure(kind: InputKind): Boolean = kind == InputKind.NEW_PASSWORD || kind == InputKind.CURRENT_PASSWORD
+
+    /** The platform's autofill hint (Android's `View.AUTOFILL_HINT_*` names): codes are one-time codes, never a password. */
+    fun autofillHint(kind: InputKind): String = when (kind) {
+        InputKind.NEW_PASSWORD -> "newPassword"
+        InputKind.CURRENT_PASSWORD -> "password"
+        InputKind.APP_CODE -> "2faAppOTPCode"
+        InputKind.EMAIL_CODE -> "emailOTPCode"
+        InputKind.ADDRESS -> "emailAddress"
+    }
+
+    /** The keyboard: the password keyboard for passwords; for codes and the address the login screen's (no autocorrect). */
+    fun keys(kind: InputKind): Keys = when (kind) {
+        InputKind.NEW_PASSWORD, InputKind.CURRENT_PASSWORD -> Keys.PASSWORD
+        InputKind.EMAIL_CODE -> Keys.NUMBER
+        InputKind.APP_CODE -> Keys.ASCII
+        InputKind.ADDRESS -> Keys.EMAIL
+    }
+
+    /** The most UTF-16 code units the field takes; null: no bound of the app's own (the facade judges the address). */
+    fun maxLength(kind: InputKind): Int? = when (kind) {
+        InputKind.NEW_PASSWORD, InputKind.CURRENT_PASSWORD -> MAX_PASSWORD
+        InputKind.APP_CODE, InputKind.EMAIL_CODE -> MAX_CODE
+        InputKind.ADDRESS -> null
+    }
+
+    /**
+     * Why the change does not take a tap though the form may be complete, for a line in the sheet;
+     * null when nothing holds it back. [screen]: the profile screen's state, whose write slot and
+     * connection the change needs.
+     */
+    fun heldBack(s: CredentialState, screen: ProfileState): LocalizedText? = when {
+        s.readFailure != null -> s.readFailure
+        screen.profile?.canSend == false || s.profile?.canSend == false -> text("mobile.invite.not_connected")
+        else -> when (screen.busy) {
+            ProfileWrite.SAVE -> text("mobile.profile.saving")
+            ProfileWrite.AVATAR, ProfileWrite.RESET -> text("mobile.profile.avatar_saving")
+            ProfileWrite.PASSWORD -> if (s.sending) null else text("mobile.profile.changing_password")
+            ProfileWrite.EMAIL -> if (s.sending) null else text("mobile.profile.changing_email")
+            null -> null
+        }
+    }
+
     /** Whether [kind] may change on this server for this user. */
     fun rights(profile: OwnProfile, kind: CredentialKind): FieldState = when (kind) {
         CredentialKind.PASSWORD -> profile.credentials.password
@@ -218,7 +289,7 @@ object CredentialRules {
         val kind = s.kind ?: return false
         val p = s.profile ?: return false
         val factor = s.factor ?: return false
-        if (!takes || s.sending || s.loading || rights(p, kind) != FieldState.EDITABLE) return false
+        if (!takes || s.sending || s.loading || s.readFailure != null || rights(p, kind) != FieldState.EDITABLE) return false
         val formOk = when (kind) {
             CredentialKind.PASSWORD -> {
                 val c = s.check
@@ -246,13 +317,14 @@ object CredentialRules {
 
     /**
      * How a change of [kind] sent with [factor] ended with [e]. Only a refusal, a rate limit, a
-     * wrong proof, too many attempts, `NotConnected`, the account's end, the cleartext rule,
-     * `Unsupported` and `InvalidArgument` mean nothing changed. `NotSignedIn` can come for a change
-     * already sent (a sign-out while it ran): said with the "may have been changed" line.
+     * wrong proof, too many attempts, `NotConnected`, the cleartext rule, `Unsupported` and
+     * `InvalidArgument` mean nothing changed ([proofTooLong]: the proof is over the facade's limit,
+     * said at its own field). `NotSignedIn` and `AccountStopped` can come for a change already sent
+     * (a sign-out or the account's end while it ran): said with the "may have been changed" line.
      * `Network`, `Timeout`, `Server`, `Internal` and anything else: the answer is not known. The
      * app never sends a change again by itself.
      */
-    fun outcome(kind: CredentialKind, factor: CredentialFactor, e: Throwable): CredentialOutcome {
+    fun outcome(kind: CredentialKind, factor: CredentialFactor, e: Throwable, proofTooLong: Boolean = false): CredentialOutcome {
         val info = (e as? FfiException)?.let { ErrorText.info(it) } ?: return CredentialOutcome(null, maybe(kind), unsure = true)
         val password = kind == CredentialKind.PASSWORD
         return when (val k = info.kind) {
@@ -288,14 +360,18 @@ object CredentialRules {
                 else -> CredentialOutcome(null, ErrorText.refusal(k.refusal, null))
             }
             is ErrorKind.RateLimited -> CredentialOutcome(null, ProfileRules.rateLimitText(k.retryAfterMs))
-            ErrorKind.InvalidArgument -> if (password) {
+            // The proof over the facade's 1,024 bytes: at its own field.
+            ErrorKind.InvalidArgument -> if (proofTooLong) {
+                CredentialOutcome(CredentialField.PROOF, text("mobile.profile.password_too_long"))
+            } else if (password) {
                 CredentialOutcome(CredentialField.NEW_PASSWORD, text("account.err_password_policy"))
             } else {
                 CredentialOutcome(CredentialField.ADDRESS, text("account.err_email"))
             }
             ErrorKind.NotConnected -> CredentialOutcome(null, text("mobile.admin.not_connected"))
             ErrorKind.NotSignedIn -> CredentialOutcome(null, text("mobile.error.not_signed_in"), unsure = true)
-            ErrorKind.AccountStopped -> CredentialOutcome(null, text("mobile.error.account_stopped"))
+            // As `NotSignedIn`: the account's end also answers a change already sent.
+            ErrorKind.AccountStopped -> CredentialOutcome(null, text("mobile.error.account_stopped"), unsure = true)
             ErrorKind.CleartextNotAllowed -> CredentialOutcome(null, text("mobile.add_server.https_only"))
             ErrorKind.Unsupported -> CredentialOutcome(null, text("mobile.status.unsupported"))
             else -> CredentialOutcome(null, maybe(kind), unsure = true)
@@ -373,8 +449,12 @@ class CredentialModel(
         if (kind == CredentialKind.PASSWORD) readPolicy(visit)
     }
 
+    /** A test's seam: runs first in every [close], under the lock (a test stalls the navigation's collector there). */
+    @Volatile internal var closing: (() -> Unit)? = null
+
     /** Closes the sheet: what was typed goes; a change under way goes on (its answer comes as a snackbar). */
     fun close(): Unit = synchronized(lock) {
+        closing?.invoke()
         val s = stateFlow.value
         if (s.kind == null) return
         readJob?.cancel()
@@ -382,12 +462,32 @@ class CredentialModel(
         stateFlow.value = CredentialState(visit = s.visit)
     }
 
-    /** The person changed [field] to [text]; false when the sheet does not take it now (closed, or the change is being sent). */
+    /**
+     * The navigation's collector: closes the sheet unless [shown] (read under the lock, against the
+     * navigation as it is now), so that a late pass for an older state cannot close a sheet opened since.
+     */
+    fun closeUnless(shown: () -> Boolean): Unit = synchronized(lock) {
+        if (!shown()) close()
+    }
+
+    /** "Retry" after the profile could not be read: reads it again. */
+    fun retryRead(): Unit = synchronized(lock) {
+        val s = stateFlow.value
+        if (s.kind == null || s.readFailure == null || s.loading) return
+        readProfile(s.visit)
+    }
+
+    /**
+     * The person changed [field] to [text]; false when the sheet does not take it now (closed, or
+     * the change is being sent). Text past the field's bound ([CredentialRules.maxLength]) is not taken.
+     */
     fun type(field: CredentialField, text: String): Boolean = synchronized(lock) {
         val s = stateFlow.value
         if (s.kind == null || s.sending) return false
+        val max = CredentialRules.maxLength(CredentialRules.input(field, s.factor))
+        val fitted = if (max == null) text else ProfileRules.fit(s.form.of(field), text, max)
         val next = s.copy(
-            form = s.form.with(field, text),
+            form = s.form.with(field, fitted),
             typed = s.typed + field,
             fieldError = s.fieldError?.takeIf { it.first != field },
         )
@@ -442,7 +542,9 @@ class CredentialModel(
         val visit: Long
         synchronized(lock) {
             val s = stateFlow.value
-            if (!canSubmit(s)) return
+            // The form's part here; the profile screen's slot (free, able to send) is taken at once
+            // by beginCredential, whose answer alone decides.
+            if (!CredentialRules.canSubmit(s, takes = true)) return
             kind = s.kind ?: return
             factor = s.factor ?: return
             if (!profile.beginCredential(CredentialRules.write(kind))) return
@@ -470,11 +572,11 @@ class CredentialModel(
                 // The app is going away: the slot is free again, nothing else is said.
                 if (answer == null) profile.endCredential(CredentialRules.write(kind), null)
             }
-            finish(kind, factor, value, visit, answer)
+            finish(kind, factor, value, proof, visit, answer)
         }
     }
 
-    private fun finish(kind: CredentialKind, factor: CredentialFactor, value: String, visit: Long, answer: Result<OwnProfile>) {
+    private fun finish(kind: CredentialKind, factor: CredentialFactor, value: String, proof: String?, visit: Long, answer: Result<OwnProfile>) {
         val error = answer.exceptionOrNull()
         // Only the kind: never a value.
         if (error != null) log("own ${kind.name.lowercase()} change failed: ${error.javaClass.simpleName}")
@@ -491,7 +593,7 @@ class CredentialModel(
                 }
                 return@synchronized CredentialRules.done(kind, value)
             }
-            val o = CredentialRules.outcome(kind, factor, error)
+            val o = CredentialRules.outcome(kind, factor, error, proofTooLong = (proof?.toByteArray()?.size ?: 0) > CredentialRules.MAX_PASSWORD)
             if (!here) return@synchronized CredentialRules.notice(kind, o)
             val form = if (o.clearProof) s.form.copy(proof = "") else s.form
             val next = s.copy(
