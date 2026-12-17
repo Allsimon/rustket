@@ -457,3 +457,25 @@ room_composer.cmd.*
 # they promise sending once connected, which the phone does not do.
 cache.updating
 cache.updating_from
+
+# The own status: the account screen's header and the status sheet (desktop status menu).
+status_menu.status
+status_menu.invisible
+status_menu.custom_statuses
+status_menu.status_text
+status_menu.text_placeholder
+status_menu.clear_text
+status_menu.not_allowed
+quiet.clear_after
+quiet.clear_never
+quiet.clear_30m
+quiet.clear_1h
+quiet.clear_4h
+quiet.clear_today
+quiet.clear_week
+quiet.clear_until
+quiet.clears_at
+quiet.keep_status
+later.preset_custom
+later.custom_past
+later.custom_set

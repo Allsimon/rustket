@@ -45,7 +45,8 @@ import io.github.sokolcloud.rustket.ffi.ErrorInfo
 import io.github.sokolcloud.rustket.ffi.SyncStatus
 
 /**
- * The account screen, from the room list's top bar: who is signed in where, the server's
+ * The account screen, from the room list's top bar: who is signed in where (with the own
+ * status: [OwnHeader], "Set a status" and the sheet, [StatusSheetHost]), the server's
  * version, the connection, the rule for marking rooms read (shared by every account), sign-out,
  * removing the workspace, the privacy policy and the third-party notices, (debug builds) the
  * diagnostics, and the line that names the build.
@@ -78,11 +79,17 @@ fun AccountScreen(
             modifier = Modifier.semantics { heading() },
         )
         val me = snapshot.me
-        HomeText.who(me, info)?.let {
-            Text(str(R.string.mobile_home_signed_in_as, it), style = MaterialTheme.typography.headlineSmall)
-        }
-        (me?.username ?: info.username)?.let {
-            Text(str(R.string.mobile_confirm_username, it), style = MaterialTheme.typography.bodyMedium)
+        if (me != null) {
+            // Who is signed in, with the own status; a tap opens the status sheet.
+            OwnHeader(core, entry.serverId, me)
+            SetStatusRow(core, entry.serverId)
+        } else {
+            HomeText.who(me, info)?.let {
+                Text(str(R.string.mobile_home_signed_in_as, it), style = MaterialTheme.typography.headlineSmall)
+            }
+            info.username?.let {
+                Text(str(R.string.mobile_confirm_username, it), style = MaterialTheme.typography.bodyMedium)
+            }
         }
         val label = core.label(entry)
         Text(label, style = MaterialTheme.typography.titleMedium)

@@ -124,6 +124,10 @@ class AccountEntry internal constructor(
     /** The account's file downloads ([Downloads]): dropped at sign-out and when the account goes. */
     lateinit var downloads: Downloads
         internal set
+
+    /** The own status's sheet ([OwnStatusModel]): in memory for the life of the process. */
+    lateinit var status: OwnStatusModel
+        internal set
     internal val jobs = mutableListOf<Job>()
 
     /** Whether the last login this app started here was a browser login (for its timeout). */
@@ -230,6 +234,10 @@ class AppCore(
     private val startCalls: StartCalls = StartCalls.FFI,
     /** The facade's plain functions of the composer's suggestions (tests answer them). */
     private val suggestCalls: SuggestCalls = SuggestCalls.FFI,
+    /** The facade's own-status calls of an account (tests answer them). */
+    private val statusCalls: (Account) -> StatusCalls = StatusCalls::of,
+    /** The device's time zone now (read at each use: it may change while the app runs). */
+    private val zone: () -> ZoneId = ZoneId::systemDefault,
 ) {
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, e ->
@@ -456,6 +464,8 @@ class AppCore(
             // A card belongs to the screen it was opened over: any change of the navigation closes it.
             navFlow.collect { nav ->
                 cardFlow.value?.let { c -> if (c.over != nav && navFlow.value != c.over) closeCard(c) }
+                // The status sheet belongs to its account screen.
+                for (e in accountsFlow.value) if (!StatusSheetRules.onScreen(nav, e.serverId)) e.status.close()
                 // So does the invite link's sheet (the link goes with it).
                 inviteLinkFlow.value?.let { l -> if (l.over != nav && navFlow.value != l.over) closeInviteLink(l) }
             }
@@ -1668,6 +1678,16 @@ class AppCore(
         }
     }
 
+    /** The status sheet of [serverId], over its account screen (closed with it). */
+    fun openStatusSheet(serverId: String) {
+        val entry = entry(serverId) ?: return
+        if (StatusSheetRules.onScreen(navFlow.value, serverId)) entry.status.open()
+    }
+
+    fun closeStatusSheet(serverId: String) {
+        entry(serverId)?.status?.close()
+    }
+
     fun openAccountScreen(serverId: String) {
         dropRoomRequest()
         updateNav { it.copy(selected = serverId, accountScreen = serverId, notices = null) }
@@ -2010,11 +2030,25 @@ class AppCore(
         entry.jobs += entry.filter.job
         entry.downloads = Downloads(scope, fetcher(account), fileExists)
         entry.staged = StagedFiles(::deleteCopy)
+        entry.status = OwnStatusModel(
+            statusCalls(account),
+            scope,
+            actionScope = scope,
+            clock = clock,
+            zone = zone,
+            me = { entry.timedFlow.value.snapshot.me },
+            post = ::post,
+            log = log,
+        )
         // The search starts closed: a filter the facade kept (a search open when the process
         // ended) is cleared.
         entry.filter.now("")
         entry.jobs += scope.launch { watchState(entry) }
         entry.jobs += scope.launch { entry.flows.notices.collect { onNotice(entry, it) } }
+        // An open status sheet reads its options again when the account's state changes.
+        entry.jobs += scope.launch {
+            entry.timedFlow.map { it.snapshot.revision }.distinctUntilChanged().conflate().collect { entry.status.stateChanged() }
+        }
         entry.jobs += scope.launch {
             // Off the main thread; a slow screen gets the newest list, not every one.
             combine(entry.flows.roomList, entry.foldedFlow, entry.searchFoldedFlow) { list, folded, searchFolded ->
@@ -2035,6 +2069,7 @@ class AppCore(
 
     private fun closeEntry(entry: AccountEntry) {
         entry.jobs.forEach { it.cancel() }
+        entry.status.close()
         entry.downloads.drop()
         entry.staged.dropAll()
         audio?.stopWhere { it.serverId == entry.serverId }

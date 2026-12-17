@@ -293,7 +293,20 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   (`AppCore` over the REST stub: the form saved on the room's handle and closed after `Ok`, Back
   with unsaved edits, its edits in the saved state and back after a process death with nothing
   sent, archive on the room's handle, a delete closing the room quietly after `Ok` and after an
-  outcome not known when the room ends a moment later, and a later end said when it did not).
+  outcome not known when the room ends a moment later, and a later end said when it did not),
+  `StatusRulesTest` (the own status's rules: Offline called "Invisible", the default of "Clear
+  after" for a status pick and a text change, a preset with the device's UTC offset east and
+  west, with minutes and under daylight saving, a custom time only in the future, when a text
+  can be sent, the field's limit in UTF-16 units without splitting a pair, "Clears …" today and
+  on another day, each outcome's sentence and the unknown answer, no text in a `toString`, the
+  sheet over its account screen, the own avatar's address named by its notice), `OwnStatusTest`
+  (the status sheet's model over a fake facade: only what the options offer, one write at a
+  time and each sent once, each refusal's sentence with the typed text kept, the unknown answer
+  keeping the choice and nothing sent again after a state change or a reopening, the options
+  read again after an answer and on a state change, `can_send` false, the cut text cleared but
+  not edited, a text set closing the sheet with the expiry kept, "Keep this status", a preset's
+  offset and a past time refused before any call, a call going on when the sheet closes and
+  its failure said, a recent text, the own avatar dropped by its `AvatarChanged`).
 - `LiveFlowTest` walks the app's path through `AccountFlows` and `RoomFlows` against the dev
   server: alice signs in, a private room made over REST appears, a message is sent and one from
   bob arrives, older pages, read, `use {}`/`detach()`, `onClosed`, suspend and resume, sign-out,
@@ -1170,7 +1183,15 @@ held on the device matched (the list then appears only with that answer).
   activity's saved state; the core's draft follows the field (`Room.set_draft`, the room list's
   draft mark) when typing pauses (half a second), when the room is hidden or left and at once when
   the field empties, and fills an empty field when the room opens. The account screen shows the
-  server's version (`AccountInfo.server_version`) and the rule for marking rooms read
+  user (the own avatar with its presence dot, name, `@username`, the status and its text,
+  "Clears …"; the room list's top bar shows the same avatar) and "Set a status", which opens the
+  status sheet (`ui/StatusSheet`, `app/OwnStatus`: `StatusRules`, `OwnStatusModel`; docs/mobile.md,
+  "Own status"): the presences and custom statuses the facade offers, the text with the recent
+  ones, "Clear after" where the server clears statuses, "Keep this status" while there is an
+  expiry; one write at a time, each a tap of the user, never repeated by the app, and an answer
+  not known kept on screen as "may have been set" (the sheet stays open after a status pick and
+  closes after a text was set; it lives in memory only, a process death brings it back closed);
+  then the server's version (`AccountInfo.server_version`) and the rule for marking rooms read
   (`mark_read_on_open`, shared by every account and the desktop) and a link to the privacy policy
   (opened through the safe path). The accent is the brand blue, a shade darker so that it reads as text (`#1366E8`; `#ADC6FF`
   on `#002E69` in the dark scheme). A room archived while open stays

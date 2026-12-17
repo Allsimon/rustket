@@ -48,6 +48,11 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.unit.dp
+import io.github.sokolcloud.rustket.app.RowRules
+import io.github.sokolcloud.rustket.app.text
+import io.github.sokolcloud.rustket.ffi.Me
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -156,7 +161,7 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
                         actions = {
                             IconAction(AppIcons.Search, str(R.string.sidebar_search)) { core.openSearch(entry.serverId) }
                             IconAction(AppIcons.Tune, str(R.string.mobile_rooms_view_title)) { prefsOpen = true }
-                            IconAction(AppIcons.Account, str(R.string.account_title)) { core.openAccountScreen(entry.serverId) }
+                            AccountAction(core, entry.serverId, timed?.snapshot?.me)
                         },
                     )
                     screen is Screen.Room && roomState != null -> TopAppBar(
@@ -244,6 +249,10 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
         // The room list's sheet of a room's actions; it closes when the list leaves the screen.
         if (screen is Screen.Home) RoomSheetHost(core)
         LaunchedEffect(screen is Screen.Home) { if (screen !is Screen.Home) core.closeRoomSheet() }
+        // The own status's sheet, over its account screen (leaving that screen closes it).
+        if (screen is Screen.Account && entry != null && entry.serverId == screen.serverId) {
+            key(entry) { StatusSheetHost(core, entry, timed?.snapshot?.me) }
+        }
         // A user's card, over the screen it was opened from (a change of the navigation closes it).
         UserCardHost(core)
         // The invite link over a room's members (a change of the navigation closes it, the link with it).
@@ -296,6 +305,25 @@ private fun roomState(core: AppCore, entry: AccountEntry, rid: String): RoomScre
     // A room opened from a target shows without a row of the list (a preview) until the facade closes it.
     val fromTarget = s?.fromTarget == true && phase !is RoomPhase.Closed
     RoomScreenRules.state(rid, view, openRow, held = phase == RoomPhase.Open, fromTarget = fromTarget)
+}
+
+/**
+ * The room list's way to the account screen: the own avatar with its presence dot, said as the
+ * account and the presence; the generic icon while the state has no own user.
+ */
+@Composable
+private fun AccountAction(core: AppCore, serverId: String, me: Me?) {
+    if (me == null) {
+        IconAction(AppIcons.Account, str(R.string.account_title)) { core.openAccountScreen(serverId) }
+        return
+    }
+    val label = tr(text("mobile.account.open", "status" to RowRules.presenceText(me.status)))
+    IconButton(
+        onClick = { core.openAccountScreen(serverId) },
+        modifier = Modifier.semantics(mergeDescendants = true) { contentDescription = label },
+    ) {
+        OwnAvatar(serverId, me, 32.dp, core.clock)
+    }
 }
 
 @Composable
