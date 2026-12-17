@@ -40,7 +40,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.autofill.ContentType
@@ -217,12 +216,24 @@ private fun Input(
     val value = s.form.of(field)
     val state = remember(field, kind) { TextFieldState(value) }
     var shown by remember(field, kind) { mutableStateOf(false) }
-    LaunchedEffect(state, value) { if (state.text.toString() != value) state.setTextAndPlaceCursorAtEnd(value) }
-    LaunchedEffect(state) {
-        snapshotFlow { state.text.toString() }.collect { t ->
-            val held = model.state.value.form.of(field)
-            // The kind this field was drawn as: text typed into the field of another factor is refused.
-            if (t != held && !model.type(field, t, kind)) state.setTextAndPlaceCursorAtEnd(held)
+    // The model's own changes (a proof emptied, a form dropped): the field takes the model's text
+    // as it is when this runs, never an older value (keystrokes made since are in both already).
+    LaunchedEffect(state, value) {
+        val now = model.state.value.form.of(field)
+        if (state.text.toString() != now) state.setTextAndPlaceCursorAtEnd(now)
+    }
+    // Each edit reaches the model as it is made, in order, before the field shows it: refused (a
+    // change being sent, a field drawn for another factor), it is undone; cut to the field's bound,
+    // the field shows the cut. So no keystroke is lost between the field and the model.
+    val input = remember(field, kind) {
+        InputTransformation {
+            val typed = asCharSequence().toString()
+            if (!model.type(field, typed, kind)) {
+                revertAllChanges()
+            } else {
+                val held = model.state.value.form.of(field)
+                if (held != typed) replace(0, length, held)
+            }
         }
     }
     val error = CredentialRules.error(s, field)?.let { tr(it) }
@@ -232,15 +243,6 @@ private fun Input(
     val modifier = Modifier.fillMaxWidth().semantics {
         contentType = hint
         if (error != null) error(error)
-    }
-    // The bound: what an edit puts in is cut where the field is full (the model cuts alike).
-    val bound = CredentialRules.maxLength(kind)?.let { max ->
-        InputTransformation {
-            if (length > max) {
-                val fitted = CredentialRules.fit(kind, originalText.toString(), asCharSequence().toString())
-                replace(0, length, fitted)
-            }
-        }
     }
     val options = KeyboardOptions(
         capitalization = KeyboardCapitalization.None,
@@ -262,7 +264,7 @@ private fun Input(
             trailingIcon = { ShowToggle(shown) { shown = it } },
             supportingText = supporting,
             isError = error != null,
-            inputTransformation = bound,
+            inputTransformation = input,
             textObfuscationMode = if (shown) TextObfuscationMode.Visible else TextObfuscationMode.RevealLastTyped,
             keyboardOptions = options,
             onKeyboardAction = { if (ime == ImeAction.Done) onDone() else it() },
@@ -275,7 +277,7 @@ private fun Input(
             label = { Text(label) },
             supportingText = supporting,
             isError = error != null,
-            inputTransformation = bound,
+            inputTransformation = input,
             lineLimits = TextFieldLineLimits.SingleLine,
             keyboardOptions = options,
             onKeyboardAction = { if (ime == ImeAction.Done) onDone() else it() },

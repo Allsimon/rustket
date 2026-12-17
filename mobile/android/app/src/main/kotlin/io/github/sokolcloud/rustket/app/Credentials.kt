@@ -186,6 +186,7 @@ object CredentialRules {
      */
     fun heldBack(s: CredentialState, screen: ProfileState): LocalizedText? = when {
         s.readFailure != null -> s.readFailure
+        !screen.connected -> text("mobile.invite.not_connected")
         // The screen's own profile is gone (signed out, or reconnecting): its failure, or not connected.
         screen.profile == null -> screen.readFailure ?: if (screen.loading) null else text("mobile.invite.not_connected")
         screen.profile?.canSend == false || s.profile?.canSend == false -> text("mobile.invite.not_connected")

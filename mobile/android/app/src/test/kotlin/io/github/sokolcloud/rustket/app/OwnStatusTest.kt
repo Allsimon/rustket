@@ -404,4 +404,56 @@ class OwnStatusTest {
         loader.load(bar)
         assertEquals(3, fetched.size)
     }
+
+    @Test
+    fun thePickerOffersTodayAndLaterOnTheWallClock() {
+        val zone = ZoneId.of("Asia/Bangkok")
+        // 2026-12-17 12:00 in Bangkok.
+        val now = java.time.ZonedDateTime.of(2026, 12, 17, 12, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val today = StatusRules.pickerToday(now, zone)
+        assertEquals(java.time.LocalDate.of(2026, 12, 17), today)
+        // The date picker counts days at UTC midnight: yesterday is not offered, today and later are.
+        assertFalse(StatusRules.selectableDay(StatusRules.pickerDay(today.minusDays(1)), today))
+        assertTrue(StatusRules.selectableDay(StatusRules.pickerDay(today), today))
+        assertTrue(StatusRules.selectableDay(StatusRules.pickerDay(today.plusDays(40)), today))
+        // A picked yesterday, today a minute ago: refused; today in an hour: taken.
+        assertNull(StatusRules.customAt(today.minusDays(1), java.time.LocalTime.of(19, 0), zone, now))
+        assertNull(StatusRules.customAt(today, java.time.LocalTime.of(11, 59), zone, now))
+        assertEquals(now + 3_600_000, StatusRules.customAt(today, java.time.LocalTime.of(13, 0), zone, now))
+        // The time picker starts on the next whole hour.
+        assertEquals(java.time.LocalTime.of(13, 0), StatusRules.pickerStartTime(now + 20 * 60_000, zone))
+    }
+
+    @Test
+    fun writesWaitForTheConnectionAndWhatWasTypedStays() = runBlocking<Unit> {
+        val m = model()
+        opened(m)
+        m.connected(false)
+        assertFalse(m.takesATap())
+        assertTrue(m.type("on a walk"))
+        m.setStatus(PresenceStatus.BUSY)
+        m.submitText()
+        assertNull(m.state.value.busy)
+        assertTrue("sent", calls.isEmpty())
+        m.connected(true)
+        assertEquals("on a walk", m.state.value.typed)
+        m.setStatus(PresenceStatus.BUSY)
+        answeredAndRead(m, 1, 1)
+        assertEquals(listOf("status BUSY"), calls)
+    }
+
+    @Test
+    fun aLaterReadClearsTheLineOfAnUnknownOutcome() = runBlocking<Unit> {
+        val m = model()
+        opened(m)
+        answer = { throw FfiException.Timeout() }
+        m.setStatus(PresenceStatus.BUSY)
+        val s = answeredAndRead(m, 1, 1)
+        assertEquals(true, s.said?.unsure)
+        // The write's own read keeps it; a later one that succeeds shows what the server has.
+        m.state.await("read") { !it.loading && reads.get() == 2 }
+        assertEquals(true, m.state.value.said?.unsure)
+        m.stateChanged()
+        m.state.await("line gone") { it.said == null && it.unsure == null }
+    }
 }

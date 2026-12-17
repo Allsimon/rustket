@@ -144,6 +144,9 @@ object ProfileRules {
         return StatusRules.fitText(old, new, max)
     }
 
+    /** Whether the screen says "Not connected to the server.": the facade cannot send, or the account is not connected. */
+    fun notConnected(s: ProfileState): Boolean = s.profile?.canSend == false || s.profile != null && !s.connected
+
     /** Whether the fields are all locked on the server (one line says so). */
     fun allLocked(profile: OwnProfile): Boolean = ProfileInput.entries.all { field(profile, it).state == FieldState.LOCKED }
 
@@ -218,7 +221,7 @@ object ProfileRules {
         val p = s.profile
         return when {
             p != null && !p.avatar.change -> text("account.avatar_locked")
-            p != null && !p.canSend -> text("mobile.invite.not_connected")
+            p != null && (!p.canSend || !s.connected) -> text("mobile.invite.not_connected")
             p == null || !takes -> text("mobile.profile.pick_again")
             else -> null
         }
@@ -264,6 +267,8 @@ class ProfileModel(
     private val lock = Any()
     private var reads = 0L
     private var readJob: Job? = null
+    /** The reads up to this one began before the last unknown outcome: only a later one that succeeds clears its line. */
+    private var unsureAt = 0L
     private val stateFlow = MutableStateFlow(ProfileState())
 
     val state: StateFlow<ProfileState> = stateFlow.asStateFlow()
@@ -272,7 +277,7 @@ class ProfileModel(
     fun open(): Unit = synchronized(lock) {
         val s = stateFlow.value
         if (s.open) return
-        stateFlow.value = ProfileState(open = true, profile = s.profile, busy = s.busy)
+        stateFlow.value = ProfileState(open = true, profile = s.profile, busy = s.busy, connected = s.connected)
         read()
     }
 
@@ -282,7 +287,7 @@ class ProfileModel(
         if (!s.open) return
         reads++
         readJob?.cancel()
-        stateFlow.value = ProfileState(profile = s.profile, busy = s.busy)
+        stateFlow.value = ProfileState(profile = s.profile, busy = s.busy, connected = s.connected)
     }
 
     /**
@@ -305,14 +310,22 @@ class ProfileModel(
         if (s.open && s.readFailure != null && !s.loading) read()
     }
 
-    /** Whether a write or an edit takes a tap now: open, the profile allows sending, none runs, no question on screen. */
-    fun takesATap(s: ProfileState = stateFlow.value): Boolean = s.open && s.busy == null && !s.asking && s.profile?.canSend == true
+    /** Whether a write takes a tap now: [editable], and the account connected. */
+    fun takesATap(s: ProfileState = stateFlow.value): Boolean = editable(s) && s.connected
+
+    /** Whether an edit takes a tap now: open, the profile allows sending, none runs, no question on screen (typing needs no connection). */
+    fun editable(s: ProfileState = stateFlow.value): Boolean = s.open && s.busy == null && !s.asking && s.profile?.canSend == true
+
+    /** The account's connection ([StatusText.online]): writes wait for it; what was typed stays. */
+    fun connected(connected: Boolean): Unit = synchronized(lock) {
+        stateFlow.update { it.copy(connected = connected) }
+    }
 
     /** The user changed [input] to [text] (kept within its limit by the screen); the facade checks the form again. */
     fun type(input: ProfileInput, text: String): Unit = synchronized(lock) {
         val s = stateFlow.value
         val p = s.profile ?: return
-        if (!takesATap(s) || ProfileRules.field(p, input).state != FieldState.EDITABLE) return
+        if (!editable(s) || ProfileRules.field(p, input).state != FieldState.EDITABLE) return
         val form = s.form.with(input, text)
         stateFlow.value = s.copy(form = form, check = check(form, p), said = s.said?.takeIf { it.write != ProfileWrite.SAVE })
     }
@@ -483,6 +496,7 @@ class ProfileModel(
                 s.copy(busy = null, profile = saved, loading = false, form = ProfileForm(), check = check(ProfileForm(), saved), said = line)
             } else {
                 // Not known, or refused, or an avatar's answer: what the user typed stays.
+                if (line.unsure) unsureAt = reads
                 s.copy(busy = null, said = line)
             }
             true
@@ -516,7 +530,17 @@ class ProfileModel(
                 answer.fold(
                     onSuccess = { p ->
                         // Untouched fields follow the stored values; touched ones keep the user's text, checked again.
-                        stateFlow.update { it.copy(profile = p, loading = false, readFailure = null, check = check(it.form, p)) }
+                        // A read begun after an unknown outcome shows what the server has: its line goes.
+                        val known = mine > unsureAt
+                        stateFlow.update {
+                            it.copy(
+                                profile = p,
+                                loading = false,
+                                readFailure = null,
+                                check = check(it.form, p),
+                                said = it.said?.takeUnless { said -> said.unsure && known },
+                            )
+                        }
                     },
                     onFailure = { e ->
                         log("own profile read failed: ${e.javaClass.simpleName}")
@@ -535,7 +559,8 @@ class ProfileModel(
  * The profile screen's state: [open]; the [profile] last read ([loading] until the first answer;
  * [readFailure] when it could not be read: nothing to edit then); [form] what the user typed;
  * [check] the facade's check of it; [busy] the write under way; [said] how the last one ended;
- * [asking] "Discard them?" on screen.
+ * [asking] "Discard them?" on screen; [connected] whether the account is connected
+ * ([StatusText.online]: no write is sent while it is not).
  */
 data class ProfileState(
     val open: Boolean = false,
@@ -547,9 +572,10 @@ data class ProfileState(
     val busy: ProfileWrite? = null,
     val said: ProfileSaid? = null,
     val asking: Boolean = false,
+    val connected: Boolean = true,
 ) {
     // The profile's values and the user's texts are never written out.
     override fun toString(): String =
         "ProfileState(open=$open, profile=${profile != null}, loading=$loading, readFailure=${readFailure != null}, form=$form, " +
-            "check=${check != null}, busy=$busy, said=${said?.write}, asking=$asking)"
+            "check=${check != null}, busy=$busy, said=${said?.write}, asking=$asking, connected=$connected)"
 }

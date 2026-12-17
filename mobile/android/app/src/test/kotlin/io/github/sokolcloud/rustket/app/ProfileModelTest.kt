@@ -541,4 +541,40 @@ class ProfileModelTest {
         assertTrue(calls.isEmpty())
         assertTrue(copies().isEmpty())
     }
+
+    @Test
+    fun writesWaitForTheConnectionAndWhatWasTypedStays() = runBlocking<Unit> {
+        val m = model()
+        opened(m)
+        m.connected(false)
+        assertTrue(ProfileRules.notConnected(m.state.value))
+        assertFalse(m.takesATap())
+        m.type(ProfileInput.NICKNAME, "bobby")
+        assertEquals("bobby", m.state.value.form.nickname)
+        m.save()
+        m.resetAvatar()
+        m.pickAvatar(Picked(ByteArray(10)))
+        assertNull(m.state.value.busy)
+        assertEquals("mobile.invite.not_connected", m.state.value.said?.text?.key)
+        assertTrue("sent", calls.isEmpty())
+        m.connected(true)
+        assertFalse(ProfileRules.notConnected(m.state.value))
+        assertEquals("bobby", m.state.value.form.nickname)
+        m.save()
+        waitUntil("saved") { answered.get() == 1 }
+        assertEquals(1, calls.size)
+    }
+
+    @Test
+    fun aLaterReadClearsTheLineOfAnUnknownOutcome() = runBlocking<Unit> {
+        val m = model()
+        opened(m)
+        m.type(ProfileInput.NICKNAME, "bobby")
+        answer = { throw FfiException.Timeout() }
+        m.save()
+        val s = m.state.await("answered") { it.busy == null && it.said != null }
+        assertEquals(true, s.said?.unsure)
+        m.stateChanged()
+        m.state.await("line gone") { it.said == null }
+    }
 }

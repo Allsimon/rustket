@@ -243,6 +243,13 @@ object StatusText {
     }
 
     /**
+     * Whether the account is connected for a write: signed in and online. Otherwise the account
+     * screen's strip says why ("Connection lost. Reconnecting…", suspended, offline), and the
+     * screens send no write.
+     */
+    fun online(snapshot: AccountSnapshot): Boolean = snapshot.phase == AccountPhase.SignedIn && snapshot.connection is Connection.Online
+
+    /**
      * The connection as the facade reports it. [elapsedMs] is the time since the snapshot was
      * published (its `retry_in_ms` counts from then).
      */

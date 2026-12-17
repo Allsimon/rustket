@@ -902,4 +902,38 @@ class CredentialModelTest {
         assertNull(CredentialRules.heldBack(c.state.value, back))
         assertTrue(c.canSubmit())
     }
+
+    @Test
+    fun theChangeWaitsForTheConnectionAndSaysSoEvenWithEmptyFields() = runBlocking<Unit> {
+        current = credProfile(CredentialFactor.TOTP)
+        val (p, c) = models()
+        opened(c, CredentialKind.PASSWORD)
+        p.connected(false)
+        // Empty fields: the line says why already.
+        assertEquals("mobile.invite.not_connected", CredentialRules.heldBack(c.state.value, p.state.value)?.key)
+        typePassword(c)
+        c.type(CredentialField.PROOF, "123456")
+        assertFalse(c.canSubmit())
+        c.submit()
+        holds("nothing sent while not connected") { sent.isEmpty() }
+        p.connected(true)
+        assertNull(CredentialRules.heldBack(c.state.value, p.state.value))
+        assertTrue(c.canSubmit())
+        c.submit()
+        waitUntil("sent") { sent.size == 1 }
+    }
+
+    @Test
+    fun aBurstOfKeystrokesReachesTheModelWholeAndInOrder() = runBlocking<Unit> {
+        val (_, c) = models()
+        opened(c, CredentialKind.PASSWORD)
+        // The field hands each edit to the model as it is made (its input transformation): each
+        // prefix in turn, as fast as the test can, every one taken and held.
+        val pw = "PassB8yu-" + "x".repeat(200)
+        for (i in 1..pw.length) {
+            assertTrue(c.type(CredentialField.CONFIRM, pw.substring(0, i), InputKind.NEW_PASSWORD))
+            assertEquals(i, c.state.value.form.confirm.length)
+        }
+        same("the burst", pw, c.state.value.form.confirm)
+    }
 }

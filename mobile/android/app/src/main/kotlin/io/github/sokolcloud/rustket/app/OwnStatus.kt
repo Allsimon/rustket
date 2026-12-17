@@ -14,6 +14,7 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -119,6 +120,19 @@ object StatusRules {
     /** The offset of [zone] from UTC at [nowMs], in minutes, east positive (+420 for UTC+7, +330 for India). */
     fun utcOffsetMin(nowMs: Long, zone: ZoneId): Int =
         zone.rules.getOffset(Instant.ofEpochMilli(nowMs)).totalSeconds / 60
+
+    /** The custom picker's today: the date at [nowMs] (wall-clock Unix ms) in [zone]. */
+    fun pickerToday(nowMs: Long, zone: ZoneId): LocalDate = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+
+    /** [day] as the date picker counts it: its UTC midnight in Unix ms. */
+    fun pickerDay(day: LocalDate): Long = day.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+
+    /** Whether the date picker offers the day at [utcMs] (its UTC midnight): [today] and later only. */
+    fun selectableDay(utcMs: Long, today: LocalDate): Boolean = utcMs >= pickerDay(today)
+
+    /** The time the picker starts on: the next whole hour after [nowMs] in [zone]. */
+    fun pickerStartTime(nowMs: Long, zone: ZoneId): LocalTime =
+        Instant.ofEpochMilli(nowMs).atZone(zone).toLocalTime().plusHours(1).withMinute(0).withSecond(0).withNano(0)
 
     /** [date] at [time] in [zone] as Unix ms; null unless it lies after [nowMs]. */
     fun customAt(date: LocalDate, time: LocalTime, zone: ZoneId, nowMs: Long): Long? =
@@ -228,7 +242,8 @@ class OwnStatusModel(
     private val calls: StatusCalls,
     private val scope: CoroutineScope,
     private val actionScope: CoroutineScope,
-    private val clock: () -> Long,
+    /** Wall-clock Unix milliseconds (expiries are moments in calendar time). */
+    private val wallClock: () -> Long,
     private val zone: () -> ZoneId,
     /** The state's own user now (`AccountSnapshot.me`). */
     private val me: () -> Me?,
@@ -238,6 +253,8 @@ class OwnStatusModel(
     private val lock = Any()
     private var reads = 0L
     private var readJob: Job? = null
+    /** The reads up to this one began before the last unknown outcome: only a later one that succeeds clears its line. */
+    private var unsureAt = 0L
     private val stateFlow = MutableStateFlow(OwnStatusState())
 
     val state: StateFlow<OwnStatusState> = stateFlow.asStateFlow()
@@ -246,7 +263,7 @@ class OwnStatusModel(
     fun open() = synchronized(lock) {
         val s = stateFlow.value
         if (s.open) return
-        stateFlow.value = if (s.busy != null) s.copy(open = true) else OwnStatusState(open = true, options = s.options)
+        stateFlow.value = if (s.busy != null) s.copy(open = true) else OwnStatusState(open = true, options = s.options, connected = s.connected)
         read()
     }
 
@@ -280,7 +297,7 @@ class OwnStatusModel(
      * while a write takes a tap. False when refused: the field then shows the model's text again.
      */
     fun type(text: String): Boolean = synchronized(lock) {
-        if (!takesATap()) return false
+        if (!editable()) return false
         stateFlow.update { it.copy(typed = text) }
         true
     }
@@ -295,8 +312,16 @@ class OwnStatusModel(
         stateFlow.update { it.copy(said = StatusSaid(text(PAST_KEY), error = true)) }
     }
 
-    /** Whether a write takes a tap now: the sheet is open, its options allow sending and none runs. */
-    fun takesATap(s: OwnStatusState = stateFlow.value): Boolean = s.open && s.busy == null && s.options?.canSend == true
+    /** Whether a write takes a tap now: [editable], and the account connected. */
+    fun takesATap(s: OwnStatusState = stateFlow.value): Boolean = editable(s) && s.connected
+
+    /** Whether the text field takes an edit: the sheet is open, its options allow sending and none runs (typing needs no connection). */
+    fun editable(s: OwnStatusState = stateFlow.value): Boolean = s.open && s.busy == null && s.options?.canSend == true
+
+    /** The account's connection ([StatusText.online]): writes wait for it; what was typed stays. */
+    fun connected(connected: Boolean) = synchronized(lock) {
+        stateFlow.update { it.copy(connected = connected) }
+    }
 
     fun setStatus(status: PresenceStatus) {
         val o = stateFlow.value.options ?: return
@@ -337,7 +362,7 @@ class OwnStatusModel(
 
     /** "Keep this status": while the status has an expiry ahead. */
     fun keep() {
-        if (!StatusRules.expiryAhead(me()?.statusExpiresAtMs, clock())) return
+        if (!StatusRules.expiryAhead(me()?.statusExpiresAtMs, wallClock())) return
         write(StatusWrite.Keep, forText = false)
     }
 
@@ -346,7 +371,7 @@ class OwnStatusModel(
         synchronized(lock) {
             val s = stateFlow.value
             if (!takesATap(s)) return
-            val now = clock()
+            val now = wallClock()
             // "Keep this status" takes no "Clear after"; where the server clears nothing, none is sent.
             val pick = s.clear.takeIf { s.options?.clearAfter == true && w != StatusWrite.Keep }
             clear = if (pick != null) {
@@ -391,6 +416,8 @@ class OwnStatusModel(
                     else -> s.copy(busy = null, said = said, unsure = if (said.unsure) w else null)
                 }
                 if (stateFlow.value.open) read()
+                // That read is the write's own: a later one clears the line of an unknown outcome.
+                if (said?.unsure == true) unsureAt = reads
                 true
             }
             if (!shown && said != null) post(StatusRules.notice(said))
@@ -413,7 +440,17 @@ class OwnStatusModel(
             synchronized(lock) {
                 if (mine != reads) return@launch
                 answer.fold(
-                    onSuccess = { o -> stateFlow.update { it.copy(options = o, loading = false, readFailure = null) } },
+                    onSuccess = { o ->
+                        // A read begun after an unknown outcome shows what the server has: its line goes.
+                        val known = mine > unsureAt
+                        stateFlow.update {
+                            if (known && it.said?.unsure == true) {
+                                it.copy(options = o, loading = false, readFailure = null, said = null, unsure = null)
+                            } else {
+                                it.copy(options = o, loading = false, readFailure = null)
+                            }
+                        }
+                    },
                     onFailure = { e ->
                         log("status options failed: ${e.javaClass.simpleName}")
                         stateFlow.update { it.copy(loading = false, readFailure = StatusRules.readFailure(e as FfiException)) }
@@ -434,7 +471,8 @@ class OwnStatusModel(
  * The status sheet's state: [open]; the [options] last read ([loading] until the first answer;
  * [readFailure] when they could not be read); [typed] the field's text as edited (null: the
  * state's text); [clear] the "Clear after" pick (null: the default); [busy] the write under way;
- * [said] how the last one ended, [unsure] the write whose answer is not known.
+ * [said] how the last one ended, [unsure] the write whose answer is not known; [connected] whether
+ * the account is connected ([StatusText.online]: no write is sent while it is not).
  */
 data class OwnStatusState(
     val open: Boolean = false,
@@ -446,11 +484,12 @@ data class OwnStatusState(
     val busy: StatusWrite? = null,
     val said: StatusSaid? = null,
     val unsure: StatusWrite? = null,
+    val connected: Boolean = true,
 ) {
     // The texts (typed, recent, custom names) are never written out.
     override fun toString(): String =
         "OwnStatusState(open=$open, options=${options != null}, loading=$loading, readFailure=${readFailure != null}, " +
-            "typed=${typed?.length}, clear=$clear, busy=$busy, said=${said != null}, unsure=$unsure)"
+            "typed=${typed?.length}, clear=$clear, busy=$busy, said=${said != null}, unsure=$unsure, connected=$connected)"
 }
 
 object StatusSheetRules {

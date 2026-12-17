@@ -72,7 +72,9 @@ class RustketApp : Application() {
         core = AppCore(
             rustket,
             debug = BuildConfig.DEBUG,
+            // Durations on the monotonic clock; calendar moments (a status's expiry) on the wall clock.
             clock = SystemClock::elapsedRealtime,
+            wallClock = System::currentTimeMillis,
             log = { Log.d(TAG, it) },
             avatarEvents = object : AvatarEvents {
                 override fun dropAccount(serverId: String) = pictures.dropAccount(serverId)

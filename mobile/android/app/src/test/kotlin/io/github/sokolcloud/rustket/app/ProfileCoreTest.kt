@@ -105,6 +105,8 @@ class ProfileCoreTest {
             log = { logs += it },
             outgoingDir = outgoing,
             profileCalls = { _: Account -> calls },
+            // The stub's account never signs in.
+            connected = { true },
         )
     }
 

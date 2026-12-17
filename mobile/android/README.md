@@ -303,7 +303,9 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   (the status sheet's model over a fake facade: only what the options offer, one write at a
   time and each sent once, each refusal's sentence with the typed text kept, the unknown answer
   keeping the choice and nothing sent again after a state change or a reopening, the options
-  read again after an answer and on a state change, `can_send` false, the cut text cleared but
+  read again after an answer and on a state change, its line cleared by a later read, writes
+  waiting for the connection with the text kept, the picker's today on the wall clock,
+  `can_send` false, the cut text cleared but
   not edited, a text set closing the sheet with the expiry kept, "Keep this status", a preset's
   offset and a past time refused before any call, a call going on when the sheet closes and
   its failure said, a recent text, the own avatar dropped by its `AvatarChanged`),
@@ -322,11 +324,14 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   each refusal's sentence with the edits kept, the unknown answer kept and nothing sent again,
   nothing sent by a reopened or restored model, a profile changed underneath, a picture over
   the limit refused before any call, the copy deleted after each answer, `avatar.change`,
-  `NotSignedIn` and `NotConnected`, "Discard them?" and a failure after leaving posted),
+  `NotSignedIn` and `NotConnected`, writes waiting for the connection with the edits kept, an
+  unknown answer's line cleared by a later read, "Discard them?" and a failure after leaving
+  posted),
   `ProfileCoreTest` and `StatusCoreTest` (`AppCore`'s own wiring of the profile screen and the
   status sheet over a real `Rustket` with fake facade calls: the avatar's copies under
   `outgoing/avatar-*` and their sweep, the reads on a state change, the models closed with their
-  screens and not by a late pass), `CredentialRulesTest` (the password and e-mail sheet's rules: each factor's prompt,
+  screens and not by a late pass, a chosen time judged on the wall clock, writes following the
+  account's connection), `CredentialRulesTest` (the password and e-mail sheet's rules: each factor's prompt,
   the proof sent, the policy's rules marked by the facade's check and absent while it is not
   known, the check's errors at their fields, Submit exactly as decided, each outcome, the
   snackbars, a locked section, no secret in a `toString`, each field's kind (only passwords secure,

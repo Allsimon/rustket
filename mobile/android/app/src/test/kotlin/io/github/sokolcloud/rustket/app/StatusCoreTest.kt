@@ -28,6 +28,11 @@ class StatusCoreTest {
     private val stubs = CopyOnWriteArrayList<RestStub>()
     private val rustkets = CopyOnWriteArrayList<Rustket>()
     private val reads = AtomicInteger()
+    private val sent = CopyOnWriteArrayList<Pair<PresenceStatus, StatusClear>>()
+    @Volatile private var link = true
+
+    /** The device's wall clock in these tests: 2026-12-17 12:00 UTC, far from any monotonic clock's value. */
+    @Volatile private var wall = java.time.Instant.parse("2026-12-17T12:00:00Z").toEpochMilli()
 
     private val calls = object : StatusCalls {
         override suspend fun options(): StatusOptions {
@@ -35,7 +40,9 @@ class StatusCoreTest {
             return statusOptions()
         }
 
-        override suspend fun setStatus(status: PresenceStatus, clear: StatusClear) = Unit
+        override suspend fun setStatus(status: PresenceStatus, clear: StatusClear) {
+            sent += status to clear
+        }
 
         override suspend fun setCustomStatus(id: String, clear: StatusClear) = Unit
 
@@ -63,7 +70,16 @@ class StatusCoreTest {
     private suspend fun sheetOpen(): Pair<AppCore, AccountEntry> {
         val s = RestStub().also { stubs += it }
         val r = Rustket.withMemorySecrets(HostLibrary.tempDirs()).also { rustkets += it }
-        val core = AppCore(r, debug = false, clock = { System.nanoTime() / 1_000_000 }, log = {}, statusCalls = { _: Account -> calls })
+        // The stub's account never signs in: "connected" follows [link] (the real rule has its own test).
+        val core = AppCore(
+            r,
+            debug = false,
+            clock = { System.nanoTime() / 1_000_000 },
+            log = {},
+            statusCalls = { _: Account -> calls },
+            wallClock = { wall },
+            connected = { link },
+        )
         core.launch()
         core.lifecycle.state.await("started") { it == StartState.Started }
         core.probe(s.url).use { core.addServer(it) }
@@ -139,5 +155,64 @@ class StatusCoreTest {
             Thread.sleep(10)
         }
         entry.status.deciding = null
+    }
+
+    @Test
+    fun aChosenTimeIsJudgedOnTheWallClock() = runBlocking<Unit> {
+        val (_, entry) = sheetOpen()
+        val m = entry.status
+        // A minute ago on the wall clock (far ahead of the monotonic one): refused, nothing sent.
+        m.pickClear(ClearPick.At(wall - 60_000))
+        m.setStatus(PresenceStatus.AWAY)
+        val s = m.state.await("refused") { it.said != null }
+        assertEquals("later.custom_past", s.said!!.text.key)
+        assertTrue("sent", sent.isEmpty())
+        // In an hour: sent with that time.
+        m.pickClear(ClearPick.At(wall + 3_600_000))
+        m.setStatus(PresenceStatus.AWAY)
+        waitUntil("sent") { sent.size == 1 }
+        assertEquals(PresenceStatus.AWAY to StatusClear.At(wall + 3_600_000), sent.single())
+    }
+
+    @Test
+    fun writesWaitForTheConnectionAndWhatWasTypedStays() = runBlocking<Unit> {
+        val (_, entry) = sheetOpen()
+        val m = entry.status
+        link = false
+        bumpRevision(entry)
+        m.state.await("not connected") { !it.connected }
+        assertFalse(m.takesATap())
+        // Typing stays possible; nothing is sent.
+        assertTrue(m.type("on a walk"))
+        m.setStatus(PresenceStatus.BUSY)
+        noSendFor(300)
+        link = true
+        bumpRevision(entry)
+        m.state.await("connected") { it.connected }
+        assertEquals("on a walk", m.state.value.typed)
+        m.setStatus(PresenceStatus.BUSY)
+        waitUntil("sent") { sent.size == 1 }
+    }
+
+    @Test
+    fun anAccountWithoutASessionIsNotConnected() = runBlocking<Unit> {
+        // The real rule (signed in and online): the stub's account never signs in.
+        val s = RestStub().also { stubs += it }
+        val r = Rustket.withMemorySecrets(HostLibrary.tempDirs()).also { rustkets += it }
+        val core = AppCore(r, debug = false, clock = { System.nanoTime() / 1_000_000 }, log = {}, statusCalls = { _: Account -> calls })
+        core.launch()
+        core.lifecycle.state.await("started") { it == StartState.Started }
+        core.probe(s.url).use { core.addServer(it) }
+        val entry = core.accounts.value.single()
+        entry.status.state.await("not connected") { !it.connected }
+        entry.profile.state.await("not connected") { !it.connected }
+    }
+
+    private fun noSendFor(ms: Long) {
+        val until = System.nanoTime() + ms * 1_000_000
+        while (System.nanoTime() < until) {
+            assertTrue("sent", sent.isEmpty())
+            Thread.sleep(10)
+        }
     }
 }

@@ -99,6 +99,8 @@ class CredentialCoreTest {
             log = { logs += it },
             profileCalls = { _: Account -> profileCalls },
             credentialCalls = { _: Account -> credentialCalls },
+            // The stub's account never signs in.
+            connected = { true },
         )
     }
 

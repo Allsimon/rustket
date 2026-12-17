@@ -223,11 +223,16 @@ data class UserMessage(val id: Long, val text: LocalizedText, val action: UserAc
 class AppCore(
     private val rustket: Rustket,
     val debug: Boolean,
+    /** Monotonic milliseconds: for what measures a duration (countdowns, delays, a snapshot's age). */
     val clock: () -> Long,
     private val log: (String) -> Unit,
     private val avatarEvents: AvatarEvents = AvatarEvents.NONE,
     /** The pause in typing after which a search is sent. */
     private val searchPauseMs: Long = SEARCH_PAUSE_MS,
+    /** Wall-clock Unix milliseconds: for a moment in calendar time (a status's expiry, today's date). */
+    val wallClock: () -> Long = System::currentTimeMillis,
+    /** Whether an account's state lets the own-account screens write ([StatusText.online]; a seam for tests without a session). */
+    private val connected: (AccountSnapshot) -> Boolean = StatusText::online,
     /** The pause in typing after which a room's message search is asked (the desktop's search panel's). */
     private val messageSearchPauseMs: Long = MessageSearchRules.PAUSE_MS,
     /** `BuildConfig.VERSION_NAME` and `GIT_REVISION`, for the account screen's [BuildLine]. */
@@ -1334,7 +1339,7 @@ class AppCore(
         modelScope.launch {
             entry.timedFlow.map { t ->
                 val s = t.snapshot
-                val online = s.phase == AccountPhase.SignedIn && s.connection is Connection.Online
+                val online = StatusText.online(s)
                 online to (if (online) null else StatusText.connection(s.phase, s.connection, 0).text)
             }.distinctUntilChanged().collect { (online, line) -> model.connection(online, line) }
         }
@@ -2155,7 +2160,7 @@ class AppCore(
             statusCalls(account),
             scope,
             actionScope = scope,
-            clock = clock,
+            wallClock = wallClock,
             zone = zone,
             me = { entry.timedFlow.value.snapshot.me },
             post = ::post,
@@ -2183,6 +2188,13 @@ class AppCore(
         entry.filter.now("")
         entry.jobs += scope.launch { watchState(entry) }
         entry.jobs += scope.launch { entry.flows.notices.collect { onNotice(entry, it) } }
+        // The own-account screens write only while the account is connected; they follow it.
+        entry.jobs += scope.launch {
+            entry.timedFlow.map { connected(it.snapshot) }.distinctUntilChanged().collect { c ->
+                entry.status.connected(c)
+                entry.profile.connected(c)
+            }
+        }
         // An open status sheet reads its options again when the account's state changes.
         entry.jobs += scope.launch {
             entry.timedFlow.map { it.snapshot.revision }.distinctUntilChanged().conflate().collect {

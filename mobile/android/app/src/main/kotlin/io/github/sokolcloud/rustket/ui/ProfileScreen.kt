@@ -118,22 +118,24 @@ fun ProfileScreen(core: AppCore, entry: AccountEntry, me: Me?, padding: PaddingV
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Body(core: AppCore, serverId: String, model: ProfileModel, state: ProfileState, profile: OwnProfile, me: Me?, choose: () -> Unit) {
+    // Writes need the connection; typing and opening the sheets do not.
     val enabled = model.takesATap(state)
-    if (!profile.canSend) Quiet(str(R.string.mobile_invite_not_connected))
+    val editable = model.editable(state)
+    if (ProfileRules.notConnected(state)) Quiet(str(R.string.mobile_invite_not_connected))
     AvatarPart(core, serverId, model, state, profile, me, enabled, choose)
     HorizontalDivider(Modifier.padding(vertical = 4.dp))
     if (ProfileRules.allLocked(profile)) Quiet(str(R.string.account_profile_locked))
-    for (input in ProfileInput.entries) FieldPart(model, state, profile, input, enabled)
+    for (input in ProfileInput.entries) FieldPart(model, state, profile, input, editable)
     ReadOnlyPart(profile)
-    EmailPart(core, serverId, state, profile, enabled)
-    PasswordPart(core, serverId, state, profile, enabled)
+    EmailPart(core, serverId, state, profile, editable)
+    PasswordPart(core, serverId, state, profile, editable)
     if (state.busy == ProfileWrite.SAVE) Busy(str(R.string.mobile_profile_saving))
     state.said?.takeIf { it.write == ProfileWrite.SAVE }?.let { Said(it) }
     // Wraps at a large font scale instead of pushing a button off the screen.
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), modifier = Modifier.fillMaxWidth()) {
         TextButton(
             onClick = model::discard,
-            enabled = enabled && ProfileRules.discardAsks(state.form, profile),
+            enabled = editable && ProfileRules.discardAsks(state.form, profile),
             modifier = Modifier.heightIn(min = 48.dp),
         ) { Text(str(R.string.account_revert)) }
         Button(
@@ -234,8 +236,8 @@ private fun FieldPart(model: ProfileModel, state: ProfileState, profile: OwnProf
                     capitalization = if (single) KeyboardCapitalization.Words else KeyboardCapitalization.Sentences,
                     imeAction = if (single) ImeAction.Next else ImeAction.Default,
                 ),
-                // The error is read with its field.
-                modifier = Modifier.fillMaxWidth().semantics { if (error != null) error(error) },
+                // The error is read with its field; the typing place stays above the keyboard.
+                modifier = Modifier.fillMaxWidth().cursorInView(value).semantics { if (error != null) error(error) },
             )
         }
         FieldState.LOCKED -> {

@@ -118,17 +118,17 @@ fun OwnHeader(core: AppCore, serverId: String, me: Me) {
             }
             val status = listOfNotNull(tr(RowRules.presenceText(me.status)), me.statusText).joinToString(" · ")
             Text(status, style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
-            ClearsLine(me, core.clock)
+            ClearsLine(me, core.wallClock)
         }
     }
 }
 
-/** "Clears …" while [me]'s status has an expiry ahead (one already past is not shown: it has passed). */
+/** "Clears …" while [me]'s status has an expiry ahead (one already past is not shown: it has passed); [wallClock]: Unix ms. */
 @Composable
-private fun ClearsLine(me: Me, clock: () -> Long) {
+private fun ClearsLine(me: Me, wallClock: () -> Long) {
     val at = me.statusExpiresAtMs ?: return
     val formats = rememberRoomFormats()
-    val now = rememberNow(clock, enabled = true, periodMs = 30_000)
+    val now = rememberNow(wallClock, enabled = true, periodMs = 30_000)
     if (!StatusRules.expiryAhead(at, now)) return
     Text(
         tr(StatusRules.clearsAtText(at, formats.today, formats.zone, formats.time, formats.stamp)),
@@ -182,8 +182,10 @@ fun StatusSheetHost(core: AppCore, entry: AccountEntry, me: Me?) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SheetBody(core: AppCore, model: OwnStatusModel, state: OwnStatusState, options: StatusOptions, me: Me?) {
+    // Writes need the connection; typing and "Clear after" do not.
     val enabled = model.takesATap(state)
-    if (!options.canSend) Quiet(tr(text("mobile.invite.not_connected")))
+    val editable = model.editable(state)
+    if (!options.canSend || !state.connected) Quiet(tr(text("mobile.invite.not_connected")))
     if (state.busy != null) Busy()
     state.readFailure?.let { ErrorLine(tr(it)) }
     // A refusal: above everything (it may be about any control). An answer not known: under what was tapped.
@@ -205,7 +207,7 @@ private fun SheetBody(core: AppCore, model: OwnStatusModel, state: OwnStatusStat
     }
     if (options.textAllowed) {
         HorizontalDivider(Modifier.padding(vertical = 4.dp))
-        TextPart(model, state, options, me, enabled)
+        TextPart(model, state, options, me, enabled, editable)
         if (options.recentTexts.isNotEmpty()) {
             Caption(str(R.string.mobile_status_recent))
             for (t in options.recentTexts) PlainRow(t, enabled = enabled, dot = null) { model.useRecent(t) }
@@ -214,12 +216,12 @@ private fun SheetBody(core: AppCore, model: OwnStatusModel, state: OwnStatusStat
     if (options.clearAfter) {
         HorizontalDivider(Modifier.padding(vertical = 4.dp))
         Caption(str(R.string.quiet_clear_after))
-        ClearChips(core, model, state.clear, enabled)
+        ClearChips(core, model, state.clear, editable)
     }
-    val now = rememberNow(core.clock, enabled = me?.statusExpiresAtMs != null, periodMs = 30_000)
+    val now = rememberNow(core.wallClock, enabled = me?.statusExpiresAtMs != null, periodMs = 30_000)
     if (me != null && StatusRules.expiryAhead(me.statusExpiresAtMs, now)) {
         HorizontalDivider(Modifier.padding(vertical = 4.dp))
-        ClearsLine(me, core.clock)
+        ClearsLine(me, core.wallClock)
         OutlinedButton(onClick = model::keep, enabled = enabled, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
             Text(str(R.string.quiet_keep_status))
         }
@@ -229,7 +231,7 @@ private fun SheetBody(core: AppCore, model: OwnStatusModel, state: OwnStatusStat
 
 /** The status text: a field limited to `text_max` with its counter, Set and "Clear status message"; a cut text shown, not edited. */
 @Composable
-private fun TextPart(model: OwnStatusModel, state: OwnStatusState, options: StatusOptions, me: Me?, enabled: Boolean) {
+private fun TextPart(model: OwnStatusModel, state: OwnStatusState, options: StatusOptions, me: Me?, enabled: Boolean, editable: Boolean) {
     Caption(str(R.string.status_menu_status_text))
     val current = me?.statusText
     val max = options.textMax.toInt()
@@ -251,13 +253,14 @@ private fun TextPart(model: OwnStatusModel, state: OwnStatusState, options: Stat
                 // does not stay on screen.
                 if (!model.type(fitted)) field = TextFieldValue(shown, TextRange(shown.length))
             },
-            enabled = enabled,
+            enabled = editable,
             placeholder = { Text(str(R.string.status_menu_text_placeholder)) },
             supportingText = { Text(tr(text("mobile.status.counter", "n" to field.text.length, "max" to max))) },
             singleLine = true,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
             keyboardActions = KeyboardActions(onDone = { if (canSubmit) model.submitText() }),
-            modifier = Modifier.fillMaxWidth(),
+            // The typing place stays above the keyboard.
+            modifier = Modifier.fillMaxWidth().cursorInView(field),
         )
         Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
             Button(onClick = model::submitText, enabled = canSubmit, modifier = Modifier.heightIn(min = 48.dp)) {
@@ -317,7 +320,7 @@ private fun ClearChips(core: AppCore, model: OwnStatusModel, pick: ClearPick?, e
     }
     if (picking) {
         DateTimePicker(
-            clock = core.clock,
+            wallClock = core.wallClock,
             onPicked = { ms ->
                 picking = false
                 if (ms != null) model.pickClear(ClearPick.At(ms)) else model.pastTime()
@@ -330,15 +333,16 @@ private fun ClearChips(core: AppCore, model: OwnStatusModel, pick: ClearPick?, e
 /** A date (today or later), then a time; [onPicked] gets the moment in the device's zone, null when it is not in the future. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun DateTimePicker(clock: () -> Long, onPicked: (Long?) -> Unit, onDismiss: () -> Unit) {
+private fun DateTimePicker(wallClock: () -> Long, onPicked: (Long?) -> Unit, onDismiss: () -> Unit) {
     val zone = remember { ZoneId.systemDefault() }
-    val today = remember { Instant.ofEpochMilli(clock()).atZone(zone).toLocalDate() }
+    val today = remember { StatusRules.pickerToday(wallClock(), zone) }
     // The date picker counts days at UTC midnight.
-    val firstDay = remember { today.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli() }
+    val firstDay = remember { StatusRules.pickerDay(today) }
     val dates = rememberDatePickerState(
         initialSelectedDateMillis = firstDay,
+        initialDisplayedMonthMillis = firstDay,
         selectableDates = object : SelectableDates {
-            override fun isSelectableDate(utcTimeMillis: Long): Boolean = utcTimeMillis >= firstDay
+            override fun isSelectableDate(utcTimeMillis: Long): Boolean = StatusRules.selectableDay(utcTimeMillis, today)
 
             override fun isSelectableYear(year: Int): Boolean = year >= today.year
         },
@@ -362,14 +366,14 @@ private fun DateTimePicker(clock: () -> Long, onPicked: (Long?) -> Unit, onDismi
             DatePicker(state = dates, title = { Text(str(R.string.mobile_status_pick_time), modifier = Modifier.padding(16.dp)) })
         }
     } else {
-        val start = remember { LocalTime.now(zone).plusHours(1).withMinute(0) }
+        val start = remember { StatusRules.pickerStartTime(wallClock(), zone) }
         val time = rememberTimePickerState(start.hour, start.minute, is24Hour = LocalIs24.current)
         AlertDialog(
             onDismissRequest = onDismiss,
             title = { Text(str(R.string.mobile_status_pick_time)) },
             text = { TimePicker(state = time) },
             confirmButton = {
-                TextButton(onClick = { onPicked(StatusRules.customAt(chosen, LocalTime.of(time.hour, time.minute), zone, clock())) }) {
+                TextButton(onClick = { onPicked(StatusRules.customAt(chosen, LocalTime.of(time.hour, time.minute), zone, wallClock())) }) {
                     Text(str(R.string.later_custom_set))
                 }
             },
