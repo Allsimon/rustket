@@ -23,6 +23,7 @@ use tokio::task::JoinSet;
 
 use super::AccountShared;
 use super::browser::{self, BrowserCmd, BrowserDone};
+use super::cache::{self, CacheDone, CacheState, OfflineShared};
 use super::find::{self, FindCmd, FindDone, FindState};
 use super::lifecycle::{self, LifeCmd, LifeDone, LifeState};
 use super::login::{self, LoginCmd, LoginDone, LoginState};
@@ -69,6 +70,7 @@ pub(crate) enum Done {
     Search(SearchDone),
     Restore(RestoreDone),
     Life(LifeDone),
+    Cache(CacheDone),
     // No sign-out work posts a result: the revoke answers its caller itself.
     #[allow(dead_code)]
     SignOut(SignOutDone),
@@ -117,6 +119,10 @@ pub(super) struct Actor {
     pub(super) search: SearchState,
     pub(super) life: LifeState,
     pub(super) view: ViewState,
+    /// The offline cache (`cache`).
+    pub(super) cache: CacheState,
+    /// The app's offline caches, kept for `Drop` (the app may be gone).
+    pub(super) offline: Arc<OfflineShared>,
     /// The last state published, without its revision.
     last_state: Option<AccountSnapshot>,
 }
@@ -173,6 +179,8 @@ pub(super) fn spawn(
         search: SearchState::default(),
         life: LifeState::new(app.net.is_suspended()),
         view: ViewState::new(shared.filter()),
+        cache: CacheState::default(),
+        offline: app.offline.clone(),
         last_state: None,
     };
     restore::prepare(&mut actor, &mode);
@@ -303,6 +311,7 @@ impl Actor {
             Input::Done(Done::Restore(d)) => restore::done(self, d),
             Input::Done(Done::SignOut(d)) => signout::done(self, d),
             Input::Done(Done::Life(d)) => lifecycle::done(self, d),
+            Input::Done(Done::Cache(d)) => cache::done(self, d),
             Input::Runner(Some(ev)) => session::on_runner(self, ev),
             Input::Runner(None) => session::runner_closed(self),
             Input::TypingTick => self.ws.expire_typing(Instant::now()),
@@ -311,9 +320,11 @@ impl Actor {
         ControlFlow::Continue(())
     }
 
-    /// The desktop's `after_update`: takes the changes, lets the areas react,
+    /// The desktop's `after_update`: the offline cache's pass (it reads the
+    /// pending changes), then takes the changes, lets the areas react,
     /// publishes the state and the room list.
     fn after_batch(&mut self) {
+        cache::pass(self);
         let changes = self.ws.take_changes();
         rooms::after_changes(self, &changes);
         self.publish_state();
@@ -360,6 +371,7 @@ impl Actor {
             } else {
                 Abilities::default()
             },
+            saved_data: cache::saved_data(self),
         }
     }
 
@@ -416,8 +428,10 @@ impl Actor {
 }
 
 /// The actor ends (`Shutdown`, the removal of its server, or a panic, then
-/// while unwinding): results still queued are drained and a successful login
-/// among them is revoked ([`login::revoke_queued`]). A pending browser login
+/// while unwinding): results still queued are drained, a successful login
+/// among them is revoked and an open of the offline cache handed over as
+/// stale ([`login::revoke_queued`]). An open cache closes with the actor
+/// (its worker writes what is queued and stops). A pending browser login
 /// ends with the actor's fields, silently: after a panic the supervisor
 /// raises `BrowserLoginEnded` once `Failed` is published (or a restart that
 /// came first raises it after the new actor's first state); on `Shutdown` the
@@ -434,7 +448,11 @@ impl Drop for Actor {
             self.shared.set_browser_dropped();
         }
         let (_, fresh) = mpsc::unbounded_channel();
-        login::revoke_queued(std::mem::replace(&mut self.done_rx, fresh));
+        login::revoke_queued(
+            std::mem::replace(&mut self.done_rx, fresh),
+            self.offline.clone(),
+            self.sid.clone(),
+        );
     }
 }
 
@@ -754,9 +772,19 @@ pub(super) mod tests {
     pub(in crate::account) fn next_done(actor: &mut Actor) -> Done {
         runtime::runtime()
             .unwrap()
-            .block_on(tokio::time::timeout(WAIT, actor.done_rx.recv()))
+            .block_on(async { tokio::time::timeout(WAIT, actor.done_rx.recv()).await })
             .expect("no result posted")
             .unwrap()
+    }
+
+    /// The next result spawned work of `actor` posts within `window`, if any
+    /// (a window in which nothing must be posted).
+    pub(in crate::account) fn done_within(actor: &mut Actor, window: Duration) -> Option<Done> {
+        runtime::runtime()
+            .unwrap()
+            .block_on(async { tokio::time::timeout(window, actor.done_rx.recv()).await })
+            .ok()
+            .flatten()
     }
 
     /// An actor of `sid` at `url` that is not running, and its command sender.
@@ -791,6 +819,8 @@ pub(super) mod tests {
             search: SearchState::default(),
             life: LifeState::default(),
             view: ViewState::new(shared.filter()),
+            cache: CacheState::default(),
+            offline: app.offline.clone(),
             last_state: None,
         };
         (actor, cmd_tx)

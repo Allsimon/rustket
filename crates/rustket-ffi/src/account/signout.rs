@@ -22,7 +22,7 @@ use rustket_core::secrets::SecretBackend;
 use rustket_core::session::SessionHandle;
 
 use super::actor::{Actor, Cmd, Reply};
-use super::{Account, AccountShared, download, login, restore, session};
+use super::{Account, AccountShared, cache, download, login, restore, session};
 use crate::dto::account::{AccountNotice, AccountPhase, SignedOutReason};
 use crate::error::{ErrorInfo, ErrorKind};
 use crate::{AppShared, FfiError, Rustket, runtime};
@@ -70,6 +70,8 @@ fn remove(actor: &mut Actor, reply: Reply<()>) -> ControlFlow<()> {
         logout(actor, false, reply, true);
     } else {
         let ended = actor.login.end_for_sign_in();
+        // Leftovers of an earlier run: `remove_server` waits for them.
+        cache::purge(actor);
         actor.publish_state();
         ended.cancel();
         let _ = reply.send(Ok(()));
@@ -159,8 +161,9 @@ pub(super) fn logged_out(actor: &mut Actor, raw_reason: &str) {
     actor.shared.notice(AccountNotice::SignedOut { reason });
     login::reload_options(actor);
     purge_for(actor, Some(&credentials.user_id));
-    // Nobody waits for it: it runs on by itself.
+    // Nobody waits for these: they run on by themselves.
     drop(download::signed_out(actor));
+    cache::purge(actor);
 }
 
 /// What the server part of a sign-out does.
@@ -180,8 +183,11 @@ enum ServerPart {
 /// credentials are taken, the secrets marked for deletion, the login in
 /// progress ended, the workspace replaced, the login screen shown (its
 /// options fetched unless `removing`) and published; then the purge is
-/// requested. The server part (the revoke, or closing the session) runs in a
-/// spawned task; `reply` gets its outcome, or `Ok` at once when `removing`.
+/// requested and the downloads and the saved data are deleted. The server
+/// part (the revoke, or closing the session) runs in a spawned task; `reply`
+/// gets its outcome once the deletions are done too (each at most 10 s), or
+/// `Ok` at once when `removing` (`remove_server` waits for the saved data
+/// itself).
 /// Once the `Rustket` is gone the account goes with it: nothing changes and
 /// `reply` gets `AccountStopped`.
 fn logout(actor: &mut Actor, everywhere: bool, reply: Reply<()>, removing: bool) {
@@ -223,8 +229,11 @@ fn logout(actor: &mut Actor, everywhere: bool, reply: Reply<()>, removing: bool)
     actor.publish_state();
     ended.cancel();
     purge_for(actor, uid.as_deref());
-    // The caller's answer waits for it (`download::settled`).
+    // The caller's answer waits for these (`download::settled`,
+    // `cache::settled`).
     let removal = download::signed_out(actor);
+    let saved = cache::purge(actor);
+    let offline = actor.offline.clone();
 
     let revoke = everywhere || kind == Some(TokenKind::Login);
     let part = match (revoke, handle, credentials) {
@@ -235,7 +244,13 @@ fn logout(actor: &mut Actor, everywhere: bool, reply: Reply<()>, removing: bool)
                 tracing::info!(server = %sid, error = %e, "no client to revoke the token");
                 let result = if removing { Ok(()) } else { Err(e) };
                 tokio::spawn(async move {
-                    download::settled(removal).await;
+                    // `remove_server` waits for the saved data itself.
+                    let saved = (!removing).then_some(saved);
+                    tokio::join!(download::settled(removal), async {
+                        if let Some(dir) = &saved {
+                            cache::settled(&offline, dir).await;
+                        }
+                    });
                     let _ = reply.send(result);
                 });
                 return;
@@ -252,7 +267,11 @@ fn logout(actor: &mut Actor, everywhere: bool, reply: Reply<()>, removing: bool)
         Some(reply)
     };
     tokio::spawn(async move {
-        let (result, ()) = tokio::join!(server_part(part), download::settled(removal));
+        let (result, (), ()) = tokio::join!(
+            server_part(part),
+            download::settled(removal),
+            cache::settled(&offline, &saved)
+        );
         if let Err(e) = &result {
             tracing::info!(server = %sid, error = %e, "the server did not confirm the sign-out");
         }
@@ -494,7 +513,12 @@ async fn remove_server(app: &Arc<AppShared>, sid: ServerId) -> Result<(), FfiErr
         c.remove_server(&sid).is_some()
     });
     app.finish_removal(&sid);
-    download::removed(app, &sid, account.as_deref()).await;
+    // Side by side, each bounded at about 10 s (`cache::removed` with one
+    // deadline for the deletions in flight and its own).
+    tokio::join!(
+        download::removed(app, &sid, account.as_deref()),
+        cache::removed(&app.offline, &sid)
+    );
     removed?;
     tracing::info!(server = %sid, "server removed");
     request_purge(app, None);
@@ -523,8 +547,9 @@ impl Account {
     /// already invalid or there was nothing to revoke, otherwise the error
     /// (`Timeout`, `Network`, `Server`, ...), which only means the server
     /// did not confirm. The account's downloads in flight stop
-    /// (`NotSignedIn`) and its download directory is removed; the call
-    /// also waits (beside the revoke, at most 10 s) until that is done. In
+    /// (`NotSignedIn`) and its download directory is removed, and the data
+    /// saved on this device for offline reading is deleted; the call also
+    /// waits (beside the revoke, at most 10 s) until both are done. In
     /// every case except `AccountStopped`, `state()` already
     /// shows `SignedOut` when it returns, so the host may show the login
     /// screen as soon as the state says so. When the caller stops waiting,
@@ -541,9 +566,13 @@ impl Rustket {
     /// Removes a configured server: signs its account out as
     /// `Account.logout(false)` does (the revoke runs on in the background
     /// and is not waited for), stops the account and deletes the server
-    /// from the config. Its downloads stop and its download directory is
-    /// removed before this returns. `UnknownServer` for an id that is not configured (or
-    /// is being removed); `NotInitialized` before `start`.
+    /// from the config. Its downloads stop and its download directory and
+    /// its data saved for offline reading are removed before this returns;
+    /// the two waits run side by side, each bounded at about 10 s. When a
+    /// bound passes the call returns all the same and the files may still be
+    /// there: a deletion still running goes on, and the next `start`'s sweep
+    /// removes what is left. `UnknownServer` for an id that is not
+    /// configured (or is being removed); `NotInitialized` before `start`.
     ///
     /// Afterwards `accounts()` no longer lists the server and `account(id)`
     /// fails with `UnknownServer`. The observer of the removed account gets

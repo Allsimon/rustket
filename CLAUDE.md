@@ -132,13 +132,15 @@ need moves from `crates/rustket` into `rustket-core` in separate desktop-first c
   never the other way round. Lock order: `secret_writes`, then the app's `accounts`, then an
   account's actor link, then the config and the snapshot slots (a message search's room lists,
   `SearchShared::rooms`, before its snapshot slot); `removing`, `purge`, `links`,
-  the network debounce and the value mutexes of `AccountShared` (`filter`, `server_version`) are
-  leaves. Besides it, each account's download gate (`account::download`, an async semaphore): a
-  download holds one shared permit from its start until its file is in place (network included),
-  and each of its blocking file steps holds it until the step has finished; the removal of the
-  account's download directory and the start's sweep take all permits and then do only file work
-  (the sweep also reads the config). The gate is taken with no other lock held and never
-  `secret_writes`.
+  the network debounce, the value mutexes of `AccountShared` (`filter`, `server_version`) and
+  `offline.purged` (the offline cache's busy directories, held only for the map's own short
+  operations; a saved state is applied without it) are leaves. The offline cache's directories
+  are opened and deleted only through `account::cache` and `OfflineShared`. Besides it, each
+  account's download gate (`account::download`, an async semaphore): a download holds one shared
+  permit from its start until its file is in place (network included), and each of its blocking
+  file steps holds it until the step has finished; the removal of the account's download
+  directory and the start's sweep take all permits and then do only file work (the sweep also
+  reads the config). The gate is taken with no other lock held and never `secret_writes`.
 - A caller gets its answer only after the state that shows it is published (`publish_state`
   before the reply; room replies wait in `RoomsState::answers` until `rooms::flush`): hosts
   rely on `state()` matching a returned call.

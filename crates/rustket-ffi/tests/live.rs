@@ -3510,3 +3510,43 @@ fn live_room_settings() {
     std::mem::forget(guard);
     assert_eq!(logout(&alice), Ok(()));
 }
+
+/// Proves that the data a real account saves for offline reading (its rooms
+/// and the messages of a room it read) is written while it is live and is
+/// gone from the device when `logout` returns.
+#[test]
+fn live_sign_out_deletes_saved_data() {
+    use rustket_core::ServerId;
+    use rustket_core::cache::{CacheDb, FILE_NAME, TimelineKey, server_dir};
+
+    let Some(server) = server() else { return };
+    let alice_rest = Rest::login(&server, "alice");
+    let room = alice_rest.group_named(
+        format!("m4-{}", rocketchat::ids::random_id_len(10).to_lowercase()),
+        &[],
+    );
+    let posted = alice_rest.post(&room.rid, "kept for offline reading");
+    let device = Device::new(&server, "live-saved-data");
+    let (alice, _rec) = device.signed_in("alice");
+    let sid = alice.server_id();
+    let uid = alice.state().me.expect("me").user_id;
+    let (_alice_room, obs) = open(&alice, &room.rid);
+    wait_timeline(&obs, "the posted message", |t| {
+        t.first_page_loaded && t.rows.iter().any(|r| r.id == posted)
+    });
+    let dir = server_dir(
+        &std::path::Path::new(&device.dirs.data_dir).join("offline"),
+        &ServerId(sid),
+    );
+    let key = TimelineKey::room(room.rid.clone());
+    // Opened anew for each look and closed at once.
+    poll_until("the room's messages saved", || {
+        dir.join(FILE_NAME).exists()
+            && CacheDb::open(&dir, &uid)
+                .ok()
+                .and_then(|(mut db, _)| db.load_timeline(&key).ok().flatten())
+                .is_some_and(|t| t.messages.iter().any(|m| m.id == posted))
+    });
+    assert_eq!(logout(&alice), Ok(()));
+    assert!(!dir.exists(), "the saved data outlived the sign-out");
+}
