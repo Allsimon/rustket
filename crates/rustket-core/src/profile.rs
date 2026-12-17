@@ -219,25 +219,45 @@ pub fn check_fields(
 }
 
 /// The second factor the server will ask for to save `changes` (as
-/// [`changes`] makes them): an e-mail or password change needs one (TOTP
-/// first, then e-mail 2FA, else the current password), none when two-factor
-/// is off on the server. `users.updateOwnBasicInfo` allows one call per
-/// minute, so the save is sent once, already carrying it.
+/// [`changes`] makes them): an e-mail or password change needs one, none
+/// when two-factor is off on the server. The server's first active method
+/// (`getMethodByNameOrFirstActiveForUser` of `server/lib/2fa/code`): TOTP
+/// when its setting is on and the user has it (`TOTPCheck.isEnabled`),
+/// then e-mail codes when their setting is on, the user has them, has a
+/// verified address and is no OAuth user unless the server allows e-mail
+/// codes for them (`EmailCheck.isEnabled`; a record without
+/// `isOAuthUser` counts as one), else the current password (the server's
+/// fallback when a second factor is required). `users.updateOwnBasicInfo`
+/// allows one call per minute, so the save is sent once, already carrying
+/// it.
 pub fn factor(ws: &Workspace, changes: &Map<String, Value>) -> Factor {
-    if !ws
-        .settings()
-        .bool_or("Accounts_TwoFactorAuthentication_Enabled", true)
-    {
+    let settings = ws.settings();
+    if !settings.bool_or("Accounts_TwoFactorAuthentication_Enabled", true) {
         return Factor::None;
     }
     if !(changes.contains_key("email") || changes.contains_key("newPassword")) {
         return Factor::None;
     }
-    match ws.me() {
-        Some(m) if m.totp_enabled() => Factor::Totp,
-        Some(m) if m.email_2fa_enabled() => Factor::Email,
-        _ => Factor::Password,
+    let Some(me) = ws.me() else {
+        return Factor::Password;
+    };
+    if settings.bool_or("Accounts_TwoFactorAuthentication_By_TOTP_Enabled", true)
+        && me.totp_enabled()
+    {
+        return Factor::Totp;
     }
+    let oauth_allowed = settings.bool_or(
+        "Accounts_twoFactorAuthentication_email_available_for_OAuth_users",
+        true,
+    );
+    if settings.bool_or("Accounts_TwoFactorAuthentication_By_Email_Enabled", true)
+        && (oauth_allowed || me.is_oauth_user == Some(false))
+        && me.email_2fa_enabled()
+        && me.emails.iter().flatten().any(|e| e.verified)
+    {
+        return Factor::Email;
+    }
+    Factor::Password
 }
 
 /// `updateOwnBasicInfo` answered `user`: keeps the own record current (the
@@ -526,6 +546,91 @@ mod tests {
         assert_eq!(with(true, true), Factor::Totp);
         set(&mut ws, "Accounts_TwoFactorAuthentication_Enabled", false);
         assert_eq!(factor(&ws, &c), Factor::None);
+    }
+
+    /// The factor follows the server's first active method: a method whose
+    /// setting is off, e-mail codes without a verified address and e-mail
+    /// codes of an OAuth user the server refuses them to fall through to
+    /// the next one, down to the current password.
+    #[test]
+    fn the_factor_follows_the_servers_methods() {
+        let mut ws = ws();
+        let (mut f, o, l) = form(&ws);
+        f.email = "new@x.io".into();
+        let c = changes(&f, &o, all(), &l, "");
+        let p = changes(&o.clone(), &o, all(), &l, "pw");
+        let mut me = ws.me().cloned().unwrap();
+        me.services = Some(
+            serde_json::from_value(json!({
+                "totp": {"enabled": true}, "email2fa": {"enabled": true}
+            }))
+            .unwrap(),
+        );
+        ws.apply_me(me.clone());
+        assert_eq!(factor(&ws, &c), Factor::Totp);
+        assert_eq!(factor(&ws, &p), Factor::Totp);
+        set(
+            &mut ws,
+            "Accounts_TwoFactorAuthentication_By_TOTP_Enabled",
+            false,
+        );
+        assert_eq!(factor(&ws, &c), Factor::Email);
+        set(
+            &mut ws,
+            "Accounts_TwoFactorAuthentication_By_Email_Enabled",
+            false,
+        );
+        assert_eq!(factor(&ws, &c), Factor::Password);
+        set(
+            &mut ws,
+            "Accounts_TwoFactorAuthentication_By_Email_Enabled",
+            true,
+        );
+        // No verified address: the server mails no code.
+        me.emails = Some(vec![Email {
+            address: "alice@x.io".into(),
+            verified: false,
+        }]);
+        ws.apply_me(me.clone());
+        assert_eq!(factor(&ws, &c), Factor::Password);
+        me.emails = None;
+        ws.apply_me(me.clone());
+        assert_eq!(factor(&ws, &p), Factor::Password);
+        me.emails = Some(vec![
+            Email {
+                address: "old@x.io".into(),
+                verified: false,
+            },
+            Email {
+                address: "alice@x.io".into(),
+                verified: true,
+            },
+        ]);
+        ws.apply_me(me.clone());
+        assert_eq!(factor(&ws, &c), Factor::Email);
+        // OAuth users: e-mail codes only when the server allows them.
+        set(
+            &mut ws,
+            "Accounts_twoFactorAuthentication_email_available_for_OAuth_users",
+            false,
+        );
+        me.is_oauth_user = Some(true);
+        ws.apply_me(me.clone());
+        assert_eq!(factor(&ws, &c), Factor::Password);
+        me.is_oauth_user = None;
+        ws.apply_me(me.clone());
+        assert_eq!(factor(&ws, &c), Factor::Password);
+        me.is_oauth_user = Some(false);
+        ws.apply_me(me.clone());
+        assert_eq!(factor(&ws, &c), Factor::Email);
+        set(
+            &mut ws,
+            "Accounts_twoFactorAuthentication_email_available_for_OAuth_users",
+            true,
+        );
+        me.is_oauth_user = Some(true);
+        ws.apply_me(me);
+        assert_eq!(factor(&ws, &c), Factor::Email);
     }
 
     /// The own record with `name` 400 characters, `nickname` and `bio`
