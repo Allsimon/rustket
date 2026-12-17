@@ -3,7 +3,6 @@
 //! `tests/account_live.rs`.
 
 use rocketchat::auth::TwoFactorCode;
-use rocketchat::models::User;
 use rocketchat::rest::Query;
 use rocketchat::{Error, RcDate, RestClient, Result};
 use serde::Deserialize;
@@ -31,55 +30,14 @@ pub struct PersonalToken {
 
 pub use rustket_core::profile::{PasswordPolicy, PolicyRule};
 
+/// `pw.getPolicy`, parsed.
 pub async fn password_policy(rest: &RestClient) -> Result<PasswordPolicy> {
-    let v: Value = rest.get("pw.getPolicy", &Query::new()).await?;
-    Ok(PasswordPolicy::parse(&v))
-}
-
-/// `users.updateOwnBasicInfo` with `data` (only the changed fields). E-mail and
-/// password changes ask for a second factor (`TwoFactorRequired`; method
-/// `password` when the user has no 2FA): repeat with `code`.
-pub async fn update_own_basic_info(
-    rest: &RestClient,
-    data: Value,
-    code: Option<TwoFactorCode>,
-) -> Result<User> {
-    let v: Value = rest
-        .post_with(
-            "users.updateOwnBasicInfo",
-            &json!({ "data": data }),
-            code.as_ref(),
-        )
-        .await?;
-    field(v, "user")
+    Ok(PasswordPolicy::parse(&rest.password_policy().await?))
 }
 
 /// `users.setPreferences` with the changed preferences.
 pub async fn set_preferences(rest: &RestClient, data: Value) -> Result<()> {
     rest.post_ok("users.setPreferences", &json!({ "data": data }))
-        .await
-}
-
-pub async fn username_available(rest: &RestClient, username: &str) -> Result<bool> {
-    let r: Result<Value> = rest
-        .get(
-            "users.checkUsernameAvailability",
-            &Query::new().push("username", username),
-        )
-        .await;
-    match r {
-        Ok(v) => Ok(v.get("result").and_then(Value::as_bool).unwrap_or(false)),
-        // Reserved names (`admin`, …) are not available either.
-        Err(Error::Api {
-            error_type: Some(t),
-            ..
-        }) if t == "error-blocked-username" => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
-pub async fn send_confirmation_email(rest: &RestClient, email: &str) -> Result<()> {
-    rest.post_ok("users.sendConfirmationEmail", &json!({ "email": email }))
         .await
 }
 

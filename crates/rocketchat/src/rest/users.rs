@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 use super::record::{self, ListSlot, OneSlot};
 use super::{Query, RestClient};
 use crate::RcDate;
-use crate::error::Result;
+use crate::auth::TwoFactorCode;
+use crate::error::{Error, Result};
 use crate::models::{
     DirectoryEntry, Paginated, Presence, RoomSummary, SpotlightResult, User, UserStatus,
     UserSummary,
@@ -206,6 +207,60 @@ impl RestClient {
             &delete_own_account_body(secret, confirm_relinquish),
         )
         .await
+    }
+
+    /// `users.updateOwnBasicInfo` with `data` (only the changed fields). E-mail
+    /// and password changes ask for a second factor (`TwoFactorRequired`;
+    /// method `password` when the user has no 2FA): repeat with `code`.
+    pub async fn update_own_basic_info(
+        &self,
+        data: Value,
+        code: Option<TwoFactorCode>,
+    ) -> Result<User> {
+        let mut v: Value = self
+            .post_with(
+                "users.updateOwnBasicInfo",
+                &json!({ "data": data }),
+                code.as_ref(),
+            )
+            .await?;
+        let user = v
+            .get_mut("user")
+            .map(Value::take)
+            .ok_or_else(|| Error::Protocol("missing `user` in response".into()))?;
+        Ok(serde_json::from_value(user)?)
+    }
+
+    /// `pw.getPolicy` as the server answers it
+    /// (`{"enabled": …, "policy": [["get-password-policy-minLength", {…}], …]}`).
+    pub async fn password_policy(&self) -> Result<Value> {
+        self.get("pw.getPolicy", &Query::new()).await
+    }
+
+    /// Whether `username` is free (`users.checkUsernameAvailability`); a
+    /// reserved name (`error-blocked-username`) is not.
+    pub async fn username_available(&self, username: &str) -> Result<bool> {
+        let r: Result<Value> = self
+            .get(
+                "users.checkUsernameAvailability",
+                &Query::new().push("username", username),
+            )
+            .await;
+        match r {
+            Ok(v) => Ok(v.get("result").and_then(Value::as_bool).unwrap_or(false)),
+            // Reserved names (`admin`, …) are not available either.
+            Err(Error::Api {
+                error_type: Some(t),
+                ..
+            }) if t == "error-blocked-username" => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Mails the user a link that verifies `email` (`users.sendConfirmationEmail`).
+    pub async fn send_confirmation_email(&self, email: &str) -> Result<()> {
+        self.post_ok("users.sendConfirmationEmail", &json!({ "email": email }))
+            .await
     }
 
     /// Back to the default avatar (`users.resetAvatar`).

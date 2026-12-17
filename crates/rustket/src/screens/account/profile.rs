@@ -243,7 +243,7 @@ impl Profile {
                 let name = self.form.username.trim().to_owned();
                 let n2 = name.clone();
                 Action::task(ctx.rest_task(
-                    move |rest| async move { super::api::username_available(&rest, &name).await },
+                    move |rest| async move { rest.username_available(&name).await },
                     move |r| p(Msg::UsernameChecked(seq, n2, r)),
                 ))
             }
@@ -330,14 +330,10 @@ impl Profile {
                 if email.is_empty() {
                     return Action::none();
                 }
-                Action::task(
-                    ctx.rest_task(
-                        move |rest| async move {
-                            super::api::send_confirmation_email(&rest, &email).await
-                        },
-                        move |r| p(Msg::VerificationSent(r)),
-                    ),
-                )
+                Action::task(ctx.rest_task(
+                    move |rest| async move { rest.send_confirmation_email(&email).await },
+                    move |r| p(Msg::VerificationSent(r)),
+                ))
             }
             Msg::VerificationSent(r) => match r {
                 Ok(()) => {
