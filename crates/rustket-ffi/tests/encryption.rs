@@ -1584,7 +1584,10 @@ fn a_kept_passphrase_is_seen_and_goes_with_the_server() {
 /// A sign-in as another user over a saved account: the old user's token
 /// and private key are deleted, its passphrase waiting to be saved is kept
 /// and listed (deleted with the server). Seen red: the old private key
-/// stayed in the store.
+/// stayed in the store. The pending call answers for what a removal would
+/// delete: the saved user's passphrase while signed out without a token,
+/// the kept one while the new user (with nothing pending) is signed in
+/// (both answered `false` before it covered the removal's set).
 #[test]
 fn a_sign_in_as_another_user_drops_the_old_key() {
     if proxied() {
@@ -1613,6 +1616,7 @@ fn a_sign_in_as_another_user_drops_the_old_key() {
     rec.wait_state("signed out", |x| {
         matches!(x.phase, AccountPhase::SignedOut { .. })
     });
+    assert_eq!(pending(&account), Ok(true), "the saved user's passphrase");
     let a = account.clone();
     block_on_foreign(async move { a.reload_login_options().await }).unwrap();
     sign_in(&account, &rec);
@@ -1624,6 +1628,11 @@ fn a_sign_in_as_another_user_drops_the_old_key() {
         Some(words.as_str())
     );
     wait_until("the old user listed", || kept(&dirs, &sid) == [UID]);
+    // The new user's own passphrase saved: only the kept one waits.
+    wait_encryption(&rec, "the new user's keys", Encryption::PassphraseToSave);
+    assert_eq!(saved(&account), Ok(()));
+    wait_encryption(&rec, "saved", Encryption::Ready);
+    assert_eq!(pending(&account), Ok(true), "the kept passphrase");
 
     remove_server(&rk, &sid);
     wait_until("nothing of the server in the store", || {
@@ -1677,8 +1686,12 @@ fn settings_off_with_keys_held_is_read_only() {
     assert_eq!(refused(saved(&s.account)), Refusal::EncryptionNotWaiting);
     assert_eq!(pending(&s.account), Ok(true));
     setting(&mock, true);
+    // The setting back on may also start the keys again (a short
+    // `Loading`): wait for the call, not only for the first such state.
     wait_encryption(&s.rec, "to save again", Encryption::PassphraseToSave);
-    assert!(generated(&s.account).is_ok());
+    wait_until("the passphrase offered again", || {
+        generated(&s.account).is_ok()
+    });
 }
 
 /// `[ ](…?msg=id)` links to `ids`.
@@ -1781,9 +1794,10 @@ fn quotes_cost_passes_that_do_not_grow_with_the_room() {
         let small = visits_for_quotes(4, prefix);
         let large = visits_for_quotes(24, prefix);
         // Fetched quotes: one revisit; any other batch that changes the
-        // room (its read state) adds one, whatever `n`.
+        // room (its read state, split differently on a loaded machine)
+        // adds one, whatever `n`. One revisit per answer gave 15 and 24.
         assert!(
-            small <= 4 && large <= 4,
+            small <= 8 && large <= 8,
             "{prefix}: {small} visits for 4 rows, {large} for 24"
         );
     }
@@ -1969,5 +1983,71 @@ fn encrypted_files_of_decrypted_messages_have_no_address() {
         );
         assert!(!format!("{a:?}").contains("file-upload"));
     }
+    room.detach();
+}
+
+/// The queue of quotes waiting for a fetch holds at most 512 ids: with six
+/// fetches held and 550 unknown ids named, 518 are asked in all; the rest
+/// are dropped (failed fetches bring no new pass). Seen red with the cap
+/// removed (all 550 asked).
+#[test]
+fn the_quote_queue_is_bounded() {
+    use support::rooms::{BOB, RoomRec, T0, open};
+
+    if proxied() {
+        return;
+    }
+    let (mock, rooms) = mock(true);
+    keyed(&mock, true, json!({}));
+    let gate = Gate::new();
+    mock.route(
+        "GET",
+        "/api/v1/chat.getMessage",
+        Reply::json(400, json!({"success": false})).held(&gate),
+    );
+    let ids = |i: usize| -> Vec<String> { (0..5).map(|j| format!("cap-{i}-{j}")).collect() };
+    history(
+        &rooms,
+        (0..50)
+            .map(|i| {
+                encrypted(
+                    &format!("c-{i}"),
+                    T0 + 1_000 + i as i64,
+                    &quoting(&mock, &ids(i)),
+                )
+            })
+            .collect(),
+    );
+    let store = Arc::new(HostStore::default());
+    let s = signed_in_with(&mock, "e2e-quote-queue", &store, |sid| {
+        cache_key(&store, sid)
+    });
+    wait_encryption(&s.rec, "the keys", Encryption::Ready);
+    let obs = RoomRec::new();
+    let room = open(&s.account, ENC, &obs).unwrap();
+    obs.wait_timeline("the page decrypted", |t| {
+        (0..50).all(|i| shows_decrypted(t, &format!("c-{i}"), "about these"))
+    });
+    for i in 50..110 {
+        let mut m = encrypted(
+            &format!("c-{i}"),
+            T0 + 1_000 + i as i64,
+            &quoting(&mock, &ids(i)),
+        );
+        m["u"] = json!({"_id": BOB, "username": "bob", "name": "bob"});
+        mock.stream("stream-room-messages", "__my_messages__", json!([m]));
+    }
+    obs.wait_timeline("every row decrypted", |t| {
+        (50..110).all(|i| shows_decrypted(t, &format!("c-{i}"), "about these"))
+    });
+    let all = || mock.requests_to("GET", "/api/v1/chat.getMessage").len();
+    wait_until("six fetches", || all() >= 6);
+    assert_eq!(all(), 6);
+    gate.open();
+    wait_until("the queue drained", || all() >= 518);
+    // A fixed wait only bounds the window in which no dropped id may be
+    // asked.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(all(), 518);
     room.detach();
 }

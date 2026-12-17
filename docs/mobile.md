@@ -3467,18 +3467,19 @@ session runs; `Refused { EncryptionNotWaiting }` when the snapshot's
 - `encryption_retry()`, in `Failed`: loads the keys again and answers when
   that attempt ended (the state shows how); `Internal` at once when the
   keys' worker has ended (not expected).
-- `encryption_pending_passphrase()`: whether a generated passphrase still
-  waits to be saved; ask it before `logout` or `Rustket.remove_server` and
-  warn that it is deleted with them (show it first while the state is
-  `PassphraseToSave`). Signed in (also `Suspended`): the signed-in user's,
-  from the keys in memory or else the device's storage. Otherwise (signed
-  out, `Restoring`, `WaitingForSecrets`): the passphrases the removal of the
-  server would delete: the saved user's while `Restoring` or
-  `WaitingForSecrets`, and those a sign-out the server ended or another
-  user's sign-in kept (below); `false` when there is none. Every read of the
-  device's storage that fails answers `true`. Signed out it only matters
-  before `remove_server` (signing in again as that user offers the
-  passphrase again; `logout` is refused signed out).
+- `encryption_pending_passphrase()`: whether a generated passphrase that
+  the removal of the server would delete still waits to be saved; ask it
+  before `logout` or `Rustket.remove_server` and warn that it is deleted
+  with them (show it first while the state is `PassphraseToSave`). In every
+  phase it covers everything a removal deletes: the signed-in or saved
+  user's passphrase (from the keys in memory while signed in, else the
+  device's storage) and those a sign-out the server ended or another user's
+  sign-in kept (below); `false` when there is none. So before a plain
+  sign-out it may be `true` for another, kept user, and after the sign-out
+  it may still be `true`. Every read of the device's storage that fails
+  answers `true`. Signed out it matters before `remove_server` (signing in
+  again as a kept user offers that passphrase again; `logout` is refused
+  signed out).
 
 Secrets: the private key (`rustket-e2e:<server>:<user>:private_key`) and a
 generated passphrase not saved yet (`…:pending_passphrase`) live in the
@@ -3511,9 +3512,11 @@ list's page, `message_list`'s pages, a quoted message fetched for a quote)
 are decrypted before their rows are built. A quote of a message found
 nowhere is fetched as the desktop fetches it (at most 6 at once, an id not
 asked again within a minute, at most 1024 and 16 MiB kept, the oldest
-dropped), only while a session runs. The ids wait in a queue of at most 512
-(what does not fit is named again by the room's next pass); a failed fetch
-changes nothing, and once the queue has drained the rooms quoting what was
+dropped), only while a session runs. The ids wait in a queue of at most 512;
+an id that did not fit, or that failed (after its minute), is asked again
+only once its message is processed again: after the next change of keys
+(a successful quote fetch's revisit, a room key arriving, a new session)
+and a visit of its room. A failed fetch changes nothing, and once the queue has drained the rooms quoting what was
 fetched are done again once, so a room full of quotes costs one more pass,
 not one per answer.
 So a host that waits for the state after `encryption_unlock` then sees the

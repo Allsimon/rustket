@@ -67,7 +67,7 @@ use super::actor::{Actor, Cmd, Done, Reply};
 use super::lifecycle;
 use super::rooms::answer;
 use crate::FfiError;
-use crate::dto::account::{AccountPhase, Encryption, EncryptionFailure};
+use crate::dto::account::{Encryption, EncryptionFailure};
 use crate::dto::text::MAX_ID_LEN;
 use crate::error::Refusal;
 
@@ -250,10 +250,14 @@ struct PendingUnlock {
 /// Quoted messages found nowhere: fetched, kept for the passes.
 ///
 /// A pass names the ids it wants; they wait in `queue` (at most
-/// [`MAX_QUOTE_QUEUE`]; what does not fit is named again by the room's next
-/// pass) and are fetched [`MAX_QUOTE_FETCHES`] at a time, the next one as
-/// soon as a slot frees. A failed fetch changes nothing a pass could use:
-/// nothing is processed again for it. Once the queue has drained and a
+/// [`MAX_QUOTE_QUEUE`]) and are fetched [`MAX_QUOTE_FETCHES`] at a time, the
+/// next one as soon as a slot frees. A failed fetch changes nothing a pass
+/// could use: nothing is processed again for it. An id that did not fit in
+/// the queue, or that failed (once its [`QUOTE_RETRY`] is over), is named
+/// again only when its message is processed again: after the next change of
+/// keys (an epoch bump: a revisit after a successful fetch, a key event, a
+/// new manager) and a visit of its room; a pass skips what it already
+/// processed in the current epoch. Once the queue has drained and a
 /// fetch succeeded, the rooms that quote the fetched messages are
 /// processed once (one epoch bump for all of them), so that a room full of
 /// quotes costs one more pass, not one per answer.
@@ -525,6 +529,7 @@ fn fetch_quotes(actor: &mut Actor, wanted: Vec<WantedQuote>) {
             continue;
         }
         if q.queue.len() >= MAX_QUOTE_QUEUE {
+            // Named again only after the next epoch bump (see `QuoteFetches`).
             continue;
         }
         q.queue.push_back(w.id.clone());
@@ -933,59 +938,46 @@ pub(super) fn handle(actor: &mut Actor, cmd: E2eCmd) {
     }
 }
 
-/// `encryption_pending_passphrase`. Signed in: the passphrase the manager
-/// holds, or else the user's stored entry. Otherwise the stored entries of
-/// the users the removal of the server would delete: the saved user while
-/// `Restoring` or `WaitingForSecrets`, and the users whose passphrase a
-/// sign-out the server ended (or another user's sign-in) kept
-/// (`ServerEntry::e2e_kept_passphrases`); `false` when there is none. Each
-/// read on a blocking thread, in a task of its own; a read error counts as
-/// waiting, so that the host warns.
+/// `encryption_pending_passphrase`: whether a passphrase that the removal
+/// of the server would delete waits to be saved. Signed in, the passphrase
+/// the manager holds answers at once; otherwise (and in every phase) the
+/// stored entries of the users the removal deletes
+/// (`signout::removal_passphrase_users`: the saved or signed-in user and
+/// every kept one); `false` when there is none. Each read on a blocking
+/// thread, in a task of its own; a read error counts as waiting, so that
+/// the host warns.
 fn pending(actor: &mut Actor, reply: Reply<bool>) {
-    let uids: Vec<String> = if actor.is_signed_in() {
+    if actor.is_signed_in() {
         let in_memory = actor
             .e2e
             .running
             .as_ref()
             .and_then(|r| r.mgr.pending_passphrase());
-        // Without a passphrase in memory the stored entry decides (as the
+        // Without a passphrase in memory the stored entries decide (as the
         // desktop's sign-out check), whatever state the manager is in.
         if let PendingPassphrase::Waiting(_) =
             status::pending_passphrase::<_, SecretError>(in_memory, None)
         {
             return answer(actor, reply, Ok(true));
         }
-        actor
-            .credentials
-            .iter()
-            .map(|c| c.user_id.clone())
-            .collect()
-    } else {
-        let saved_user = matches!(
-            actor.phase,
-            AccountPhase::Restoring | AccountPhase::WaitingForSecrets
-        );
-        let sid = &actor.sid;
-        actor
-            .with_app(|app| {
-                app.config
-                    .read(|c| {
-                        let Some(e) = c.server(sid) else {
-                            return Vec::new();
-                        };
-                        let mut uids = e.e2e_kept_passphrases.clone();
-                        if saved_user
-                            && let Some(uid) = &e.user_id
-                            && !uids.contains(uid)
-                        {
-                            uids.push(uid.clone());
-                        }
-                        uids
-                    })
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default()
-    };
+    }
+    let sid = &actor.sid;
+    let mut uids: Vec<String> = actor
+        .with_app(|app| {
+            app.config
+                .read(|c| {
+                    c.server(sid)
+                        .map(super::signout::removal_passphrase_users)
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    if let Some(c) = &actor.credentials
+        && !uids.contains(&c.user_id)
+    {
+        uids.push(c.user_id.clone());
+    }
     if uids.is_empty() {
         return answer(actor, reply, Ok(false));
     }
@@ -1449,12 +1441,12 @@ impl Account {
     /// Whether a generated passphrase still waits to be saved: ask before
     /// `logout` or `Rustket.remove_server`, which delete it with the keys
     /// (warn first, and show it with `encryption_passphrase` while the state
-    /// is `PassphraseToSave`). Signed in: the signed-in user's, from the
-    /// keys in memory or else the device's secure storage. Otherwise the
-    /// passphrases the removal of the server would delete: the saved
-    /// user's while `Restoring` or `WaitingForSecrets`, and those a sign-out
-    /// the server ended or another user's sign-in kept; `false` when there
-    /// is none. `true` when an entry cannot be read.
+    /// is `PassphraseToSave`). In every phase it covers everything the
+    /// removal of the server deletes: the signed-in or saved user's (from
+    /// the keys in memory while signed in, else the device's secure
+    /// storage) and those a sign-out the server ended or another user's
+    /// sign-in kept, so after a sign-out it may still be `true` for a kept
+    /// user; `false` when there is none. `true` when an entry cannot be read.
     pub async fn encryption_pending_passphrase(&self) -> Result<bool, FfiError> {
         self.ask(|reply| Cmd::E2e(E2eCmd::Pending { reply })).await
     }

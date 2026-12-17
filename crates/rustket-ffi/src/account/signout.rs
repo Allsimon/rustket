@@ -19,7 +19,7 @@ use rustket_core::ServerId;
 use rustket_core::accounts::{
     SecretPurge, account_e2e_pending_key, account_secret_keys, purge_secrets,
 };
-use rustket_core::config::{AppConfig, TokenKind};
+use rustket_core::config::{AppConfig, ServerEntry, TokenKind};
 use rustket_core::secrets::SecretBackend;
 use rustket_core::session::SessionHandle;
 
@@ -529,6 +529,19 @@ async fn purge_once(app: &Weak<AppShared>, writes: &tokio::sync::Mutex<()>) -> O
 
 // --- removing a server ---------------------------------------------------------
 
+/// The users whose generated E2E passphrase (not saved yet) the removal of
+/// the server `e` deletes: the entry's user and every kept one, each once.
+/// `encryption_pending_passphrase` answers for the same set.
+pub(super) fn removal_passphrase_users(e: &ServerEntry) -> Vec<String> {
+    let mut uids: Vec<String> = e.user_id.iter().cloned().collect();
+    for uid in &e.e2e_kept_passphrases {
+        if !uids.contains(uid) {
+            uids.push(uid.clone());
+        }
+    }
+    uids
+}
+
 /// `Rustket.remove_server`: takes the account out (it never starts again),
 /// signs it out as `logout(false)` does and ends its actor (`remove`),
 /// removes the server entry and purges the secrets. The secrets of the entry's user are
@@ -556,14 +569,14 @@ async fn remove_server(app: &Arc<AppShared>, sid: ServerId) -> Result<(), FfiErr
     app.links.remove_server(&sid);
     let removed = app.config.edit(|c| {
         if let Some(e) = c.server(&sid) {
-            let kept = e.e2e_kept_passphrases.clone();
+            let passphrases = removal_passphrase_users(e);
             if let Some(uid) = e.user_id.clone() {
                 for key in secret_keys(&sid, &uid, true) {
                     c.mark_secret_deletion(&key);
                 }
             }
             // The passphrases kept after a sign-out go with the server.
-            for uid in kept {
+            for uid in passphrases {
                 c.mark_secret_deletion(&account_e2e_pending_key(&sid, &uid));
             }
         }
