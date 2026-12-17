@@ -217,6 +217,42 @@ class PushCoreTest {
     }
 
     @Test
+    fun aSwitchOffIsMarkedBeforeTheSettingIsSaved() = runBlocking<Unit> {
+        val core = core()
+        core.launch()
+        core.lifecycle.state.await("started") { it == StartState.Started }
+        core.appSettings.await("on") { it.notifications }
+        // The switch's value at each write of the mark.
+        val marks = CopyOnWriteArrayList<Boolean>()
+        platform.prefs.onSetPending = { on -> if (on) marks += core.appSettings.value.notifications }
+        core.setNotifications(false)
+        // Marked while the setting still said on (the token flow's own mark comes after it). Not
+        // the stored mark itself: the flow's clear may already have removed it.
+        assertEquals(true, marks.firstOrNull())
+        // Already off: no new mark from the switch (a window in which nothing may happen).
+        waitUntil("the flow's clear done") { !platform.prefs.pending }
+        val before = marks.size
+        core.setNotifications(false)
+        Thread.sleep(300)
+        assertEquals(before, marks.size)
+    }
+
+    @Test
+    fun aBuildWithoutFirebaseMarksNothing() = runBlocking<Unit> {
+        val unconfigured = FakePush(configured = false)
+        val r = Rustket.withMemorySecrets(HostLibrary.tempDirs()).also { rustkets += it }
+        val core = AppCore(r, debug = false, clock = { System.nanoTime() / 1_000_000 }, log = { logs += it }, push = unconfigured, pushCalls = calls)
+        core.launch()
+        core.lifecycle.state.await("started") { it == StartState.Started }
+        core.appSettings.await("on") { it.notifications }
+        core.setNotifications(false)
+        core.appSettings.await("off") { !it.notifications }
+        Thread.sleep(300)
+        assertFalse(unconfigured.prefs.pending)
+        assertEquals(0, unconfigured.fakeMessaging.deleteTries.get())
+    }
+
+    @Test
     fun turningTheSwitchOnAsksForThePermission() = runBlocking<Unit> {
         platform.mayAskNow = true
         val core = core()

@@ -87,7 +87,11 @@ class MemoryPrefs : PushPrefs {
 
     override fun clearPending() = pending
 
+    /** Called with each write of the mark, before it is stored. */
+    @Volatile var onSetPending: (Boolean) -> Unit = {}
+
     override fun setClearPending(pending: Boolean) {
+        onSetPending(pending)
         this.pending = pending
     }
 }

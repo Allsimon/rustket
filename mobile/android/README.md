@@ -1178,8 +1178,11 @@ described here.
   version (the app's name and "New message"), which Android shows on a secured lock screen only
   when the person has chosen to hide sensitive content there in the system's notification
   settings (with the default, the lock screen shows the full title and text); channels "Messages" (high) and "Other" (default, for a
-  plain note such as the server's test push), made when first needed. The log gets a counter
-  and the note's kind, never a title, text, name, id or token.
+  plain note such as the server's test push), made when first needed. The app's log gets a
+  counter and the note's kind, never a title, text, name, id or token. The notification's tag is
+  `<account id>|<room id>`, and Android writes a notification's key, tag included, to its own
+  events log when it is posted, tapped or cancelled; these ids are not secrets, and that log is
+  not readable by other apps.
 - A tap opens `MainActivity` with the action `io.github.sokolcloud.rustket.action.OPEN_PUSH` and
   the account, room and thread ids as extras (an immutable pending intent, request code 0; its
   data address `rustket-push:<SHA-256 of the tag in hex>` makes each room's intent its own, so two

@@ -5641,7 +5641,12 @@ pieces and the emulator's debug hook):
   default the lock screen shows the content); channels "Messages" and
   "Other". A tap opens the room by the room list's normal path (its extras
   are checked: the app's action, ids of at most 255 bytes, an account of
-  the app); a room the list lacks is not asked of the server.
+  the app); a room the list lacks is not asked of the server. The app's
+  log lines about a push carry a counter and the note's kind only; Android
+  itself writes a notification's key, the tag with the account and room
+  ids included, to its own events log when the notification is posted,
+  tapped or cancelled (seen on the emulator). These ids are not secrets,
+  and that log is not readable by other apps.
 - **Settings**: a "Notifications" section with the switch, the build's and
   the system's state and each signed-in account's `push` state in words.
 

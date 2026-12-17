@@ -149,8 +149,10 @@ interface PushPlatform {
  * unmarked only once Firebase's delete of a clear succeeded or a token was given again (never
  * when one is merely wanted): while marked and no token is wanted, the start and
  * each check clear again (one try each), in this process or the next; while marked and a token is
- * wanted, the delete is made again before the token is asked, so that a delete Firebase may still
- * be running from a timed-out clear lands before the token that is given next. Otherwise nothing
+ * wanted, the delete is made again before the token is asked. Firebase runs each delete on a
+ * thread of its own, so a timed-out delete may still land after the next token was given: the
+ * worst case is a dead token, so pushes are lost until the next return to the foreground
+ * registers one again; never pushes to a device that says off. Otherwise nothing
  * touches Firebase while the switch is off or the build has no project. Each Firebase call is
  * bounded by [firebaseTimeoutMs] (run out: a failure; its late answer is dropped); a failed or
  * cancelled call ends only its event. Events are handled one at a time, in order, on [scope]. The
@@ -250,8 +252,9 @@ class PushTokens(
         val was = lastWanted
         lastWanted = now
         if (now) {
-            // A clear not confirmed is made again first: a delete Firebase may still be running
-            // from it then lands before the token asked next, not after it is given.
+            // A clear not confirmed is made again first. A timed-out delete still running at
+            // Firebase may land after the token is given (its deletes are not ordered): pushes are
+            // then lost until the next check gives a token again, never sent to a device that is off.
             if (prefs.clearPending()) firebase { messaging().deleteToken() }
             give(firebase { messaging().token() })
         } else if (switchOn != null && (was || prefs.clearPending() || switchOn == true && !blockedCleared)) {
