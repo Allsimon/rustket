@@ -64,11 +64,15 @@ class PushTapTest {
         assertEquals(tags.size, tags.map(PushTap::dataFor).toSet().size)
         for (tag in tags) {
             val data = PushTap.dataFor(tag)
-            assertTrue(data, data.startsWith("${PushTap.DATA_SCHEME}:"))
-            assertEquals(tag, java.net.URLDecoder.decode(data.removePrefix("${PushTap.DATA_SCHEME}:"), "UTF-8"))
+            assertTrue(data, Regex("${PushTap.DATA_SCHEME}:[0-9a-f]{64}").matches(data))
         }
+        // Android's activity-start log prints the address: it names neither the account nor the room.
+        val account = "Zp8KqY3mT2wHc7VbN"
+        val room = "GENERAL-room-4f2a"
+        val data = PushTap.dataFor(PushRules.tag(account, room))
+        assertFalse(data, data.contains(account) || data.contains(room))
+        assertFalse(data, data.lowercase().contains(account.lowercase()) || data.lowercase().contains(room.lowercase()))
         // A tap's intent is never taken for a rocketchat:// link.
-        val data = PushTap.dataFor("acc|r1")
         assertNull(LinkGate.linkToHandle(PushTap.ACTION, PushTap.DATA_SCHEME, data, 0, handled = false, restored = false))
         assertNull(LinkGate.linkToHandle(LinkGate.ACTION_VIEW, PushTap.DATA_SCHEME, data, 0, handled = false, restored = false))
     }

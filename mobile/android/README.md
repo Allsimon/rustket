@@ -1127,8 +1127,8 @@ four the app sets Firebase up itself (`FirebaseOptions`, the default app; `push/
 when notifications are wanted; with any missing it never touches Firebase, the switch is
 disabled and the settings say that this build cannot receive notifications. The merged manifest
 removes Firebase's start-up provider (`FirebaseInitProvider`) and turns messaging's automatic
-token off (`firebase_messaging_auto_init_enabled` false), so nothing talks to Google before the
-person has notifications on.
+token off (`firebase_messaging_auto_init_enabled` false), so neither the app's code nor Firebase
+talks to Google before the person has notifications on (but see the emoji font below).
 
 **What goes to Google, and when.** Only once notifications are on (the switch, on by default,
 and the system's permission) in a build with a project: Firebase creates an installation id and
@@ -1136,11 +1136,23 @@ the device token (`getToken`), at the start and at each return to the foreground
 messages' titles and texts pass through Firebase on their way from the gateway unless the server
 is set to send ids only (`message-id-only`; the notification then says "New message"). Switching notifications off clears the token in the core (`clearPushToken`) and
 deletes it at Firebase (`deleteToken`); so does a system that no longer allows notifications.
-A clear is marked on the device (`clear_pending` in the shared preferences `push`) before it
-begins and unmarked only once Firebase's delete succeeded: while it is marked and no token is
-wanted, the start and each return to the foreground clear again (one try each), also in a later
-process. Each Firebase call has 30 s; one that runs out, fails or is cancelled ends only its own
-event.
+Every change from wanting a token to not wanting one (the switch from on to off, the permission
+lost) clears, whatever this process gave: an earlier process may have registered the same token.
+A clear is marked on the device (`clear_pending` in the shared preferences `push`; for the switch
+already when it is turned off) and unmarked only once Firebase's delete succeeded or a token was
+given again: while it is marked and no token is wanted, the start and each return to the
+foreground clear again (one try each), also in a later process; while it is marked and a token is
+wanted, the delete is made again before the token is asked. Each Firebase call has 30 s; one that
+runs out, fails or is cancelled ends only its own event, and its late answer is dropped.
+
+One contact with Google Play services is not push's and comes before any of this: AndroidX's emoji
+support (`androidx.emoji2`, which Compose brings in; the merged manifest starts its
+`EmojiCompatInitializer` from `androidx.startup.InitializationProvider`) asks the device's
+emoji font provider for the current emoji font shortly after the first activity starts. Where
+Google Play services are installed, that provider is theirs (`com.google.android.gms.fonts`).
+It is a request inside the device to a system font provider, made by the AndroidX library in every
+build, with none of the app's data in it. The app's own code and Firebase contact Google only as
+described here.
 
 **The pieces** (logic in `app/Push.kt` with JVM tests, Android in `push/`):
 
@@ -1162,14 +1174,16 @@ event.
   is in the foreground; one notification per room (tag `<account id>|<room id>`, id 0) whose
   messaging style keeps the last 8 lines, read back from the active notification; title and text
   as plain text; an id-only push shows the account's name and "New message", an encrypted one
-  without text "Encrypted message"; on a secured lock screen only "New message" (private
-  visibility with a public version); channels "Messages" (high) and "Other" (default, for a
+  without text "Encrypted message"; each notification is marked private and carries a public
+  version (the app's name and "New message"), which Android shows on a secured lock screen only
+  when the person has chosen to hide sensitive content there in the system's notification
+  settings (with the default, the lock screen shows the full title and text); channels "Messages" (high) and "Other" (default, for a
   plain note such as the server's test push), made when first needed. The log gets a counter
   and the note's kind, never a title, text, name, id or token.
 - A tap opens `MainActivity` with the action `io.github.sokolcloud.rustket.action.OPEN_PUSH` and
   the account, room and thread ids as extras (an immutable pending intent, request code 0; its
-  data address `rustket-push:<tag, percent-encoded>` makes each room's intent its own, so two
-  rooms never share one). A tap is opened once: not again on a recreation or a restore, nor when
+  data address `rustket-push:<SHA-256 of the tag in hex>` makes each room's intent its own, so two
+  rooms never share one, and names no id in Android's activity-start log). A tap is opened once: not again on a recreation or a restore, nor when
   Android replays it from Recents (`FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`). `MainActivity` is
   exported, so `PushTap` checks the extras whoever sent them (each at most 255 bytes, no control
   characters, the account one of the app's, a thread only with its room); the room is opened by
@@ -1200,7 +1214,8 @@ A plain note (`--es title Test --es message Hello`, no `ejson`) is shown also in
 foreground. The `host` must be the server address of a signed-in account as the app stores it.
 
 **Not built:** fetching an id-only push's text, decrypting an encrypted room's push, reply and
-mark-read actions, per-account switches, avatars in notifications.
+mark-read actions, per-account switches, avatars in notifications, an app switch that hides the
+text in notifications (only the system's lock-screen setting does).
 
 ## App structure
 

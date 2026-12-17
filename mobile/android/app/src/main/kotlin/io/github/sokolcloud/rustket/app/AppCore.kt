@@ -679,6 +679,9 @@ class AppCore(
 
     /** The settings' switch; turning it on asks for the permission where the system needs one. */
     fun setNotifications(on: Boolean) {
+        // A switch-off is marked before the setting is saved: a process that ends in between
+        // clears at its next start (PushTokens; with the switch still on: a delete, then a new token).
+        if (!on && push.configured && appSettings.value.notifications) push.prefs.setClearPending(true)
         appSettingsModel.update { it.copy(notifications = on) }
         if (PermissionRules.askOnSwitchOn(on, push.configured && push.mayAsk())) askPermission()
     }

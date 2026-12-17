@@ -140,15 +140,21 @@ interface PushPlatform {
  * (and given with `set_push_token`) when the core has started, the build is [configured], the
  * switch is on and the system allows notifications ([allowed], read at each check): at the start,
  * at each return to the foreground ([check]) and whenever Firebase reports a new one
- * ([newToken]). When the switch goes off or the system no longer allows them after a token was
- * given (or at the first check of a process with the switch on and notifications blocked), the
- * token is cleared in the facade and deleted at Firebase. A clear is marked on the device
- * ([PushPrefs.clearPending]) before it begins and unmarked only once Firebase's delete succeeded:
- * while marked and no token is wanted, the start and each check clear again (one try each), in
- * this process or the next; a token wanted again unmarks it. Otherwise nothing touches Firebase
- * while the switch is off or the build has no project. Each Firebase call is bounded by
- * [firebaseTimeoutMs] (run out: a failure); a failed or cancelled call ends only its event. Events
- * are handled one at a time, in order, on [scope]. The token is never logged or kept here.
+ * ([newToken]). Whenever a token stops being wanted (the switch from on to off, the system's
+ * permission lost), and at the first check of a process with the switch on and notifications
+ * blocked, the token is cleared in the facade and deleted at Firebase, whatever this process
+ * believes it gave (an earlier process may have registered the same token). A clear is marked on
+ * the device ([PushPrefs.clearPending]) before it begins (at the [switch] call itself for a switch
+ * from on to off, so that a process ending before the event is handled leaves the mark) and
+ * unmarked only once Firebase's delete of a clear succeeded or a token was given again (never
+ * when one is merely wanted): while marked and no token is wanted, the start and
+ * each check clear again (one try each), in this process or the next; while marked and a token is
+ * wanted, the delete is made again before the token is asked, so that a delete Firebase may still
+ * be running from a timed-out clear lands before the token that is given next. Otherwise nothing
+ * touches Firebase while the switch is off or the build has no project. Each Firebase call is
+ * bounded by [firebaseTimeoutMs] (run out: a failure; its late answer is dropped); a failed or
+ * cancelled call ends only its event. Events are handled one at a time, in order, on [scope]. The
+ * token is never logged or kept here.
  */
 class PushTokens(
     scope: CoroutineScope,
@@ -178,8 +184,11 @@ class PushTokens(
     private var started = false
     private var switchOn: Boolean? = null
 
-    /** A token was given to the facade since the last clear. */
-    private var given = false
+    /** A token was wanted at the last event handled after the start (or was given). */
+    private var lastWanted = false
+
+    /** The last [switch] call's value, for the mark of a switch from on to off. */
+    @Volatile private var lastSwitchCall: Boolean? = null
 
     /** The clear of a process that found notifications blocked was made. */
     private var blockedCleared = false
@@ -201,13 +210,16 @@ class PushTokens(
         }
     }
 
-    override fun toString(): String = "PushTokens(started=$started, switch=$switchOn, given=$given)"
+    override fun toString(): String = "PushTokens(started=$started, switch=$switchOn, wanted=$lastWanted)"
 
     fun started() {
         events.trySend(Event.Started)
     }
 
     fun switch(on: Boolean) {
+        // From on to off: marked now, before the event waits its turn (the process may end first).
+        if (configured && lastSwitchCall == true && !on) prefs.setClearPending(true)
+        lastSwitchCall = on
         events.trySend(Event.Switch(on))
     }
 
@@ -233,11 +245,16 @@ class PushTokens(
                 return
             }
         }
-        if (wanted()) {
-            // Wanted again: a clear still pending is moot (the token is given anew).
-            if (prefs.clearPending()) prefs.setClearPending(false)
+        if (!started || !configured) return
+        val now = wanted()
+        val was = lastWanted
+        lastWanted = now
+        if (now) {
+            // A clear not confirmed is made again first: a delete Firebase may still be running
+            // from it then lands before the token asked next, not after it is given.
+            if (prefs.clearPending()) firebase { messaging().deleteToken() }
             give(firebase { messaging().token() })
-        } else if (started && configured && (given || switchOn == true && !blockedCleared || switchOn != null && prefs.clearPending())) {
+        } else if (switchOn != null && (was || prefs.clearPending() || switchOn == true && !blockedCleared)) {
             clear()
         }
     }
@@ -254,13 +271,14 @@ class PushTokens(
 
     private suspend fun give(token: String) {
         calls.setToken(token)
-        given = true
+        // Only now is a clear still marked moot: the facade holds the token given anew.
+        if (prefs.clearPending()) prefs.setClearPending(false)
+        lastWanted = true
         blockedCleared = false
         log("push token given")
     }
 
     private suspend fun clear() {
-        given = false
         blockedCleared = true
         prefs.setClearPending(true)
         try {
@@ -302,11 +320,14 @@ object PushTap {
     const val DATA_SCHEME = "rustket-push"
 
     /**
-     * The tap intent's data address for notification [tag]: one per tag, never the same for two
-     * (the tag is percent-encoded whole), so two rooms' intents are never `filterEquals` and never
-     * share a pending intent. Not read back: the extras say what to open.
+     * The tap intent's data address for notification [tag]: the SHA-256 of the tag in hex, so that
+     * two rooms' intents are never `filterEquals` (never share a pending intent) while the address,
+     * which Android's activity-start log prints, names neither the account nor the room. Not read
+     * back: the extras say what to open.
      */
-    fun dataFor(tag: String): String = "$DATA_SCHEME:" + java.net.URLEncoder.encode(tag, "UTF-8")
+    fun dataFor(tag: String): String =
+        "$DATA_SCHEME:" + java.security.MessageDigest.getInstance("SHA-256").digest(tag.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
 
     /**
      * Whether an intent with [action] and [flags] opens what its extras say: not a restored

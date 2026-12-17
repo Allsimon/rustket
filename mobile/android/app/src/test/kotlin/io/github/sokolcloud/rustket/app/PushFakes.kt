@@ -11,7 +11,7 @@ const val MARKER_TOKEN = "TOKEN-c0ffee-SECRET"
 const val MARKER_TEXT = "TEXT-of-the-push-SECRET"
 
 /** What the next token call does instead of answering. */
-enum class Misstep { FAIL, CANCEL, HANG }
+enum class Misstep { FAIL, CANCEL, HANG, LATE }
 
 /**
  * Firebase's token calls: counted; [failNext] makes the next token call throw, [next] makes it
@@ -22,6 +22,12 @@ class FakeMessaging(var token: String = MARKER_TOKEN) : PushMessaging {
     val tokens = AtomicInteger()
     val deletes = AtomicInteger()
     val deleteTries = AtomicInteger()
+
+    /** The calls in order: "token", "delete". */
+    val order: MutableList<String> = CopyOnWriteArrayList()
+
+    /** A [Misstep.LATE] call's answer, given later by the test (ignored when the call was given up). */
+    @Volatile var late: (() -> Unit)? = null
 
     @Volatile var failNext = false
 
@@ -34,6 +40,7 @@ class FakeMessaging(var token: String = MARKER_TOKEN) : PushMessaging {
 
     override suspend fun token(): String {
         tokens.incrementAndGet()
+        order += "token"
         if (failNext) {
             failNext = false
             throw java.io.IOException("SERVICE_NOT_AVAILABLE $token")
@@ -42,6 +49,10 @@ class FakeMessaging(var token: String = MARKER_TOKEN) : PushMessaging {
             Misstep.FAIL -> throw java.io.IOException("SERVICE_NOT_AVAILABLE $token")
             Misstep.CANCEL -> throw kotlinx.coroutines.CancellationException("the task was cancelled")
             Misstep.HANG -> kotlinx.coroutines.awaitCancellation()
+            // As Firebase's task: it answers later, also after the caller gave up (then ignored).
+            Misstep.LATE -> return kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+                late = { cont.resumeWith(Result.success(token)) }
+            }
             null -> Unit
         }
         return token
@@ -49,6 +60,7 @@ class FakeMessaging(var token: String = MARKER_TOKEN) : PushMessaging {
 
     override suspend fun deleteToken() {
         deleteTries.incrementAndGet()
+        order += "delete"
         if (failNextDelete) {
             failNextDelete = false
             throw java.io.IOException("SERVICE_NOT_AVAILABLE")

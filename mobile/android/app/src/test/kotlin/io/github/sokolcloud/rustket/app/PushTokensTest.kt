@@ -165,15 +165,19 @@ class PushTokensTest {
         // A further check while blocked clears nothing more; a new token is not given.
         t.check()
         t.newToken("other")
+        waitUntil("both handled") { reads.get() == 4 }
+        assertEquals(1, calls.clears.get())
+        // The switch from on to off always clears (marked at the switch), even when blocked.
         t.switch(false)
         t.switch(true)
         waitUntil("all handled") { reads.get() == 5 }
         assertEquals(1, calls.given.size)
+        assertEquals(2, calls.clears.get())
         allowed = true
         t.check()
         waitUntil("given again") { calls.given.size == 2 }
-        assertEquals(1, calls.clears.get())
-        assertEquals(1, messaging.deletes.get())
+        assertEquals(2, calls.clears.get())
+        assertEquals(2, messaging.deletes.get())
     }
 
     @Test
@@ -247,15 +251,160 @@ class PushTokensTest {
     }
 
     @Test
-    fun aPendingClearGoesWhenATokenIsWantedAgain() {
+    fun aPendingClearGoesWhenATokenIsGivenAgain() {
         prefs.pending = true
         val t = tokens()
         t.switch(true)
         t.started()
         waitUntil("the token given") { calls.given.size == 1 }
         assertFalse(prefs.pending)
+        // The delete made again first, then the token.
+        assertEquals(listOf("delete", "token"), messaging.order.toList())
+        assertEquals(0, calls.clears.get())
+    }
+
+    @Test
+    fun aFailedTokenThenOffStillClears() {
+        messaging.failNext = true
+        val t = tokens()
+        t.switch(true)
+        t.started()
+        waitUntil("the failure logged") { logs.any { it.contains("IOException") } }
+        assertTrue(calls.given.isEmpty())
+        // An earlier process may have registered the token: the switch from on to off clears.
+        t.switch(false)
+        waitUntil("deleted at Firebase") { messaging.deletes.get() == 1 }
+        assertEquals(1, calls.clears.get())
+        waitUntil("no longer pending") { !prefs.pending }
+    }
+
+    @Test
+    fun aTimedOutTokenThenOffClearsAndItsLateAnswerIsDropped() {
+        messaging.next = Misstep.LATE
+        val t = tokens(timeoutMs = 200)
+        t.switch(true)
+        t.started()
+        waitUntil("the timeout logged") { logs.any { it.contains("FirebaseTimeout") } }
+        t.switch(false)
+        waitUntil("deleted at Firebase") { messaging.deletes.get() == 1 }
+        // Firebase answers the given-up call now: nothing reaches the facade (a window).
+        checkNotNull(messaging.late).invoke()
+        Thread.sleep(300)
+        assertTrue(calls.given.isEmpty())
+        assertEquals(1, calls.clears.get())
+    }
+
+    @Test
+    fun aPendingClearStaysUntilATokenIsGiven() {
+        val t = tokens()
+        t.switch(true)
+        t.started()
+        waitUntil("the token given") { calls.given.size == 1 }
+        messaging.failNextDelete = true
+        t.switch(false)
+        waitUntil("the delete failed") { logs.any { it.contains("IOException") } }
+        assertTrue(prefs.pending)
+        // On again: the delete made again, but the token call fails; still pending.
+        messaging.failNext = true
+        t.switch(true)
+        waitUntil("the token asked") { messaging.tokens.get() == 2 }
+        waitUntil("the token's failure logged") { logs.count { it.contains("IOException") } == 2 }
+        assertTrue("dropped without a token given", prefs.pending)
+        assertEquals(1, calls.given.size)
+        // Off again: cleared.
+        t.switch(false)
+        waitUntil("cleared") { logs.contains("push token cleared") }
+        assertEquals(listOf("token", "delete", "delete", "token", "delete"), messaging.order.toList())
+        assertFalse(prefs.pending)
+    }
+
+    @Test
+    fun aPermissionLostAfterAFailedTokenClears() {
+        // Blocked at the start: the process's one clear for a block is made.
+        allowed = false
+        val t = tokens()
+        t.switch(true)
+        t.started()
+        waitUntil("cleared") { messaging.deletes.get() == 1 }
+        // Allowed, but the token call fails; then blocked again: cleared again (an earlier
+        // process may have registered the token), though this one gave nothing.
+        allowed = true
+        messaging.failNext = true
+        t.check()
+        waitUntil("the failure logged") { logs.any { it.contains("IOException") } }
+        allowed = false
+        t.check()
+        waitUntil("deleted at Firebase again") { messaging.deletes.get() == 2 }
+        assertEquals(2, calls.clears.get())
+        assertTrue(calls.given.isEmpty())
+    }
+
+    @Test
+    fun aTimedOutDeleteIsMadeAgainBeforeTheNextToken() {
+        val t = tokens(timeoutMs = 200)
+        t.switch(true)
+        t.started()
+        waitUntil("the token given") { calls.given.size == 1 }
+        messaging.hangNextDelete = true
+        t.switch(false)
+        // The delete's own bound: it fails in time and stays pending.
+        waitUntil("the delete's timeout logged") { logs.any { it.contains("FirebaseTimeout") } }
+        assertTrue(prefs.pending)
+        // On again: Firebase may still run the late delete, so it is made again before the token.
+        t.switch(true)
+        waitUntil("given again") { calls.given.size == 2 }
+        assertEquals(listOf("token", "delete", "delete", "token"), messaging.order.toList())
+        assertFalse(prefs.pending)
+    }
+
+    @Test
+    fun aDeleteThatDoesNotAnswerFailsInTimeAndIsTriedAgain() {
+        val t = tokens(timeoutMs = 200)
+        t.switch(true)
+        t.started()
+        waitUntil("the token given") { calls.given.size == 1 }
+        messaging.hangNextDelete = true
+        t.switch(false)
+        waitUntil("the delete's timeout logged") { logs.any { it.contains("FirebaseTimeout") } }
+        assertTrue(prefs.pending)
+        t.check()
+        waitUntil("deleted") { messaging.deletes.get() == 1 }
+        waitUntil("no longer pending") { !prefs.pending }
+    }
+
+    @Test
+    fun aSwitchOffIsMarkedBeforeItsEventIsHandled() {
+        // A process whose flow never gets to its events (it ends first).
+        val gone = CoroutineScope(SupervisorJob() + Dispatchers.Default).apply { cancel() }
+        val t1 = tokens(on = gone)
+        t1.switch(true)
+        assertFalse(prefs.pending)
+        t1.switch(false)
+        assertTrue(prefs.pending)
+        // The next process starts with the switch off: it clears.
+        val t2 = tokens()
+        t2.switch(false)
+        t2.started()
+        waitUntil("deleted at Firebase") { messaging.deletes.get() == 1 }
+        waitUntil("no longer pending") { !prefs.pending }
+        assertEquals(1, calls.clears.get())
+        assertEquals(0, messaging.tokens.get())
+    }
+
+    @Test
+    fun aPendingClearWaitsUntilTheSwitchIsKnown() {
+        prefs.pending = true
+        val t = tokens()
+        // Started before the switch's first value: the switch may be on, so nothing is cleared yet.
+        t.started()
+        t.check()
+        waitUntil("the check handled") { traced.size == 2 }
+        t.newToken("other")
+        waitUntil("the check done") { traced.size == 3 }
         assertEquals(0, messaging.deleteTries.get())
         assertEquals(0, calls.clears.get())
+        t.switch(false)
+        waitUntil("deleted at Firebase") { messaging.deletes.get() == 1 }
     }
 
     @Test

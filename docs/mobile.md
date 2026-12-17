@@ -5605,26 +5605,40 @@ pieces and the emulator's debug hook):
   `google-services` plugin or file). Without all four the app never
   touches Firebase and says the build cannot receive notifications. The
   release workflow does not pass them yet.
-- **What goes to Google, and when**: nothing until notifications are on
-  (the switch `AppSettings.notifications`, on by default, and the
-  system's permission) in a build with a project: Firebase's start-up
-  provider is removed and its automatic token is off. Then a Firebase
+- **What goes to Google, and when**: neither the app's code nor Firebase
+  contacts Google until notifications are on (the switch
+  `AppSettings.notifications`, on by default, and the system's permission)
+  in a build with a project: Firebase's start-up provider is removed and
+  its automatic token is off. Then a Firebase
   installation id and the device token (asked at the start and at each
   return to the foreground). The messages' titles and texts pass through
   Firebase on their way from the gateway, unless the server sends ids only
   (`message-id-only`). Switching notifications off (or the system blocking
   them) clears the token (`clear_push_token`) and deletes it at Firebase
   (`deleteToken`); the app also drops incoming pushes while its switch is
-  off. A clear is marked on the device until Firebase's delete succeeded,
+  off. A token no longer wanted (the switch from on to off, the permission
+  lost) is always cleared, whatever the process gave. A clear is marked on
+  the device until Firebase's delete succeeded or a token was given again,
   and tried again at the start and at each return to the foreground while
   marked (the facade's `DELETE push.token` is best effort, the platform's
   delete is what makes it stick); each Firebase call is bounded (30 s).
+  One contact with Google Play services is not push's: AndroidX's emoji
+  support (`androidx.emoji2`, which Compose brings in, started by
+  `EmojiCompatInitializer` under `androidx.startup.InitializationProvider`)
+  asks the device's emoji font provider, which is Google Play services'
+  where they are installed (`com.google.android.gms.fonts`), for the
+  current emoji font shortly after the first activity starts, in every
+  build. It is a request inside the device to a system font provider, made
+  by the AndroidX library, with none of the app's data in it.
 - **A process started for a push opens no session**: `begin_suspended()`
   before `start`; the first activity's start resumes.
 - **Showing**: a data message goes to `push_note`; a room's message is not
   shown while the app is in the foreground; one notification per room
   (tag `<account id>|<room id>`) with its last 8 lines; title and text as
-  plain text; hidden on a secured lock screen; channels "Messages" and
+  plain text; marked private with a public version ("New message"), which
+  Android shows on a secured lock screen only when the person has chosen
+  there to hide sensitive content (the system's notification settings; by
+  default the lock screen shows the content); channels "Messages" and
   "Other". A tap opens the room by the room list's normal path (its extras
   are checked: the app's action, ids of at most 255 bytes, an account of
   the app); a room the list lacks is not asked of the server.
@@ -5638,6 +5652,8 @@ pieces and the emulator's debug hook):
   `subscriptions.getOne`, the user's private key from the secret store).
 - Reply and mark-read actions from a notification.
 - Per-account switches; avatars in notifications.
+- An app switch that hides the text in notifications (only the system's
+  lock-screen setting hides it).
 - The iOS code: APNs, the notification service extension, showing and
   opening the room on a tap.
 
