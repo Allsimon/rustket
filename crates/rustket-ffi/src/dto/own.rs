@@ -1,7 +1,9 @@
 //! The user's own status as the phone reads and sets it
 //! (`Account.status_options`, `set_status`, `set_custom_status`,
-//! `set_status_text`, `keep_status`), and the own profile
-//! (`Account.profile`, `check_profile`, `save_profile`).
+//! `set_status_text`, `keep_status`), the own profile
+//! (`Account.profile`, `check_profile`, `save_profile`), and the change of
+//! the own e-mail address and password (`Account.password_policy`,
+//! `check_password`, `change_credentials`).
 //!
 //! Built from the core's rules (`rustket_core::own_status`). Every string is
 //! bounded where its record is built: a custom status's name as a label of
@@ -329,6 +331,100 @@ pub enum FieldError {
     TooLong { max: u32 },
     /// The field changed, but it is `Locked` or `Cut`.
     Locked,
+}
+
+/// A change of the own e-mail address, password or both
+/// (`Account.change_credentials`). `None`: unchanged. No `Debug` derive: the
+/// one written here prints which fields are set, never a value.
+#[derive(Default, uniffi::Record)]
+pub struct CredentialChange {
+    /// The new address (trimmed before it is checked and sent).
+    #[uniffi(default)]
+    pub email: Option<String>,
+    /// The new password, as typed (not trimmed).
+    #[uniffi(default)]
+    pub new_password: Option<String>,
+}
+
+impl fmt::Debug for CredentialChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CredentialChange")
+            .field("email_set", &self.email.is_some())
+            .field("new_password_set", &self.new_password.is_some())
+            .finish()
+    }
+}
+
+/// The server's password policy as a form shows it
+/// (`Account.password_policy`): the rules a new password must meet, none
+/// when the policy is off.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PasswordPolicy {
+    pub rules: Vec<PasswordRule>,
+}
+
+/// One rule of the password policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum PasswordRule {
+    /// At least `min` characters.
+    MinLength { min: u32 },
+    /// At most `max` characters.
+    MaxLength { max: u32 },
+    /// No character more than `max` times in a row.
+    MaxRepeating { max: u32 },
+    /// A lower-case letter (a to z).
+    Lowercase,
+    /// An upper-case letter (A to Z).
+    Uppercase,
+    /// A digit.
+    Number,
+    /// A character that is neither a letter or digit of ASCII nor white space.
+    Special,
+}
+
+impl From<rustket_core::profile::PolicyRule> for PasswordRule {
+    fn from(r: rustket_core::profile::PolicyRule) -> Self {
+        use rustket_core::profile::PolicyRule as R;
+        let n = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        match r {
+            R::MinLength(min) => Self::MinLength { min: n(min) },
+            R::MaxLength(max) => Self::MaxLength { max: n(max) },
+            R::MaxRepeating(max) => Self::MaxRepeating { max: n(max) },
+            R::Lowercase => Self::Lowercase,
+            R::Uppercase => Self::Uppercase,
+            R::Number => Self::Number,
+            R::Special => Self::Special,
+        }
+    }
+}
+
+impl From<&rustket_core::profile::PasswordPolicy> for PasswordPolicy {
+    /// The rules of an enabled policy; none of a policy that is off.
+    fn from(p: &rustket_core::profile::PasswordPolicy) -> Self {
+        let rules = if p.enabled {
+            p.rules.iter().copied().map(PasswordRule::from).collect()
+        } else {
+            Vec::new()
+        };
+        Self { rules }
+    }
+}
+
+/// A new password checked for a form (`Account.check_password`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PasswordCheck {
+    /// A policy is kept for this sign-in (`password_policy` read it): only
+    /// then are the rules checked here and by `change_credentials`.
+    pub policy_known: bool,
+    /// The rules of the kept policy the password does not meet.
+    pub unmet: Vec<PasswordRule>,
+    /// The confirmation differs from the password.
+    pub mismatch: bool,
+    /// The password is empty.
+    pub empty: bool,
+    /// The password is longer than `change_credentials` sends (1024 bytes
+    /// of UTF-8).
+    pub too_long: bool,
 }
 
 /// The custom statuses of `ws` as `StatusOptions.custom` lists them: by

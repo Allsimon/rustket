@@ -3,7 +3,7 @@
 //! and `keep_status`, by the desktop's rules (`rustket_core::own_status`,
 //! the status menu of `crates/rustket/src/workspace/status_menu.rs`); and
 //! the queue the profile's writes share (`profile`: `save_profile`,
-//! `set_avatar`, `reset_avatar`).
+//! `set_avatar`, `reset_avatar`; `credentials`: `change_credentials`).
 //!
 //! The writes are actor commands that run to their end whatever the caller
 //! does, through one queue per account: one write is on the server at a
@@ -38,10 +38,13 @@ use tokio::task::AbortHandle;
 
 use super::actor::{Actor, Cmd, Done, Reply};
 use super::rooms::answer;
-use super::{Account, lifecycle, profile, view};
+use super::{Account, credentials, lifecycle, profile, view};
 use crate::FfiError;
 use crate::dto::account::PresenceStatus;
-use crate::dto::own::{self as dto, OwnProfile, ProfileEdits, StatusClear, StatusOptions};
+use crate::dto::own::{
+    self as dto, OwnProfile, PasswordPolicy as PolicyRecord, ProfileEdits, StatusClear,
+    StatusOptions,
+};
 use crate::dto::text::{MAX_LABEL, label};
 use crate::dto::upload::FileToSend;
 use crate::error::{ErrorInfo, Refusal};
@@ -52,6 +55,10 @@ pub(crate) enum OwnCmd {
     Options { reply: Reply<StatusOptions> },
     /// `Account.profile`.
     Profile { reply: Reply<OwnProfile> },
+    /// `Account.password_policy` (`credentials`).
+    Policy { reply: Reply<PolicyRecord> },
+    /// `Account.request_profile_code` (`credentials`).
+    RequestCode { reply: Reply<()> },
     /// A write, queued.
     Write(OwnWrite),
 }
@@ -72,6 +79,8 @@ pub(crate) enum OwnWrite {
     Avatar { file: FileToSend, reply: Reply<()> },
     /// `Account.reset_avatar` (`profile`).
     ResetAvatar { reply: Reply<()> },
+    /// `Account.change_credentials` (`credentials`).
+    Credentials(Box<credentials::Pending>),
 }
 
 impl OwnWrite {
@@ -84,6 +93,7 @@ impl OwnWrite {
                 answer(actor, reply, Err(e));
             }
             Self::Profile { reply, .. } => answer(actor, reply, Err(e)),
+            Self::Credentials(pending) => pending.fail(actor, e),
         }
     }
 }
@@ -103,12 +113,23 @@ pub(crate) enum StatusWrite {
     Keep,
 }
 
-/// The end of a write's request.
+/// The end of a write's request, of a policy read or of a code request.
 pub(crate) enum OwnDone {
     Ended {
         epoch: u64,
         seq: u64,
         outcome: Outcome,
+    },
+    /// `pw.getPolicy` answered (`credentials`).
+    Policy {
+        epoch: u64,
+        result: rocketchat::Result<rustket_core::profile::PasswordPolicy>,
+    },
+    /// The e-mailed code was asked for (`credentials`).
+    Code {
+        epoch: u64,
+        result: Result<(), FfiError>,
+        reply: Reply<()>,
     },
 }
 
@@ -118,18 +139,25 @@ pub(crate) enum Outcome {
     Profile(Box<rocketchat::Result<User>>),
     /// The file's checks and read, then the upload; or the reset.
     Avatar(Result<(), FfiError>),
+    Credentials(Box<rocketchat::Result<User>>),
 }
 
 /// The account's own writes: the one on the server and the ones waiting.
 #[derive(Default)]
 pub(super) struct OwnState {
     running: Option<Running>,
-    queued: VecDeque<OwnWrite>,
+    pub(super) queued: VecDeque<OwnWrite>,
     /// Numbers the writes.
     next: u64,
     /// The epoch the profile's base (`AccountShared::profile_base`) was last
     /// built in (`profile::after_changes`).
     pub(super) base_epoch: Option<u64>,
+    /// The password policy of this sign-in, once read (`credentials`).
+    pub(super) policy: Option<std::sync::Arc<rustket_core::profile::PasswordPolicy>>,
+    /// The epoch a policy read was started in, while it runs.
+    pub(super) policy_reading: Option<u64>,
+    /// The callers waiting for that read.
+    pub(super) policy_waiters: Vec<Reply<PolicyRecord>>,
 }
 
 struct Running {
@@ -144,6 +172,11 @@ pub(super) enum Job {
         reply: Reply<()>,
     },
     Profile {
+        reply: Reply<OwnProfile>,
+    },
+    /// A change of the e-mail address or password: its request holds the
+    /// secrets, this nothing but the reply.
+    Credentials {
         reply: Reply<OwnProfile>,
     },
     /// `task`: the read and the upload, stopped when the write is dropped.
@@ -166,7 +199,7 @@ impl Job {
     fn fail(self, actor: &mut Actor, e: FfiError) {
         match self {
             Self::Status { reply, .. } | Self::Avatar { reply, .. } => answer(actor, reply, Err(e)),
-            Self::Profile { reply } => answer(actor, reply, Err(e)),
+            Self::Profile { reply } | Self::Credentials { reply } => answer(actor, reply, Err(e)),
         }
     }
 }
@@ -235,11 +268,18 @@ pub(super) fn handle(actor: &mut Actor, cmd: OwnCmd) {
             answer(actor, reply, r);
         }
         OwnCmd::Profile { reply } => profile::read(actor, reply),
+        OwnCmd::Policy { reply } => credentials::policy(actor, reply),
+        OwnCmd::RequestCode { reply } => credentials::request_code(actor, reply),
         OwnCmd::Write(write) => {
             if !actor.is_signed_in() {
                 return write.fail(actor, FfiError::NotSignedIn);
             }
-            actor.own.queued.push_back(write);
+            match write {
+                // Checked now as well: a change that cannot be sent is
+                // answered at once, not after the writes before it.
+                OwnWrite::Credentials(pending) => credentials::ask(actor, *pending),
+                write => actor.own.queued.push_back(write),
+            }
             next(actor);
         }
     }
@@ -301,6 +341,7 @@ fn next(actor: &mut Actor) {
             OwnWrite::Profile { edits, reply } => profile::save(actor, edits, reply),
             OwnWrite::Avatar { file, reply } => profile::set_avatar(actor, file, reply),
             OwnWrite::ResetAvatar { reply } => profile::reset_avatar(actor, reply),
+            OwnWrite::Credentials(pending) => credentials::start(actor, *pending),
         }
     }
 }
@@ -471,11 +512,21 @@ fn start(actor: &mut Actor, rest: RestClient, sent: Sent, reply: Reply<()>) {
 }
 
 pub(super) fn done(actor: &mut Actor, done: OwnDone) {
-    let OwnDone::Ended {
-        epoch,
-        seq,
-        outcome,
-    } = done;
+    let (epoch, seq, outcome) = match done {
+        OwnDone::Ended {
+            epoch,
+            seq,
+            outcome,
+        } => (epoch, seq, outcome),
+        OwnDone::Policy { epoch, result } => {
+            return credentials::policy_read(actor, epoch, result);
+        }
+        OwnDone::Code {
+            epoch,
+            result,
+            reply,
+        } => return credentials::code_sent(actor, epoch, result, reply),
+    };
     if epoch != actor.epoch || actor.own.running.as_ref().map(|r| r.seq) != Some(seq) {
         return;
     }
@@ -489,6 +540,9 @@ pub(super) fn done(actor: &mut Actor, done: OwnDone) {
         (Job::Profile { reply }, Outcome::Profile(result)) => profile::saved(actor, *result, reply),
         (Job::Avatar { reply, .. }, Outcome::Avatar(result)) => {
             profile::avatar_done(actor, result, reply)
+        }
+        (Job::Credentials { reply }, Outcome::Credentials(result)) => {
+            credentials::done(actor, *result, reply)
         }
         (job, _) => job.fail(
             actor,
@@ -543,9 +597,11 @@ fn apply(ws: &mut Workspace, sent: &Sent) {
 
 /// The workspace is about to be replaced: the running and the waiting
 /// writes answer `NotSignedIn`; the running one's end is dropped (an avatar
-/// not yet sent is not sent), and `check_profile` has no base.
+/// not yet sent is not sent, a waiting change of the credentials is never
+/// sent), `check_profile` has no base and the password policy goes.
 pub(super) fn workspace_replaced(actor: &mut Actor) {
     actor.shared.set_profile_base(None);
+    credentials::workspace_replaced(actor);
     if let Some(running) = actor.own.running.take() {
         running.job.fail(actor, FfiError::NotSignedIn);
     }

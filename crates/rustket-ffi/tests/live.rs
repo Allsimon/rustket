@@ -3812,3 +3812,122 @@ fn live_avatar_set_and_reset() {
     guard.restored = true;
     assert_eq!(logout(&account), Ok(()));
 }
+
+/// Proves the change of the own password and e-mail address against the
+/// real server, with a throwaway user that `admin` creates and deletes (no
+/// shared user's password, address or factor changes): the factor the
+/// facade reports for it (the current password: two-factor is on and the
+/// user has no other factor), a wrong proof first (`TwoFactorInvalid`, the
+/// old password still logs in), then the change with the current password.
+/// Afterwards this session is still signed in (the server keeps the token
+/// of the request that changed it) while a second login of the user made
+/// before the change is signed out; the new password logs in and the old
+/// does not. Then an e-mail change: the profile shows the new address, not
+/// verified. The server takes one change a minute per user where its rate
+/// limiter is on (off on the dev server): a rate-limited change waits and
+/// is sent once more by the test, as a host would.
+#[test]
+fn live_password_change_keeps_this_session() {
+    use rustket_ffi::{CredentialChange, CredentialFactor, FieldState};
+
+    let Some(server) = server() else { return };
+    let tag = rocketchat::ids::random_id_len(6);
+    let old = format!("Old-{tag}-pw#7a");
+    let new = format!("New-{tag}-pw#8b");
+    let mut user = UserGuard::create(&server, &unique("cred").to_lowercase(), &old);
+    let name = user.username.clone();
+    let rest_login = |password: &str| {
+        let c = client(&server);
+        block("REST login", c.login_password(&name, password, None)).map(|r| (c, r))
+    };
+    // A second session of the user, made before the change.
+    let (_second, second) = rest_login(&old).unwrap();
+
+    let device = Device::new(&server, "live-own-credentials");
+    let (account, rec) = device.add();
+    assert_eq!(login(&account, &name, &old), Ok(LoginOutcome::SignedIn));
+    wait_state(&rec, "online and loaded", online);
+    let a = account.clone();
+    let profile = call("profile", async move { a.profile().await }).unwrap();
+    assert_eq!(profile.credentials.factor, CredentialFactor::Password);
+    assert_eq!(profile.credentials.password, FieldState::Editable);
+    assert_eq!(profile.credentials.email, FieldState::Editable);
+    let a = account.clone();
+    let policy = call("password_policy", async move { a.password_policy().await }).unwrap();
+    assert!(!policy.rules.is_empty(), "the dev server has a policy");
+    let checked = account.check_password(new.clone(), new.clone());
+    assert!(checked.policy_known && checked.unmet.is_empty() && !checked.mismatch);
+
+    let change = |email: Option<&str>, password: Option<&str>, proof: &str| {
+        let a = account.clone();
+        let (email, password, proof) = (
+            email.map(str::to_owned),
+            password.map(str::to_owned),
+            proof.to_owned(),
+        );
+        own_write("change_credentials", move || {
+            let (a, c, p) = (
+                a.clone(),
+                CredentialChange {
+                    email: email.clone(),
+                    new_password: password.clone(),
+                },
+                Some(proof.clone()),
+            );
+            async move { a.change_credentials(c, p).await }
+        })
+    };
+
+    // A wrong current password changes nothing.
+    assert_eq!(
+        change(None, Some(&new), "Wrong-current-pw#1").map(|_| ()),
+        Err(FfiError::TwoFactorInvalid)
+    );
+    let (c, r) = rest_login(&old).expect("the old password still logs in");
+    revoke(&server, &r.user_id, &r.auth_token);
+    drop(c);
+
+    // The change.
+    change(None, Some(&new), &old).unwrap();
+    let sid = account.server_id();
+    let token = device.token(&sid, &user.id).expect("this session's token");
+    let this_session = me_status(&server, &user.id, &token);
+    let other_session = me_status(&server, &second.user_id, &second.auth_token);
+    eprintln!("after the change: this session {this_session}, the other {other_session}");
+    assert_eq!(this_session, 200, "this session was signed out");
+    assert_eq!(other_session, 401, "the other session is still signed in");
+    let a = account.clone();
+    assert!(
+        call("profile", async move { a.profile().await }).is_ok(),
+        "the account no longer reads its profile"
+    );
+    assert!(matches!(
+        account.state().phase,
+        rustket_ffi::AccountPhase::SignedIn
+    ));
+    let (_, r) = rest_login(&new).expect("the new password logs in");
+    revoke(&server, &r.user_id, &r.auth_token);
+    assert!(rest_login(&old).is_err(), "the old password still logs in");
+
+    // An e-mail change, with the new password as the proof.
+    let address = format!("{}-new@example.com", user.username);
+    let p = change(Some(&address), None, &new).unwrap();
+    let email = p.email.expect("an address");
+    assert_eq!(
+        (email.address.as_str(), email.verified),
+        (address.as_str(), false)
+    );
+    let (c, _) = rest_login(&new).unwrap();
+    let held = block("me", c.me()).unwrap();
+    assert_eq!(
+        held.emails
+            .as_ref()
+            .and_then(|e| e.first())
+            .map(|e| e.address.as_str()),
+        Some(address.as_str())
+    );
+    let _ = block("logout", c.logout());
+
+    assert_eq!(logout(&account), Ok(()));
+    assert!(user.delete(), "the test user is still there");
+}

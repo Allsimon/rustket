@@ -70,9 +70,9 @@ pub use dto::find::{
     FindResults, FoundPerson, FoundRoom, NameCheck, NewRoom, RoomTarget, UserRow,
 };
 pub use dto::own::{
-    AvatarRights, ClearAfter, CredentialFactor, CredentialRights, CustomStatus, FieldError,
-    FieldState, OwnEmail, OwnProfile, ProfileCheck, ProfileEdits, ProfileField, StatusClear,
-    StatusOptions,
+    AvatarRights, ClearAfter, CredentialChange, CredentialFactor, CredentialRights, CustomStatus,
+    FieldError, FieldState, OwnEmail, OwnProfile, PasswordCheck, PasswordPolicy, PasswordRule,
+    ProfileCheck, ProfileEdits, ProfileField, StatusClear, StatusOptions,
 };
 pub use dto::people::{
     IgnoreAction, InviteFailure, InviteLink, InviteOutcome, InviteStop, MAX_INVITES, MemberAction,

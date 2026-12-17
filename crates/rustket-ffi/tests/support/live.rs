@@ -737,6 +737,68 @@ impl Drop for NicknameRestore {
     }
 }
 
+/// A throwaway user that `admin` created for one test, deleted by `admin`
+/// when dropped (also when the test failed). Never panics in `drop`.
+pub struct UserGuard {
+    admin: Rest,
+    pub id: String,
+    pub username: String,
+    deleted: bool,
+}
+
+impl UserGuard {
+    /// Creates user `username` with `password` and an address of the
+    /// throwaway domain, verified, in the default channels.
+    pub fn create(server: &str, username: &str, password: &str) -> Self {
+        let admin = Rest::login(server, "admin");
+        let user = rocketchat::models::admin::NewUser {
+            email: format!("{username}@example.com"),
+            name: username.to_owned(),
+            password: password.to_owned(),
+            username: username.to_owned(),
+            verified: Some(true),
+            require_password_change: Some(false),
+            send_welcome_email: Some(false),
+            join_default_channels: Some(true),
+            ..Default::default()
+        };
+        let made = block("users.create", admin.0.admin_user_create(&user))
+            .unwrap_or_else(|e| panic!("users.create: {e}"));
+        Self {
+            admin,
+            id: made.id,
+            username: username.to_owned(),
+            deleted: false,
+        }
+    }
+
+    /// Deletes the user; answers whether `users.info` no longer finds it.
+    pub fn delete(&mut self) -> bool {
+        let c = self.admin.0.clone();
+        let id = self.id.clone();
+        let deleted = quietly(async move { c.admin_user_delete(&id, true).await });
+        self.deleted = matches!(deleted, Some(Ok(_)));
+        let c = self.admin.0.clone();
+        let id = self.id.clone();
+        let gone =
+            quietly(async move { c.users_info(rocketchat::rest::UserLookup::Id(&id)).await });
+        self.deleted && matches!(gone, Some(Err(_)))
+    }
+}
+
+impl Drop for UserGuard {
+    fn drop(&mut self) {
+        if !self.deleted && !self.delete() {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "could not delete the test user {}",
+                self.username
+            );
+        }
+    }
+}
+
 /// A dev user's default avatar, put back over REST when dropped unless the
 /// test did (`restored`), also when the test failed. Never panics.
 pub struct AvatarRestore {

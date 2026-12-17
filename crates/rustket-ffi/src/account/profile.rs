@@ -57,11 +57,11 @@ const MAX_INPUT: usize = 4 * 1024;
 /// profile as shown (without `can_send`), the form's original values, the
 /// fields never sent back and the server's rights.
 pub(crate) struct ProfileBase {
-    view: OwnProfile,
-    original: Fields,
+    pub(super) view: OwnProfile,
+    pub(super) original: Fields,
     /// The gate's cuts, and a nickname or bio longer than the server's limit.
-    locks: ProfileEditLocks,
-    allowed: Allowed,
+    pub(super) locks: ProfileEditLocks,
+    pub(super) allowed: Allowed,
 }
 
 impl ProfileBase {
@@ -267,7 +267,7 @@ fn has_errors(c: &ProfileCheck) -> bool {
 
 /// The profile now; `NotSignedIn` signed out, `NotConnected` without the
 /// own record.
-fn current(actor: &Actor) -> Result<OwnProfile, FfiError> {
+pub(super) fn current(actor: &Actor) -> Result<OwnProfile, FfiError> {
     if !actor.is_signed_in() {
         return Err(FfiError::NotSignedIn);
     }

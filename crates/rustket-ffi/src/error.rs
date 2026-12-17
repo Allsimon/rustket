@@ -237,6 +237,18 @@ pub enum Refusal {
     /// `error-user-not-moderator`, …): nothing changed. Read the card again.
     /// Sentence: "Nothing changed: the member's roles are already so."
     NoChange,
+    /// `Account.change_credentials`: the server refused the new password:
+    /// it is the current one (`error-password-same-as-current`), one used
+    /// before (`error-password-in-history`) or does not meet the server's
+    /// policy (`error-password-policy-not-met`). Sentence: "This password
+    /// cannot be used. Choose another one."
+    PasswordRejected,
+    /// `Account.change_credentials`: the server asks for a second factor
+    /// although the change carried the one `OwnProfile.credentials.factor`
+    /// named (the user's factors changed meanwhile, on another device).
+    /// Nothing was changed: read `Account.profile()` again for the factor
+    /// and ask the user for it. Sentence: "Confirm the change again."
+    SecondFactorRequired,
     /// Another refusal of the server, without a kind of its own.
     Other,
 }
@@ -619,6 +631,11 @@ fn refusal_of(code: Option<&str>) -> Refusal {
         "error-invalid-room-name" => Refusal::NameInvalid,
         "error-code-required" | "error-code-invalid" => Refusal::WrongJoinCode,
         "error-you-are-last-owner" => Refusal::LastOwner,
+        // `users.updateOwnBasicInfo` with a new password.
+        "error-password-same-as-current" | "error-password-in-history" => {
+            Refusal::PasswordRejected
+        }
+        c if c.starts_with("error-password-policy-not-met") => Refusal::PasswordRejected,
         // A workspace that requires encrypted private groups: this version
         // creates none.
         "error-encrypted-private-rooms-enforced" => Refusal::NotAllowed,
@@ -680,6 +697,21 @@ impl FfiError {
                 code => refused(refusal_of(code)),
             },
             _ => Self::from(e),
+        }
+    }
+
+    /// The error of a change of the own e-mail address or password
+    /// (`users.updateOwnBasicInfo` with its second factor): as
+    /// [`Self::of_action`], except that a challenge of the server, which
+    /// the change answered already, is `Refused { SecondFactorRequired }`.
+    /// A wrong factor stays `TwoFactorInvalid`, too many wrong codes
+    /// `Unauthorized { TwoFactorAttemptsExceeded }`.
+    pub(crate) fn of_credentials(e: &rocketchat::Error) -> Self {
+        match e {
+            rocketchat::Error::TwoFactorRequired(_) => Self::Refused {
+                refusal: Refusal::SecondFactorRequired,
+            },
+            _ => Self::of_action(e),
         }
     }
 }
