@@ -49,6 +49,7 @@ pub mod notify;
 pub mod omnichannel;
 pub mod open;
 pub mod own_state;
+pub mod own_status;
 pub mod permissions;
 pub mod policy;
 pub mod poll;
