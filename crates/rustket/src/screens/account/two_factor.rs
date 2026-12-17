@@ -56,7 +56,8 @@ pub fn run(ctx: &Ctx<'_>, op: Op, code: Option<TwoFactorCode>) -> Task<Message> 
     ctx.rest_task(
         move |rest| async move {
             match op {
-                Op::SaveProfile { data } => api::update_own_basic_info(&rest, data, code)
+                Op::SaveProfile { data } => rest
+                    .update_own_basic_info(data, code)
                     .await
                     .map(|u| Done::Profile(Box::new(u))),
                 Op::GenerateToken { name, bypass } => {

@@ -323,12 +323,11 @@ async fn profile_preferences_and_avatar() {
         assert!(policy.enabled && !policy.rules.is_empty());
         assert!(policy.unmet("Another-pass-5678!").is_empty());
 
-        assert!(!api::username_available(&c, "alice").await.unwrap());
-        assert!(api::username_available(&c, &format!("{username}-free")).await.unwrap());
+        assert!(!c.username_available("alice").await.unwrap());
+        assert!(c.username_available(&format!("{username}-free")).await.unwrap());
 
         // Plain fields: no second factor.
-        let u = api::update_own_basic_info(
-            &c,
+        let u = c.update_own_basic_info(
             json!({"nickname": "nick", "bio": "About me", "statusText": "Busy coding", "name": "Acct Renamed"}),
             None,
         )
@@ -340,12 +339,11 @@ async fn profile_preferences_and_avatar() {
 
         // Password: the server asks for the current password (no 2FA set up).
         let new_pw = "Changed-pass-9876!";
-        let e = api::update_own_basic_info(&c, json!({"newPassword": new_pw}), None)
+        let e = c.update_own_basic_info(json!({"newPassword": new_pw}), None)
             .await
             .unwrap_err();
         assert_eq!(challenge(&e), TwoFactorMethod::Password);
-        let e = api::update_own_basic_info(
-            &c,
+        let e = c.update_own_basic_info(
             json!({"newPassword": new_pw}),
             Some(TwoFactorCode::password("wrong")),
         )
@@ -353,16 +351,14 @@ async fn profile_preferences_and_avatar() {
         .unwrap_err();
         assert!(matches!(e, Error::TwoFactorInvalid(_)), "{e:?}");
         // A password that breaks the policy is refused by the server too.
-        let e = api::update_own_basic_info(
-            &c,
+        let e = c.update_own_basic_info(
             json!({"newPassword": "short"}),
             Some(TwoFactorCode::password(pw)),
         )
         .await
         .unwrap_err();
         assert!(e.to_string().contains("password-policy"), "{e}");
-        api::update_own_basic_info(
-            &c,
+        c.update_own_basic_info(
             json!({"newPassword": new_pw}),
             Some(TwoFactorCode::password(pw)),
         )
@@ -374,12 +370,11 @@ async fn profile_preferences_and_avatar() {
 
         // E-mail change, also behind the password.
         let email = format!("{username}-new@rustket.local");
-        let e = api::update_own_basic_info(&c, json!({"email": email}), None)
+        let e = c.update_own_basic_info(json!({"email": email}), None)
             .await
             .unwrap_err();
         assert_eq!(challenge(&e), TwoFactorMethod::Password);
-        let u = api::update_own_basic_info(
-            &c,
+        let u = c.update_own_basic_info(
             json!({"email": email}),
             Some(TwoFactorCode::password(new_pw)),
         )
@@ -388,7 +383,7 @@ async fn profile_preferences_and_avatar() {
         let first = u.emails.unwrap().into_iter().next().unwrap();
         assert_eq!(first.address, email);
         assert!(!first.verified);
-        api::send_confirmation_email(&c, &email).await.unwrap();
+        c.send_confirmation_email(&email).await.unwrap();
 
         // Preferences.
         api::set_preferences(

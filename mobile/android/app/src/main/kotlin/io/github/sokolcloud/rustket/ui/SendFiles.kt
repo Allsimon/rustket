@@ -103,7 +103,7 @@ import kotlinx.coroutines.withContext
  * A picked item of another app's provider. Only a `content://` address of another app is read:
  * a `file://` one, or one of this app's own provider, could name the app's private files.
  */
-private class ContentPicked(private val resolver: ContentResolver, private val uri: Uri, private val ownAuthority: String) : PickedItem {
+internal class ContentPicked(private val resolver: ContentResolver, private val uri: Uri, private val ownAuthority: String) : PickedItem {
     private fun check() {
         if (!PickedRules.readable(uri.scheme, uri.authority, ownAuthority) || uri.host.equals(ownAuthority, ignoreCase = true)) {
             throw IOException("not a content address")
@@ -205,7 +205,7 @@ fun rememberAttach(core: AppCore, session: RoomSession): Attach {
 }
 
 /** Starts a picker; false (and the user is told) when no app takes it. */
-private fun launchOr(core: AppCore, launch: () -> Unit): Boolean = try {
+internal fun launchOr(core: AppCore, launch: () -> Unit): Boolean = try {
     launch()
     true
 } catch (_: ActivityNotFoundException) {

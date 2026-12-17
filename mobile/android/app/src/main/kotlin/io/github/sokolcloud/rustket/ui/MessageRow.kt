@@ -4,7 +4,6 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
-import android.text.format.DateFormat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
@@ -83,6 +82,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sokolcloud.rustket.R
 import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.CardRules
+import io.github.sokolcloud.rustket.app.ClockRules
 import io.github.sokolcloud.rustket.app.MediaPlace
 import io.github.sokolcloud.rustket.app.RowRules
 import io.github.sokolcloud.rustket.app.ThreadFocus
@@ -118,7 +118,7 @@ import io.github.sokolcloud.rustket.ffi.MessageRow
 import java.time.LocalDate
 import java.time.ZoneId
 
-/** The room's times in the device's locale, [zone] and 12/24-hour setting; [today] for the day labels. */
+/** The room's times in the app's locale, the device's [zone] and the app's clock ([LocalIs24]); [today] for the day labels. */
 class RoomFormats(
     val time: (Long) -> String,
     val date: (Long) -> String,
@@ -127,13 +127,12 @@ class RoomFormats(
     val zone: ZoneId,
 )
 
-/** The formats, read again each minute (the 12/24-hour setting and the zone are no configuration change). */
+/** The formats, read again each minute (the zone is no configuration change) and when the clock changes. */
 @Composable
 fun rememberRoomFormats(): RoomFormats {
     val config = LocalConfiguration.current
-    val context = LocalContext.current
     val now = rememberNow(System::currentTimeMillis, enabled = true, periodMs = 60_000)
-    val is24 = remember(now) { DateFormat.is24HourFormat(context) }
+    val is24 = LocalIs24.current
     val zone = remember(now) { ZoneId.systemDefault() }
     val today = DayRules.today(now, zone)
     return remember(config, is24, zone, today) {
@@ -143,7 +142,7 @@ fun rememberRoomFormats(): RoomFormats {
             val f = android.icu.text.DateFormat.getInstanceForSkeleton(skeleton, locale).apply { timeZone = icuZone }
             return { ms -> f.format(java.util.Date(ms)) }
         }
-        val hours = if (is24) "Hm" else "hm"
+        val hours = ClockRules.hours(is24)
         RoomFormats(format(hours), format("yMMMMd"), format("yMMMd$hours"), today, zone)
     }
 }

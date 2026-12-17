@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rocketchat::models::OutgoingMessage;
+use rocketchat::models::UserStatus;
 use rocketchat::rest::CreateRoom;
-use rocketchat::{Credentials, RestClient, ServerUrl, TlsConfig};
+use rocketchat::{Credentials, RcDate, RestClient, ServerUrl, TlsConfig};
 use rustket_ffi::room::Room;
 use rustket_ffi::{
     Account, AccountSnapshot, FfiError, HostDirs, LoginOutcome, MessageBody, MessageRow,
@@ -608,6 +609,256 @@ impl Drop for Rest {
     fn drop(&mut self) {
         let _ = quietly(self.0.logout());
     }
+}
+
+/// The own status of a dev user as it was before a test (its chosen status,
+/// text and a future expiry), set back over REST when dropped unless the
+/// test restored it (`restored`), also when the test failed. Never panics.
+pub struct StatusRestore {
+    pub server: String,
+    pub user: String,
+    pub status: UserStatus,
+    pub text: String,
+    pub expires: Option<RcDate>,
+    pub restored: bool,
+}
+
+impl StatusRestore {
+    /// Reads `user`'s status over REST (a token of its own, signed out
+    /// after).
+    pub fn read(server: &str, user: &str) -> Self {
+        let rest = Rest::login(server, user);
+        let me = block("me", rest.0.me()).unwrap_or_else(|e| panic!("me: {e}"));
+        Self {
+            server: server.to_owned(),
+            user: user.to_owned(),
+            status: me
+                .status_default
+                .filter(|s| *s != UserStatus::Unknown)
+                .unwrap_or(UserStatus::Online),
+            text: me.status_text.unwrap_or_default(),
+            expires: me.status_expires_at,
+            restored: false,
+        }
+    }
+
+    /// The expiry as it was, while it is still ahead (by a minute).
+    pub fn future_expiry(&self) -> Option<RcDate> {
+        let soon = chrono::Utc::now().timestamp_millis() + 60_000;
+        self.expires.filter(|e| e.timestamp_millis() > soon)
+    }
+}
+
+impl Drop for StatusRestore {
+    fn drop(&mut self) {
+        if self.restored {
+            return;
+        }
+        let expires = self.future_expiry();
+        let attempt = || {
+            Rest::try_login(&self.server, &self.user).and_then(|rest| {
+                let (c, st, text) = (rest.0.clone(), self.status, self.text.clone());
+                quietly(async move { c.users_set_status(st, Some(&text), expires).await })
+            })
+        };
+        let mut done = attempt();
+        // `users.setStatus` takes five calls a minute from one address:
+        // wait as the server says (at most 61 s) and try once more.
+        if let Some(Err(rocketchat::Error::RateLimited { retry_after, .. })) = &done {
+            std::thread::sleep(rate_limit_wait(*retry_after));
+            done = attempt();
+        }
+        if !matches!(done, Some(Ok(()))) {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "could not restore the status of {}",
+                self.user
+            );
+        }
+    }
+}
+
+/// The nickname of a dev user as it was before a test, set back over REST
+/// when dropped unless the test restored it (`restored`), also when the test
+/// failed. Never panics.
+pub struct NicknameRestore {
+    pub server: String,
+    pub user: String,
+    pub nickname: String,
+    pub restored: bool,
+}
+
+impl NicknameRestore {
+    /// Reads `user`'s nickname over REST (a token of its own, signed out
+    /// after).
+    pub fn read(server: &str, user: &str) -> Self {
+        let rest = Rest::login(server, user);
+        let me = block("me", rest.0.me()).unwrap_or_else(|e| panic!("me: {e}"));
+        Self {
+            server: server.to_owned(),
+            user: user.to_owned(),
+            nickname: me.nickname.unwrap_or_default(),
+            restored: false,
+        }
+    }
+}
+
+impl Drop for NicknameRestore {
+    fn drop(&mut self) {
+        if self.restored {
+            return;
+        }
+        let attempt = || {
+            Rest::try_login(&self.server, &self.user).and_then(|rest| {
+                let (c, nick) = (rest.0.clone(), self.nickname.clone());
+                quietly(async move {
+                    c.update_own_basic_info(serde_json::json!({ "nickname": nick }), None)
+                        .await
+                        .map(drop)
+                })
+            })
+        };
+        let mut done = attempt();
+        // `users.updateOwnBasicInfo` takes one call a minute: wait as the
+        // server says (at most 61 s) and try once more.
+        if let Some(Err(rocketchat::Error::RateLimited { retry_after, .. })) = &done {
+            std::thread::sleep(rate_limit_wait(*retry_after));
+            done = attempt();
+        }
+        if !matches!(done, Some(Ok(()))) {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "could not restore the nickname of {}",
+                self.user
+            );
+        }
+    }
+}
+
+/// A throwaway user that `admin` created for one test, deleted by `admin`
+/// when dropped (also when the test failed). Never panics in `drop`.
+pub struct UserGuard {
+    admin: Rest,
+    pub id: String,
+    pub username: String,
+    deleted: bool,
+}
+
+impl UserGuard {
+    /// Creates user `username` with `password` and an address of the
+    /// throwaway domain, verified, in the default channels.
+    pub fn create(server: &str, username: &str, password: &str) -> Self {
+        let admin = Rest::login(server, "admin");
+        let user = rocketchat::models::admin::NewUser {
+            email: format!("{username}@example.com"),
+            name: username.to_owned(),
+            password: password.to_owned(),
+            username: username.to_owned(),
+            verified: Some(true),
+            require_password_change: Some(false),
+            send_welcome_email: Some(false),
+            join_default_channels: Some(true),
+            ..Default::default()
+        };
+        let made = block("users.create", admin.0.admin_user_create(&user))
+            .unwrap_or_else(|e| panic!("users.create: {e}"));
+        Self {
+            admin,
+            id: made.id,
+            username: username.to_owned(),
+            deleted: false,
+        }
+    }
+
+    /// Deletes the user; answers whether `users.info` no longer finds it.
+    pub fn delete(&mut self) -> bool {
+        let c = self.admin.0.clone();
+        let id = self.id.clone();
+        let deleted = quietly(async move { c.admin_user_delete(&id, true).await });
+        self.deleted = matches!(deleted, Some(Ok(_)));
+        let c = self.admin.0.clone();
+        let id = self.id.clone();
+        let gone =
+            quietly(async move { c.users_info(rocketchat::rest::UserLookup::Id(&id)).await });
+        self.deleted && matches!(gone, Some(Err(_)))
+    }
+}
+
+impl Drop for UserGuard {
+    fn drop(&mut self) {
+        if !self.deleted && !self.delete() {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "could not delete the test user {}",
+                self.username
+            );
+        }
+    }
+}
+
+/// A dev user's default avatar, put back over REST when dropped unless the
+/// test did (`restored`), also when the test failed. Never panics.
+pub struct AvatarRestore {
+    pub server: String,
+    pub user: String,
+    pub restored: bool,
+}
+
+impl AvatarRestore {
+    /// `None`, with a printed line, when `user` has a custom avatar now (its
+    /// `avatarETag`): a test could not put it back.
+    pub fn read(server: &str, user: &str) -> Option<Self> {
+        let rest = Rest::login(server, user);
+        let me = block("me", rest.0.me()).unwrap_or_else(|e| panic!("me: {e}"));
+        if me.avatar_etag.is_some() {
+            eprintln!("skipped: {user} has a custom avatar, which this test could not put back");
+            return None;
+        }
+        Some(Self {
+            server: server.to_owned(),
+            user: user.to_owned(),
+            restored: false,
+        })
+    }
+}
+
+impl Drop for AvatarRestore {
+    fn drop(&mut self) {
+        if self.restored {
+            return;
+        }
+        let attempt = || {
+            Rest::try_login(&self.server, &self.user).and_then(|rest| {
+                let c = rest.0.clone();
+                let uid = c.user_id()?;
+                quietly(async move { c.users_reset_avatar(&uid).await })
+            })
+        };
+        let mut done = attempt();
+        if let Some(Err(rocketchat::Error::RateLimited { retry_after, .. })) = &done {
+            std::thread::sleep(rate_limit_wait(*retry_after));
+            done = attempt();
+        }
+        if !matches!(done, Some(Ok(()))) {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "could not restore the avatar of {}",
+                self.user
+            );
+        }
+    }
+}
+
+/// How long to wait after a rate-limited answer: what the server said, a
+/// minute when it said nothing, never more than 61 s.
+pub fn rate_limit_wait(retry_after: Option<Duration>) -> Duration {
+    retry_after
+        .unwrap_or(Duration::from_secs(60))
+        .min(Duration::from_secs(61))
 }
 
 /// A room made by a test, deleted by its owner when dropped (also when the

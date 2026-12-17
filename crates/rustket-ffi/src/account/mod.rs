@@ -15,7 +15,9 @@
 //! options), `restore` (how an account starts: restored from its stored token
 //! or signed out), `browser` (browser logins),
 //! `rooms` (open rooms), `find` (finding people and rooms), `search`
-//! (searching the messages of every room), `lifecycle`
+//! (searching the messages of every room), `own` (the own status and the
+//! queue of the own writes), `profile` (the own profile and avatar),
+//! `credentials` (the own e-mail address and password), `lifecycle`
 //! (reconnect, shutdown, suspend and resume), `signout` (signing out,
 //! a session the server ended, purging the secrets of signed-out accounts,
 //! removing a server), `session` (the session runner and sync), `view`
@@ -26,10 +28,13 @@ pub(crate) mod actions;
 pub(crate) mod actor;
 pub(crate) mod browser;
 pub(crate) mod cache;
+pub(crate) mod credentials;
 pub(crate) mod download;
 pub(crate) mod find;
 pub(crate) mod lifecycle;
 pub(crate) mod login;
+pub(crate) mod own;
+pub(crate) mod profile;
 mod reading;
 pub(crate) mod restore;
 pub(crate) mod rooms;
@@ -124,6 +129,13 @@ pub(crate) struct AccountShared {
     /// set by the actor before the state of the same batch is published. A
     /// leaf lock.
     server_version: Mutex<Option<String>>,
+    /// What `Account.check_profile` reads (`profile`), set by the actor after
+    /// a batch that changed the own record or the settings. A leaf lock.
+    profile: Mutex<Option<Arc<profile::ProfileBase>>>,
+    /// The password policy of this sign-in, once `Account.password_policy`
+    /// read it (`credentials`); what `Account.check_password` reads. Set
+    /// and cleared by the actor. A leaf lock.
+    password_policy: Mutex<Option<Arc<rustket_core::profile::PasswordPolicy>>>,
     signed_in: AtomicBool,
     /// Grows with every sign-out (by the host or the server). A token write
     /// started before a sign-out is skipped (`login::store_token`).
@@ -163,6 +175,8 @@ impl AccountShared {
             list_rev: AtomicU64::new(0),
             filter: Mutex::default(),
             server_version: Mutex::default(),
+            profile: Mutex::default(),
+            password_policy: Mutex::default(),
             signed_in: AtomicBool::new(false),
             signouts: Arc::default(),
             stopped: AtomicBool::new(false),
@@ -288,6 +302,46 @@ impl AccountShared {
         if v.as_deref() != version {
             *v = version.map(str::to_owned);
         }
+    }
+
+    pub(crate) fn profile_base(&self) -> Option<Arc<profile::ProfileBase>> {
+        self.profile
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replaces the base of `check_profile`; the old one is dropped after
+    /// the lock.
+    pub(crate) fn set_profile_base(&self, base: Option<Arc<profile::ProfileBase>>) {
+        let old = std::mem::replace(
+            &mut *self.profile.lock().unwrap_or_else(PoisonError::into_inner),
+            base,
+        );
+        drop(old);
+    }
+
+    pub(crate) fn password_policy(&self) -> Option<Arc<rustket_core::profile::PasswordPolicy>> {
+        self.password_policy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replaces the kept password policy; the old one is dropped after the
+    /// lock.
+    pub(crate) fn set_password_policy(
+        &self,
+        policy: Option<Arc<rustket_core::profile::PasswordPolicy>>,
+    ) {
+        let old = std::mem::replace(
+            &mut *self
+                .password_policy
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            policy,
+        );
+        drop(old);
     }
 
     /// The callback queue, for the slots of a room's objects.

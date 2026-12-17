@@ -140,7 +140,8 @@ has succeeded, network calls return `NotInitialized`.
    `add_server`, `remove_server`, `handle_url` and `suspend` fail with
    `NotInitialized`, `accounts()` is empty, `account(id)` fails with
    `UnknownServer`, and `resume`, `network_changed`,
-   `set_room_list_prefs` and `set_mark_read_on_open` do nothing.
+   `set_room_list_prefs`, `set_mark_read_on_open` and `set_app_settings` do
+   nothing. `app_settings()` already answers (App settings, below).
 3. A saved account (a server entry with a user whose token is not marked
    for deletion) starts `Restoring` and reads its token on a blocking
    thread. It becomes `SignedIn` (the session starts), `SignedOut` (no
@@ -158,6 +159,45 @@ has succeeded, network calls return `NotInitialized`.
 
 Config edits go to one writer thread (`rustket-config`) that coalesces them
 and saves atomically (temp file and rename); `suspend` flushes it.
+
+#### App settings
+
+`Rustket.app_settings()` and `set_app_settings(settings)`: the app's own
+theme, language and clock, in the `ui` table of the app's config file (the
+desktop's format; the phone has its own file).
+`AppSettings { theme, language, clock }`:
+
+- `ThemeMode { System, Light, Dark }`: `ui.theme` (the desktop's light/dark
+  setting).
+- `AppLanguage { System, English, Russian, Spanish, Thai, Chinese }`:
+  `ui.language` with the desktop's codes `system`, `en`, `ru`, `es`, `th`,
+  `zh`. Any other stored value (an external locale of the desktop, `de`)
+  reads as `System`.
+- `ClockMode { Device, H24, H12 }`: `Device` (the default) follows the
+  device's 12/24-hour switch, while `ui.clock_follows_device` is true (the
+  default, written to the file only when false, read only by the facade: the
+  desktop ignores it); otherwise `H24` or `H12` from `ui.clock_24h`, the
+  desktop's own 24-hour setting. Choosing `Device` leaves `clock_24h` as it
+  is.
+
+`set_app_settings` writes only the settings that differ from what
+`app_settings()` reads, so a stored language the phone does not offer stays
+until the user picks another one, and a call that changes nothing writes
+nothing. (An unknown `ui.theme` value is another matter: the core reads it as
+`system` and writes `system` back at any save of the config, the desktop's
+too.) It goes through the config writer like every config edit (`suspend`
+flushes it), changes no snapshot and wakes no account; the host applies the
+values itself. Ignored before `start`.
+
+`app_settings()` may be called before `start`, so that the first frame
+already has the right theme and language: while the config is not loaded it
+reads `<config_dir>/config.toml` once with the core's parser (at most 4 MiB;
+a missing, longer, unreadable or broken file gives the defaults, never an
+error) and keeps the three values until `start` has loaded the config, which
+answers from then on. That read is a small synchronous file read on the
+calling thread, made once per `Rustket`: calling it on the main thread at
+application start is fine. It creates no file and no directory, moves no
+broken file aside (`start` does that) and logs nothing of the file.
 
 #### Adding and removing a server
 
@@ -254,7 +294,14 @@ connection banner from `connection`.
 `sync` is `Idle`, `Loading` (the initial load or a catch-up) or
 `Retrying { attempt, retry_in_ms, error }`. Both `retry_in_ms` count from
 when the snapshot was published. `me` is the signed-in user with presence
-and avatar.
+and avatar, and the own status (Own status, below): `status_text` (on one
+line, at most 300 characters, `None` without one), `status_expires_at_ms`
+(when the server clears the status, only while that is ahead: it goes with
+the next state after the server cleared it, so a time already past at the
+device's clock means it has passed) and `status_text_cut` (the text is
+longer than this version keeps: shown cut, never sent back). The three
+change with the stream, a sync and the own writes. `Me`'s `Debug` prints
+the lengths of the name and the status text, never the texts.
 
 `saved_data` is set while the account shows data saved on this device
 because the server's first load of this sign-in has not arrived: the room
@@ -288,7 +335,7 @@ server ended the session), `LoginProgress { outcome }` and
 `LoginFailed { error }` (a login with no waiting caller moved on: a poll, a
 link, a call whose caller stopped waiting), `BrowserLoginEnded` (close the
 authentication sheet), `AvatarChanged { username, user_id, rid, discussions }`
-(reload those avatars: a user's, a room's, and the rows of `discussions`,
+(also raised by `set_avatar` and `reset_avatar` for the own user; reload those avatars: a user's, a room's, and the rows of `discussions`,
 the account's discussions of that room and theirs, whose pictures the server
 serves from the parent room while their URLs stay the same),
 `TokenNotSaved` (signed in, but the next start asks to sign in again),
@@ -3018,6 +3065,342 @@ is `crates/rustket-ffi/src/account/rooms/commands.rs`.
 - The text, the parameters and the server's answer reach no log line, no
   error text and no `Debug` output; a failure is logged by its kind.
 
+#### Own status
+
+The user's own status: presence (online, away, busy, invisible), a status
+text, and "clear after": the desktop's status menu
+(`crates/rustket/src/workspace/status_menu.rs`) without its widgets. The
+rules are the core's `rustket_core::own_status` (`offered`,
+`offered_custom`, `text_allowed`, `text_cut`, `keep_status_args`,
+`remember`, `expiry_to_send`); the facade's part is
+`crates/rustket-ffi/src/account/own.rs`, records in `dto/own.rs`.
+
+- `Me` shows it (Account state, above): `status`, `status_text`,
+  `status_expires_at_ms`, `status_text_cut`.
+- `Account.status_options() -> StatusOptions { can_send, offered, chosen,
+  custom, text_allowed, text_max, clear_after, recent_texts }`: read from
+  what the account holds, nothing asked; `NotSignedIn` when signed out.
+  `offered` is online, away, busy, and `Offline` ("Invisible") where
+  `Accounts_AllowInvisibleStatusOption` allows it; `chosen` the status the
+  user picked (the radio button that is on; `None` when it is not known);
+  `custom` the server's custom statuses this user may pick
+  (`CustomStatus { id, name, status }`, sorted by name: none without
+  `text_allowed`, no invisible ones where invisible is off; a name is a
+  label of at most 300 characters, an id longer than 255 bytes is left out,
+  at most 100); `text_allowed` is `Accounts_AllowUserStatusMessageChange`,
+  `text_max` 120 (UTF-16 code units, as the server
+  counts: Kotlin's `String.length`, Swift's `utf16.count`); `clear_after` whether the server clears
+  statuses itself (Rocket.Chat 8.6 or later): offer "Clear after" only
+  then; `recent_texts` the texts used last on this device (all accounts,
+  newest first, at most five, each at most 120 UTF-16 code units); `can_send`
+  whether a write can go out now (signed in, the first load of this
+  sign-in applied, a client, not suspended).
+- `StatusClear` says when a status set now clears: `Never` (any expiry the
+  status had goes), `After { after: ClearAfter, utc_offset_min }` (`Min30`,
+  `Hour1`, `Hour4`, `Today`, `ThisWeek`: `Today` ends at the next midnight
+  and `ThisWeek` at midnight before the next Monday, at `utc_offset_min`,
+  the device's current offset from UTC in minutes, east positive; the
+  facade uses no time zone of its own, and a daylight-saving change within
+  the week moves "This week" by that hour), `At { at_ms }` (a time picked by
+  the user, which must lie in the future), `Current` (the current expiry
+  again, or none). Any value with a time where `clear_after` is false is
+  `Unsupported`; a time not in the future, beyond the server's dates or a
+  UTC offset beyond ±18 hours is `InvalidArgument`. `Never`, and `Current`
+  without an expiry, work on every server.
+- `Account.set_status(status, clear)`: a preset; sends the status with an
+  empty text, which clears the text as the web client does (no text where
+  texts are not allowed), and records it as the chosen status. A status
+  not in `offered` is `Refused { NotAllowed }` with nothing sent.
+- `Account.set_custom_status(id, clear)`: the custom status's status with
+  its name as the text; the name is remembered among the recent texts. An
+  id not offered now is `Refused { NotAllowed }`.
+- `Account.set_status_text(text, clear)`: the text alone (trimmed; empty
+  clears it), so the server keeps the status the user chose and a
+  transient auto-away is not pinned. A non-empty text is remembered. More
+  than 120 UTF-16 code units is `InvalidArgument`; without `text_allowed`
+  `Refused { NotAllowed }`. The text `Me` shows with `status_text_cut`,
+  passed back unchanged, answers `Ok` and sends nothing. Pass `Current`
+  for a text change that keeps the current expiry: `Never` drops it.
+- `Account.keep_status()`: "Keep this status" while `status_expires_at_ms`
+  is set: the chosen status is sent again without an expiry (the text
+  stays) and the expiry goes. Without an expiry it answers `Ok` and sends
+  nothing; `Unsupported` in the rare case that only the text could keep the
+  status (no chosen status known) and the text is cut.
+- How every write behaves: an actor command that runs to its end when the
+  caller stops waiting (a Kotlin cancellation stops only the wait). The
+  account's own writes go through one queue: one is on the server at a
+  time, the others wait in order and are checked at their turn; none is
+  merged, dropped or sent twice, and the facade never repeats one. Checks
+  before sending, in order: `NotSignedIn`; `NotConnected` while suspended,
+  before the first load of this sign-in or without a client (nothing
+  sent); `CleartextNotAllowed`; then the call's rules above. When the
+  server took it, the change is applied to the account's state as the
+  desktop applies it (the expiry sent, then the chosen status, or the
+  shown status with the new text), the state is published, and then the
+  call answers `Ok`: `state()` shows it. The stream's echo changes nothing
+  further. A refusal of the server is `Refused` (`error-not-allowed`,
+  `error-status-not-allowed`: `NotAllowed`; others `Other`, without their
+  text) and `RateLimited` passes with its wait (`users.setStatus` takes five
+  calls a minute): nothing was done. `Network`, `Timeout`, `Server` and
+  `Internal` mean the answer is not known: nothing is applied here, the
+  stream or the next sync shows what the server holds; say "may have been
+  set" and do not send again by itself. A sign-out answers the running and
+  the waiting writes `NotSignedIn` (a request already sent still reaches
+  the server); the account's end answers them `AccountStopped`. No text of
+  the user reaches a log line or an error text.
+- For a host: a status sheet from `status_options()` (call it again when
+  the sheet opens: it is not pushed), the selected button from `chosen`, a
+  text field limited to `text_max` with the recent texts, "Clear after"
+  only when `clear_after`, "Keep this status" while `Me.status_expires_at_ms`
+  is set. A status pick defaults to `Never`, a text change to `Current`.
+  Keep the user's choice on screen after an unknown answer. New records and
+  enums: `StatusOptions`, `CustomStatus`, `StatusClear`, `ClearAfter`; `Me`
+  has three new fields with defaults (a fixture that builds `Me` needs no
+  change in Kotlin; Swift's memberwise initialiser gets them with their
+  defaults).
+
+#### Own profile
+
+The user's own profile and avatar: the desktop's account screen
+(`crates/rustket/src/screens/account/profile.rs`) without its widgets, its
+user name, e-mail and password changes. The rules are the core's
+`rustket_core::profile` (`Allowed`, `Fields`, `check_fields`, `changes`,
+`factor`, `saved`, `MAX_NICKNAME`, `MAX_BIO`); the facade's part is
+`crates/rustket-ffi/src/account/profile.rs`, records in `dto/own.rs`, the
+queue in `account/own.rs`.
+
+- `Account.profile() -> OwnProfile { can_send, name, nickname, bio,
+  username, email, avatar, credentials }`: read from what the account
+  holds, nothing asked; `NotSignedIn` signed out, `NotConnected` before the
+  own record arrived. `name`, `nickname` and `bio` are
+  `ProfileField { value, state, max_chars }`: `value` as shown (the name a
+  label of at most 300 characters; the nickname on one line, at most 120;
+  the bio with its line breaks, at most 260), `state` `Editable`, `Locked`
+  (the server's settings: `Accounts_AllowUserProfileChange` for all three,
+  `Accounts_AllowRealNameChange` for the name) or `Cut` (the stored value is
+  longer than this version keeps, or a nickname or bio longer than the
+  server's limit: shown cut, never sent back, and it cannot be replaced from
+  here), `max_chars` the limit in UTF-16 code units (Kotlin's
+  `String.length`; `None` for the name: none of its own).
+  `username` is shown, never changed here (`None` when over 255 bytes);
+  `email` is `OwnEmail { address, verified }` of the first address (`None`
+  without one or over 255 bytes; never cut). `avatar` is `AvatarRights
+  { change, max_bytes }`: `Accounts_AllowUserAvatarChange`, and the largest
+  file `set_avatar` takes (`FileUpload_MaxFileSize`, at most 16 MiB: the
+  facade reads the picture into memory, and a phone must not read the
+  server's default 100 MiB; streaming it is a later change). `credentials` is `CredentialRights
+  { email, password, factor }`, what `change_password` and `change_email`
+  (Own password and e-mail, below) may change:
+  `Locked` when the server does not allow it (the password also when the
+  user has none on this server), and the second factor such a change needs
+  (`CredentialFactor`: `None` when two-factor is off, else the server's first
+  active method: `Totp` when the server's TOTP setting is on and the user
+  has an authenticator, `Email` when the server's e-mail-code setting is on,
+  the user has e-mail codes and a verified address (and, for an OAuth user,
+  the server allows e-mail codes to them), else `Password`). The `Debug` of `OwnProfile` and `ProfileEdits` prints
+  lengths and states, never a value.
+- `Account.check_profile(edits) -> ProfileCheck { name, nickname, bio,
+  changes }`, synchronous: no request and no waiting on the account (it
+  reads a copy the account keeps after each change of the own record or the
+  settings); call it as the user types. `ProfileEdits { name, nickname,
+  bio }`: `None`, the stored value or the shown `value` (each trimmed) is
+  untouched. Per field a `FieldError`: `Required` (an empty name),
+  `NameChars` (`<`, `>`, `\`, `/` in the name), `TooLong { max }` (nickname
+  over 120, bio over 260), `Locked` (changed, but `Locked` or `Cut`).
+  `changes`: a save would send something. The limits count UTF-16 code
+  units (Kotlin's `String.length`) of the trimmed text, as the server
+  does: white space around a value does not count, an emoji counts two.
+  `NotSignedIn`, `NotConnected` as `profile()`.
+- `Account.save_profile(edits) -> OwnProfile`: checked again as
+  `check_profile` checks (any field error is `InvalidArgument` with nothing
+  sent; nothing to send answers the current profile with nothing sent),
+  then one `users.updateOwnBasicInfo` with only the fields that changed
+  (trimmed; an empty nickname or bio clears it). Its answer is applied to
+  the own record as the desktop applies it, the state is published
+  (`Me.name` may change) and the new profile is returned. The server takes
+  one save a minute: a second within the minute is `RateLimited` with its
+  wait. The server's `error-nickname-size-exceeded` and
+  `error-bio-size-exceeded` are `Refused { Other }`.
+- `Account.set_avatar(file)`: `FileToSend` as for `Room.send_file`, sent as
+  it is (no resizing). Refused before anything of the file is read, in this
+  order: `Refused { NotAllowed }` without `avatar.change`;
+  `InvalidArgument` for an empty or relative path, a path or name over
+  4 KiB; then, looked at on a blocking thread: not a regular file the app
+  can read `InvalidArgument`, size 0 `Refused { FileEmpty }`, over
+  `avatar.max_bytes` `Refused { FileTooLarge }`, a type other than png,
+  jpeg, gif or webp `Refused { FileTypeNotAllowed }` (`mime`, else the
+  name's extension). The file is then read, never past `max_bytes` (a file
+  that grew meanwhile is `FileTooLarge`), and sent as the `image` part of
+  `users.setAvatar`, in a task of its own. `Account.reset_avatar()`: the
+  default avatar (`users.resetAvatar` with the own id); `Refused
+  { NotAllowed }` without `avatar.change`. On success both raise
+  `AccountNotice::AvatarChanged` with the own user name and id (the
+  picture's address does not change: drop the cached picture), then answer
+  `Ok`; the stream's own event may follow.
+- The three writes go through the own-status queue (Own status, "How every
+  write behaves"): in order with the status writes, one on the server at a
+  time, each sent once and checked at its turn, never repeated or merged;
+  a cancelled caller does not stop one. `NotSignedIn`; `NotConnected`
+  while suspended, before the first load or without a client (nothing
+  sent); `CleartextNotAllowed`; then the rules above. A refusal of the
+  server is `Refused` and `RateLimited` passes with its wait: nothing was
+  done. `Network`, `Timeout`, `Server` and `Internal` mean the answer is
+  not known: nothing is applied here; say "may have been saved" and do not
+  send again by itself. A sign-out answers the running and the waiting
+  writes `NotSignedIn`; a request already sent still reaches the server,
+  an avatar not yet sent is not sent. No value of the profile, no path, file name or file
+  content reaches a log line or an error text.
+- For a host: a profile screen from `profile()` (call it again when the
+  screen opens: it is not pushed; `Me` carries the name), fields limited
+  by `max_chars`, read-only for `Locked` and `Cut`, errors from
+  `check_profile`, "Save" while `changes` and no error. New records and
+  enums: `OwnProfile`, `ProfileField`, `FieldState`, `OwnEmail`,
+  `AvatarRights`, `CredentialRights`, `CredentialFactor`, `ProfileEdits`,
+  `ProfileCheck`, `FieldError`; new calls `profile`, `check_profile`,
+  `save_profile`, `set_avatar`, `reset_avatar` on `Account`.
+
+#### Own password and e-mail
+
+The change of the own password and e-mail address: the desktop's account
+screen (`crates/rustket/src/screens/account.rs` `save_profile`,
+`account/profile.rs`, `account/two_factor.rs`) for a phone. The rules are the
+core's `rustket_core::profile` (`Allowed`, `valid_email`, `changes`,
+`factor`, `saved`, `PasswordPolicy`); the facade's part is
+`crates/rustket-ffi/src/account/credentials.rs`, records in `dto/own.rs`, the
+queue in `account/own.rs`.
+
+- `Account.password_policy() -> PasswordPolicy { rules }`: the server's
+  policy (`pw.getPolicy`), `PasswordRule` per rule: `MinLength { min }`,
+  `MaxLength { max }`, `MaxRepeating { max }` (no character more than `max`
+  times in a row), `Lowercase`, `Uppercase`, `Number`, `Special`; none when
+  the policy is off. Read once per sign-in and kept: a second call asks the
+  server nothing; a sign-out and a sign-in (also of another user) drop it,
+  and so does a change the server answers `Refused { PasswordRejected }`
+  (its policy may have changed: call it again); a failed read is not kept
+  (call it again). `NotSignedIn`; `NotConnected` while suspended or before
+  the first load.
+- `Account.check_password(new, confirm) -> PasswordCheck { policy_known,
+  unmet, mismatch, empty, too_long }`, synchronous: no request and no
+  waiting on the account; call it as the user types. `unmet` the rules of
+  the kept policy the password does not meet (`policy_known` false and none
+  before `password_policy` kept one), `mismatch` the confirmation differs,
+  `empty`, `too_long` over 1024 bytes of UTF-8. Neither text is kept,
+  copied beyond the check or logged.
+- `Account.request_profile_code()`: when `credentials.factor` is `Email`,
+  the server mails the user a code (`users.2fa.sendEmailCode` with the user
+  name, as the desktop asks it); a new call mails a new one. Any other
+  factor is `InvalidArgument` with nothing sent. The server mails codes only
+  to a verified address: a user with e-mail codes but no verified address
+  has the factor `Password`, so no code is asked that would never arrive.
+  `RateLimited` with its wait.
+- Two calls, one field each:
+  `Account.change_password(new_password, factor, proof) -> OwnProfile` and
+  `Account.change_email(address, factor, proof) -> OwnProfile`. A change
+  carries one field because the server saves a new address before it checks
+  a new password, with no way back: a request with both could change the
+  address and answer the password's refusal.
+  - `factor` is the `CredentialFactor` the host's prompt asked for, as
+    `profile().credentials.factor` named it when the prompt opened;
+    `proof` answers it: the current password for `Password` (sent only as
+    its SHA-256 in `x-2fa-code` with `x-2fa-method: password`), the code
+    for `Totp` and `Email` (trimmed). For `None` a proof is ignored and not
+    sent. The facade compares `factor` with the factor the change needs
+    now (the core's `factor`), at the call and again at its turn; when they
+    differ it answers `Refused { SecondFactorRequired }` with nothing sent.
+    So a current password never goes out as a code, whatever changed
+    meanwhile.
+  - Refused before anything is sent, in this order: `NotSignedIn`;
+    `NotConnected` (suspended, before the first load, without a client);
+    `CleartextNotAllowed`; `Refused { NotAllowed }` when the field's
+    `credentials` state is `Locked`; `InvalidArgument` for the field: a new
+    password that is empty, over 1024 bytes or misses a rule of the kept
+    policy (without a kept policy the server decides); an address (trimmed)
+    over 255 bytes, with a control character (U+0000 to U+001F, U+007F) or
+    a line or paragraph separator (U+2028, U+2029), not valid, or the
+    current one (compared trimmed, as the core compares it); then `Refused
+    { SecondFactorRequired }` for another factor than `factor`; then
+    `InvalidArgument` for a missing or empty proof or one over 1024 bytes.
+- Each change is one write of the own-write queue (Own status, "How every
+  write behaves"): checked when asked and again at its turn (a setting or
+  the own record may have changed meanwhile), in order with the status and
+  profile writes, one on the server at a time, sent as one
+  `users.updateOwnBasicInfo` with the one field and its factor, never
+  repeated by the facade (not after an error, a timeout, a reconnect or a
+  rate limit); a cancelled caller does not stop it. A sign-out, a removal or
+  the account's end answers a waiting change `NotSignedIn` (`AccountStopped`
+  at the end) and it is never sent. A running one is answered the same way
+  at once, and its request, sent already, still reaches the server (as a
+  running `save_profile`): for this call `NotSignedIn` means its outcome is
+  not known; whether it took effect shows at the next sign-in.
+- On success the answer is applied to the own record as a profile save's
+  (`profile::saved`), the state is published, and the new `OwnProfile` is
+  returned: a new address shows with `verified` false (the server mails a
+  link, and e-mail codes stop until it is verified: the factor turns
+  `Password`). The server signs the user's other sessions out after a
+  password change and keeps the token of the request that changed it: this
+  session stays signed in (seen on Rocket.Chat 8.9.1 over REST, `live.rs`
+  `live_password_change_keeps_this_session`); should a server end it, the
+  account's usual path for a dead token runs. Say before the user confirms
+  that other devices will be signed out.
+- Errors and what a host does:
+  - `TwoFactorInvalid`: a wrong code or current password for the factor
+    sent (the server names that method). Nothing changed: keep the prompt
+    and let the user type again. The server counts this refused call
+    against its limit (below), so the next try within the minute is
+    `RateLimited`: show its wait.
+  - `Unauthorized { TwoFactorAttemptsExceeded }`: too many wrong codes;
+    close the prompt.
+  - `Refused { SecondFactorRequired }`: the change needs another factor
+    than the one passed (the facade's check), or the server asked for
+    another one (its wrong-code answer names another method, or it
+    challenged a change sent without one): the user's factors or the
+    server's settings changed. Nothing changed. On a server answer the
+    facade has read the own record again before answering (a failure of
+    that read is ignored; it is given up after 10 seconds, `ME_READ_BOUND`,
+    since the answer and the own-write queue wait for it, and a late result
+    is never applied). Read `profile()` again and open the prompt for
+    the factor it names.
+  - `Refused { PasswordRejected }` (`change_password`): the server refused
+    the new password: `error-password-same-as-current`,
+    `error-password-in-history` or `error-password-policy-not-met`. The
+    kept policy is dropped: call `password_policy()` again and ask for
+    another password.
+  - `Refused { Other }` (`change_email`): the server refused the address
+    (in use, a domain it does not take).
+  - `RateLimited` with its wait: the server takes one
+    `users.updateOwnBasicInfo` a minute where its rate limiter is on (the
+    default; off on the dev server), refused calls included. A screen that
+    changes the password and the address makes two calls a minute apart:
+    send the second after the first has answered and its wait (if any) has
+    passed.
+  - `Network`, `Timeout`, `Server` and `Internal`: the answer is not known.
+    Nothing is applied here; say "may have been changed" and do not send
+    again by itself.
+- Secrets: the new password, the proof (plain or hashed), a code and the
+  typed address reach no snapshot, no state of the account, no config, no
+  error text, no `Debug` output and no log line at any level. No record
+  holds them: they are plain arguments of the two calls (a generated Kotlin
+  `data class` or Swift struct would print every field). The queued write
+  has no `Debug`. The password and the proof live in the queued write until
+  its one request is built and are dropped then (also when the write is
+  answered unsent); the request holds them until it ends, nothing keeps
+  them for a retry. A failure is logged by its kind only.
+- For a host: a password section and an e-mail section from
+  `profile().credentials` (hidden or read-only when `Locked`), the policy's
+  unmet rules under the field from `check_password` after
+  `password_policy()`, the second-factor prompt by `factor` (the current
+  password; an authenticator code; an e-mailed code, sent with
+  `request_profile_code` when the prompt opens, and "Resend"); pass that
+  `factor` with the proof. Disable the confirm button while a call runs: a
+  second call is queued and sent afterwards with the same proof (wrong after
+  a password change; "nothing to change" after an address change). Clear the
+  password and code fields when the call returns, whatever it answered, and
+  never keep them in a saved instance state. New records and enums:
+  `PasswordPolicy`, `PasswordRule`, `PasswordCheck`; new refusal kinds
+  `PasswordRejected` and `SecondFactorRequired` (a `when` over `Refusal`
+  needs both); new calls `password_policy`, `check_password`,
+  `request_profile_code`, `change_password`, `change_email` on `Account`.
+
 #### Refusals
 
 `FfiError::Refused { refusal }` (inside records `ErrorKind::Refused`): the
@@ -3031,7 +3414,7 @@ that would hide one. `Refusal`, with the sentence each wants:
 
 | Kind | When | Sentence |
 |---|---|---|
-| `NotAllowed` | a permission is missing or a server rule forbids it: `error-not-allowed`, `error-action-not-allowed`, `error-not-authorized`, `[error-unauthorized]`, an HTTP 403, an HTTP 401 that is not about the session | "You are not allowed to do this here." |
+| `NotAllowed` | a permission is missing or a server rule forbids it: `error-not-allowed`, `error-action-not-allowed`, `error-not-authorized`, `[error-unauthorized]`, an HTTP 403, an HTTP 401 that is not about the session; the own status: a status, custom status or text the server does not offer (checked first by the facade, then `error-status-not-allowed`); the own profile: `set_avatar`, `reset_avatar` without `Accounts_AllowUserAvatarChange` | "You are not allowed to do this here." |
 | `MessageLocked` | the edit time limit passed (`error-message-editing-blocked`); a delete past it is answered as `NotAllowed` (the server does not tell them apart) | "This message can no longer be changed." |
 | `RoomNotWritable` | the room does not take the user's messages: refused by the facade from the room's state (also when the user is not a member), or by the server (read-only, archived, muted, blocked; the server answers a send of a non-member with `error-not-allowed`, which is `NotAllowed`) | the header's `send` reason, else "You cannot write in this room." |
 | `CommandNotSent` | the text is a slash command (`send`, `retry_send`, `edit`) | none for a `send` without quotes: run it with `Room.run_command`; else "Commands cannot be sent as a message." (keep the text) |
@@ -3040,10 +3423,10 @@ that would hide one. `Refusal`, with the sentence each wants:
 | `Encrypted` | the message is end-to-end encrypted and this version does not edit it or give its link; `Room.search` in an encrypted room (the server cannot search it) | "Not available for encrypted messages." (for a search: "Messages of encrypted rooms cannot be searched.") |
 | `ThreadsOff` | threads are turned off on the server (`Threads_enabled`): `open_thread`, a reply, a thread page, `follow_thread`, `thread_list` | "Threads are turned off on this server." |
 | `UnknownEmoji` | `react` with a reaction that is neither a key of the message nor an emoji of the server | "This emoji is not available on this server." |
-| `FileTooLarge` | `download`: the file is larger than the `max_bytes` the host passed; `send_file`: larger than `FileUpload_MaxFileSize` (`error-file-too-large`) | "This file is too large." |
+| `FileTooLarge` | `download`: the file is larger than the `max_bytes` the host passed; `send_file`: larger than `FileUpload_MaxFileSize` (`error-file-too-large`); `set_avatar`: larger than `OwnProfile.avatar.max_bytes` | "This file is too large." |
 | `UploadsOff` | `send_file`, `retry_upload`: the server takes no files here (`FileUpload_Enabled`, or `FileUpload_Enabled_Direct` in a direct message; `RoomHeader.upload`) | "Files cannot be sent here." |
-| `FileEmpty` | `send_file`: the file is empty | "This file is empty." |
-| `FileTypeNotAllowed` | `send_file`: the server does not take files of this type (`error-invalid-file-type`) | "Files of this type cannot be sent here." |
+| `FileEmpty` | `send_file`, `set_avatar`: the file is empty | "This file is empty." |
+| `FileTypeNotAllowed` | `send_file`: the server does not take files of this type (`error-invalid-file-type`); `set_avatar`: not png, jpeg, gif or webp | "Files of this type cannot be sent here." |
 | `TooManyUploads` | `send_file`: the account has 50 uploads waiting, running or failed | "Too many files are waiting to be sent." |
 | `NameTaken` | `create_room`: a room of that name exists, possibly archived (`error-duplicate-channel-name`, `error-archived-duplicate-name`) | "This name is taken." |
 | `NameInvalid` | `create_room`: the server's name rules refuse the name (checked first by the facade, then `error-invalid-room-name`) | "This name cannot be used." |
@@ -3052,6 +3435,8 @@ that would hide one. `Refusal`, with the sentence each wants:
 | `LastOwner` | the room would be left without an owner: `Room.leave`, `/leave` through `Room.run_command` (the user is the room's last owner, `error-you-are-last-owner`); `Room.member_action` taking the owner role from the last owner or removing them (`error-remove-last-owner`, `error-you-are-last-owner`) | leaving: "You are the last owner of this room. Name another owner before leaving it."; a member action: "This member is the room's last owner. Name another owner first." |
 | `UnknownCommand` | `Room.run_command`: the server has no such command (not in `commands.list`, or its "The command provided does not exist (or is disabled).") | "There is no such command." (keep the text) |
 | `AppCommand` | `Room.run_command`: the command belongs to an app installed on the server (it may answer with a dialog this app cannot show yet) | "This command cannot be run in this app yet." (keep the text) |
+| `PasswordRejected` | `change_password`: the server refused the new password: the current one (`error-password-same-as-current`), one used before (`error-password-in-history`), or against its policy (`error-password-policy-not-met`); the kept policy is dropped | "This password cannot be used. Choose another one." |
+| `SecondFactorRequired` | `change_password`, `change_email`: the change needs another second factor than the one passed (checked before sending), or the server asked for another one than the one sent (the user's factors or the server's settings changed meanwhile): read `profile()` again and ask for its factor | "Confirm the change again." |
 | `Other` | any other refusal of the server (a code without a kind of its own); `open_target`: a user name nobody has | "The server refused this." |
 
 Where it applies: the errors of a send (`Delivery::Failed`), of an upload
@@ -4267,7 +4652,12 @@ encrypted with a key that never leaves the device.
   (`OfflineShared`) is a leaf lock, held only for the list's own short
   operations: nothing else is taken under it, and nothing under it awaits,
   logs, calls the host or drops a foreign object. A saved state is applied
-  to the workspace without it.
+  to the workspace without it. The copy of the own profile that
+  `Account.check_profile` reads (`AccountShared`'s `profile`) is a leaf lock
+  too: the actor replaces an `Arc` under it, the call clones the `Arc`, and
+  the old copy is dropped after the lock. The password policy that
+  `Account.check_password` reads (`AccountShared`'s `password_policy`) is
+  such a leaf lock as well.
   The core's `retry_keyring` follows the same rule (Secrets, Fallback).
 - **A login that succeeds is used or revoked.** A login superseded or
   cancelled while its request ran, a poll result that comes after its
@@ -4463,6 +4853,9 @@ request log, pushed stream events, killed sockets, a frozen reader):
 | `settings.rs` | A room's settings: what is offered and locked by role (owner, moderator, plain member, an administrator) and room (a channel, a private group, a direct message, a team's main room, a broadcast room, a default room, an archived room, a topic the facade shows cut), with nothing asked; each field alone and several together (the request's body, the answer only after the stream's room and, for the name and the type, the subscription; `settings` showing it; a type change keeping the handle); nothing sent for an unchanged field, a value the facade shows normalised, a locked field with its value, no field; a locked field that differs, archiving and deleting not offered, bad names and texts over the bounds refused with nothing asked; the dev server's refusals by code (`tests/fixtures/f11/`: name taken, name invalid, not allowed, not authorized, a room gone), a rate limit, a 500 without its text, an answer lost after the request (asked once), a connection never made (`NotConnected`, nothing sent); archive and unarchive (out of the room list and back, the handle going on); a delete ending every handle of the room once with `Gone` before its answer; the 5-second bound applying the change (also a delete) and a newer copy standing; the room's queue (a save behind a favourite, two archivings sharing one request, a delete behind them, a second save with nothing left to send); a Kotlin cancellation; a suspension and a sign-out |
 | `commands.rs` | `Room.run_command` (the input slice): a built-in command run as the desktop runs it (the list loaded once, `commands.run` with the name in lower case and without its slash, the parameters trimmed, the room, a fresh 17-character trigger id; the call answering only after the server, held behind the gate), on a thread's handle with `tmid`; every refusal with nothing sent (not a command, over 1 MiB, over the server's limit, unknown, an app's, without the permission, a 300-byte name, a read-only and an encrypted room, `detach`; an encrypted room whose server allows unencrypted messages and a room known only by its subscription, both `EncryptionRequired`; a room encrypted while the call waits for the list, `EncryptionRequired` at its turn; a thread's handle after threads were turned off, `Refused { ThreadsOff }`); the list loaded on demand, an empty list and a failed load as the call's error and tried again at once, a suggestion's load waited for; the server's refusals by code with no server text and no parameter in an error or a log line; a Kotlin cancellation that does not stop the command; two calls on one room in turn while another room's runs; a sign-out (`NotSignedIn` for a running, a queued and a list-waiting call) and a suspension (`NotConnected` for the queued call, the running one answered as usual) |
 | `suggest.rs` | `Room.suggest` and `apply_suggestion` (the input slice): each trigger at a cursor in UTF-16 units with non-ASCII text before it and inside a surrogate pair; `/` only at the text's start; the local answer with nothing loaded (`pending`, one load for many calls) and after the load (the core's ranking, `@all`/`@here` by the room's rule, real names); `ask_server` merging the server's users and rooms without duplicates, cut to ten; a cancelled call (its query dropped, the load still kept); a failed members load tried again after the 15-second pause, an empty list kept five minutes; a call parked for one room's members not answered by another room's load; at most 64 rooms' members kept; the commands by permission, their retry pause and their i18n keys apart (`hint_key`, `subtitle_key`); emoji with the server's own first; a long room name that takes none of the ten places; nothing where the composer may not send; a direct message's members by its type; a thread suggesting for its room; the bounds; a sign-out (waiting calls `NotSignedIn`, a load in flight dropped, nothing kept for the next login) and a suspension (`NotConnected`, a query in flight dropped); no text in a log line or `Debug` |
+| `own_status.rs` | The own status (`Me`'s status fields, `status_options`, the four writes) on the mock: the text, a future and a past expiry and a cut text in `Me`; the options by the invisible and text settings and the custom statuses (an over-long id left out); refusals before sending (a status, custom status or text not offered; a time not in the future, an offset or time out of range; a clear time on a server before 8.6: `Unsupported`); each request's body (a preset with an empty text, a custom status, a text alone, `expiresAt` for 30 minutes, a time, "Today" at two offsets, `Current`, "Keep this status"); a cut text sent back with nothing sent; the state published before the answer; a 500, a cut connection, a refusal and a rate limit applying nothing; `error-status-not-allowed`; nothing sent while suspended or before the first load; a waiting write checked at its turn (a suspension while the first runs: the first `Ok`, the second `NotConnected`); three writes in order behind a held answer; a Kotlin cancellation; the recent texts; a sign-out answering the running and the waiting write; no status text, custom name or server text in an error text or a log line. The lib tests of `dto/own.rs` and `dto/account.rs` add the bounds of the custom statuses and the recent texts and no text in the `Debug` of `Me` and `StatusOptions`; `live.rs` `live_own_status_round_trip` sets alice's status, text and 30-minute expiry on the dev server and sets them back (a guard restores them over REST when the test fails; a rate-limited write or restore waits as the server says, at most 61 s, and is sent once more) |
+| `own_profile.rs` | The own profile and avatar on the mock: `profile()` from the own record and the settings (labels, a bio's breaks, the size limit, locked fields, no password, two-factor off, an over-long address left out); a cut nickname and bio shown bounded and never sent back, a change of them `Locked`; `check_profile`'s errors per field and `changes`; a save sending only the changed fields, trimmed, once; no request without changes; the state published before the answer (20 rounds); a rate limit with its wait, a 500 and a refusal applying nothing; the avatar file's checks before it is read (size, empty, a directory, a relative path, size before type) and its types; the multipart part and `AvatarChanged`; `reset_avatar`'s body; both refused without the setting; the profile's writes behind a held status write; nothing sent while suspended, `NotSignedIn` after a sign-out; no value, path or file name in an error text or a log line. The lib tests add the bounded read (`account::profile`) and no value in the `Debug` of `OwnProfile` and `ProfileEdits` (`dto::own`); `live.rs` `live_profile_save_and_restore` (a unique nickname saved and the old one saved back; a guard restores it over REST when the test fails) and `live_avatar_set_and_reset` (a small PNG, then the default; skipped when alice has a custom avatar; a guard resets it when the test fails); a rate-limited write or restore waits as the server says, at most 61 s, and is sent once more |
+| `own_credentials.rs` | The change of the own password and e-mail (`change_password`, `change_email`) on the mock: each factor's one request, body and `x-2fa-*` headers byte for byte (the password as its SHA-256, codes trimmed, nothing for two-factor off); the plain current password in no byte the mock got; a wrong code for the method sent `TwoFactorInvalid` with nothing applied and the next try a new change, too many `TwoFactorAttemptsExceeded`; the server asking for another method (a wrong-code answer naming it, a challenge) `SecondFactorRequired` with the own record read again first; a factor other than the host's refused with nothing sent, at the call and at the turn; the policy read once per sign-in, a failed read not kept, dropped at a sign-out, another user's sign-in and a `PasswordRejected`, `check_password`'s rules, mismatch, empty and too long (1024 and 1025 bytes); the server's password refusals `PasswordRejected`; a 500, a broken answer and a rate limit each one request; a queued change refused at its turn after its field was locked; a sign-out answering a waiting change (never sent) and a running one; a cancelled caller's change sent and applied; locked fields; the state published before the answer (20 rounds); every check refusing with nothing sent (the address at 255 and 256 bytes, control characters and separators; the password and the proof at 1024 and 1025 bytes, the bounds sent); the e-mailed code only for `Email`, not for e-mail codes without a verified address; no secret in an error text, a `Debug` output, the state or a log line at trace (codes as sent, failing answers that echo the address and the password). `live.rs` `live_password_change_keeps_this_session` (a throwaway user that `admin` creates and deletes) |
 | `mock_rc_session.rs` | The mock against a real `rocketchat` session |
 | `log_sink.rs` | `set_log_sink` under the real global dispatcher |
 
@@ -5335,6 +5728,14 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
 
 ## Open items and unverified points
 
+- Own password and e-mail: when the user's authenticator or e-mailed codes
+  were switched off on another device and this device's own record is
+  stale, the server answers "wrong code" for the method sent, and the
+  facade answers `TwoFactorInvalid` until the own record is updated (a host
+  can offer "try again later"; nothing is at risk: only what the user typed
+  for that prompt was sent). On a server whose own record carries no
+  `isOAuthUser` and that refuses e-mailed codes to OAuth users, the factor
+  is the password.
 - Offline cache: the iOS app must exclude `<data_dir>/offline` from backups
   (`isExcludedFromBackup`) before it signs in an account; today it signs in
   none, so nothing is saved there yet. Not measured: the cost of a write per

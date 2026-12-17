@@ -293,7 +293,65 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   (`AppCore` over the REST stub: the form saved on the room's handle and closed after `Ok`, Back
   with unsaved edits, its edits in the saved state and back after a process death with nothing
   sent, archive on the room's handle, a delete closing the room quietly after `Ok` and after an
-  outcome not known when the room ends a moment later, and a later end said when it did not).
+  outcome not known when the room ends a moment later, and a later end said when it did not),
+  `StatusRulesTest` (the own status's rules: Offline called "Invisible", the default of "Clear
+  after" for a status pick and a text change, a preset with the device's UTC offset east and
+  west, with minutes and under daylight saving, a custom time only in the future, when a text
+  can be sent, the field's limit in UTF-16 units without splitting a pair, "Clears …" today and
+  on another day, each outcome's sentence and the unknown answer, no text in a `toString`, the
+  sheet over its account screen, the own avatar's address named by its notice), `OwnStatusTest`
+  (the status sheet's model over a fake facade: only what the options offer, one write at a
+  time and each sent once, each refusal's sentence with the typed text kept, the unknown answer
+  keeping the choice and nothing sent again after a state change or a reopening, the options
+  read again after an answer and on a state change, its line cleared by a later read, writes
+  waiting for the connection with the text kept, the picker's today on the wall clock,
+  `can_send` false, the cut text cleared but
+  not edited, a text set closing the sheet with the expiry kept, "Keep this status", a preset's
+  offset and a past time refused before any call, a call going on when the sheet closes and
+  its failure said, a recent text, the own avatar dropped by its `AvatarChanged`, a burst of
+  keystrokes taken whole and in order, "Invisible" in the own header only when chosen and
+  shown offline, the chosen presence kept after the sheet closes),
+  `AppSettingsTest` (the theme mode against a dark and a light system, each language's tag and
+  none for "System", the device's clock followed and the others ignoring it; the model: a change
+  shown at once and written once, in order, nothing written for a change to what is shown, a
+  change before the core's start written once it has, a burst during a write writing the last),
+  `AppSettingsCoreTest` (`AppCore` over a real `Rustket`: the settings read before the start, a
+  change made before it in the core once it has and in the next process's first value, a change
+  after it), `ProfileRulesTest` (the profile's rules: only touched and changed fields as edits,
+  Save exactly without errors, with changes and nothing sending, each field error's and
+  outcome's sentence, the rate limit's wait, when leaving asks, the inputs' limits in UTF-16
+  units, no value in a `toString`, an avatar's copy of an earlier process swept at the start),
+  `ProfileModelTest` (the profile screen's model over a fake facade: locked and cut fields take
+  nothing, the check on every change, one write at a time across save and the avatar writes,
+  each refusal's sentence with the edits kept, the unknown answer kept and nothing sent again,
+  nothing sent by a reopened or restored model, a profile changed underneath, a picture over
+  the limit refused before any call, the copy deleted after each answer, `avatar.change`,
+  `NotSignedIn` and `NotConnected`, writes waiting for the connection with the edits kept, an
+  unknown answer's line cleared by a later read, "Discard them?" and a failure after leaving
+  posted, a burst of keystrokes taken whole and in order),
+  `ProfileCoreTest` and `StatusCoreTest` (`AppCore`'s own wiring of the profile screen and the
+  status sheet over a real `Rustket` with fake facade calls: the avatar's copies under
+  `outgoing/avatar-*` and their sweep, the reads on a state change, the models closed with their
+  screens and not by a late pass, a chosen time judged on the wall clock, writes following the
+  account's connection), `CredentialRulesTest` (the password and e-mail sheet's rules: each factor's prompt,
+  the proof sent, the policy's rules marked by the facade's check and absent while it is not
+  known, the check's errors at their fields, Submit exactly as decided, each outcome, the
+  snackbars, a locked section, no secret in a `toString`, each field's kind (only passwords secure,
+  a code a plain field with a one-time-code hint), keyboard and bound, the proof's byte limit, the
+  button's reason line, the sheet's source keeping nothing in a saved state, also through a
+  composable of another file, and being a secure window), `CredentialModelTest` (its model over a fake facade and
+  the real profile model: no code asked without a tap and one per tap, the check per change, one
+  change per tap with the shown factor, one call at a time with the profile's writes, each
+  outcome, another factor read again, the unknown answer sending nothing again, closing not
+  stopping a change, a restored model empty, the new password sent as typed, a factor change
+  emptying the proof, an earlier visit's read ignored, a failed re-read holding the change back,
+  the bounds and their cut, a keystroke of the old prompt refused after a factor change, the
+  screen's failed read said with "Retry", no secret in a state, a log line or a snackbar),
+  `CredentialCoreTest` (`AppCore`'s wiring: the sheet only over its profile screen and closed with
+  it while a change goes on and is said, with its account too, a late pass of the navigation not
+  closing what the screen or the sheet opened since, a navigation change during a pass handled
+  again, a sign-out and an account switch closing it, nothing of it in the saved navigation or a
+  new core).
 - `LiveFlowTest` walks the app's path through `AccountFlows` and `RoomFlows` against the dev
   server: alice signs in, a private room made over REST appears, a message is sent and one from
   bob arrives, older pages, read, `use {}`/`detach()`, `onClosed`, suspend and resume, sign-out,
@@ -313,7 +371,10 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   self-signed server on 127.0.0.1 run by the test (`assets/tls-test-server.p12`, which the
   platform verifier must reject: this proves the JNI path works offline; `TlsHandshakeLoopTest`
   repeats it many times and from several threads with the app's debug-level log sink), and
-  `serverInfo` against a live server only when one is given:
+  `serverInfo` against a live server only when one is given, and with the dev server
+  (`AppSettingsLiveTest`: alice signed in if she is not, the settings screen switched to Dark and
+  to Russian, the activity made again in Russian and dark, the room list's top bar in Russian,
+  everything put back):
 
   ```sh
   ./gradlew connectedDebugAndroidTest
@@ -1170,9 +1231,47 @@ held on the device matched (the list then appears only with that answer).
   activity's saved state; the core's draft follows the field (`Room.set_draft`, the room list's
   draft mark) when typing pauses (half a second), when the room is hidden or left and at once when
   the field empties, and fills an empty field when the room opens. The account screen shows the
-  server's version (`AccountInfo.server_version`) and the rule for marking rooms read
-  (`mark_read_on_open`, shared by every account and the desktop) and a link to the privacy policy
-  (opened through the safe path). The accent is the brand blue, a shade darker so that it reads as text (`#1366E8`; `#ADC6FF`
+  user (the own avatar with its presence dot, name, `@username`, the status and its text,
+  "Clears …"; the room list's top bar shows the same avatar), "Edit profile" (below), "Settings" (below) and "Set a status", which opens the
+  status sheet (`ui/StatusSheet`, `app/OwnStatus`: `StatusRules`, `OwnStatusModel`; docs/mobile.md,
+  "Own status"): the presences and custom statuses the facade offers, the text with the recent
+  ones, "Clear after" where the server clears statuses, "Keep this status" while there is an
+  expiry; one write at a time, each a tap of the user, never repeated by the app, and an answer
+  not known kept on screen as "may have been set" (the sheet stays open after a status pick and
+  closes after a text was set; it lives in memory only, a process death brings it back closed);
+  then the server's version (`AccountInfo.server_version`), the connection, sign-out and removing
+  the workspace. "Edit profile" opens the own profile (`ui/ProfileScreen`, `app/Profile`:
+  `ProfileRules`, `ProfileModel`; docs/mobile.md, "Own profile"), a screen over the account
+  screen (`NavState.profile`, saved over a process death without the edits, which live in memory
+  only): the avatar with "Choose a picture" (the system's photo picker; the picture is copied
+  into `outgoing/avatar-<random>` never past `avatar.max_bytes`, sent as picked, and its copy
+  deleted when the call answered, or at the next start after a process death) and "Use default";
+  name, nickname and bio as the facade gives them (an input, disabled when locked, read-only when
+  cut), the facade's `check_profile` under each field as the user types; the user name and the
+  e-mail shown; Save (one `save_profile` with the touched fields) and Discard; Back with changes
+  asks first. One write at a time, never repeated by the app; an answer after leaving is a
+  snackbar. The app's settings (`ui/AppSettingsScreen`, `app/AppSettings`: `ThemeRules`,
+  `LanguageRules`, `ClockRules`, `AppSettingsModel`; docs/mobile.md, "App settings") are one
+  screen over the account screen (`NavState.appSettings`, saved over a process death; Back
+  returns to the account screen), shared by every account: Appearance (mode, language, time
+  format), the room list's choices (the view sheet's, one composable `RoomListChoices` in both
+  places), the rule for marking rooms read (`mark_read_on_open`, shared by every account and the
+  desktop), and About (the privacy policy, opened through the safe path, the third-party
+  notices, the diagnostics in debug builds, the build line). Theme, language and clock live only
+  in the core's config: `AppCore` reads `app_settings()` once at application start, before
+  `start` has answered, and keeps them in one flow; a change shows at once and is written with
+  `set_app_settings` once the core has started (a change made before is written then). The theme
+  follows `ThemeRules.dark` (mode against the system's), with the system bars' icons and the
+  window's background set to match (`MainActivity.applyLook`, again on a change). A language
+  other than "System" is put over the system's in `MainActivity.attachBaseContext` (the
+  activity's configuration, so strings, plurals, the text resolver and the date formats follow);
+  a change makes the activity again (`recreate`, the navigation is the core's); no
+  `AppCompatDelegate` locales and no per-app language page of the system (a second store), and
+  app bundles keep every language (`bundle.language.enableSplit = false`). The clock is one
+  `CompositionLocal`, `LocalIs24` (`ui/Theme.kt`, `ProvideClock`): `ClockRules.is24` of the
+  setting and the device's switch, which is watched while the app runs; every time on screen
+  takes it (the room's and the list's formats, the user card's local time, the login code's
+  expiry, the invite link's date, the status sheet's time picker). The accent is the brand blue, a shade darker so that it reads as text (`#1366E8`; `#ADC6FF`
   on `#002E69` in the dark scheme). A room archived while open stays
   on screen with its composer's line.
 - Saved data (`docs/mobile.md`, Offline cache): the facade shows the room list and a room's

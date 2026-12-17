@@ -227,6 +227,7 @@ crates/rocketchat/src/rest/livechat.rs: RestClient::livechat_department_autocomp
 crates/rocketchat/src/rest/livechat.rs: RestClient::canned_responses_all  GAP  canned-responses.get: CannedResponse (see [types]) read whole, with its createdBy UserRef
 crates/rocketchat/src/rest/livechat.rs: RestClient::canned_responses  GAP  canned-responses: as canned_responses_all, one page; no caller yet
 crates/rocketchat/src/rest/livechat.rs: RestClient::canned_response  GAP  canned-responses/:_id: one CannedResponse read whole; no caller yet
+crates/rocketchat/src/rest/users.rs: RestClient::update_own_basic_info  SELF  users.updateOwnBasicInfo: the user's own record, read as User (its Deserialize is the USER gate)
 
 [rest-value]
 crates/rocketchat/src/rest/admin/ee.rs: RestClient::engagement_dashboard  GAP  engagement-dashboard/*: counts and, for the channel lists, room names members set; read whole into a Value; no caller yet
@@ -248,6 +249,7 @@ crates/rocketchat/src/rest/teams.rs: leave_body  SELF  a request body built from
 crates/rocketchat/src/rest/teams.rs: remove_member_body  SELF  a request body built from the caller's arguments; no server data
 crates/rocketchat/src/rest/users.rs: delete_own_account_body  SELF  the user's own account-deletion body (password digest); no server data
 crates/rocketchat/src/rest/users.rs: set_status_body  SELF  the user's own status body; no server data
+crates/rocketchat/src/rest/users.rs: RestClient::password_policy  ADMIN  pw.getPolicy: the password policy administrators set
 
 [rest-drop]
 crates/rocketchat/src/rest/admin/ee.rs: RestClient::sessions_logout  1  ADMIN  sessions/logout (EE, administrators): answers the session id
@@ -284,9 +286,6 @@ crates/rustket-core/src/room_admin.rs: invite_users  1  GAP  channels.invite / g
 crates/rustket-core/src/room_admin.rs: find_or_create_invite  1  SERVER  findOrCreateInvite: the invite's id, URL, counts and dates the server makes
 crates/rustket/src/app/components.rs: App::idle_presence  1  SERVER  the DDP method UserPresence:away / :online (Session::call): its answer, a flag or nothing, is dropped; only an error is logged
 crates/rustket/src/omnichannel/glue.rs: AgentSignOut::revoke  1  SERVER  the DDP method logout (Session::call): it answers nothing; only whether it failed is kept
-crates/rustket/src/screens/account/api.rs: password_policy  1  ADMIN  pw.getPolicy: the password policy administrators set
-crates/rustket/src/screens/account/api.rs: update_own_basic_info  1  SELF  users.updateOwnBasicInfo: the user's own record, read as User (its Deserialize is the USER gate)
-crates/rustket/src/screens/account/api.rs: username_available  1  SERVER  users.checkUsernameAvailability: one boolean
 crates/rustket/src/screens/account/api.rs: totp_enable  2  SELF  users.enableTotp / 2fa:enable: the user's own TOTP secret and URL
 crates/rustket/src/screens/account/api.rs: totp_validate  2  SELF  users.validateTotp / 2fa:validateTempToken: the user's own backup codes
 crates/rustket/src/screens/account/api.rs: totp_disable  2  SERVER  users.disableTotp / 2fa:disable: one boolean

@@ -4,7 +4,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.sokolcloud.rustket.R
 import io.github.sokolcloud.rustket.app.NameMode
@@ -45,52 +46,62 @@ fun PrefsSheet(prefs: RoomListPrefs, onChange: (RoomListPrefs) -> Unit, onDismis
                 .navigationBarsPadding()
                 .padding(bottom = 16.dp),
         ) {
-            Heading(str(R.string.mobile_rooms_view_title))
-            SwitchLine(str(R.string.settings_group_by_type), prefs.groupByType) {
-                onChange(prefs.copy(groupByType = it))
-            }
-            SwitchLine(str(R.string.settings_unread_on_top), prefs.unreadOnTop) {
-                onChange(prefs.copy(unreadOnTop = it))
-            }
-            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-            Heading(str(R.string.sidebar_menu_sort))
-            Column(Modifier.selectableGroup()) {
-                for (sort in RoomSort.entries) {
-                    RadioLine(tr(PrefsRules.sortText(sort)), prefs.sort == sort) {
-                        onChange(PrefsRules.withSort(prefs, sort))
-                    }
-                }
-            }
-            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-            Heading(str(R.string.settings_names))
-            val mode = PrefsRules.nameMode(prefs.realNames)
-            Column(Modifier.selectableGroup()) {
-                for (m in NameMode.entries) {
-                    RadioLine(tr(PrefsRules.nameText(m)), mode == m) { onChange(PrefsRules.withNames(prefs, m)) }
-                }
-            }
+            ChoiceHeading(str(R.string.mobile_rooms_view_title))
+            RoomListChoices(prefs, onChange)
         }
     }
 }
 
+/**
+ * The room list's choices (grouping, unread on top, sorting, "Show users as"), in the view sheet
+ * and on the app's settings screen; [inset]: the rows' side padding.
+ */
 @Composable
-private fun Heading(text: String) {
+fun RoomListChoices(prefs: RoomListPrefs, onChange: (RoomListPrefs) -> Unit, inset: Dp = 24.dp) {
+    SwitchLine(str(R.string.settings_group_by_type), prefs.groupByType, inset) {
+        onChange(prefs.copy(groupByType = it))
+    }
+    SwitchLine(str(R.string.settings_unread_on_top), prefs.unreadOnTop, inset) {
+        onChange(prefs.copy(unreadOnTop = it))
+    }
+    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+    ChoiceHeading(str(R.string.sidebar_menu_sort), inset)
+    Column(Modifier.selectableGroup()) {
+        for (sort in RoomSort.entries) {
+            RadioLine(tr(PrefsRules.sortText(sort)), prefs.sort == sort, inset) {
+                onChange(PrefsRules.withSort(prefs, sort))
+            }
+        }
+    }
+    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+    ChoiceHeading(str(R.string.settings_names), inset)
+    val mode = PrefsRules.nameMode(prefs.realNames)
+    Column(Modifier.selectableGroup()) {
+        for (m in NameMode.entries) {
+            RadioLine(tr(PrefsRules.nameText(m)), mode == m, inset) { onChange(PrefsRules.withNames(prefs, m)) }
+        }
+    }
+}
+
+/** A group's heading, marked as a heading for screen readers. */
+@Composable
+fun ChoiceHeading(text: String, inset: Dp = 24.dp) {
     Text(
         text,
         style = MaterialTheme.typography.titleSmall,
         color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp).semantics { heading() },
+        modifier = Modifier.padding(horizontal = inset, vertical = 8.dp).semantics { heading() },
     )
 }
 
 @Composable
-private fun SwitchLine(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+private fun SwitchLine(label: String, checked: Boolean, inset: Dp, onChange: (Boolean) -> Unit) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
             .toggleable(value = checked, role = Role.Switch, onValueChange = onChange)
-            .padding(horizontal = 24.dp, vertical = 12.dp),
+            .padding(horizontal = inset, vertical = 12.dp),
     ) {
         Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
         Spacer(Modifier.width(16.dp))
@@ -98,18 +109,19 @@ private fun SwitchLine(label: String, checked: Boolean, onChange: (Boolean) -> U
     }
 }
 
+/** One option of a group (put the group in a `selectableGroup`): announced as a radio button, selected or not; at least 48 dp. */
 @Composable
-private fun RadioLine(label: String, selected: Boolean, onSelect: () -> Unit) {
+fun RadioLine(label: String, selected: Boolean, inset: Dp = 24.dp, onSelect: () -> Unit) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
             .selectable(selected = selected, role = Role.RadioButton, onClick = onSelect)
-            .padding(horizontal = 24.dp)
-            .height(48.dp),
+            .padding(horizontal = inset)
+            .heightIn(min = 48.dp),
     ) {
         RadioButton(selected = selected, onClick = null)
         Spacer(Modifier.width(16.dp))
-        Text(label, style = MaterialTheme.typography.bodyLarge)
+        Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(vertical = 12.dp))
     }
 }

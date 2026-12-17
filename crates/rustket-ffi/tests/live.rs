@@ -3550,3 +3550,381 @@ fn live_sign_out_deletes_saved_data() {
     assert_eq!(logout(&alice), Ok(()));
     assert!(!dir.exists(), "the saved data outlived the sign-out");
 }
+
+/// Proves the own status against the real server: Away with a unique text
+/// that clears after 30 minutes, through `set_status` and then
+/// `set_status_text` with `Current`, shown by `Me` and held by the server;
+/// then alice's status, text and expiry are set back as they were (over
+/// REST by the guard when the test fails). Four `users.setStatus` calls,
+/// and the server takes five a minute from one address: a rate-limited
+/// write or restore waits as the server says (at most 61 s) and is sent
+/// once more.
+#[test]
+fn live_own_status_round_trip() {
+    /// One status write; rate-limited (`users.setStatus` takes five calls a
+    /// minute from one address), it waits as the server says, as a host
+    /// would, and is sent once more.
+    fn status_write<F, Fut>(what: &str, write: F) -> Result<(), rustket_ffi::FfiError>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<(), rustket_ffi::FfiError>> + Send + 'static,
+    {
+        match call(what, write()) {
+            Err(rustket_ffi::FfiError::RateLimited { retry_after_ms }) => {
+                std::thread::sleep(rate_limit_wait(retry_after_ms.map(Duration::from_millis)));
+                call(what, write())
+            }
+            other => other,
+        }
+    }
+
+    use rustket_ffi::{ClearAfter, PresenceStatus, StatusClear};
+
+    let Some(server) = server() else { return };
+    let mut before = StatusRestore::read(&server, "alice");
+    let device = Device::new(&server, "live-own-status");
+    let (account, rec) = device.signed_in("alice");
+    let options = {
+        let a = account.clone();
+        call("status_options", async move { a.status_options().await }).unwrap()
+    };
+    assert!(options.can_send && options.clear_after && options.text_allowed);
+    let text = unique("status");
+    let started = chrono::Utc::now().timestamp_millis();
+    let clear = StatusClear::After {
+        after: ClearAfter::Min30,
+        utc_offset_min: 0,
+    };
+    let a = account.clone();
+    assert_eq!(
+        status_write("set_status", || {
+            let a = a.clone();
+            async move { a.set_status(PresenceStatus::Away, clear).await }
+        }),
+        Ok(())
+    );
+    let a = account.clone();
+    assert_eq!(
+        status_write("set_status_text", || {
+            let (a, t) = (a.clone(), text.clone());
+            async move { a.set_status_text(t, StatusClear::Current).await }
+        }),
+        Ok(())
+    );
+    let me = account.state().me.unwrap();
+    assert_eq!(me.status, PresenceStatus::Away);
+    assert_eq!(me.status_text.as_deref(), Some(text.as_str()));
+    let at = me.status_expires_at_ms.expect("an expiry");
+    let ended = chrono::Utc::now().timestamp_millis();
+    assert!(
+        (started + 1_799_000..=ended + 1_800_000).contains(&at),
+        "{at}"
+    );
+    // The server holds it, and its stream's echo leaves `Me` as it is.
+    let rest = Rest::login(&server, "alice");
+    let held = block("me", rest.0.me()).unwrap();
+    assert_eq!(
+        held.status_default,
+        Some(rocketchat::models::UserStatus::Away)
+    );
+    assert_eq!(held.status_text.as_deref(), Some(text.as_str()));
+    assert_eq!(
+        held.status_expires_at.map(|e| e.timestamp_millis()),
+        Some(at)
+    );
+    wait_state(&rec, "Me with the status", |s| {
+        s.me.as_ref().is_some_and(|m| {
+            m.status == PresenceStatus::Away
+                && m.status_text.as_deref() == Some(text.as_str())
+                && m.status_expires_at_ms == Some(at)
+        })
+    });
+
+    // Back as it was, through the facade.
+    let clear = before
+        .future_expiry()
+        .map_or(StatusClear::Never, |e| StatusClear::At {
+            at_ms: e.timestamp_millis(),
+        });
+    let (a, status) = (account.clone(), PresenceStatus::from(before.status));
+    assert_eq!(
+        status_write("set_status", || {
+            let a = a.clone();
+            async move { a.set_status(status, clear).await }
+        }),
+        Ok(())
+    );
+    let (a, t) = (account.clone(), before.text.clone());
+    assert_eq!(
+        status_write("set_status_text", || {
+            let (a, t) = (a.clone(), t.clone());
+            async move { a.set_status_text(t, StatusClear::Current).await }
+        }),
+        Ok(())
+    );
+    let held = block("me", rest.0.me()).unwrap();
+    assert_eq!(held.status_default, Some(before.status));
+    assert_eq!(held.status_text.unwrap_or_default(), before.text.trim());
+    assert_eq!(
+        held.status_expires_at.map(|e| e.timestamp_millis()),
+        before.future_expiry().map(|e| e.timestamp_millis())
+    );
+    before.restored = true;
+    assert_eq!(logout(&account), Ok(()));
+}
+
+/// One own write through the facade; rate-limited (the server takes one
+/// profile save a minute), it waits as the server says, as a host would, and
+/// is sent once more.
+fn own_write<T, F, Fut>(what: &str, write: F) -> Result<T, FfiError>
+where
+    T: Send + 'static,
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T, FfiError>> + Send + 'static,
+{
+    match call(what, write()) {
+        Err(FfiError::RateLimited { retry_after_ms }) => {
+            std::thread::sleep(rate_limit_wait(retry_after_ms.map(Duration::from_millis)));
+            call(what, write())
+        }
+        other => other,
+    }
+}
+
+/// Proves the own profile against the real server: `profile()` shows
+/// alice's record, a unique nickname is saved (the answer and the server
+/// hold it), then the nickname she had is saved back through the facade
+/// (over REST by the guard when the test fails). Two
+/// `users.updateOwnBasicInfo` calls, and the server takes one a minute per
+/// client address and route: the second, and the first of a run right after another, wait as
+/// the server says (at most 61 s) and are sent once more. The dev server's
+/// rate limiter is off (`API_Enable_Rate_Limiter`), so there they pass at
+/// once.
+#[test]
+fn live_profile_save_and_restore() {
+    use rustket_ffi::{FieldState, ProfileEdits};
+
+    let nickname = |n: &str| ProfileEdits {
+        nickname: Some(n.to_owned()),
+        ..ProfileEdits::default()
+    };
+    let Some(server) = server() else { return };
+    let mut before = NicknameRestore::read(&server, "alice");
+    let device = Device::new(&server, "live-own-profile");
+    let (account, _rec) = device.signed_in("alice");
+    let a = account.clone();
+    let profile = call("profile", async move { a.profile().await }).unwrap();
+    assert!(profile.can_send);
+    assert_eq!(profile.username.as_deref(), Some("alice"));
+    assert!(profile.email.is_some());
+    if profile.nickname.state != FieldState::Editable {
+        eprintln!("skipped: alice's nickname cannot be changed from here");
+        before.restored = true;
+        return;
+    }
+    // What it shows, passed back, is no change.
+    let shown = account
+        .check_profile(nickname(&profile.nickname.value))
+        .unwrap();
+    assert!(!shown.changes);
+
+    let nick = unique("nick");
+    let a = account.clone();
+    let saved = own_write("save_profile", || {
+        let (a, e) = (a.clone(), nickname(&nick));
+        async move { a.save_profile(e).await }
+    })
+    .unwrap();
+    assert_eq!(saved.nickname.value, nick);
+    let rest = Rest::login(&server, "alice");
+    let held = block("me", rest.0.me()).unwrap();
+    assert_eq!(held.nickname.as_deref(), Some(nick.as_str()));
+    assert!(!account.check_profile(nickname(&nick)).unwrap().changes);
+
+    // Back as it was, through the facade.
+    let a = account.clone();
+    let back = own_write("save_profile", || {
+        let (a, e) = (a.clone(), nickname(&before.nickname));
+        async move { a.save_profile(e).await }
+    })
+    .unwrap();
+    assert_eq!(back.nickname.value, profile.nickname.value);
+    let held = block("me", rest.0.me()).unwrap();
+    assert_eq!(
+        held.nickname.unwrap_or_default().trim(),
+        before.nickname.trim()
+    );
+    before.restored = true;
+    assert_eq!(logout(&account), Ok(()));
+}
+
+/// Proves the own avatar against the real server: a small PNG through
+/// `set_avatar` (the facade raises `AvatarChanged` for alice, the server
+/// then has a custom avatar), then the default through `reset_avatar` (the
+/// guard resets it over REST when the test fails). Skipped, with a printed
+/// line, when alice has a custom avatar already: it could not be put back.
+#[test]
+fn live_avatar_set_and_reset() {
+    let Some(server) = server() else { return };
+    let Some(mut guard) = AvatarRestore::read(&server, "alice") else {
+        return;
+    };
+    let device = Device::new(&server, "live-own-avatar");
+    let (account, rec) = device.signed_in("alice");
+    let a = account.clone();
+    let profile = call("profile", async move { a.profile().await }).unwrap();
+    assert!(profile.avatar.change);
+    assert!(profile.avatar.max_bytes >= PNG.len() as u64);
+    let path = std::env::temp_dir().join(format!("{}.png", unique("avatar")));
+    std::fs::write(&path, PNG).unwrap();
+    let file = rustket_ffi::FileToSend {
+        path: path.to_string_lossy().into_owned(),
+        name: "avatar.png".into(),
+        mime: Some("image/png".into()),
+    };
+    let a = account.clone();
+    let set = own_write("set_avatar", || {
+        let (a, f) = (a.clone(), file.clone());
+        async move { a.set_avatar(f).await }
+    });
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(set, Ok(()));
+    wait_seen(&rec, "AvatarChanged for alice", |s| {
+        s.notices
+            .iter()
+            .find(|n| {
+                matches!(n, AccountNotice::AvatarChanged { username, .. }
+                    if username.as_deref() == Some("alice"))
+            })
+            .cloned()
+    });
+    let rest = Rest::login(&server, "alice");
+    let etag = || block("me", rest.0.me()).unwrap().avatar_etag;
+    poll_until("a custom avatar", || etag().is_some());
+
+    let a = account.clone();
+    let reset = own_write("reset_avatar", || {
+        let a = a.clone();
+        async move { a.reset_avatar().await }
+    });
+    assert_eq!(reset, Ok(()));
+    poll_until("the default avatar", || etag().is_none());
+    guard.restored = true;
+    assert_eq!(logout(&account), Ok(()));
+}
+
+/// Proves the change of the own password and e-mail address against the
+/// real server, with a throwaway user that `admin` creates and deletes (no
+/// shared user's password, address or factor changes): the factor the
+/// facade reports for it (the current password: two-factor is on and the
+/// user has no other factor), a wrong proof first (`TwoFactorInvalid`, the
+/// old password still logs in), then the change with the current password.
+/// Afterwards this session is still signed in (the server keeps the token
+/// of the request that changed it) while a second login of the user made
+/// before the change is signed out; the new password logs in and the old
+/// does not. Then an e-mail change: the profile shows the new address, not
+/// verified. Two calls, one field each (`change_password`, then
+/// `change_email`). The server takes one change a minute where its rate
+/// limiter is on (off on the dev server): a rate-limited change waits as
+/// the server says and is sent once more by the test, as a host would.
+#[test]
+fn live_password_change_keeps_this_session() {
+    use rustket_ffi::{CredentialFactor, FieldState};
+
+    let Some(server) = server() else { return };
+    let tag = rocketchat::ids::random_id_len(6);
+    let old = format!("Old-{tag}-pw#7a");
+    let new = format!("New-{tag}-pw#8b");
+    let mut user = UserGuard::create(&server, &unique("cred").to_lowercase(), &old);
+    let name = user.username.clone();
+    let rest_login = |password: &str| {
+        let c = client(&server);
+        block("REST login", c.login_password(&name, password, None)).map(|r| (c, r))
+    };
+    // A second session of the user, made before the change.
+    let (_second, second) = rest_login(&old).unwrap();
+
+    let device = Device::new(&server, "live-own-credentials");
+    let (account, rec) = device.add();
+    assert_eq!(login(&account, &name, &old), Ok(LoginOutcome::SignedIn));
+    wait_state(&rec, "online and loaded", online);
+    let a = account.clone();
+    let profile = call("profile", async move { a.profile().await }).unwrap();
+    assert_eq!(profile.credentials.factor, CredentialFactor::Password);
+    assert_eq!(profile.credentials.password, FieldState::Editable);
+    assert_eq!(profile.credentials.email, FieldState::Editable);
+    let a = account.clone();
+    let policy = call("password_policy", async move { a.password_policy().await }).unwrap();
+    assert!(!policy.rules.is_empty(), "the dev server has a policy");
+    let checked = account.check_password(new.clone(), new.clone());
+    assert!(checked.policy_known && checked.unmet.is_empty() && !checked.mismatch);
+
+    let factor = profile.credentials.factor;
+    let change_password = |password: &str, proof: &str| {
+        let (a, password, proof) = (account.clone(), password.to_owned(), proof.to_owned());
+        own_write("change_password", move || {
+            let (a, n, p) = (a.clone(), password.clone(), Some(proof.clone()));
+            async move { a.change_password(n, factor, p).await }
+        })
+    };
+    let change_email = |address: &str, proof: &str| {
+        let (a, address, proof) = (account.clone(), address.to_owned(), proof.to_owned());
+        own_write("change_email", move || {
+            let (a, e, p) = (a.clone(), address.clone(), Some(proof.clone()));
+            async move { a.change_email(e, factor, p).await }
+        })
+    };
+
+    // A wrong current password changes nothing.
+    assert_eq!(
+        change_password(&new, "Wrong-current-pw#1").map(|_| ()),
+        Err(FfiError::TwoFactorInvalid)
+    );
+    let (c, r) = rest_login(&old).expect("the old password still logs in");
+    revoke(&server, &r.user_id, &r.auth_token);
+    drop(c);
+
+    // The change.
+    change_password(&new, &old).unwrap();
+    let sid = account.server_id();
+    let token = device.token(&sid, &user.id).expect("this session's token");
+    let this_session = me_status(&server, &user.id, &token);
+    let other_session = me_status(&server, &second.user_id, &second.auth_token);
+    eprintln!("after the change: this session {this_session}, the other {other_session}");
+    assert_eq!(this_session, 200, "this session was signed out");
+    assert_eq!(other_session, 401, "the other session is still signed in");
+    let a = account.clone();
+    assert!(
+        call("profile", async move { a.profile().await }).is_ok(),
+        "the account no longer reads its profile"
+    );
+    assert!(matches!(
+        account.state().phase,
+        rustket_ffi::AccountPhase::SignedIn
+    ));
+    let (_, r) = rest_login(&new).expect("the new password logs in");
+    revoke(&server, &r.user_id, &r.auth_token);
+    assert!(rest_login(&old).is_err(), "the old password still logs in");
+
+    // An e-mail change, with the new password as the proof.
+    let address = format!("{}-new@example.com", user.username);
+    let p = change_email(&address, &new).unwrap();
+    let email = p.email.expect("an address");
+    assert_eq!(
+        (email.address.as_str(), email.verified),
+        (address.as_str(), false)
+    );
+    let (c, _) = rest_login(&new).unwrap();
+    let held = block("me", c.me()).unwrap();
+    assert_eq!(
+        held.emails
+            .as_ref()
+            .and_then(|e| e.first())
+            .map(|e| e.address.as_str()),
+        Some(address.as_str())
+    );
+    let _ = block("logout", c.logout());
+
+    assert_eq!(logout(&account), Ok(()));
+    assert!(user.delete(), "the test user is still there");
+}

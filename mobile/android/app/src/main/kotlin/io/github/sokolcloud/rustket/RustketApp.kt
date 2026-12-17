@@ -15,6 +15,7 @@ import io.github.sokolcloud.rustket.app.ForegroundTracker
 import io.github.sokolcloud.rustket.app.NetworkReporter
 import io.github.sokolcloud.rustket.app.PictureErrors
 import io.github.sokolcloud.rustket.app.PictureLoader
+import io.github.sokolcloud.rustket.ffi.AppSettings
 import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.HostDirs
 import io.github.sokolcloud.rustket.ffi.LogLevel
@@ -38,6 +39,9 @@ class RustketApp : Application() {
     /** Avatars, message pictures and custom emoji, loaded through each account. */
     lateinit var pictures: PictureLoader<Picture>
         private set
+
+    /** The app's settings as shown, for an activity being made; null before [onCreate]. */
+    fun appSettingsOrNull(): AppSettings? = if (::core.isInitialized) core.appSettings.value else null
 
     override fun onCreate() {
         super.onCreate()
@@ -68,7 +72,9 @@ class RustketApp : Application() {
         core = AppCore(
             rustket,
             debug = BuildConfig.DEBUG,
+            // Durations on the monotonic clock; calendar moments (a status's expiry) on the wall clock.
             clock = SystemClock::elapsedRealtime,
+            wallClock = System::currentTimeMillis,
             log = { Log.d(TAG, it) },
             avatarEvents = object : AvatarEvents {
                 override fun dropAccount(serverId: String) = pictures.dropAccount(serverId)

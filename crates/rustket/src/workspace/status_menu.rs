@@ -31,10 +31,11 @@ use crate::component::{Action, Ctx, Effect, Nav, ViewCtx};
 use crate::error::Res;
 use crate::workspace::sidebar::presence;
 
-/// Most recent custom status texts kept.
-pub const MAX_RECENT: usize = rustket_core::config::MAX_RECENT_STATUS_TEXTS;
-/// Longest status text the server accepts.
-pub const MAX_TEXT: usize = 120;
+pub use rustket_core::own_status::{
+    MAX_RECENT, MAX_TEXT, invisible_allowed, offered, offered_custom, remember, text_allowed,
+};
+use rustket_core::own_status::{keep_status_args, my_text, text_cut};
+
 pub const TEXT_INPUT_ID: &str = "status-menu-text";
 const POPUP_WIDTH: f32 = 272.0;
 
@@ -197,40 +198,6 @@ impl Default for ClearChoice {
     }
 }
 
-/// Whether `Accounts_AllowInvisibleStatusOption` allows "invisible".
-pub fn invisible_allowed(ws: &Workspace) -> bool {
-    ws.settings()
-        .bool_or("Accounts_AllowInvisibleStatusOption", true)
-}
-
-/// Whether `Accounts_AllowUserStatusMessageChange` allows status texts.
-pub fn text_allowed(ws: &Workspace) -> bool {
-    ws.settings()
-        .bool_or("Accounts_AllowUserStatusMessageChange", true)
-}
-
-/// Statuses offered on this server, in menu order.
-pub fn offered(ws: &Workspace) -> Vec<UserStatus> {
-    let mut v = vec![UserStatus::Online, UserStatus::Away, UserStatus::Busy];
-    if invisible_allowed(ws) {
-        v.push(UserStatus::Offline);
-    }
-    v
-}
-
-/// The server's custom statuses this user may pick: none when status texts
-/// are not allowed (a custom status is a text), no invisible ones when
-/// invisible is not allowed.
-pub fn offered_custom(ws: &Workspace) -> Vec<&rocketchat::models::CustomUserStatus> {
-    if !text_allowed(ws) {
-        return Vec::new();
-    }
-    let invisible = invisible_allowed(ws);
-    ws.custom_statuses()
-        .filter(|c| invisible || c.status_type != UserStatus::Offline)
-        .collect()
-}
-
 pub fn status_label(s: UserStatus) -> String {
     match s {
         UserStatus::Online => t!("status_menu.online"),
@@ -240,42 +207,6 @@ pub fn status_label(s: UserStatus) -> String {
         UserStatus::Unknown => t!("status_menu.unknown"),
     }
     .into_owned()
-}
-
-fn my_text(ws: &Workspace) -> String {
-    ws.me()
-        .and_then(|m| m.status_text.clone())
-        .unwrap_or_default()
-}
-
-/// The own status text was cut by the gate: shown, never sent back.
-fn text_cut(ws: &Workspace) -> bool {
-    ws.me()
-        .is_some_and(|m| rustket_core::permissions::own_profile_locks(m).status_text)
-}
-
-/// `users.setStatus` arguments (status, text; `None`: kept) that set the
-/// current status again, which drops its server expiry: the chosen status
-/// alone, so the text stays without the text permission
-/// (`Accounts_AllowUserStatusMessageChange` refuses any non-empty text);
-/// the text alone when the chosen status is not known (the server keeps
-/// `statusDefault`).
-fn keep_status_args(ws: &Workspace) -> (Option<UserStatus>, Option<String>) {
-    match ws.my_chosen_status() {
-        Some(st) => (Some(st), None),
-        None => (None, Some(my_text(ws))),
-    }
-}
-
-/// Adds `text` to the front of `recent` (deduplicated, bounded).
-pub fn remember(recent: &mut Vec<String>, text: &str) {
-    let text = text.trim();
-    if text.is_empty() {
-        return;
-    }
-    recent.retain(|r| r != text);
-    recent.insert(0, text.to_owned());
-    recent.truncate(MAX_RECENT);
 }
 
 impl StatusMenu {
@@ -391,15 +322,18 @@ impl StatusMenu {
     /// the other one is dropped.
     fn plan_expiry(&mut self, expiry: Option<StatusExpiry>, ws: &Workspace) -> Option<RcDate> {
         self.pending_expiry_kept = false;
-        if ws.status_expiry_on_server() {
-            let at = expiry.map(|e| e.at);
-            self.pending_expiry = Some(None);
-            self.pending_server_expiry = Some(at);
-            at.and_then(RcDate::from_millis)
-        } else {
-            self.pending_expiry = Some(expiry);
-            self.pending_server_expiry = None;
-            None
+        let at = expiry.as_ref().map(|e| e.at);
+        match rustket_core::own_status::expiry_to_send(ws, at) {
+            Ok(expires) => {
+                self.pending_expiry = Some(None);
+                self.pending_server_expiry = Some(at);
+                expires
+            }
+            Err(_) => {
+                self.pending_expiry = Some(expiry);
+                self.pending_server_expiry = None;
+                None
+            }
         }
     }
 

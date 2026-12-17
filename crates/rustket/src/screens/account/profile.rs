@@ -11,6 +11,7 @@ use rocketchat::models::User;
 use rust_i18n::t;
 use rustket_core::Workspace;
 use rustket_core::permissions::{ProfileEditLocks, own_profile_locks};
+use rustket_core::profile;
 use rustket_core::room_list::Avatar;
 use rustket_ui::icon::{self, Icon};
 use rustket_ui::style;
@@ -21,57 +22,17 @@ use rustket_ui::widget::{
 };
 use serde_json::{Map, Value};
 
-use super::api::PasswordPolicy;
 use super::two_factor::Op;
 use super::{Message, section};
 use crate::component::{Action, Ctx, Effect, ViewCtx};
 use crate::dialogs::create_room::names::{self, NameError};
 use crate::error::{Failure, Res};
 
-pub const MAX_BIO: usize = 260;
-pub const MAX_NICKNAME: usize = 120;
-pub const MAX_STATUS_TEXT: usize = 120;
+#[cfg(test)]
+use rustket_core::profile::valid_email;
+pub use rustket_core::profile::{Allowed, Factor, Fields, MAX_BIO, MAX_NICKNAME, MAX_STATUS_TEXT};
+use rustket_core::profile::{FieldError, PasswordPolicy, PolicyRule};
 const USERNAME_DEBOUNCE: Duration = Duration::from_millis(400);
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Fields {
-    pub name: String,
-    pub username: String,
-    pub nickname: String,
-    pub bio: String,
-    pub status_text: String,
-    pub email: String,
-}
-
-impl Fields {
-    pub fn from_user(u: &User) -> Self {
-        Self {
-            name: u.name.clone().unwrap_or_default(),
-            username: u.username.clone().unwrap_or_default(),
-            nickname: u.nickname.clone().unwrap_or_default(),
-            bio: u.bio.clone().unwrap_or_default(),
-            status_text: u.status_text.clone().unwrap_or_default(),
-            email: primary_email(u).unwrap_or_default().to_owned(),
-        }
-    }
-}
-
-fn primary_email(u: &User) -> Option<&str> {
-    u.emails
-        .as_ref()
-        .and_then(|e| e.first())
-        .map(|e| e.address.as_str())
-        .or(u.email.as_deref())
-}
-
-/// Second factor a profile save needs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Factor {
-    None,
-    Password,
-    Totp,
-    Email,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Availability {
@@ -147,46 +108,6 @@ pub struct Profile {
     pub locks: ProfileEditLocks,
 }
 
-/// Which profile changes the server allows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Allowed {
-    pub profile: bool,
-    pub name: bool,
-    pub username: bool,
-    pub email: bool,
-    pub status_text: bool,
-    pub password: bool,
-    pub avatar: bool,
-}
-
-impl Allowed {
-    pub fn from(ws: &Workspace) -> Self {
-        let s = ws.settings();
-        let profile = s.bool_or("Accounts_AllowUserProfileChange", true);
-        Self {
-            profile,
-            name: profile && s.allow_real_name_change(),
-            username: profile && s.allow_username_change(),
-            email: profile && s.allow_email_change(),
-            status_text: profile && s.allow_status_message_change(),
-            password: profile && s.allow_password_change(),
-            avatar: s.allow_avatar_change(),
-        }
-    }
-}
-
-fn valid_email(e: &str) -> bool {
-    let Some((local, domain)) = e.split_once('@') else {
-        return false;
-    };
-    !local.is_empty()
-        && !domain.contains('@')
-        && domain.contains('.')
-        && !domain.starts_with('.')
-        && !domain.ends_with('.')
-        && !e.chars().any(char::is_whitespace)
-}
-
 impl Profile {
     /// Fills the form from the current user (once per user, or after a save).
     pub fn sync(&mut self, ws: &Workspace) {
@@ -204,49 +125,36 @@ impl Profile {
 
     /// The changed, allowed fields as `updateOwnBasicInfo` `data`.
     pub fn changes(&self, allowed: Allowed) -> Map<String, Value> {
-        let mut m = Map::new();
-        let (f, o, l) = (&self.form, &self.original, &self.locks);
-        let mut put = |k: &str, new: &str, old: &str, ok: bool| {
-            if ok && new.trim() != old.trim() {
-                m.insert(k.to_owned(), Value::String(new.trim().to_owned()));
-            }
-        };
-        put("name", &f.name, &o.name, allowed.name && !l.name);
-        put("username", &f.username, &o.username, allowed.username);
-        put(
-            "nickname",
-            &f.nickname,
-            &o.nickname,
-            allowed.profile && !l.nickname,
-        );
-        put("bio", &f.bio, &o.bio, allowed.profile && !l.bio);
-        put(
-            "statusText",
-            &f.status_text,
-            &o.status_text,
-            allowed.status_text && !l.status_text,
-        );
-        put("email", &f.email, &o.email, allowed.email);
-        if allowed.password && !self.new_password.is_empty() {
-            m.insert(
-                "newPassword".to_owned(),
-                Value::String(self.new_password.clone()),
-            );
-        }
-        m
+        profile::changes(
+            &self.form,
+            &self.original,
+            allowed,
+            &self.locks,
+            &self.new_password,
+        )
     }
 
     pub fn validate(&self, ws: &Workspace, policy: &PasswordPolicy) -> Errors {
-        let mut e = Errors::default();
-        let (f, o, l) = (&self.form, &self.original, &self.locks);
-        if !l.name && f.name.trim() != o.name.trim() {
-            // The server keeps the old name when it gets an empty one.
-            if f.name.trim().is_empty() {
-                e.name = Some(t!("account.err_required").into_owned());
-            } else if f.name.contains(['<', '>', '\\', '/']) {
-                e.name = Some(t!("account.err_name_chars").into_owned());
-            }
-        }
+        let c = profile::check_fields(
+            &self.form,
+            &self.original,
+            &self.locks,
+            &self.new_password,
+            &self.confirm_password,
+            policy,
+        );
+        let mut e = Errors {
+            name: c.name.map(error_text),
+            username: None,
+            email: c.email.map(error_text),
+            nickname: c.nickname.map(error_text),
+            bio: c.bio.map(error_text),
+            status_text: c.status_text.map(error_text),
+            password: c.password.map(error_text),
+            confirm: c.confirm.map(error_text),
+            incomplete: c.incomplete,
+        };
+        let (f, o) = (&self.form, &self.original);
         if f.username.trim() != o.username.trim() {
             e.username = match names::check_username(ws, f.username.trim()) {
                 Err(NameError::Empty) => Some(t!("account.err_required").into_owned()),
@@ -257,51 +165,13 @@ impl Profile {
                 Ok(()) => None,
             };
         }
-        if f.email.trim() != o.email.trim() && !valid_email(f.email.trim()) {
-            e.email = Some(t!("account.err_email").into_owned());
-        }
-        // A locked (cut) text is not sent: its length is not the user's.
-        let too_long = |s: &str, max: usize, locked: bool| {
-            (!locked && s.chars().count() > max)
-                .then(|| t!("account.err_too_long", max = max).into_owned())
-        };
-        e.nickname = too_long(&f.nickname, MAX_NICKNAME, l.nickname);
-        e.bio = too_long(&f.bio, MAX_BIO, l.bio);
-        e.status_text = too_long(&f.status_text, MAX_STATUS_TEXT, l.status_text);
-        if !self.new_password.is_empty() {
-            if !policy.unmet(&self.new_password).is_empty() {
-                e.password = Some(t!("account.err_password_policy").into_owned());
-            }
-            if self.confirm_password.is_empty() {
-                // Not an error to show yet, but nothing to save either.
-                e.incomplete = true;
-            } else if self.confirm_password != self.new_password {
-                e.confirm = Some(t!("account.err_password_mismatch").into_owned());
-            }
-        }
         e
     }
 
-    /// The second factor the server will ask for to save the changes: an
-    /// e-mail or password change needs one (TOTP first, then e-mail 2FA, else
-    /// the current password). `users.updateOwnBasicInfo` allows one call per
-    /// minute, so the save is sent once, already carrying it.
+    /// The second factor the server will ask for to save the changes
+    /// ([`profile::factor`]).
     pub fn factor(&self, ws: &Workspace, allowed: Allowed) -> Factor {
-        if !ws
-            .settings()
-            .bool_or("Accounts_TwoFactorAuthentication_Enabled", true)
-        {
-            return Factor::None;
-        }
-        let c = self.changes(allowed);
-        if !(c.contains_key("email") || c.contains_key("newPassword")) {
-            return Factor::None;
-        }
-        match ws.me() {
-            Some(m) if m.totp_enabled() => Factor::Totp,
-            Some(m) if m.email_2fa_enabled() => Factor::Email,
-            _ => Factor::Password,
-        }
+        profile::factor(ws, &self.changes(allowed))
     }
 
     /// The current password is asked inline (no other second factor).
@@ -373,7 +243,7 @@ impl Profile {
                 let name = self.form.username.trim().to_owned();
                 let n2 = name.clone();
                 Action::task(ctx.rest_task(
-                    move |rest| async move { super::api::username_available(&rest, &name).await },
+                    move |rest| async move { rest.username_available(&name).await },
                     move |r| p(Msg::UsernameChecked(seq, n2, r)),
                 ))
             }
@@ -460,14 +330,10 @@ impl Profile {
                 if email.is_empty() {
                     return Action::none();
                 }
-                Action::task(
-                    ctx.rest_task(
-                        move |rest| async move {
-                            super::api::send_confirmation_email(&rest, &email).await
-                        },
-                        move |r| p(Msg::VerificationSent(r)),
-                    ),
-                )
+                Action::task(ctx.rest_task(
+                    move |rest| async move { rest.send_confirmation_email(&email).await },
+                    move |r| p(Msg::VerificationSent(r)),
+                ))
             }
             Msg::VerificationSent(r) => match r {
                 Ok(()) => {
@@ -485,9 +351,8 @@ impl Profile {
         Action::none()
     }
 
-    /// `updateOwnBasicInfo` succeeded: keep the workspace user current (the
-    /// realtime `userData` diff may lag or miss fields) and reset the form.
-    /// Each field copied from the answer takes the answer's mark with it.
+    /// `updateOwnBasicInfo` succeeded: keep the workspace user current
+    /// ([`profile::saved`]) and reset the form.
     pub fn saved(&mut self, user: &User, ws: &mut Workspace) {
         self.saving = false;
         self.saved = true;
@@ -495,38 +360,9 @@ impl Profile {
         self.new_password.clear();
         self.confirm_password.clear();
         self.current_password.clear();
-        if let Some(mut me) = ws.me().cloned() {
-            let (b, from) = (&mut me.bounded, &user.bounded);
-            if user.name.is_some() {
-                me.name = user.name.clone();
-                b.name_cut = from.name_cut;
-            }
-            if from.username_over {
-                // Never the old one: another user may take it.
-                me.username = None;
-                b.username_over = true;
-            } else if user.username.is_some() {
-                me.username = user.username.clone();
-                b.username_over = false;
-            }
-            me.nickname = user.nickname.clone();
-            b.nickname_cut = from.nickname_cut;
-            me.bio = user.bio.clone();
-            b.bio_cut = from.bio_cut;
-            if user.status_text.is_some() {
-                me.status_text = user.status_text.clone();
-                b.status_text_cut = from.status_text_cut;
-            }
-            if user.emails.is_some() {
-                me.emails = user.emails.clone();
-            }
-            self.locks = own_profile_locks(&me);
-            self.original = Fields::from_user(&me);
-            ws.apply_me(me);
-        } else {
-            self.locks = own_profile_locks(user);
-            self.original = Fields::from_user(user);
-        }
+        let me = profile::saved(ws, user);
+        self.locks = own_profile_locks(&me);
+        self.original = Fields::from_user(&me);
         self.form = self.original.clone();
         self.username_state = Availability::Unknown;
     }
@@ -752,7 +588,7 @@ impl Profile {
                                     style::text_hint
                                 }
                             ),
-                            text(rule.hint()).size(TEXT_CAPTION).style(if ok {
+                            text(policy_hint(*rule)).size(TEXT_CAPTION).style(if ok {
                                 style::text_success
                             } else {
                                 style::text_secondary
@@ -828,6 +664,32 @@ impl Profile {
             .max_width(1100)
             .width(Length::Fill)
             .into()
+    }
+}
+
+/// The text of a field error (`account.err_*`).
+fn error_text(e: FieldError) -> String {
+    match e {
+        FieldError::Required => t!("account.err_required"),
+        FieldError::NameChars => t!("account.err_name_chars"),
+        FieldError::Email => t!("account.err_email"),
+        FieldError::TooLong { max } => t!("account.err_too_long", max = max),
+        FieldError::PasswordPolicy => t!("account.err_password_policy"),
+        FieldError::PasswordMismatch => t!("account.err_password_mismatch"),
+    }
+    .into_owned()
+}
+
+/// Localised hint of a password rule.
+pub fn policy_hint(rule: PolicyRule) -> String {
+    match rule {
+        PolicyRule::MinLength(n) => t!("account.pw_min_length", n = n).into_owned(),
+        PolicyRule::MaxLength(n) => t!("account.pw_max_length", n = n).into_owned(),
+        PolicyRule::MaxRepeating(n) => t!("account.pw_max_repeating", n = n).into_owned(),
+        PolicyRule::Lowercase => t!("account.pw_lowercase").into_owned(),
+        PolicyRule::Uppercase => t!("account.pw_uppercase").into_owned(),
+        PolicyRule::Number => t!("account.pw_number").into_owned(),
+        PolicyRule::Special => t!("account.pw_special").into_owned(),
     }
 }
 
@@ -1009,6 +871,55 @@ mod tests {
         p.form.name.clear();
         assert!(p.validate(&ws, &policy).name.is_some());
         assert!(valid_email("a.b@c.de") && !valid_email("a@b") && !valid_email("a b@c.d"));
+    }
+
+    /// Each field error is the text of its `account.err_*` key.
+    #[test]
+    fn validation_messages_per_field() {
+        let ws = ws();
+        let policy = PasswordPolicy {
+            enabled: true,
+            rules: vec![super::super::api::PolicyRule::MinLength(8)],
+        };
+        let text = |s: std::borrow::Cow<'_, str>| Some(s.into_owned());
+        let mut p = Profile::default();
+        p.sync(&ws);
+        p.form.name = "a<b".into();
+        p.form.username = "bad name".into();
+        p.form.email = "nope".into();
+        p.form.nickname = "n".repeat(MAX_NICKNAME + 1);
+        p.form.bio = "b".repeat(MAX_BIO + 1);
+        p.form.status_text = "s".repeat(MAX_STATUS_TEXT + 1);
+        p.new_password = "short".into();
+        p.confirm_password = "other".into();
+        assert_eq!(
+            p.validate(&ws, &policy),
+            Errors {
+                name: text(t!("account.err_name_chars")),
+                username: text(t!("account.err_username")),
+                email: text(t!("account.err_email")),
+                nickname: text(t!("account.err_too_long", max = MAX_NICKNAME)),
+                bio: text(t!("account.err_too_long", max = MAX_BIO)),
+                status_text: text(t!("account.err_too_long", max = MAX_STATUS_TEXT)),
+                password: text(t!("account.err_password_policy")),
+                confirm: text(t!("account.err_password_mismatch")),
+                incomplete: false,
+            }
+        );
+        p.form.name = "  ".into();
+        p.form.username = String::new();
+        p.confirm_password.clear();
+        let e = p.validate(&ws, &policy);
+        assert_eq!(e.name, text(t!("account.err_required")));
+        assert_eq!(e.username, text(t!("account.err_required")));
+        assert_eq!(e.confirm, None);
+        assert!(e.incomplete);
+        p.form.username = "bob".into();
+        p.username_state = Availability::Taken;
+        assert_eq!(
+            p.validate(&ws, &policy).username,
+            text(t!("account.err_username_taken"))
+        );
     }
 
     #[test]

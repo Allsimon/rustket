@@ -1,6 +1,5 @@
 package io.github.sokolcloud.rustket.ui
 
-import android.text.format.DateFormat
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -32,7 +31,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
@@ -41,6 +40,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sokolcloud.rustket.R
 import io.github.sokolcloud.rustket.app.AccountEntry
 import io.github.sokolcloud.rustket.app.AppCore
+import io.github.sokolcloud.rustket.app.ClockRules
 import io.github.sokolcloud.rustket.app.ErrorText
 import io.github.sokolcloud.rustket.app.LoginRules
 import io.github.sokolcloud.rustket.app.LoginText
@@ -180,7 +180,6 @@ private fun TwoFactorPanel(core: AppCore, entry: AccountEntry, prompt: TwoFactor
     var code by remember(prompt.method) { mutableStateOf("") }
     val secret = remember(prompt.method) { TextFieldState() }
     val isPassword = prompt.method == TwoFactorMethod.PASSWORD
-    val context = LocalContext.current
     val canSend = !locked && (if (isPassword) secret.text.isNotEmpty() else code.isNotBlank())
     fun send() {
         if (!canSend) return
@@ -201,7 +200,9 @@ private fun TwoFactorPanel(core: AppCore, entry: AccountEntry, prompt: TwoFactor
             wallNow = System.currentTimeMillis()
         }
     }
-    val timeFormat = remember(context) { DateFormat.getTimeFormat(context) }
+    val locale = LocalConfiguration.current.locales[0]
+    val is24 = LocalIs24.current
+    val timeFormat = remember(locale, is24) { android.icu.text.DateFormat.getInstanceForSkeleton(ClockRules.hours(is24), locale) }
     LoginText.codeExpiry(prompt, wallNow) { timeFormat.format(Date(it)) }?.let {
         Text(tr(it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }

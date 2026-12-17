@@ -1,15 +1,31 @@
 package io.github.sokolcloud.rustket.ui
 
+import android.content.Context
+import android.database.ContentObserver
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.text.format.DateFormat
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import io.github.sokolcloud.rustket.app.ClockRules
+import io.github.sokolcloud.rustket.ffi.ClockMode
 
 // The desktop's blue, a shade darker so that it reads as text on the light background (4.5:1);
 // a light blue with a dark text colour in the dark scheme. Used where the system gives no
@@ -21,14 +37,54 @@ private val OnBrandDark = Color(0xFF002E69)
 private val LightColors = lightColorScheme(primary = Brand)
 private val DarkColors = darkColorScheme(primary = BrandDark, onPrimary = OnBrandDark)
 
-/** Material 3 in the system's light or dark theme, with the wallpaper's colours from Android 12 on. */
+/** The app's colours, light or dark, with the wallpaper's colours from Android 12 on. */
+fun rustketColors(context: Context, dark: Boolean): ColorScheme =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+    } else {
+        if (dark) DarkColors else LightColors
+    }
+
+/**
+ * Material 3, light or dark ([darkTheme]: the app's mode against the system's, `ThemeRules.dark`),
+ * with the wallpaper's colours from Android 12 on.
+ */
 @Composable
 fun RustketTheme(darkTheme: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
-    val colors = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        val context = LocalContext.current
-        if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-    } else {
-        if (darkTheme) DarkColors else LightColors
-    }
+    val context = LocalContext.current
+    val colors = remember(context, darkTheme) { rustketColors(context, darkTheme) }
     MaterialTheme(colorScheme = colors, content = content)
+}
+
+/** Whether times show 24 hours: the app's clock against the device's switch ([ProvideClock]). */
+val LocalIs24 = compositionLocalOf { true }
+
+/** Provides [LocalIs24] for [mode]; "as on this device" follows the system's switch while the app runs. */
+@Composable
+fun ProvideClock(mode: ClockMode, content: @Composable () -> Unit) {
+    val device = rememberDeviceIs24()
+    CompositionLocalProvider(LocalIs24 provides ClockRules.is24(mode, device), content = content)
+}
+
+/**
+ * The device's 12/24-hour switch, read again whenever the system's setting changes. Read with the
+ * application's context: with "use the locale's default" the device's own language decides, not
+ * a language picked in the app.
+ */
+@Composable
+private fun rememberDeviceIs24(): Boolean {
+    val app = LocalContext.current.applicationContext
+    var is24 by remember(app) { mutableStateOf(DateFormat.is24HourFormat(app)) }
+    DisposableEffect(app) {
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                is24 = DateFormat.is24HourFormat(app)
+            }
+        }
+        app.contentResolver.registerContentObserver(Settings.System.getUriFor(Settings.System.TIME_12_24), false, observer)
+        // A change while nothing observed (the activity made again) shows at once.
+        is24 = DateFormat.is24HourFormat(app)
+        onDispose { app.contentResolver.unregisterContentObserver(observer) }
+    }
+    return is24
 }

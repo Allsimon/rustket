@@ -151,6 +151,8 @@ object ErrorText {
         Refusal.NO_CHANGE -> text("mobile.refusal.no_change")
         Refusal.UNKNOWN_COMMAND -> text("mobile.refusal.unknown_command")
         Refusal.APP_COMMAND -> text("mobile.refusal.app_command")
+        Refusal.PASSWORD_REJECTED -> text("mobile.refusal.password_rejected")
+        Refusal.SECOND_FACTOR_REQUIRED -> text("mobile.refusal.second_factor_required")
         Refusal.OTHER -> text("mobile.refusal.other")
     }
 
@@ -239,6 +241,13 @@ object StatusText {
         SignedOutReason.FORCE_LOGOUT -> text("app.force_logout")
         SignedOutReason.REJECTED -> text("mobile.login.rejected")
     }
+
+    /**
+     * Whether the account is connected for a write: signed in and online. Otherwise the account
+     * screen's strip says why ("Connection lost. Reconnecting…", suspended, offline), and the
+     * screens send no write.
+     */
+    fun online(snapshot: AccountSnapshot): Boolean = snapshot.phase == AccountPhase.SignedIn && snapshot.connection is Connection.Online
 
     /**
      * The connection as the facade reports it. [elapsedMs] is the time since the snapshot was

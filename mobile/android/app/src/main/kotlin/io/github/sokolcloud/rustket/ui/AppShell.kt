@@ -48,6 +48,11 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.unit.dp
+import io.github.sokolcloud.rustket.app.RowRules
+import io.github.sokolcloud.rustket.app.text
+import io.github.sokolcloud.rustket.ffi.Me
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -55,6 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sokolcloud.rustket.R
 import io.github.sokolcloud.rustket.app.AccountEntry
+import io.github.sokolcloud.rustket.app.StatusRules
 import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.OpenRoom
 import io.github.sokolcloud.rustket.app.RoomPhase
@@ -94,6 +100,8 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
         // The account screen keeps its place while the notices or the diagnostics are in front
         // (and across rotation); opened again, it starts at the top.
         val accountScroll = rememberSaveable(nav.accountScreen, saver = ScrollState.Saver) { ScrollState(0) }
+        // The same of the app's settings (the notices and the diagnostics go over them; a new language remakes the activity).
+        val settingsScroll = rememberSaveable(nav.appSettings, saver = ScrollState.Saver) { ScrollState(0) }
 
         if (screen == Screen.Diagnostics) {
             diagnostics()
@@ -156,7 +164,7 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
                         actions = {
                             IconAction(AppIcons.Search, str(R.string.sidebar_search)) { core.openSearch(entry.serverId) }
                             IconAction(AppIcons.Tune, str(R.string.mobile_rooms_view_title)) { prefsOpen = true }
-                            IconAction(AppIcons.Account, str(R.string.account_title)) { core.openAccountScreen(entry.serverId) }
+                            AccountAction(core, entry, timed?.snapshot?.me)
                         },
                     )
                     screen is Screen.Room && roomState != null -> TopAppBar(
@@ -209,6 +217,29 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
                         navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
                         title = switcher,
                     )
+                    screen is Screen.AppSettings -> TopAppBar(
+                        navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
+                        title = {
+                            Text(
+                                str(R.string.settings_title),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.semantics { heading() },
+                            )
+                        },
+                    )
+                    // The arrow goes through backFrom: with unsaved edits it asks first.
+                    screen is Screen.Profile -> TopAppBar(
+                        navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.backFrom(screen) } },
+                        title = {
+                            Text(
+                                str(R.string.account_profile),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.semantics { heading() },
+                            )
+                        },
+                    )
                     screen is Screen.Notices -> TopAppBar(
                         navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
                         title = {
@@ -237,13 +268,17 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
             // The room is covered by a dialog of the app (it is not visible then).
             val warningShown = core.warning.collectAsStateWithLifecycle().value != null
             val covered = timed?.snapshot?.login?.confirmation != null || warningShown || removing != null
-            Body(core, screen, entry, timed, roomState, covered, accountScroll, padding, onRemove = { removing = it })
+            Body(core, screen, entry, timed, roomState, covered, accountScroll, settingsScroll, padding, onRemove = { removing = it })
         }
         val prefs by core.prefs.collectAsStateWithLifecycle()
         val shownPrefs = prefs
         // The room list's sheet of a room's actions; it closes when the list leaves the screen.
         if (screen is Screen.Home) RoomSheetHost(core)
         LaunchedEffect(screen is Screen.Home) { if (screen !is Screen.Home) core.closeRoomSheet() }
+        // The own status's sheet, over its account screen (leaving that screen closes it).
+        if (screen is Screen.Account && entry != null && entry.serverId == screen.serverId) {
+            key(entry) { StatusSheetHost(core, entry, timed?.snapshot?.me) }
+        }
         // A user's card, over the screen it was opened from (a change of the navigation closes it).
         UserCardHost(core)
         // The invite link over a room's members (a change of the navigation closes it, the link with it).
@@ -296,6 +331,27 @@ private fun roomState(core: AppCore, entry: AccountEntry, rid: String): RoomScre
     // A room opened from a target shows without a row of the list (a preview) until the facade closes it.
     val fromTarget = s?.fromTarget == true && phase !is RoomPhase.Closed
     RoomScreenRules.state(rid, view, openRow, held = phase == RoomPhase.Open, fromTarget = fromTarget)
+}
+
+/**
+ * The room list's way to the account screen: the own avatar with its presence dot, said as the
+ * account and the presence; the generic icon while the state has no own user.
+ */
+@Composable
+private fun AccountAction(core: AppCore, entry: AccountEntry, me: Me?) {
+    val serverId = entry.serverId
+    val chosen = chosenPresence(entry)
+    if (me == null) {
+        IconAction(AppIcons.Account, str(R.string.account_title)) { core.openAccountScreen(serverId) }
+        return
+    }
+    val label = tr(text("mobile.account.open", "status" to StatusRules.ownPresenceText(me.status, chosen)))
+    IconButton(
+        onClick = { core.openAccountScreen(serverId) },
+        modifier = Modifier.semantics(mergeDescendants = true) { contentDescription = label },
+    ) {
+        OwnAvatar(serverId, me, 32.dp, core.clock)
+    }
 }
 
 @Composable
@@ -359,6 +415,7 @@ private fun Body(
     roomState: RoomScreenState?,
     covered: Boolean,
     accountScroll: ScrollState,
+    settingsScroll: ScrollState,
     padding: PaddingValues,
     onRemove: (String) -> Unit,
 ) {
@@ -379,13 +436,15 @@ private fun Body(
         is Screen.Search -> screen.serverId
         is Screen.Panel -> screen.serverId
         is Screen.Account -> screen.serverId
+        is Screen.AppSettings -> screen.serverId
+        is Screen.Profile -> screen.serverId
         is Screen.Notices -> screen.serverId
         is Screen.Viewer -> screen.media.serverId
         is Screen.Video -> screen.media.serverId
         is Screen.Failed -> screen.serverId
         Screen.Starting, is Screen.StartFailed, is Screen.AddServer, Screen.Diagnostics -> null
     }
-    key(account) { Screens(core, screen, entry, timed, roomState, covered, accountScroll, padding, onRemove) }
+    key(account) { Screens(core, screen, entry, timed, roomState, covered, accountScroll, settingsScroll, padding, onRemove) }
 }
 
 @Composable
@@ -397,6 +456,7 @@ private fun Screens(
     roomState: RoomScreenState?,
     covered: Boolean,
     accountScroll: ScrollState,
+    settingsScroll: ScrollState,
     padding: PaddingValues,
     onRemove: (String) -> Unit,
 ) {
@@ -439,6 +499,8 @@ private fun Screens(
         is Screen.Account -> if (entry != null && timed != null) {
             AccountScreen(core, entry, timed, onRemove = { onRemove(entry.serverId) }, scroll = accountScroll, padding = padding)
         }
+        is Screen.AppSettings -> AppSettingsScreen(core, screen.serverId, settingsScroll, padding)
+        is Screen.Profile -> if (entry != null) ProfileScreen(core, entry, timed?.snapshot?.me, padding)
         is Screen.Notices -> NoticesScreen(padding)
         is Screen.Viewer -> key(screen.media) { ViewerScreen(core, screen, padding) }
         is Screen.Video -> key(screen.media) { VideoScreen(core, screen, padding) }
