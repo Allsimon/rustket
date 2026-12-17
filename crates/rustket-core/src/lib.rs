@@ -54,6 +54,7 @@ pub mod permissions;
 pub mod policy;
 pub mod poll;
 pub mod presence;
+pub mod profile;
 pub mod quiet;
 pub mod reactions;
 pub mod reads;
