@@ -146,6 +146,23 @@ impl Setup {
         path.to_string_lossy().into_owned()
     }
 
+    /// The `AvatarChanged` notices so far.
+    fn avatar_notices(&self) -> usize {
+        self.rec
+            .seen
+            .lock()
+            .unwrap()
+            .notices
+            .iter()
+            .filter(|n| matches!(n, AccountNotice::AvatarChanged { .. }))
+            .count()
+    }
+
+    fn logout(&self) {
+        let a = self.account.clone();
+        block_on_foreign(async move { a.logout(false).await }).unwrap();
+    }
+
     fn suspend(&self) {
         let rk = self.rk.clone();
         block_on_foreign(async move { rk.suspend().await }).unwrap();
@@ -208,10 +225,10 @@ fn profile_reads_the_own_record_and_settings() {
     assert_eq!(p.credentials.factor, CredentialFactor::Password);
 
     // Settings that lock fields; no password on this server; two-factor off;
-    // no size limit; an address over 255 bytes is left out.
+    // no size limit; an address and a user name over 255 bytes are left out.
     let Some(s) = setup(
         "profile-read-locked",
-        json!({"services": {}, "email": long_address(),
+        json!({"services": {}, "email": long_address(), "username": "u".repeat(256),
                "emails": [{"address": long_address(), "verified": true}]}),
         |m| {
             m.set_setting("Accounts_AllowRealNameChange", json!(false));
@@ -227,8 +244,9 @@ fn profile_reads_the_own_record_and_settings() {
     assert_eq!(p.name.state, FieldState::Locked);
     assert_eq!(p.nickname.state, FieldState::Editable);
     assert_eq!(p.email, None);
+    assert_eq!(p.username, None);
     assert!(!p.avatar.change);
-    assert_eq!(p.avatar.max_bytes, 100 * 1024 * 1024);
+    assert_eq!(p.avatar.max_bytes, 16 * 1024 * 1024);
     assert_eq!(p.credentials.email, FieldState::Locked);
     assert_eq!(p.credentials.password, FieldState::Locked);
     assert_eq!(p.credentials.factor, CredentialFactor::None);
@@ -758,6 +776,8 @@ fn no_profile_value_in_errors_or_logs() {
         })
         .unwrap_err(),
     );
+    std::thread::sleep(QUIET_WINDOW);
+    assert_eq!(s.avatar_notices(), 0, "AvatarChanged after a failure");
     for e in &errors {
         for text in [format!("{e}"), format!("{e:?}")] {
             for secret in [NAME, NICK, FILE, SERVER] {
@@ -772,4 +792,183 @@ fn no_profile_value_in_errors_or_logs() {
             assert!(!out.contains(secret), "{secret} in {out}");
         }
     }
+}
+
+/// The nickname's and the bio's limits count UTF-16 code units of the
+/// trimmed text, as the server does: 61 emoji (122 units) are too long
+/// and nothing is sent; exactly the limit passes; white space around a text
+/// does not count.
+#[test]
+fn limits_count_utf16_units_of_the_trimmed_text() {
+    let Some(s) = setup("profile-utf16", json!({}), |_| {}) else {
+        return;
+    };
+    let emoji = |n: usize| "😀".repeat(n);
+    let c = s.check(edits(None, Some(&emoji(61)), Some(&emoji(131))));
+    assert_eq!(c.nickname, Some(FieldError::TooLong { max: 120 }));
+    assert_eq!(c.bio, Some(FieldError::TooLong { max: 260 }));
+    assert!(matches!(
+        s.save(edits(None, Some(&emoji(61)), None)),
+        Err(FfiError::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        s.save(edits(None, None, Some(&emoji(131)))),
+        Err(FfiError::InvalidArgument { .. })
+    ));
+    std::thread::sleep(QUIET_WINDOW);
+    assert!(s.saves().is_empty());
+    let exact = edits(None, Some(&emoji(60)), Some(&"é".repeat(260)));
+    assert_eq!(
+        s.check(exact.clone()),
+        ProfileCheck {
+            name: None,
+            nickname: None,
+            bio: None,
+            changes: true
+        }
+    );
+    s.save(exact).unwrap();
+    assert_eq!(
+        s.saves(),
+        [json!({"nickname": emoji(60), "bio": "é".repeat(260)})]
+    );
+    let padded = format!("  {}  ", "n".repeat(120));
+    let bio = format!("\n{}\n", "b".repeat(260));
+    let c = s.check(edits(None, Some(&padded), Some(&bio)));
+    assert_eq!((c.nickname, c.bio), (None, None));
+    s.save(edits(None, Some(&padded), Some(&bio))).unwrap();
+    assert_eq!(
+        s.saves()[1],
+        json!({"nickname": "n".repeat(120), "bio": "b".repeat(260)})
+    );
+}
+
+/// The facade reads at most 16 MiB of an avatar, whatever the server
+/// allows: a larger file is `FileTooLarge` without being read.
+#[test]
+fn avatar_is_capped_at_16_mib() {
+    let Some(s) = setup("avatar-cap", json!({}), |m| {
+        m.set_setting("FileUpload_MaxFileSize", json!(100 * 1024 * 1024));
+    }) else {
+        return;
+    };
+    assert_eq!(s.profile().avatar.max_bytes, 16 * 1024 * 1024);
+    let path = s.files.join("huge.png");
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    assert_eq!(
+        s.set_avatar(png(path.to_string_lossy().into_owned())),
+        Err(refused(Refusal::FileTooLarge))
+    );
+    std::thread::sleep(QUIET_WINDOW);
+    assert_eq!(s.avatar_requests(), 0);
+}
+
+/// Nothing of a file is read before it was looked at: a pipe is refused
+/// (reading it would wait for a writer) and a sparse file of 10 GiB over a
+/// limit of 1000 bytes is `FileTooLarge` at once.
+#[cfg(unix)]
+#[test]
+fn avatar_file_is_looked_at_before_it_is_read() {
+    let Some(s) = setup("avatar-look", json!({}), |m| {
+        m.set_setting("FileUpload_MaxFileSize", json!(1000));
+    }) else {
+        return;
+    };
+    let pipe = s.files.join("pipe.png");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let a = s.account.clone();
+    let path = pipe.to_string_lossy().into_owned();
+    let call = begun(async move { a.set_avatar(png(path)).await });
+    assert!(matches!(
+        join_within(call),
+        Err(FfiError::InvalidArgument { .. })
+    ));
+    let sparse = s.files.join("sparse.png");
+    std::fs::File::create(&sparse)
+        .unwrap()
+        .set_len(10 * 1024 * 1024 * 1024)
+        .unwrap();
+    let a = s.account.clone();
+    let path = sparse.to_string_lossy().into_owned();
+    let call = begun(async move { a.set_avatar(png(path)).await });
+    assert_eq!(join_within(call), Err(refused(Refusal::FileTooLarge)));
+    assert_eq!(s.avatar_requests(), 0);
+}
+
+/// `check_profile` follows a change of the server's settings: once the
+/// name may no longer change, a changed name is `Locked`.
+#[test]
+fn check_profile_follows_a_settings_change() {
+    let Some(s) = setup("profile-settings", json!({}), |_| {}) else {
+        return;
+    };
+    assert_eq!(s.check(edits(Some("Bob"), None, None)).name, None);
+    s.mock.stream(
+        "stream-notify-all",
+        "public-settings-changed",
+        json!(["updated", {"_id": "Accounts_AllowRealNameChange", "value": false}]),
+    );
+    wait_until("the name locked", || {
+        s.check(edits(Some("Bob"), None, None)).name == Some(FieldError::Locked)
+    });
+}
+
+/// A sign-out answers the running and the waiting profile writes
+/// `NotSignedIn`; an avatar that was waiting is never sent, also after the
+/// running save's answer arrives.
+#[test]
+fn sign_out_answers_the_waiting_profile_writes() {
+    let Some(s) = setup("profile-signout-queue", json!({}), |_| {}) else {
+        return;
+    };
+    let gate = Gate::new();
+    let me = s.me.lock().unwrap().clone();
+    s.answer_next(Reply::json(200, json!({"user": me, "success": true})).held(&gate));
+    let a = s.account.clone();
+    let save = begun(async move { a.save_profile(edits(None, Some("Held"), None)).await });
+    s.mock.wait_request(|r| r.is("POST", UPDATE));
+    let (a, path) = (s.account.clone(), s.file("w.png", 10));
+    let avatar = begun(async move { a.set_avatar(png(path)).await });
+    let a = s.account.clone();
+    let reset = begun(async move { a.reset_avatar().await });
+    let a = s.account.clone();
+    let again = begun(async move { a.save_profile(edits(None, Some("Next"), None)).await });
+    s.logout();
+    assert_eq!(join_within(save), Err(FfiError::NotSignedIn));
+    assert_eq!(join_within(avatar), Err(FfiError::NotSignedIn));
+    assert_eq!(join_within(reset), Err(FfiError::NotSignedIn));
+    assert_eq!(join_within(again), Err(FfiError::NotSignedIn));
+    gate.open();
+    std::thread::sleep(QUIET_WINDOW);
+    assert_eq!(s.avatar_requests(), 0);
+    assert_eq!(s.saves().len(), 1);
+    assert_eq!(s.avatar_notices(), 0);
+}
+
+/// A sign-out stops a running avatar write: its caller is answered
+/// `NotSignedIn`, the upload in flight is dropped (the mock sees its
+/// connection closed) and no `AvatarChanged` is raised.
+#[test]
+fn sign_out_stops_a_running_avatar_write() {
+    let Some(s) = setup("avatar-signout", json!({}), |m| {
+        m.route("POST", SET_AVATAR, Reply::hang());
+    }) else {
+        return;
+    };
+    let (a, path) = (s.account.clone(), s.file("r.png", 10));
+    let avatar = begun(async move { a.set_avatar(png(path)).await });
+    s.mock.wait_request(|r| r.is("POST", SET_AVATAR));
+    s.logout();
+    assert_eq!(join_within(avatar), Err(FfiError::NotSignedIn));
+    wait_until("the upload dropped", || s.mock.abandoned() == 1);
+    std::thread::sleep(QUIET_WINDOW);
+    assert_eq!(s.avatar_notices(), 0);
+    assert_eq!(s.mock.requests_to("POST", SET_AVATAR).len(), 1);
 }

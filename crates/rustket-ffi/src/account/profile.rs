@@ -44,9 +44,10 @@ use crate::dto::text::{MAX_ID_LEN, MAX_LABEL, label, paragraphs};
 use crate::dto::upload::FileToSend;
 use crate::error::{ErrorInfo, Refusal};
 
-/// The most bytes of an avatar file the facade reads (it holds the file in
-/// memory), whatever the server allows: its default `FileUpload_MaxFileSize`.
-pub(crate) const MAX_AVATAR_BYTES: u64 = 100 * 1024 * 1024;
+/// The most bytes of an avatar file the facade reads, whatever the server
+/// allows: it holds the file in memory, and a phone must not read 100 MiB
+/// (the server's default limit) into memory.
+pub(crate) const MAX_AVATAR_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The longest path and file name a host may pass, in bytes (as
 /// `Room.send_file`).
@@ -184,7 +185,7 @@ fn edit(edit: Option<&String>, field: &ProfileField, original: &str) -> Edit {
     } else if field.state != FieldState::Editable {
         Edit::Locked
     } else {
-        Edit::Changed(value.clone())
+        Edit::Changed(t.to_owned())
     }
 }
 
@@ -210,6 +211,7 @@ fn check(base: &ProfileBase, edits: &ProfileEdits) -> (ProfileCheck, Fields) {
     let v = &base.view;
     let mut form = o.clone();
     let mut locked = [false; 3];
+    let mut changed = [false; 3];
     let fields = [
         (edits.name.as_ref(), &v.name, &o.name, &mut form.name),
         (
@@ -223,7 +225,10 @@ fn check(base: &ProfileBase, edits: &ProfileEdits) -> (ProfileCheck, Fields) {
     for (i, (e, field, original, target)) in fields.into_iter().enumerate() {
         match edit(e, field, original) {
             Edit::Untouched => {}
-            Edit::Changed(value) => *target = value,
+            Edit::Changed(value) => {
+                changed[i] = true;
+                *target = value;
+            }
             Edit::Locked => locked[i] = true,
         }
     }
@@ -235,11 +240,22 @@ fn check(base: &ProfileBase, edits: &ProfileEdits) -> (ProfileCheck, Fields) {
             e.and_then(field_error)
         }
     };
+    // The server counts UTF-16 code units of the trimmed value; the core's
+    // rule counts characters, which are never more.
+    let utf16 = |changed: bool, value: &str, max: usize, e: Option<profile::FieldError>| {
+        if changed && value.encode_utf16().count() > max {
+            Some(profile::FieldError::TooLong { max })
+        } else {
+            e
+        }
+    };
+    let nickname = utf16(changed[1], &form.nickname, MAX_NICKNAME, errors.nickname);
+    let bio = utf16(changed[2], &form.bio, MAX_BIO, errors.bio);
     let changes = !profile::changes(&form, o, base.allowed, &base.locks, "").is_empty();
     let check = ProfileCheck {
         name: pick(locked[0], errors.name),
-        nickname: pick(locked[1], errors.nickname),
-        bio: pick(locked[2], errors.bio),
+        nickname: pick(locked[1], nickname),
+        bio: pick(locked[2], bio),
         changes,
     };
     (check, form)
@@ -356,8 +372,8 @@ pub(super) fn set_avatar(actor: &mut Actor, file: FileToSend, reply: Reply<()>) 
         Err(e) => return answer(actor, reply, Err(e)),
     };
     let (rest, path, name, mime, cap) = prepared;
-    let ticket = own::begin(actor, Job::Avatar { reply });
-    tokio::spawn(async move {
+    let ticket = own::begin(actor, Job::Avatar { reply, task: None });
+    let task = tokio::spawn(async move {
         let read =
             tokio::task::spawn_blocking(move || read_avatar(&path, cap, mime.is_some())).await;
         let result = match (read, mime) {
@@ -371,6 +387,7 @@ pub(super) fn set_avatar(actor: &mut Actor, file: FileToSend, reply: Reply<()>) 
         };
         ticket.send(Outcome::Avatar(result));
     });
+    own::hold(actor, task.abort_handle());
 }
 
 type PreparedAvatar = (
@@ -498,14 +515,15 @@ pub(super) fn reset_avatar(actor: &mut Actor, reply: Reply<()>) {
         Ok(p) => p,
         Err(e) => return answer(actor, reply, Err(e)),
     };
-    let ticket = own::begin(actor, Job::Avatar { reply });
-    tokio::spawn(async move {
+    let ticket = own::begin(actor, Job::Avatar { reply, task: None });
+    let task = tokio::spawn(async move {
         let result = rest
             .users_reset_avatar(&uid)
             .await
             .map_err(|e| FfiError::of_action(&e));
         ticket.send(Outcome::Avatar(result));
     });
+    own::hold(actor, task.abort_handle());
 }
 
 /// The end of `set_avatar` or `reset_avatar`: on success the own avatar's
@@ -551,7 +569,8 @@ impl Account {
 
     /// Checks `edits` by the rules `save_profile` applies, without asking
     /// the server: per field `Required` (an empty name), `NameChars`,
-    /// `TooLong { max }` (characters), `Locked` (changed, but `Locked` or
+    /// `TooLong { max }` (UTF-16 code units of the trimmed text, Kotlin's
+    /// `String.length`), `Locked` (changed, but `Locked` or
     /// `Cut`); `changes` whether a save would send something. Synchronous
     /// and quick: call it as the user types. `NotSignedIn` signed out;
     /// `NotConnected` before the own record arrived.
@@ -619,6 +638,26 @@ mod tests {
             self.given += n as u64;
             Ok(n)
         }
+    }
+
+    /// A user name over 255 bytes is not shown, never cut (the protocol's
+    /// gate drops one already; this is the profile's own bound).
+    #[test]
+    fn a_user_name_over_255_bytes_is_not_shown() {
+        let of = |username: String| {
+            let mut ws = Workspace::new();
+            ws.apply_initial(rustket_core::sync::InitialData {
+                me: User {
+                    id: "me".into(),
+                    username: Some(username),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            ProfileBase::of(&ws).unwrap().view.username
+        };
+        assert_eq!(of("u".repeat(256)), None);
+        assert_eq!(of("u".repeat(255)), Some("u".repeat(255)));
     }
 
     /// A file that grew after its size was looked at is not read past the

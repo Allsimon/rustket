@@ -269,3 +269,22 @@ fn clock_modes_map_to_the_two_fields() {
     assert_eq!(fields(&set(ClockMode::H24)), (Some(false), Some(true)));
     assert_eq!(fields(&set(ClockMode::Device)), (None, Some(true)));
 }
+
+/// The early read does not log the parser's warnings, which quote the file:
+/// a marker inside a value of the wrong type reaches no log line.
+#[test]
+fn the_early_read_logs_nothing_of_the_file() {
+    const MARK: &str = "early-mark-5b2e";
+    let logs = support::account::logs();
+    let dirs = dirs("app-settings-quiet");
+    std::fs::write(
+        config_file(&dirs),
+        format!("[ui]\ntheme = \"dark\"\nclock_24h = \"{MARK}\"\n"),
+    )
+    .unwrap();
+    let rk = Rustket::with_memory_secrets(dirs).unwrap();
+    assert_eq!(rk.app_settings().theme, ThemeMode::Dark);
+    for line in logs.flushed_since_start() {
+        assert!(!line.contains(MARK), "{line}");
+    }
+}

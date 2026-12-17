@@ -193,8 +193,9 @@ pub struct ProfileField {
     /// counts as untouched.
     pub value: String,
     pub state: FieldState,
-    /// The longest value the facade sends, in characters (Unicode scalar
-    /// values, the core's count); `None`: no limit of its own.
+    /// The longest value the facade sends, in UTF-16 code units (Kotlin's
+    /// `String.length`) of the trimmed text, as the server counts; `None`: no
+    /// limit of its own.
     pub max_chars: Option<u32>,
 }
 
@@ -241,7 +242,7 @@ pub struct AvatarRights {
     /// `Accounts_AllowUserAvatarChange`: `set_avatar` and `reset_avatar`.
     pub change: bool,
     /// The largest file `set_avatar` takes, in bytes: the server's
-    /// `FileUpload_MaxFileSize`, at most 100 MiB (the facade reads the file
+    /// `FileUpload_MaxFileSize`, at most 16 MiB (the facade reads the file
     /// into memory).
     pub max_bytes: u64,
 }

@@ -163,7 +163,8 @@ and saves atomically (temp file and rename); `suspend` flushes it.
 #### App settings
 
 `Rustket.app_settings()` and `set_app_settings(settings)`: the app's own
-theme, language and clock, in the config's `ui` table that the desktop shares.
+theme, language and clock, in the `ui` table of the app's config file (the
+desktop's format; the phone has its own file).
 `AppSettings { theme, language, clock }`:
 
 - `ThemeMode { System, Light, Dark }`: `ui.theme` (the desktop's light/dark
@@ -3179,13 +3180,15 @@ queue in `account/own.rs`.
   `Accounts_AllowRealNameChange` for the name) or `Cut` (the stored value is
   longer than this version keeps, or a nickname or bio longer than the
   server's limit: shown cut, never sent back, and it cannot be replaced from
-  here), `max_chars` the limit (`None` for the name: none of its own).
+  here), `max_chars` the limit in UTF-16 code units (Kotlin's
+  `String.length`; `None` for the name: none of its own).
   `username` is shown, never changed here (`None` when over 255 bytes);
   `email` is `OwnEmail { address, verified }` of the first address (`None`
   without one or over 255 bytes; never cut). `avatar` is `AvatarRights
   { change, max_bytes }`: `Accounts_AllowUserAvatarChange`, and the largest
-  file `set_avatar` takes (`FileUpload_MaxFileSize`, at most 100 MiB: the
-  facade reads the picture into memory). `credentials` is `CredentialRights
+  file `set_avatar` takes (`FileUpload_MaxFileSize`, at most 16 MiB: the
+  facade reads the picture into memory, and a phone must not read the
+  server's default 100 MiB; streaming it is a later change). `credentials` is `CredentialRights
   { email, password, factor }` for a later version that changes them:
   `Locked` when the server does not allow it (the password also when the
   user has none on this server), and the second factor such a change needs
@@ -3199,13 +3202,10 @@ queue in `account/own.rs`.
   bio }`: `None`, the stored value or the shown `value` (each trimmed) is
   untouched. Per field a `FieldError`: `Required` (an empty name),
   `NameChars` (`<`, `>`, `\`, `/` in the name), `TooLong { max }` (nickname
-  over 120, bio over 260 characters), `Locked` (changed, but `Locked` or
-  `Cut`). `changes`: a save would send something. The limits count
-  characters (Unicode scalar values) as the core does; the server counts
-  UTF-16 code units (Kotlin's `String.length`), so a text with emoji or
-  other characters outside the Basic Multilingual Plane can pass here and
-  be refused by the server (`Refused { Other }`): a host limits the field
-  by code points, or by UTF-16 units to be safe.
+  over 120, bio over 260), `Locked` (changed, but `Locked` or `Cut`).
+  `changes`: a save would send something. The limits count UTF-16 code
+  units (Kotlin's `String.length`) of the trimmed text, as the server
+  does: white space around a value does not count, an emoji counts two.
   `NotSignedIn`, `NotConnected` as `profile()`.
 - `Account.save_profile(edits) -> OwnProfile`: checked again as
   `check_profile` checks (any field error is `InvalidArgument` with nothing
@@ -3243,7 +3243,8 @@ queue in `account/own.rs`.
   done. `Network`, `Timeout`, `Server` and `Internal` mean the answer is
   not known: nothing is applied here; say "may have been saved" and do not
   send again by itself. A sign-out answers the running and the waiting
-  writes `NotSignedIn`. No value of the profile, no path, file name or file
+  writes `NotSignedIn`; a request already sent still reaches the server,
+  an avatar not yet sent is not sent. No value of the profile, no path, file name or file
   content reaches a log line or an error text.
 - For a host: a profile screen from `profile()` (call it again when the
   screen opens: it is not pushed; `Me` carries the name), fields limited

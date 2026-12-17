@@ -3695,8 +3695,8 @@ where
 /// alice's record, a unique nickname is saved (the answer and the server
 /// hold it), then the nickname she had is saved back through the facade
 /// (over REST by the guard when the test fails). Two
-/// `users.updateOwnBasicInfo` calls, and the server takes one a minute from
-/// a user: the second, and the first of a run right after another, wait as
+/// `users.updateOwnBasicInfo` calls, and the server takes one a minute per
+/// client address and route: the second, and the first of a run right after another, wait as
 /// the server says (at most 61 s) and are sent once more. The dev server's
 /// rate limiter is off (`API_Enable_Rate_Limiter`), so there they pass at
 /// once.

@@ -34,6 +34,7 @@ use rustket_core::own_status::{self, NoServerExpiry};
 
 use rocketchat::models::User;
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 
 use super::actor::{Actor, Cmd, Done, Reply};
 use super::rooms::answer;
@@ -138,15 +139,33 @@ struct Running {
 
 /// What the running write applies and whom it answers.
 pub(super) enum Job {
-    Status { sent: Sent, reply: Reply<()> },
-    Profile { reply: Reply<OwnProfile> },
-    Avatar { reply: Reply<()> },
+    Status {
+        sent: Sent,
+        reply: Reply<()>,
+    },
+    Profile {
+        reply: Reply<OwnProfile>,
+    },
+    /// `task`: the read and the upload, stopped when the write is dropped.
+    Avatar {
+        reply: Reply<()>,
+        task: Option<Task>,
+    },
+}
+
+/// A running write's task, aborted when dropped.
+pub(super) struct Task(AbortHandle);
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl Job {
     fn fail(self, actor: &mut Actor, e: FfiError) {
         match self {
-            Self::Status { reply, .. } | Self::Avatar { reply } => answer(actor, reply, Err(e)),
+            Self::Status { reply, .. } | Self::Avatar { reply, .. } => answer(actor, reply, Err(e)),
             Self::Profile { reply } => answer(actor, reply, Err(e)),
         }
     }
@@ -178,6 +197,18 @@ pub(super) fn begin(actor: &mut Actor, job: Job) -> Ticket {
         epoch: actor.epoch,
         seq,
         tx: actor.done_tx.clone(),
+    }
+}
+
+/// Ties `task` to the running avatar write: a sign-out, a removal or the
+/// actor's end, which drop the write, stop it before it is sent.
+pub(super) fn hold(actor: &mut Actor, task: AbortHandle) {
+    if let Some(Running {
+        job: Job::Avatar { task: slot, .. },
+        ..
+    }) = &mut actor.own.running
+    {
+        *slot = Some(Task(task));
     }
 }
 
@@ -456,7 +487,7 @@ pub(super) fn done(actor: &mut Actor, done: OwnDone) {
             status_done(actor, sent, result, reply)
         }
         (Job::Profile { reply }, Outcome::Profile(result)) => profile::saved(actor, *result, reply),
-        (Job::Avatar { reply }, Outcome::Avatar(result)) => {
+        (Job::Avatar { reply, .. }, Outcome::Avatar(result)) => {
             profile::avatar_done(actor, result, reply)
         }
         (job, _) => job.fail(
@@ -511,8 +542,10 @@ fn apply(ws: &mut Workspace, sent: &Sent) {
 }
 
 /// The workspace is about to be replaced: the running and the waiting
-/// writes answer `NotSignedIn`; the running one's end is dropped.
+/// writes answer `NotSignedIn`; the running one's end is dropped (an avatar
+/// not yet sent is not sent), and `check_profile` has no base.
 pub(super) fn workspace_replaced(actor: &mut Actor) {
+    actor.shared.set_profile_base(None);
     if let Some(running) = actor.own.running.take() {
         running.job.fail(actor, FfiError::NotSignedIn);
     }
