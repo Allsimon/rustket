@@ -254,7 +254,14 @@ connection banner from `connection`.
 `sync` is `Idle`, `Loading` (the initial load or a catch-up) or
 `Retrying { attempt, retry_in_ms, error }`. Both `retry_in_ms` count from
 when the snapshot was published. `me` is the signed-in user with presence
-and avatar.
+and avatar, and the own status (Own status, below): `status_text` (on one
+line, at most 300 characters, `None` without one), `status_expires_at_ms`
+(when the server clears the status, only while that is ahead: it goes with
+the next state after the server cleared it, so a time already past at the
+device's clock means it has passed) and `status_text_cut` (the text is
+longer than this version keeps: shown cut, never sent back). The three
+change with the stream, a sync and the own writes. `Me`'s `Debug` prints
+the lengths of the name and the status text, never the texts.
 
 `saved_data` is set while the account shows data saved on this device
 because the server's first load of this sign-in has not arrived: the room
@@ -3018,6 +3025,100 @@ is `crates/rustket-ffi/src/account/rooms/commands.rs`.
 - The text, the parameters and the server's answer reach no log line, no
   error text and no `Debug` output; a failure is logged by its kind.
 
+#### Own status
+
+The user's own status: presence (online, away, busy, invisible), a status
+text, and "clear after": the desktop's status menu
+(`crates/rustket/src/workspace/status_menu.rs`) without its widgets. The
+rules are the core's `rustket_core::own_status` (`offered`,
+`offered_custom`, `text_allowed`, `text_cut`, `keep_status_args`,
+`remember`, `expiry_to_send`); the facade's part is
+`crates/rustket-ffi/src/account/own.rs`, records in `dto/own.rs`.
+
+- `Me` shows it (Account state, above): `status`, `status_text`,
+  `status_expires_at_ms`, `status_text_cut`.
+- `Account.status_options() -> StatusOptions { can_send, offered, chosen,
+  custom, text_allowed, text_max, clear_after, recent_texts }`: read from
+  what the account holds, nothing asked; `NotSignedIn` when signed out.
+  `offered` is online, away, busy, and `Offline` ("Invisible") where
+  `Accounts_AllowInvisibleStatusOption` allows it; `chosen` the status the
+  user picked (the radio button that is on; `None` when it is not known);
+  `custom` the server's custom statuses this user may pick
+  (`CustomStatus { id, name, status }`, sorted by name: none without
+  `text_allowed`, no invisible ones where invisible is off; a name is a
+  label of at most 300 characters, an id longer than 255 bytes is left out,
+  at most 100); `text_allowed` is `Accounts_AllowUserStatusMessageChange`,
+  `text_max` 120 (UTF-16 code units, as the server
+  counts: Kotlin's `String.length`, Swift's `utf16.count`); `clear_after` whether the server clears
+  statuses itself (Rocket.Chat 8.6 or later): offer "Clear after" only
+  then; `recent_texts` the texts used last on this device (all accounts,
+  newest first, at most five, each at most 120 UTF-16 code units); `can_send`
+  whether a write can go out now (signed in, the first load of this
+  sign-in applied, a client, not suspended).
+- `StatusClear` says when a status set now clears: `Never` (any expiry the
+  status had goes), `After { after: ClearAfter, utc_offset_min }` (`Min30`,
+  `Hour1`, `Hour4`, `Today`, `ThisWeek`: `Today` ends at the next midnight
+  and `ThisWeek` at midnight before the next Monday, at `utc_offset_min`,
+  the device's current offset from UTC in minutes, east positive; the
+  facade uses no time zone of its own, and a daylight-saving change within
+  the week moves "This week" by that hour), `At { at_ms }` (a time picked by
+  the user, which must lie in the future), `Current` (the current expiry
+  again, or none). Any value with a time where `clear_after` is false is
+  `Unsupported`; a time not in the future, beyond the server's dates or a
+  UTC offset beyond ±18 hours is `InvalidArgument`. `Never`, and `Current`
+  without an expiry, work on every server.
+- `Account.set_status(status, clear)`: a preset; sends the status with an
+  empty text, which clears the text as the web client does (no text where
+  texts are not allowed), and records it as the chosen status. A status
+  not in `offered` is `Refused { NotAllowed }` with nothing sent.
+- `Account.set_custom_status(id, clear)`: the custom status's status with
+  its name as the text; the name is remembered among the recent texts. An
+  id not offered now is `Refused { NotAllowed }`.
+- `Account.set_status_text(text, clear)`: the text alone (trimmed; empty
+  clears it), so the server keeps the status the user chose and a
+  transient auto-away is not pinned. A non-empty text is remembered. More
+  than 120 UTF-16 code units is `InvalidArgument`; without `text_allowed`
+  `Refused { NotAllowed }`. The text `Me` shows with `status_text_cut`,
+  passed back unchanged, answers `Ok` and sends nothing. Pass `Current`
+  for a text change that keeps the current expiry: `Never` drops it.
+- `Account.keep_status()`: "Keep this status" while `status_expires_at_ms`
+  is set: the chosen status is sent again without an expiry (the text
+  stays) and the expiry goes. Without an expiry it answers `Ok` and sends
+  nothing; `Unsupported` in the rare case that only the text could keep the
+  status (no chosen status known) and the text is cut.
+- How every write behaves: an actor command that runs to its end when the
+  caller stops waiting (a Kotlin cancellation stops only the wait). The
+  account's own writes go through one queue: one is on the server at a
+  time, the others wait in order and are checked at their turn; none is
+  merged, dropped or sent twice, and the facade never repeats one. Checks
+  before sending, in order: `NotSignedIn`; `NotConnected` while suspended,
+  before the first load of this sign-in or without a client (nothing
+  sent); `CleartextNotAllowed`; then the call's rules above. When the
+  server took it, the change is applied to the account's state as the
+  desktop applies it (the expiry sent, then the chosen status, or the
+  shown status with the new text), the state is published, and then the
+  call answers `Ok`: `state()` shows it. The stream's echo changes nothing
+  further. A refusal of the server is `Refused` (`error-not-allowed`,
+  `error-status-not-allowed`: `NotAllowed`; others `Other`, without their
+  text) and `RateLimited` passes with its wait (`users.setStatus` takes five
+  calls a minute): nothing was done. `Network`, `Timeout`, `Server` and
+  `Internal` mean the answer is not known: nothing is applied here, the
+  stream or the next sync shows what the server holds; say "may have been
+  set" and do not send again by itself. A sign-out answers the running and
+  the waiting writes `NotSignedIn` (a request already sent still reaches
+  the server); the account's end answers them `AccountStopped`. No text of
+  the user reaches a log line or an error text.
+- For a host: a status sheet from `status_options()` (call it again when
+  the sheet opens: it is not pushed), the selected button from `chosen`, a
+  text field limited to `text_max` with the recent texts, "Clear after"
+  only when `clear_after`, "Keep this status" while `Me.status_expires_at_ms`
+  is set. A status pick defaults to `Never`, a text change to `Current`.
+  Keep the user's choice on screen after an unknown answer. New records and
+  enums: `StatusOptions`, `CustomStatus`, `StatusClear`, `ClearAfter`; `Me`
+  has three new fields with defaults (a fixture that builds `Me` needs no
+  change in Kotlin; Swift's memberwise initialiser gets them with their
+  defaults).
+
 #### Refusals
 
 `FfiError::Refused { refusal }` (inside records `ErrorKind::Refused`): the
@@ -3031,7 +3132,7 @@ that would hide one. `Refusal`, with the sentence each wants:
 
 | Kind | When | Sentence |
 |---|---|---|
-| `NotAllowed` | a permission is missing or a server rule forbids it: `error-not-allowed`, `error-action-not-allowed`, `error-not-authorized`, `[error-unauthorized]`, an HTTP 403, an HTTP 401 that is not about the session | "You are not allowed to do this here." |
+| `NotAllowed` | a permission is missing or a server rule forbids it: `error-not-allowed`, `error-action-not-allowed`, `error-not-authorized`, `[error-unauthorized]`, an HTTP 403, an HTTP 401 that is not about the session; the own status: a status, custom status or text the server does not offer (checked first by the facade, then `error-status-not-allowed`) | "You are not allowed to do this here." |
 | `MessageLocked` | the edit time limit passed (`error-message-editing-blocked`); a delete past it is answered as `NotAllowed` (the server does not tell them apart) | "This message can no longer be changed." |
 | `RoomNotWritable` | the room does not take the user's messages: refused by the facade from the room's state (also when the user is not a member), or by the server (read-only, archived, muted, blocked; the server answers a send of a non-member with `error-not-allowed`, which is `NotAllowed`) | the header's `send` reason, else "You cannot write in this room." |
 | `CommandNotSent` | the text is a slash command (`send`, `retry_send`, `edit`) | none for a `send` without quotes: run it with `Room.run_command`; else "Commands cannot be sent as a message." (keep the text) |
@@ -4463,6 +4564,7 @@ request log, pushed stream events, killed sockets, a frozen reader):
 | `settings.rs` | A room's settings: what is offered and locked by role (owner, moderator, plain member, an administrator) and room (a channel, a private group, a direct message, a team's main room, a broadcast room, a default room, an archived room, a topic the facade shows cut), with nothing asked; each field alone and several together (the request's body, the answer only after the stream's room and, for the name and the type, the subscription; `settings` showing it; a type change keeping the handle); nothing sent for an unchanged field, a value the facade shows normalised, a locked field with its value, no field; a locked field that differs, archiving and deleting not offered, bad names and texts over the bounds refused with nothing asked; the dev server's refusals by code (`tests/fixtures/f11/`: name taken, name invalid, not allowed, not authorized, a room gone), a rate limit, a 500 without its text, an answer lost after the request (asked once), a connection never made (`NotConnected`, nothing sent); archive and unarchive (out of the room list and back, the handle going on); a delete ending every handle of the room once with `Gone` before its answer; the 5-second bound applying the change (also a delete) and a newer copy standing; the room's queue (a save behind a favourite, two archivings sharing one request, a delete behind them, a second save with nothing left to send); a Kotlin cancellation; a suspension and a sign-out |
 | `commands.rs` | `Room.run_command` (the input slice): a built-in command run as the desktop runs it (the list loaded once, `commands.run` with the name in lower case and without its slash, the parameters trimmed, the room, a fresh 17-character trigger id; the call answering only after the server, held behind the gate), on a thread's handle with `tmid`; every refusal with nothing sent (not a command, over 1 MiB, over the server's limit, unknown, an app's, without the permission, a 300-byte name, a read-only and an encrypted room, `detach`; an encrypted room whose server allows unencrypted messages and a room known only by its subscription, both `EncryptionRequired`; a room encrypted while the call waits for the list, `EncryptionRequired` at its turn; a thread's handle after threads were turned off, `Refused { ThreadsOff }`); the list loaded on demand, an empty list and a failed load as the call's error and tried again at once, a suggestion's load waited for; the server's refusals by code with no server text and no parameter in an error or a log line; a Kotlin cancellation that does not stop the command; two calls on one room in turn while another room's runs; a sign-out (`NotSignedIn` for a running, a queued and a list-waiting call) and a suspension (`NotConnected` for the queued call, the running one answered as usual) |
 | `suggest.rs` | `Room.suggest` and `apply_suggestion` (the input slice): each trigger at a cursor in UTF-16 units with non-ASCII text before it and inside a surrogate pair; `/` only at the text's start; the local answer with nothing loaded (`pending`, one load for many calls) and after the load (the core's ranking, `@all`/`@here` by the room's rule, real names); `ask_server` merging the server's users and rooms without duplicates, cut to ten; a cancelled call (its query dropped, the load still kept); a failed members load tried again after the 15-second pause, an empty list kept five minutes; a call parked for one room's members not answered by another room's load; at most 64 rooms' members kept; the commands by permission, their retry pause and their i18n keys apart (`hint_key`, `subtitle_key`); emoji with the server's own first; a long room name that takes none of the ten places; nothing where the composer may not send; a direct message's members by its type; a thread suggesting for its room; the bounds; a sign-out (waiting calls `NotSignedIn`, a load in flight dropped, nothing kept for the next login) and a suspension (`NotConnected`, a query in flight dropped); no text in a log line or `Debug` |
+| `own_status.rs` | The own status (`Me`'s status fields, `status_options`, the four writes) on the mock: the text, a future and a past expiry and a cut text in `Me`; the options by the invisible and text settings and the custom statuses (an over-long id left out); refusals before sending (a status, custom status or text not offered; a time not in the future, an offset or time out of range; a clear time on a server before 8.6: `Unsupported`); each request's body (a preset with an empty text, a custom status, a text alone, `expiresAt` for 30 minutes, a time, "Today" at two offsets, `Current`, "Keep this status"); a cut text sent back with nothing sent; the state published before the answer; a 500, a cut connection, a refusal and a rate limit applying nothing; `error-status-not-allowed`; nothing sent while suspended or before the first load; a waiting write checked at its turn (a suspension while the first runs: the first `Ok`, the second `NotConnected`); three writes in order behind a held answer; a Kotlin cancellation; the recent texts; a sign-out answering the running and the waiting write; no status text, custom name or server text in an error text or a log line. The lib tests of `dto/own.rs` and `dto/account.rs` add the bounds of the custom statuses and the recent texts and no text in the `Debug` of `Me` and `StatusOptions`; `live.rs` `live_own_status_round_trip` sets alice's status, text and 30-minute expiry on the dev server and sets them back (a guard restores them over REST when the test fails; a rate-limited write or restore waits as the server says, at most 61 s, and is sent once more) |
 | `mock_rc_session.rs` | The mock against a real `rocketchat` session |
 | `log_sink.rs` | `set_log_sink` under the real global dispatcher |
 

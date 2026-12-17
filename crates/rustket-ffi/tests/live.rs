@@ -3550,3 +3550,125 @@ fn live_sign_out_deletes_saved_data() {
     assert_eq!(logout(&alice), Ok(()));
     assert!(!dir.exists(), "the saved data outlived the sign-out");
 }
+
+/// Proves the own status against the real server: Away with a unique text
+/// that clears after 30 minutes, through `set_status` and then
+/// `set_status_text` with `Current`, shown by `Me` and held by the server;
+/// then alice's status, text and expiry are set back as they were (over
+/// REST by the guard when the test fails). Four `users.setStatus` calls,
+/// and the server takes five a minute from one address: a rate-limited
+/// write or restore waits as the server says (at most 61 s) and is sent
+/// once more.
+#[test]
+fn live_own_status_round_trip() {
+    /// One status write; rate-limited (`users.setStatus` takes five calls a
+    /// minute from one address), it waits as the server says, as a host
+    /// would, and is sent once more.
+    fn status_write<F, Fut>(what: &str, write: F) -> Result<(), rustket_ffi::FfiError>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<(), rustket_ffi::FfiError>> + Send + 'static,
+    {
+        match call(what, write()) {
+            Err(rustket_ffi::FfiError::RateLimited { retry_after_ms }) => {
+                std::thread::sleep(rate_limit_wait(retry_after_ms.map(Duration::from_millis)));
+                call(what, write())
+            }
+            other => other,
+        }
+    }
+
+    use rustket_ffi::{ClearAfter, PresenceStatus, StatusClear};
+
+    let Some(server) = server() else { return };
+    let mut before = StatusRestore::read(&server, "alice");
+    let device = Device::new(&server, "live-own-status");
+    let (account, rec) = device.signed_in("alice");
+    let options = {
+        let a = account.clone();
+        call("status_options", async move { a.status_options().await }).unwrap()
+    };
+    assert!(options.can_send && options.clear_after && options.text_allowed);
+    let text = unique("status");
+    let started = chrono::Utc::now().timestamp_millis();
+    let clear = StatusClear::After {
+        after: ClearAfter::Min30,
+        utc_offset_min: 0,
+    };
+    let a = account.clone();
+    assert_eq!(
+        status_write("set_status", || {
+            let a = a.clone();
+            async move { a.set_status(PresenceStatus::Away, clear).await }
+        }),
+        Ok(())
+    );
+    let a = account.clone();
+    assert_eq!(
+        status_write("set_status_text", || {
+            let (a, t) = (a.clone(), text.clone());
+            async move { a.set_status_text(t, StatusClear::Current).await }
+        }),
+        Ok(())
+    );
+    let me = account.state().me.unwrap();
+    assert_eq!(me.status, PresenceStatus::Away);
+    assert_eq!(me.status_text.as_deref(), Some(text.as_str()));
+    let at = me.status_expires_at_ms.expect("an expiry");
+    let ended = chrono::Utc::now().timestamp_millis();
+    assert!(
+        (started + 1_799_000..=ended + 1_800_000).contains(&at),
+        "{at}"
+    );
+    // The server holds it, and its stream's echo leaves `Me` as it is.
+    let rest = Rest::login(&server, "alice");
+    let held = block("me", rest.0.me()).unwrap();
+    assert_eq!(
+        held.status_default,
+        Some(rocketchat::models::UserStatus::Away)
+    );
+    assert_eq!(held.status_text.as_deref(), Some(text.as_str()));
+    assert_eq!(
+        held.status_expires_at.map(|e| e.timestamp_millis()),
+        Some(at)
+    );
+    wait_state(&rec, "Me with the status", |s| {
+        s.me.as_ref().is_some_and(|m| {
+            m.status == PresenceStatus::Away
+                && m.status_text.as_deref() == Some(text.as_str())
+                && m.status_expires_at_ms == Some(at)
+        })
+    });
+
+    // Back as it was, through the facade.
+    let clear = before
+        .future_expiry()
+        .map_or(StatusClear::Never, |e| StatusClear::At {
+            at_ms: e.timestamp_millis(),
+        });
+    let (a, status) = (account.clone(), PresenceStatus::from(before.status));
+    assert_eq!(
+        status_write("set_status", || {
+            let a = a.clone();
+            async move { a.set_status(status, clear).await }
+        }),
+        Ok(())
+    );
+    let (a, t) = (account.clone(), before.text.clone());
+    assert_eq!(
+        status_write("set_status_text", || {
+            let (a, t) = (a.clone(), t.clone());
+            async move { a.set_status_text(t, StatusClear::Current).await }
+        }),
+        Ok(())
+    );
+    let held = block("me", rest.0.me()).unwrap();
+    assert_eq!(held.status_default, Some(before.status));
+    assert_eq!(held.status_text.unwrap_or_default(), before.text.trim());
+    assert_eq!(
+        held.status_expires_at.map(|e| e.timestamp_millis()),
+        before.future_expiry().map(|e| e.timestamp_millis())
+    );
+    before.restored = true;
+    assert_eq!(logout(&account), Ok(()));
+}

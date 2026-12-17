@@ -598,7 +598,9 @@ fn refusal_of(code: Option<&str>) -> Refusal {
         | "unauthorized"
         | "error-forbidden"
         | "forbidden"
-        | "error-app-prevented-deleting" => Refusal::NotAllowed,
+        | "error-app-prevented-deleting"
+        // Invisible is off on the server (`users.setStatus`).
+        | "error-status-not-allowed" => Refusal::NotAllowed,
         "error-message-editing-blocked" | "error-message-deleting-blocked" => {
             Refusal::MessageLocked
         }

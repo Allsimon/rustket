@@ -67,6 +67,7 @@ pub use dto::find::{
     DirectoryKind, DirectoryPage, DirectoryQuery, DirectoryRow, DirectoryRowKind, DirectorySort,
     FindResults, FoundPerson, FoundRoom, NameCheck, NewRoom, RoomTarget, UserRow,
 };
+pub use dto::own::{ClearAfter, CustomStatus, StatusClear, StatusOptions};
 pub use dto::people::{
     IgnoreAction, InviteFailure, InviteLink, InviteOutcome, InviteStop, MAX_INVITES, MemberAction,
     MemberActions, MuteAction, RoleAction,

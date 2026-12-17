@@ -533,8 +533,9 @@ pub enum SyncStatus {
     },
 }
 
-/// The signed-in user.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+/// The signed-in user. Its `Debug` shows no name and no status text, only
+/// their lengths.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct Me {
     pub user_id: String,
     pub username: Option<String>,
@@ -545,6 +546,36 @@ pub struct Me {
     /// The user's avatar: a same-origin URL that needs the account's
     /// credentials, so load it with `Account.fetch_asset`.
     pub avatar_url: Option<String>,
+    /// The own status text on one line, at most 300 characters (a longer
+    /// one ends with `…`); `None` without one.
+    #[uniffi(default)]
+    pub status_text: Option<String>,
+    /// When the server clears the status (Unix ms), only while that is
+    /// ahead: set by `Account.set_status` and the others, or by another
+    /// client. It goes with the next state after the server cleared it; a
+    /// time already past at the device's clock means it has passed.
+    #[uniffi(default)]
+    pub status_expires_at_ms: Option<i64>,
+    /// The status text is longer than this version keeps (`status_text` is
+    /// cut): show it, but `set_status_text` with it unchanged sends nothing.
+    #[uniffi(default)]
+    pub status_text_cut: bool,
+}
+
+impl std::fmt::Debug for Me {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let chars = |s: &Option<String>| s.as_ref().map(|s| s.chars().count());
+        f.debug_struct("Me")
+            .field("user_id", &self.user_id)
+            .field("username", &self.username)
+            .field("name_chars", &chars(&self.name))
+            .field("status", &self.status)
+            .field("avatar_url", &self.avatar_url.is_some())
+            .field("status_text_chars", &chars(&self.status_text))
+            .field("status_expires_at_ms", &self.status_expires_at_ms)
+            .field("status_text_cut", &self.status_text_cut)
+            .finish()
+    }
 }
 
 /// A user's presence.
@@ -659,6 +690,26 @@ mod tests {
 
     fn service(json: serde_json::Value) -> LoginServiceConfig {
         serde_json::from_value(json).unwrap()
+    }
+
+    /// `Me` (and the state that holds it) prints the lengths of the name
+    /// and the status text, never the texts.
+    #[test]
+    fn me_debug_hides_the_status_text() {
+        let me = Me {
+            user_id: "u1".into(),
+            username: Some("ann".into()),
+            name: Some("Secret Name".into()),
+            status: PresenceStatus::Away,
+            avatar_url: Some("https://chat.example/avatar/ann".into()),
+            status_text: Some("Secret text".into()),
+            status_expires_at_ms: Some(1_000),
+            status_text_cut: false,
+        };
+        let shown = format!("{me:?}");
+        assert!(!shown.contains("Secret"), "{shown}");
+        assert!(shown.contains("status_text_chars: Some(11)"), "{shown}");
+        assert!(shown.contains("Away"), "{shown}");
     }
 
     #[test]

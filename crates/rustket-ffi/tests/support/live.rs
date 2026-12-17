@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rocketchat::models::OutgoingMessage;
+use rocketchat::models::UserStatus;
 use rocketchat::rest::CreateRoom;
-use rocketchat::{Credentials, RestClient, ServerUrl, TlsConfig};
+use rocketchat::{Credentials, RcDate, RestClient, ServerUrl, TlsConfig};
 use rustket_ffi::room::Room;
 use rustket_ffi::{
     Account, AccountSnapshot, FfiError, HostDirs, LoginOutcome, MessageBody, MessageRow,
@@ -608,6 +609,82 @@ impl Drop for Rest {
     fn drop(&mut self) {
         let _ = quietly(self.0.logout());
     }
+}
+
+/// The own status of a dev user as it was before a test (its chosen status,
+/// text and a future expiry), set back over REST when dropped unless the
+/// test restored it (`restored`), also when the test failed. Never panics.
+pub struct StatusRestore {
+    pub server: String,
+    pub user: String,
+    pub status: UserStatus,
+    pub text: String,
+    pub expires: Option<RcDate>,
+    pub restored: bool,
+}
+
+impl StatusRestore {
+    /// Reads `user`'s status over REST (a token of its own, signed out
+    /// after).
+    pub fn read(server: &str, user: &str) -> Self {
+        let rest = Rest::login(server, user);
+        let me = block("me", rest.0.me()).unwrap_or_else(|e| panic!("me: {e}"));
+        Self {
+            server: server.to_owned(),
+            user: user.to_owned(),
+            status: me
+                .status_default
+                .filter(|s| *s != UserStatus::Unknown)
+                .unwrap_or(UserStatus::Online),
+            text: me.status_text.unwrap_or_default(),
+            expires: me.status_expires_at,
+            restored: false,
+        }
+    }
+
+    /// The expiry as it was, while it is still ahead (by a minute).
+    pub fn future_expiry(&self) -> Option<RcDate> {
+        let soon = chrono::Utc::now().timestamp_millis() + 60_000;
+        self.expires.filter(|e| e.timestamp_millis() > soon)
+    }
+}
+
+impl Drop for StatusRestore {
+    fn drop(&mut self) {
+        if self.restored {
+            return;
+        }
+        let expires = self.future_expiry();
+        let attempt = || {
+            Rest::try_login(&self.server, &self.user).and_then(|rest| {
+                let (c, st, text) = (rest.0.clone(), self.status, self.text.clone());
+                quietly(async move { c.users_set_status(st, Some(&text), expires).await })
+            })
+        };
+        let mut done = attempt();
+        // `users.setStatus` takes five calls a minute from one address:
+        // wait as the server says (at most 61 s) and try once more.
+        if let Some(Err(rocketchat::Error::RateLimited { retry_after, .. })) = &done {
+            std::thread::sleep(rate_limit_wait(*retry_after));
+            done = attempt();
+        }
+        if !matches!(done, Some(Ok(()))) {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "could not restore the status of {}",
+                self.user
+            );
+        }
+    }
+}
+
+/// How long to wait after a rate-limited answer: what the server said, a
+/// minute when it said nothing, never more than 61 s.
+pub fn rate_limit_wait(retry_after: Option<Duration>) -> Duration {
+    retry_after
+        .unwrap_or(Duration::from_secs(60))
+        .min(Duration::from_secs(61))
 }
 
 /// A room made by a test, deleted by its owner when dropped (also when the

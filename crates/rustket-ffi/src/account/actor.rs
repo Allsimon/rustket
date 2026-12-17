@@ -27,6 +27,7 @@ use super::cache::{self, CacheDone, CacheState, OfflineShared};
 use super::find::{self, FindCmd, FindDone, FindState};
 use super::lifecycle::{self, LifeCmd, LifeDone, LifeState};
 use super::login::{self, LoginCmd, LoginDone, LoginState};
+use super::own::{self, OwnCmd, OwnDone, OwnState};
 use super::restore::{self, RestoreCmd, RestoreDone, RestoreState, StartMode};
 use super::rooms::{self, RoomCmd, RoomDone, RoomsState};
 use super::search::{self, SearchCmd, SearchDone, SearchState};
@@ -51,6 +52,7 @@ pub(crate) enum Cmd {
     Room(RoomCmd),
     Find(FindCmd),
     Search(SearchCmd),
+    Own(OwnCmd),
     Life(LifeCmd),
     View(ViewCmd),
     Restore(RestoreCmd),
@@ -68,6 +70,7 @@ pub(crate) enum Done {
     Room(RoomDone),
     Find(FindDone),
     Search(SearchDone),
+    Own(OwnDone),
     Restore(RestoreDone),
     Life(LifeDone),
     Cache(CacheDone),
@@ -117,6 +120,8 @@ pub(super) struct Actor {
     pub(super) find: FindState,
     /// The search of every room's messages (`search`).
     pub(super) search: SearchState,
+    /// The own status's writes (`own`).
+    pub(super) own: OwnState,
     pub(super) life: LifeState,
     pub(super) view: ViewState,
     /// The offline cache (`cache`).
@@ -177,6 +182,7 @@ pub(super) fn spawn(
         rooms: RoomsState::default(),
         find: FindState::default(),
         search: SearchState::default(),
+        own: OwnState::default(),
         life: LifeState::new(app.net.is_suspended()),
         view: ViewState::new(shared.filter()),
         cache: CacheState::default(),
@@ -296,6 +302,7 @@ impl Actor {
             Input::Cmd(Cmd::Room(c)) => rooms::handle(self, c),
             Input::Cmd(Cmd::Find(c)) => find::handle(self, c),
             Input::Cmd(Cmd::Search(c)) => search::handle(self, c),
+            Input::Cmd(Cmd::Own(c)) => own::handle(self, c),
             Input::Cmd(Cmd::Life(c)) => return lifecycle::handle(self, c),
             Input::Cmd(Cmd::View(c)) => view::handle(self, c),
             Input::Cmd(Cmd::Restore(c)) => restore::handle(self, c),
@@ -308,6 +315,7 @@ impl Actor {
             Input::Done(Done::Room(d)) => rooms::done(self, d),
             Input::Done(Done::Find(d)) => find::done(self, d),
             Input::Done(Done::Search(d)) => search::done(self, d),
+            Input::Done(Done::Own(d)) => own::done(self, d),
             Input::Done(Done::Restore(d)) => restore::done(self, d),
             Input::Done(Done::SignOut(d)) => signout::done(self, d),
             Input::Done(Done::Life(d)) => lifecycle::done(self, d),
@@ -345,6 +353,7 @@ impl Actor {
             return None;
         }
         let me = self.ws.me()?;
+        let now = chrono::Utc::now().timestamp_millis();
         Some(Me {
             user_id: me.id.clone(),
             username: me.username.clone(),
@@ -356,6 +365,16 @@ impl Actor {
                 .as_deref()
                 .filter(|u| u.len() <= MAX_ID_LEN)
                 .map(|u| self.url.avatar_user(u, Some(AVATAR_PX))),
+            status_text: me
+                .status_text
+                .as_deref()
+                .map(|t| label(t, MAX_LABEL))
+                .filter(|t| !t.is_empty()),
+            status_expires_at_ms: self
+                .ws
+                .my_status_expiry(now)
+                .map(|at| at.timestamp_millis()),
+            status_text_cut: rustket_core::own_status::text_cut(&self.ws),
         })
     }
 
@@ -404,6 +423,7 @@ impl Actor {
         rooms::workspace_replaced(self);
         find::workspace_replaced(self);
         search::workspace_replaced(self);
+        own::workspace_replaced(self);
         self.epoch += 1;
         self.ws = Workspace::new();
         self.timers.abort_all();
@@ -819,6 +839,7 @@ pub(super) mod tests {
             rooms: RoomsState::default(),
             find: FindState::default(),
             search: SearchState::default(),
+            own: OwnState::default(),
             life: LifeState::default(),
             view: ViewState::new(shared.filter()),
             cache: CacheState::default(),
