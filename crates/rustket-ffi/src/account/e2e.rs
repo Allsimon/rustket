@@ -102,23 +102,29 @@ pub(crate) enum E2eDone {
         generation: u64,
         event: Option<E2eEvent>,
     },
-    /// `submit_password` ended.
+    /// `submit_password` ended; its caller waits in `E2eState::unlocks`
+    /// under `id`.
     Unlocked {
         generation: u64,
+        id: u64,
         result: Result<(), KeyError>,
-        reply: Reply<()>,
     },
-    /// `confirm_passphrase_saved` ended.
+    /// `confirm_passphrase_saved` ended. A local deletion: answered by its
+    /// result, also after the manager stopped.
     Saved {
-        generation: u64,
         result: Result<(), KeyError>,
         reply: Reply<()>,
     },
+    /// The manager's worker ended (it is never expected to while its
+    /// manager runs: a panic of the core).
+    WorkerEnded { generation: u64 },
     /// The backoff of an automatic retry ran out.
     AutoRetry { generation: u64 },
-    /// The E2E settings were fetched again (they were missing).
+    /// The E2E settings were fetched again (they were missing); `seq`
+    /// numbers the fetch.
     Settings {
         epoch: u64,
+        seq: u64,
         result: rocketchat::Result<Vec<Setting>>,
     },
     /// A quoted message found nowhere was fetched (`chat.getMessage`).
@@ -209,9 +215,18 @@ pub(super) struct E2eState {
     /// `encryption_retry` callers, answered once the start they queued (by
     /// its number) ended.
     retry_waiters: Vec<(u64, Reply<()>)>,
-    /// The fetch of the E2E settings while they are unknown.
-    settings_fetch: Option<AbortHandle>,
+    /// Unlocks running, with their callers: aborted and answered at a stop
+    /// (the passphrase goes with the aborted task).
+    unlocks: Vec<PendingUnlock>,
+    next_unlock: u64,
+    /// The fetch of the E2E settings while they are unknown, by its number.
+    settings_fetch: Option<(u64, AbortHandle)>,
+    settings_seq: u64,
     settings_failures: u32,
+    /// The workspace epoch in which the server answered the settings'
+    /// fetch without `E2E_Enable`: it does not publish them, and the
+    /// account's encryption shows `Off` instead of `Loading`.
+    settings_absent: Option<u64>,
     /// The account's decryption of shown messages and its record, for the
     /// actor's life.
     pub(super) shown: Shown,
@@ -225,24 +240,115 @@ pub(super) struct E2eState {
     quotes: QuoteFetches,
 }
 
+/// An `encryption_unlock` in its task.
+struct PendingUnlock {
+    id: u64,
+    task: AbortHandle,
+    reply: Reply<()>,
+}
+
 /// Quoted messages found nowhere: fetched, kept for the passes.
+///
+/// A pass names the ids it wants; they wait in `queue` (at most
+/// [`MAX_QUOTE_QUEUE`]; what does not fit is named again by the room's next
+/// pass) and are fetched [`MAX_QUOTE_FETCHES`] at a time, the next one as
+/// soon as a slot frees. A failed fetch changes nothing a pass could use:
+/// nothing is processed again for it. Once the queue has drained and a
+/// fetch succeeded, the rooms that quote the fetched messages are
+/// processed once (one epoch bump for all of them), so that a room full of
+/// quotes costs one more pass, not one per answer.
 #[derive(Default)]
 struct QuoteFetches {
-    /// Fetched messages by id (at most [`MAX_QUOTE_CACHE`]).
+    /// Fetched messages by id, oldest first in `order`, at most
+    /// [`MAX_QUOTE_CACHE`] of them and [`MAX_QUOTE_BYTES`] in all.
     cache: HashMap<String, Message>,
+    order: std::collections::VecDeque<(String, usize)>,
+    bytes: usize,
     /// Ids in flight, with the rooms whose messages quote them.
     asked: HashMap<String, Vec<String>>,
-    /// Ids whose fetch failed, and when.
-    failed: HashMap<String, Instant>,
+    /// Ids waiting for a slot, in order, with their rooms.
+    queue: std::collections::VecDeque<String>,
+    queued: HashMap<String, Vec<String>>,
+    /// Ids fetched (or failed) lately, and when: not asked again within
+    /// [`QUOTE_RETRY`].
+    tried: HashMap<String, Instant>,
+    /// Rooms that quote a message fetched since the last revisit.
+    revisit: BTreeSet<String>,
     tasks: Vec<AbortHandle>,
 }
 
 /// Quote fetches running at once (the desktop's).
 const MAX_QUOTE_FETCHES: usize = 6;
-/// Delay before a failed quote fetch is tried again.
+/// What a fetched message is counted for in [`MAX_QUOTE_BYTES`]: its text
+/// twice (with its parsed form), its envelope, the texts of its
+/// attachments and a share for the rest (an estimate in the sizes of what a
+/// message holds most).
+fn quote_weight(m: &Message) -> usize {
+    let len = |s: &Option<String>| s.as_deref().map_or(0, str::len);
+    let content = m.content.as_ref().map_or(0, |v| {
+        usize::try_from(rocketchat::bound::value_weight(v)).unwrap_or(usize::MAX)
+    });
+    let attachments = m
+        .attachments
+        .iter()
+        .flatten()
+        .map(|a| len(&a.text) + len(&a.description) + len(&a.title) + 256)
+        .fold(0usize, usize::saturating_add);
+    (2 * m.msg.len())
+        .saturating_add(content)
+        .saturating_add(attachments)
+        .saturating_add(1024)
+}
+
+/// Delay before a quote fetched or failed is asked again.
 const QUOTE_RETRY: Duration = Duration::from_secs(60);
-/// Fetched quotes kept, and failures remembered (each starts over beyond).
+/// Fetched quotes kept (the desktop's), and ids remembered as tried.
 const MAX_QUOTE_CACHE: usize = 1024;
+/// The fetched quotes kept, in bytes of their JSON (a phone's share; one
+/// message may weigh about 2 MiB at the gate's limits).
+const MAX_QUOTE_BYTES: usize = 16 << 20;
+/// Wanted ids waiting for a fetch slot: the quotes of about a hundred
+/// loaded rows, each quoting the most a message may (5).
+const MAX_QUOTE_QUEUE: usize = 512;
+
+impl QuoteFetches {
+    /// Keeps fetched message `m`, dropping the oldest beyond the limits; a
+    /// message heavier than the whole budget is not kept.
+    fn keep(&mut self, id: String, m: Message) {
+        let weight = quote_weight(&m);
+        if weight > MAX_QUOTE_BYTES {
+            return;
+        }
+        if self.cache.remove(&id).is_some()
+            && let Some(i) = self.order.iter().position(|(o, _)| *o == id)
+            && let Some((_, w)) = self.order.remove(i)
+        {
+            self.bytes -= w;
+        }
+        while self.cache.len() >= MAX_QUOTE_CACHE || self.bytes + weight > MAX_QUOTE_BYTES {
+            let Some((old, w)) = self.order.pop_front() else {
+                break;
+            };
+            self.cache.remove(&old);
+            self.bytes -= w;
+        }
+        self.order.push_back((id.clone(), weight));
+        self.bytes += weight;
+        self.cache.insert(id, m);
+    }
+
+    /// Remembers that `id` was asked now.
+    fn tried(&mut self, id: String, now: Instant) {
+        if self.tried.len() >= MAX_QUOTE_CACHE {
+            self.tried
+                .retain(|_, t| now.duration_since(*t) < QUOTE_RETRY);
+            if self.tried.len() >= MAX_QUOTE_CACHE {
+                self.tried.clear();
+            }
+        }
+        self.tried.insert(id, now);
+    }
+}
 
 /// The secret store the manager writes through: `set` holds the app's
 /// `secret_writes` (on the blocking thread `E2eSecrets` runs it on, with no
@@ -363,6 +469,10 @@ fn decrypt(actor: &mut Actor) {
         return;
     }
     let rooms: Vec<String> = rooms.into_iter().collect();
+    actor
+        .shared
+        .e2e_room_visits
+        .fetch_add(rooms.len() as u64, Ordering::Relaxed);
     let st = &actor.e2e;
     let (_, wanted) = st.shown.process_rooms(
         &mut actor.ws,
@@ -379,12 +489,53 @@ fn decrypt(actor: &mut Actor) {
     }
 }
 
-/// Fetches the quotes a pass found nowhere, as the desktop does: at most
-/// [`MAX_QUOTE_FETCHES`] at once, a failed one not again within
-/// [`QUOTE_RETRY`]; only while a manager runs (the session's client: none
-/// while suspended), and only ids an address may carry.
+/// Queues the quotes a pass found nowhere ([`QuoteFetches`]): only ids an
+/// address may carry, none asked within [`QUOTE_RETRY`], at most
+/// [`MAX_QUOTE_QUEUE`] waiting; then starts what the free slots allow. Only
+/// while a manager runs (the session's client: none while suspended).
 fn fetch_quotes(actor: &mut Actor, wanted: Vec<WantedQuote>) {
     if wanted.is_empty() || actor.e2e.running.is_none() {
+        return;
+    }
+    let now = Instant::now();
+    let q = &mut actor.e2e.quotes;
+    let merge = |rooms: &mut Vec<String>, new: Vec<String>| {
+        for r in new {
+            if !rooms.contains(&r) {
+                rooms.push(r);
+            }
+        }
+    };
+    for w in wanted {
+        if w.id.is_empty() || w.id.len() > MAX_ID_LEN {
+            continue;
+        }
+        if let Some(rooms) = q.asked.get_mut(&w.id) {
+            merge(rooms, w.rooms);
+            continue;
+        }
+        if let Some(rooms) = q.queued.get_mut(&w.id) {
+            merge(rooms, w.rooms);
+            continue;
+        }
+        if q.tried
+            .get(&w.id)
+            .is_some_and(|t| now.duration_since(*t) < QUOTE_RETRY)
+        {
+            continue;
+        }
+        if q.queue.len() >= MAX_QUOTE_QUEUE {
+            continue;
+        }
+        q.queue.push_back(w.id.clone());
+        q.queued.insert(w.id, w.rooms);
+    }
+    fill_quote_slots(actor);
+}
+
+/// Starts queued quote fetches while a slot is free.
+fn fill_quote_slots(actor: &mut Actor) {
+    if actor.e2e.running.is_none() {
         return;
     }
     let Some(rest) = actor.session.handle.as_ref().map(|h| h.rest().clone()) else {
@@ -394,29 +545,14 @@ fn fetch_quotes(actor: &mut Actor, wanted: Vec<WantedQuote>) {
     let now = Instant::now();
     let q = &mut actor.e2e.quotes;
     q.tasks.retain(|t| !t.is_finished());
-    for w in wanted {
-        if w.id.is_empty() || w.id.len() > MAX_ID_LEN {
-            continue;
-        }
-        if let Some(rooms) = q.asked.get_mut(&w.id) {
-            for r in w.rooms {
-                if !rooms.contains(&r) {
-                    rooms.push(r);
-                }
-            }
-            continue;
-        }
-        if q.failed
-            .get(&w.id)
-            .is_some_and(|t| now.duration_since(*t) < QUOTE_RETRY)
-        {
-            continue;
-        }
-        if q.asked.len() >= MAX_QUOTE_FETCHES {
+    while q.asked.len() < MAX_QUOTE_FETCHES {
+        let Some(id) = q.queue.pop_front() else {
             break;
-        }
-        q.asked.insert(w.id.clone(), w.rooms);
-        let (rest, tx, id) = (rest.clone(), tx.clone(), w.id);
+        };
+        let rooms = q.queued.remove(&id).unwrap_or_default();
+        q.tried(id.clone(), now);
+        q.asked.insert(id.clone(), rooms);
+        let (rest, tx) = (rest.clone(), tx.clone());
         let task = tokio::spawn(async move {
             let result = Box::new(rest.get_message(&id).await);
             let _ = tx.send(Done::E2e(E2eDone::Quote {
@@ -429,8 +565,10 @@ fn fetch_quotes(actor: &mut Actor, wanted: Vec<WantedQuote>) {
     }
 }
 
-/// A quote fetch ended: a fetched message is kept for the passes, and the
-/// rooms that quote it are processed again.
+/// A quote fetch ended: a fetched message is kept for the passes, the next
+/// queued id is fetched, and once the queue has drained the rooms quoting
+/// what was fetched are processed again, once. A failure changes nothing a
+/// pass could use.
 fn quote_fetched(actor: &mut Actor, id: String, result: rocketchat::Result<Message>) {
     let q = &mut actor.e2e.quotes;
     let Some(rooms) = q.asked.remove(&id) else {
@@ -438,23 +576,21 @@ fn quote_fetched(actor: &mut Actor, id: String, result: rocketchat::Result<Messa
     };
     match result {
         Ok(m) => {
-            if q.cache.len() >= MAX_QUOTE_CACHE {
-                q.cache.clear();
-            }
-            q.failed.remove(&id);
-            q.cache.insert(id, m);
+            q.keep(id, m);
+            q.revisit.extend(rooms);
         }
         Err(_) => {
             // Neither the id nor the server's words.
             tracing::debug!(server = %actor.sid, "a quoted message is not available");
-            if q.failed.len() >= MAX_QUOTE_CACHE {
-                q.failed.clear();
-            }
-            q.failed.insert(id, Instant::now());
         }
     }
-    actor.e2e.shown.keys_changed();
-    actor.e2e.waiting.extend(rooms);
+    fill_quote_slots(actor);
+    let q = &mut actor.e2e.quotes;
+    if q.asked.is_empty() && q.queue.is_empty() && !q.revisit.is_empty() {
+        let rooms = std::mem::take(&mut q.revisit);
+        actor.e2e.shown.keys_changed();
+        actor.e2e.waiting.extend(rooms);
+    }
 }
 
 /// Makes the manager when the account is signed in, the session is up, the
@@ -518,7 +654,7 @@ fn start(actor: &mut Actor) {
         session: actor.session.generation,
     });
     st.rev += 1;
-    queue_start(actor);
+    let _ = queue_start(actor);
     tracing::debug!(server = %actor.sid, "end-to-end encryption started");
 }
 
@@ -565,7 +701,7 @@ fn feed(actor: &mut Actor) {
         send(actor, input);
     }
     if starts > 0 {
-        queue_start(actor);
+        let _ = queue_start(actor);
     }
 }
 
@@ -575,13 +711,13 @@ fn send(actor: &Actor, input: Input) {
     }
 }
 
-/// Queues a start of the running manager; returns its number.
-fn queue_start(actor: &mut Actor) -> u64 {
-    if actor.e2e.running.is_some() {
-        send(actor, Input::Start);
-        actor.e2e.starts_queued += 1;
-    }
-    actor.e2e.starts_queued
+/// Queues a start of the running manager; its number, or `None` when no
+/// manager runs or its worker has ended (no start would ever end).
+fn queue_start(actor: &mut Actor) -> Option<u64> {
+    let r = actor.e2e.running.as_ref()?;
+    r.input.send(Input::Start).ok()?;
+    actor.e2e.starts_queued += 1;
+    Some(actor.e2e.starts_queued)
 }
 
 /// A room key request of the session (`{rid}/e2e.keyRequest`): the manager
@@ -592,10 +728,12 @@ pub(super) fn key_request(actor: &Actor, ev: &SessionEvent) {
     }
 }
 
-/// Stops the manager (`session::stop`, and after the session's handle went):
-/// in-flight operations end at the manager's checks, its tasks are aborted,
-/// a scheduled retry and the settings fetch stop, and `encryption_retry`
-/// callers still waiting get `NotConnected` (`NotSignedIn` once signed out).
+/// Stops the manager (`session::stop`, a sign-out before it marks the
+/// secrets, and after the session's handle went): in-flight operations end
+/// at the manager's checks, its tasks and the unlocks are aborted, a
+/// scheduled retry and the settings fetch stop, and the callers of
+/// `encryption_unlock` and `encryption_retry` still waiting get
+/// `NotConnected` (`NotSignedIn` once signed out).
 pub(super) fn stop(actor: &mut Actor) {
     let st = &mut actor.e2e;
     let had = stop_running(st);
@@ -604,7 +742,7 @@ pub(super) fn stop(actor: &mut Actor) {
         tracing::debug!(server = %actor.sid, "end-to-end encryption stopped");
     }
     let st = &mut actor.e2e;
-    if let Some(t) = st.settings_fetch.take() {
+    if let Some((_, t)) = st.settings_fetch.take() {
         t.abort();
     }
     st.rev += 1;
@@ -615,17 +753,31 @@ pub(super) fn stop(actor: &mut Actor) {
     st.starts_done = 0;
     st.settings_failures = 0;
     let waiters = std::mem::take(&mut st.retry_waiters);
+    let unlocks = std::mem::take(&mut st.unlocks);
     let e = gone(actor);
     for (_, reply) in waiters {
         answer(actor, reply, Err(e.clone()));
     }
+    for u in unlocks {
+        answer(actor, u.reply, Err(e.clone()));
+    }
 }
 
-/// Stops the running manager and its tasks; whether one ran. No await, no
+/// Whether a manager runs (a sign-out stops it before it marks the
+/// secrets).
+pub(super) fn is_running(actor: &Actor) -> bool {
+    actor.e2e.running.is_some()
+}
+
+/// Stops the running manager and its tasks, and aborts the unlocks (their
+/// passphrases are dropped with them); whether a manager ran. No await, no
 /// log: also the actor's destructor.
 fn stop_running(st: &mut E2eState) -> bool {
     if let Some(t) = st.retry.take() {
         t.abort();
+    }
+    for u in &st.unlocks {
+        u.task.abort();
     }
     let Some(r) = st.running.take() else {
         return false;
@@ -643,10 +795,11 @@ fn stop_running(st: &mut E2eState) -> bool {
 }
 
 /// The actor ends: the manager stops (its store is the core's `Arc`; no
-/// foreign object is dropped here).
+/// foreign object is dropped here); the callers still waiting get
+/// `AccountStopped` (their replies go with the actor).
 pub(super) fn on_drop(st: &mut E2eState) {
     stop_running(st);
-    if let Some(t) = st.settings_fetch.take() {
+    if let Some((_, t)) = st.settings_fetch.take() {
         t.abort();
     }
 }
@@ -703,34 +856,47 @@ fn key_result(r: Result<(), KeyError>) -> Result<(), FfiError> {
     }
 }
 
+/// A call that needs the snapshot's encryption to be `want`: the running
+/// manager, or why not (the calls agree with the snapshot, [`encryption`]).
+fn manager_in(actor: &Actor, want: fn(&Encryption) -> bool) -> Result<E2eManager, FfiError> {
+    let mgr = manager(actor)?;
+    if !want(&encryption(actor)) {
+        return Err(not_waiting());
+    }
+    Ok(mgr)
+}
+
 pub(super) fn handle(actor: &mut Actor, cmd: E2eCmd) {
     match cmd {
         E2eCmd::Unlock { passphrase, reply } => {
-            let mgr = match manager(actor) {
+            let mgr = match manager_in(actor, |e| matches!(e, Encryption::PassphraseNeeded { .. }))
+            {
                 Ok(m) => m,
                 Err(e) => return answer(actor, reply, Err(e)),
             };
-            if !matches!(mgr.account_state(), AccountE2eState::EnterPassword { .. }) {
-                return answer(actor, reply, Err(not_waiting()));
-            }
             let (tx, generation) = (actor.done_tx.clone(), actor.e2e.generation);
-            // A task of its own: a caller that leaves never stops it.
-            tokio::spawn(async move {
+            actor.e2e.next_unlock += 1;
+            let id = actor.e2e.next_unlock;
+            // A task of its own: a caller that leaves never stops it; a stop
+            // of the manager aborts it (and answers the caller).
+            let task = tokio::spawn(async move {
                 let result = mgr.submit_password(&passphrase).await;
                 drop(passphrase);
                 let result = result.map_err(KeyError::from);
                 let _ = tx.send(Done::E2e(E2eDone::Unlocked {
                     generation,
+                    id,
                     result,
-                    reply,
                 }));
+            });
+            actor.e2e.unlocks.push(PendingUnlock {
+                id,
+                task: task.abort_handle(),
+                reply,
             });
         }
         E2eCmd::Passphrase { reply } => {
-            let r = manager(actor).and_then(|mgr| {
-                if mgr.account_state() != AccountE2eState::SavePassword {
-                    return Err(not_waiting());
-                }
+            let r = manager_in(actor, |e| *e == Encryption::PassphraseToSave).and_then(|mgr| {
                 mgr.pending_passphrase()
                     .map(|p| p.as_str().to_owned())
                     .ok_or_else(not_waiting)
@@ -738,30 +904,19 @@ pub(super) fn handle(actor: &mut Actor, cmd: E2eCmd) {
             answer(actor, reply, r);
         }
         E2eCmd::Saved { reply } => {
-            let mgr = match manager(actor) {
+            let mgr = match manager_in(actor, |e| *e == Encryption::PassphraseToSave) {
                 Ok(m) => m,
                 Err(e) => return answer(actor, reply, Err(e)),
             };
-            if mgr.account_state() != AccountE2eState::SavePassword {
-                return answer(actor, reply, Err(not_waiting()));
-            }
-            let (tx, generation) = (actor.done_tx.clone(), actor.e2e.generation);
+            let tx = actor.done_tx.clone();
             tokio::spawn(async move {
                 let result = mgr.confirm_passphrase_saved().await.map_err(KeyError::from);
-                let _ = tx.send(Done::E2e(E2eDone::Saved {
-                    generation,
-                    result,
-                    reply,
-                }));
+                let _ = tx.send(Done::E2e(E2eDone::Saved { result, reply }));
             });
         }
         E2eCmd::Retry { reply } => {
-            let mgr = match manager(actor) {
-                Ok(m) => m,
-                Err(e) => return answer(actor, reply, Err(e)),
-            };
-            if !matches!(mgr.account_state(), AccountE2eState::Error(_)) {
-                return answer(actor, reply, Err(not_waiting()));
+            if let Err(e) = manager_in(actor, |e| matches!(e, Encryption::Failed { .. })) {
+                return answer(actor, reply, Err(e));
             }
             let st = &mut actor.e2e;
             st.start_failures = 0;
@@ -769,48 +924,70 @@ pub(super) fn handle(actor: &mut Actor, cmd: E2eCmd) {
             if let Some(t) = st.retry.take() {
                 t.abort();
             }
-            let n = queue_start(actor);
-            actor.e2e.retry_waiters.push((n, reply));
+            match queue_start(actor) {
+                Some(n) => actor.e2e.retry_waiters.push((n, reply)),
+                None => answer(actor, reply, Err(failure_error(E2eFailureKind::Internal))),
+            }
         }
         E2eCmd::Pending { reply } => pending(actor, reply),
     }
 }
 
-/// `encryption_pending_passphrase`: the passphrase the manager holds, or
-/// else the stored entry, read on a blocking thread in a task of its own (a
-/// read error counts as waiting, so that the host warns).
+/// `encryption_pending_passphrase`. Signed in: the passphrase the manager
+/// holds, or else the user's stored entry. Otherwise the stored entries of
+/// the users the removal of the server would delete: the saved user while
+/// `Restoring` or `WaitingForSecrets`, and the users whose passphrase a
+/// sign-out the server ended (or another user's sign-in) kept
+/// (`ServerEntry::e2e_kept_passphrases`); `false` when there is none. Each
+/// read on a blocking thread, in a task of its own; a read error counts as
+/// waiting, so that the host warns.
 fn pending(actor: &mut Actor, reply: Reply<bool>) {
-    let uid = if actor.is_signed_in() {
-        actor.credentials.as_ref().map(|c| c.user_id.clone())
-    } else if matches!(
-        actor.phase,
-        AccountPhase::Restoring | AccountPhase::WaitingForSecrets
-    ) {
+    let uids: Vec<String> = if actor.is_signed_in() {
+        let in_memory = actor
+            .e2e
+            .running
+            .as_ref()
+            .and_then(|r| r.mgr.pending_passphrase());
+        // Without a passphrase in memory the stored entry decides (as the
+        // desktop's sign-out check), whatever state the manager is in.
+        if let PendingPassphrase::Waiting(_) =
+            status::pending_passphrase::<_, SecretError>(in_memory, None)
+        {
+            return answer(actor, reply, Ok(true));
+        }
+        actor
+            .credentials
+            .iter()
+            .map(|c| c.user_id.clone())
+            .collect()
+    } else {
+        let saved_user = matches!(
+            actor.phase,
+            AccountPhase::Restoring | AccountPhase::WaitingForSecrets
+        );
+        let sid = &actor.sid;
         actor
             .with_app(|app| {
                 app.config
-                    .read(|c| c.server(&actor.sid).and_then(|e| e.user_id.clone()))
-                    .ok()
-                    .flatten()
+                    .read(|c| {
+                        let Some(e) = c.server(sid) else {
+                            return Vec::new();
+                        };
+                        let mut uids = e.e2e_kept_passphrases.clone();
+                        if saved_user
+                            && let Some(uid) = &e.user_id
+                            && !uids.contains(uid)
+                        {
+                            uids.push(uid.clone());
+                        }
+                        uids
+                    })
+                    .unwrap_or_default()
             })
-            .flatten()
-    } else {
-        None
+            .unwrap_or_default()
     };
-    let Some(uid) = uid else {
-        return answer(actor, reply, Err(FfiError::NotSignedIn));
-    };
-    let in_memory = actor
-        .e2e
-        .running
-        .as_ref()
-        .and_then(|r| r.mgr.pending_passphrase());
-    // Without a passphrase in memory the stored entry decides (as the
-    // desktop's sign-out check), whatever state the manager is in.
-    if let PendingPassphrase::Waiting(_) =
-        status::pending_passphrase::<_, SecretError>(in_memory, None)
-    {
-        return answer(actor, reply, Ok(true));
+    if uids.is_empty() {
+        return answer(actor, reply, Ok(false));
     }
     let store = actor.with_app(|app| app.secrets.store()).flatten();
     // Not open, or the platform store failed and secrets are kept in memory
@@ -819,14 +996,22 @@ fn pending(actor: &mut Actor, reply: Reply<bool>) {
         return answer(actor, reply, Ok(true));
     };
     let store: Arc<dyn SecretStore> = store;
-    let secrets = E2eSecrets::new(store, &actor.sid, &uid);
+    let secrets: Vec<E2eSecrets> = uids
+        .iter()
+        .map(|uid| E2eSecrets::new(store.clone(), &actor.sid, uid))
+        .collect();
     tokio::spawn(async move {
-        let stored = secrets.pending_passphrase().await;
-        let waiting = !matches!(
-            status::pending_passphrase(None, Some(stored)),
-            PendingPassphrase::None
-        );
-        let _ = reply.send(Ok(waiting));
+        for s in secrets {
+            let stored = s.pending_passphrase().await;
+            if !matches!(
+                status::pending_passphrase(None, Some(stored)),
+                PendingPassphrase::None
+            ) {
+                let _ = reply.send(Ok(true));
+                return;
+            }
+        }
+        let _ = reply.send(Ok(false));
     });
 }
 
@@ -870,20 +1055,32 @@ pub(super) fn done(actor: &mut Actor, done: E2eDone) {
         }
         E2eDone::Unlocked {
             generation,
+            id,
             result,
-            reply,
-        }
-        | E2eDone::Saved {
-            generation,
-            result,
-            reply,
         } => {
+            // Not there: the stop that aborted it answered its caller.
+            let Some(i) = actor.e2e.unlocks.iter().position(|u| u.id == id) else {
+                return;
+            };
+            let u = actor.e2e.unlocks.swap_remove(i);
             let r = if generation == actor.e2e.generation {
                 key_result(result)
             } else {
                 Err(gone(actor))
             };
-            answer(actor, reply, r);
+            answer(actor, u.reply, r);
+        }
+        E2eDone::Saved { result, reply } => answer(actor, reply, key_result(result)),
+        E2eDone::WorkerEnded { generation } => {
+            if generation != actor.e2e.generation {
+                return;
+            }
+            // No start will end any more: the retries waiting fail now, and
+            // later ones at once (`queue_start`).
+            tracing::warn!(server = %actor.sid, "the end-to-end encryption worker ended");
+            for (_, reply) in std::mem::take(&mut actor.e2e.retry_waiters) {
+                answer(actor, reply, Err(failure_error(E2eFailureKind::Internal)));
+            }
         }
         E2eDone::AutoRetry { generation } => {
             if generation != actor.e2e.generation {
@@ -896,10 +1093,16 @@ pub(super) fn done(actor: &mut Actor, done: E2eDone) {
                 .as_ref()
                 .is_some_and(|r| matches!(r.mgr.account_state(), AccountE2eState::Error(_)));
             if failed && !actor.e2e.manual_retry_only {
-                queue_start(actor);
+                let _ = queue_start(actor);
             }
         }
-        E2eDone::Settings { epoch, result } => {
+        E2eDone::Settings { epoch, seq, result } => {
+            // Only the fetch whose handle is kept: a stale one (it finished
+            // as it was aborted) neither clears a newer one's handle nor
+            // counts.
+            if actor.e2e.settings_fetch.as_ref().map(|(s, _)| *s) != Some(seq) {
+                return;
+            }
             actor.e2e.settings_fetch = None;
             if epoch != actor.epoch {
                 return;
@@ -911,11 +1114,14 @@ pub(super) fn done(actor: &mut Actor, done: E2eDone) {
                             .ws
                             .apply_setting(rustket_core::Change::Updated, setting);
                     }
-                    actor.e2e.settings_failures = if E2eSettings::loaded(actor.ws.settings()) {
-                        0
+                    if E2eSettings::loaded(actor.ws.settings()) {
+                        actor.e2e.settings_failures = 0;
                     } else {
-                        actor.e2e.settings_failures.saturating_add(1)
-                    };
+                        // The server answered without them: it does not
+                        // publish them, asked again in the next workspace.
+                        actor.e2e.settings_absent = Some(actor.epoch);
+                        actor.e2e.rev += 1;
+                    }
                 }
                 Err(_) => {
                     tracing::debug!(server = %actor.sid, "E2E settings not available");
@@ -980,6 +1186,7 @@ fn schedule_retry(actor: &mut Actor) {
 fn fetch_settings(actor: &mut Actor) {
     if actor.e2e.running.is_none()
         || actor.e2e.settings_fetch.is_some()
+        || settings_absent(actor)
         || E2eSettings::loaded(actor.ws.settings())
     {
         return;
@@ -989,12 +1196,20 @@ fn fetch_settings(actor: &mut Actor) {
     };
     let delay = backoff(actor.e2e.settings_failures);
     let (tx, epoch) = (actor.done_tx.clone(), actor.epoch);
+    actor.e2e.settings_seq += 1;
+    let seq = actor.e2e.settings_seq;
     let task = tokio::spawn(async move {
         tokio::time::sleep(delay).await;
         let result = rest.settings_public_by_ids(&E2E_SETTING_IDS).await;
-        let _ = tx.send(Done::E2e(E2eDone::Settings { epoch, result }));
+        let _ = tx.send(Done::E2e(E2eDone::Settings { epoch, seq, result }));
     });
-    actor.e2e.settings_fetch = Some(task.abort_handle());
+    actor.e2e.settings_fetch = Some((seq, task.abort_handle()));
+}
+
+/// The server answered the settings' fetch of this workspace without
+/// `E2E_Enable`.
+fn settings_absent(actor: &Actor) -> bool {
+    actor.e2e.settings_absent == Some(actor.epoch)
 }
 
 /// The manager's worker: takes its inputs in order and awaits the manager.
@@ -1004,6 +1219,11 @@ async fn work(
     tx: mpsc::UnboundedSender<Done>,
     generation: u64,
 ) {
+    // Says so when the worker ends, also by a panic (an abort's is stale).
+    let _ended = WorkerEnd {
+        tx: tx.clone(),
+        generation,
+    };
     while let Some(input) = rx.recv().await {
         match input {
             Input::Load(rooms, subs) => mgr.load(&rooms, &subs).await,
@@ -1039,6 +1259,19 @@ async fn work(
     }
 }
 
+/// Posts [`E2eDone::WorkerEnded`] when dropped.
+struct WorkerEnd {
+    tx: mpsc::UnboundedSender<Done>,
+    generation: u64,
+}
+
+impl Drop for WorkerEnd {
+    fn drop(&mut self) {
+        let generation = self.generation;
+        let _ = self.tx.send(Done::E2e(E2eDone::WorkerEnded { generation }));
+    }
+}
+
 /// Forwards the manager's events to the actor (which then publishes).
 async fn forward(
     mut events: tokio::sync::broadcast::Receiver<E2eEvent>,
@@ -1061,33 +1294,78 @@ async fn forward(
     }
 }
 
-/// The account's encryption as the snapshot shows it.
+/// What the account knows of the server's `E2E_Enable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingSeen {
+    /// Not loaded yet (asked again while a manager runs).
+    Unknown,
+    On,
+    /// Off, or the server answered without it (it does not publish it).
+    Off,
+}
+
+/// The account's encryption as the snapshot shows it; the calls agree
+/// with it ([`manager_in`]).
 pub(super) fn encryption(actor: &Actor) -> Encryption {
     if !actor.is_signed_in() {
         return Encryption::Off;
     }
-    let loaded = E2eSettings::loaded(actor.ws.settings());
-    let enabled = E2eSettings::from_settings(actor.ws.settings()).enabled;
-    let off = loaded && !enabled;
-    let Some(r) = &actor.e2e.running else {
+    let setting = if E2eSettings::loaded(actor.ws.settings()) {
+        if E2eSettings::from_settings(actor.ws.settings()).enabled {
+            SettingSeen::On
+        } else {
+            SettingSeen::Off
+        }
+    } else if settings_absent(actor) {
+        SettingSeen::Off
+    } else {
+        SettingSeen::Unknown
+    };
+    let state = actor
+        .e2e
+        .running
+        .as_ref()
+        .map(|r| r.mgr.account_state_with_failure());
+    let (state, kind) = match &state {
+        Some((s, k)) => (Some(s), *k),
+        None => (None, None),
+    };
+    encryption_of(state, kind, setting, actor.e2e.retry.is_some())
+}
+
+/// The snapshot's encryption for the manager's `state` (`None`: no
+/// manager) and what is known of `E2E_Enable`. Where the setting is off the
+/// mapping follows the desktop's banner (`e2e::status::banner`): keys held
+/// show `ReadOnly` (its "disabled by the administrator"), nothing else is
+/// asked of the person (`Off`). A manager past `Disabled` with the setting
+/// unknown does not occur (it starts loading keys only with the setting
+/// on): shown as with it on.
+fn encryption_of(
+    state: Option<&AccountE2eState>,
+    kind: Option<E2eFailureKind>,
+    setting: SettingSeen,
+    retrying: bool,
+) -> Encryption {
+    let off = setting == SettingSeen::Off;
+    let Some(state) = state else {
         return if off {
             Encryption::Off
         } else {
             Encryption::Loading
         };
     };
-    let (state, kind) = r.mgr.account_state_with_failure();
     match state {
         AccountE2eState::Disabled if off => Encryption::Off,
         AccountE2eState::Disabled | AccountE2eState::LoadingKeys => Encryption::Loading,
         AccountE2eState::DisabledReadOnly => Encryption::ReadOnly,
         AccountE2eState::EnterPassword { .. } if off => Encryption::Off,
-        AccountE2eState::EnterPassword { failed } => {
-            Encryption::PassphraseNeeded { last_wrong: failed }
-        }
+        AccountE2eState::EnterPassword { failed } => Encryption::PassphraseNeeded {
+            last_wrong: *failed,
+        },
         AccountE2eState::SavePassword | AccountE2eState::Ready if off => Encryption::ReadOnly,
         AccountE2eState::SavePassword => Encryption::PassphraseToSave,
         AccountE2eState::Ready => Encryption::Ready,
+        AccountE2eState::Error(_) if off => Encryption::Off,
         AccountE2eState::Error(_) => Encryption::Failed {
             failure: match kind.unwrap_or(E2eFailureKind::Internal) {
                 E2eFailureKind::Network => EncryptionFailure::Network,
@@ -1096,7 +1374,7 @@ pub(super) fn encryption(actor: &Actor) -> Encryption {
                 E2eFailureKind::KeysUnusable => EncryptionFailure::KeysUnusable,
                 E2eFailureKind::Internal => EncryptionFailure::Internal,
             },
-            retrying: actor.e2e.retry.is_some(),
+            retrying,
         },
     }
 }
@@ -1104,6 +1382,17 @@ pub(super) fn encryption(actor: &Actor) -> Encryption {
 /// Whether the snapshot warns of an unprotected connection.
 pub(super) fn insecure(actor: &Actor, encryption: Encryption) -> bool {
     encryption != Encryption::Off && status::insecure_url(actor.url.url())
+}
+
+/// For the facade's own tests (Rust only, not exported to the apps).
+impl Account {
+    /// How many rooms the passes that decrypt shown messages have visited
+    /// so far (a pass costs at most one decryption per message of a room
+    /// it visits).
+    #[doc(hidden)]
+    pub fn encrypted_room_visits_for_tests(&self) -> u64 {
+        self.shared.e2e_room_visits.load(Ordering::Relaxed)
+    }
 }
 
 #[uniffi::export]
@@ -1114,11 +1403,12 @@ impl Account {
     /// wrong passphrase is `Refused { EncryptionPassphraseWrong }`, with the
     /// state already `PassphraseNeeded { last_wrong: true }`. In another
     /// state `Refused { EncryptionNotWaiting }`; `NotSignedIn`; `NotConnected`
-    /// while no session runs (suspended, offline, starting); `Cancelled`
-    /// when the session stopped meanwhile (ask again once it is back);
-    /// `Network`, `Server` or `Internal` when the unlock failed otherwise
-    /// (fixed texts). The unlock runs to its end even when the caller stops
-    /// waiting. The passphrase is never stored, logged or shown.
+    /// while no session runs (suspended, offline, starting), and when the
+    /// session stopped meanwhile (the unlock is abandoned with its
+    /// passphrase; `NotSignedIn` after a sign-out): ask again once it is
+    /// back; `Network`, `Server` or `Internal` when the unlock failed
+    /// otherwise (fixed texts). The unlock runs to its end even when the
+    /// caller stops waiting. The passphrase is never stored, logged or shown.
     pub async fn encryption_unlock(&self, passphrase: String) -> Result<(), FfiError> {
         let passphrase = Zeroizing::new(passphrase);
         self.ask(|reply| Cmd::E2e(E2eCmd::Unlock { passphrase, reply }))
@@ -1128,7 +1418,8 @@ impl Account {
     /// The passphrase generated for the person's new keys, while
     /// `AccountSnapshot.encryption` is `PassphraseToSave`: show it once for
     /// the person to save, keep it only while it is shown, and copy it only
-    /// as sensitive. `Refused { EncryptionNotWaiting }` in another state;
+    /// as sensitive. `Refused { EncryptionNotWaiting }` in another state
+    /// (also `ReadOnly`, where a passphrase may wait but is not offered);
     /// `NotSignedIn`; `NotConnected` while no session runs.
     pub async fn encryption_passphrase(&self) -> Result<String, FfiError> {
         self.ask(|reply| Cmd::E2e(E2eCmd::Passphrase { reply }))
@@ -1140,7 +1431,8 @@ impl Account {
     /// `Refused { EncryptionNotWaiting }` unless the state is
     /// `PassphraseToSave`; `NotSignedIn`; `NotConnected`; `Internal` when
     /// the secure storage could not delete it (the state stays). Runs to
-    /// its end even when the caller stops waiting.
+    /// its end, and answers by its outcome, even when the caller stops
+    /// waiting or the session stops meanwhile.
     pub async fn encryption_passphrase_saved(&self) -> Result<(), FfiError> {
         self.ask(|reply| Cmd::E2e(E2eCmd::Saved { reply })).await
     }
@@ -1149,7 +1441,7 @@ impl Account {
     /// and `state()` shows how (`Failed` again, or the state it reached).
     /// `Refused { EncryptionNotWaiting }` in another state; `NotSignedIn`;
     /// `NotConnected` while no session runs (also when the session stops
-    /// before the attempt ended).
+    /// before the attempt ended); `Internal` when the keys' worker ended.
     pub async fn encryption_retry(&self) -> Result<(), FfiError> {
         self.ask(|reply| Cmd::E2e(E2eCmd::Retry { reply })).await
     }
@@ -1157,10 +1449,12 @@ impl Account {
     /// Whether a generated passphrase still waits to be saved: ask before
     /// `logout` or `Rustket.remove_server`, which delete it with the keys
     /// (warn first, and show it with `encryption_passphrase` while the state
-    /// is `PassphraseToSave`). Reads the device's secure storage when the
-    /// keys are not loaded; `true` when it cannot be read. Works while
-    /// signed in, `Restoring` and `WaitingForSecrets`; `NotSignedIn`
-    /// otherwise.
+    /// is `PassphraseToSave`). Signed in: the signed-in user's, from the
+    /// keys in memory or else the device's secure storage. Otherwise the
+    /// passphrases the removal of the server would delete: the saved
+    /// user's while `Restoring` or `WaitingForSecrets`, and those a sign-out
+    /// the server ended or another user's sign-in kept; `false` when there
+    /// is none. `true` when an entry cannot be read.
     pub async fn encryption_pending_passphrase(&self) -> Result<bool, FfiError> {
         self.ask(|reply| Cmd::E2e(E2eCmd::Pending { reply })).await
     }
@@ -1216,6 +1510,347 @@ mod tests {
         drop(held);
         assert!(writer.join().unwrap().is_err());
         assert_eq!(g.get("k").unwrap(), None);
+    }
+
+    use super::super::actor::tests::{app, bare_actor};
+    use rustket_core::ServerId;
+    use tokio::sync::oneshot;
+
+    /// A bare actor of server `url` (not running), signed out.
+    fn actor_at(url: &str) -> (Actor, Arc<crate::Rustket>) {
+        let (rk, app, _listener) = app();
+        let (actor, _cmds) = bare_actor(&app, ServerId::new_random(), url);
+        (actor, rk)
+    }
+
+    /// Gives `actor` a manager whose worker is `alive` or ended; returns
+    /// the worker's input when alive.
+    fn with_manager(actor: &mut Actor, alive: bool) -> Option<mpsc::UnboundedReceiver<Input>> {
+        let rt = crate::runtime::runtime().unwrap();
+        let _rt = rt.enter();
+        let rest = rocketchat::RestClient::new(
+            actor.url.clone(),
+            &rustket_core::session::tls_for(&[]).unwrap(),
+        )
+        .unwrap();
+        let store: Arc<dyn SecretStore> = Arc::new(MemoryStore::new());
+        let mgr = E2eManager::new(
+            rest,
+            store,
+            &actor.sid,
+            "u1",
+            E2eSettings::default(),
+            E2eConfig::default(),
+        );
+        let (input, rx) = mpsc::unbounded_channel();
+        let tasks = [
+            rt.spawn(async {}).abort_handle(),
+            rt.spawn(async {}).abort_handle(),
+        ];
+        actor.e2e.running = Some(Running {
+            mgr,
+            input,
+            tasks,
+            session: actor.session.generation,
+        });
+        alive.then_some(rx)
+    }
+
+    /// The table of the snapshot's encryption: every manager state under
+    /// each knowledge of `E2E_Enable` (keys held: `DisabledReadOnly`,
+    /// `SavePassword`, `Ready`). Off follows the desktop's banner.
+    #[test]
+    fn encryption_follows_the_state_and_the_setting() {
+        use AccountE2eState as S;
+        use Encryption as E;
+        use SettingSeen::{Off, On, Unknown};
+        let failed = E::Failed {
+            failure: EncryptionFailure::Server,
+            retrying: true,
+        };
+        let need = E::PassphraseNeeded { last_wrong: true };
+        let rows: [(Option<S>, [E; 3]); 9] = [
+            (None, [E::Loading, E::Loading, E::Off]),
+            (Some(S::Disabled), [E::Loading, E::Loading, E::Off]),
+            (
+                Some(S::DisabledReadOnly),
+                [E::ReadOnly, E::ReadOnly, E::ReadOnly],
+            ),
+            (Some(S::LoadingKeys), [E::Loading, E::Loading, E::Loading]),
+            (
+                Some(S::EnterPassword { failed: true }),
+                [need, need, E::Off],
+            ),
+            (
+                Some(S::SavePassword),
+                [E::PassphraseToSave, E::PassphraseToSave, E::ReadOnly],
+            ),
+            (Some(S::Ready), [E::Ready, E::Ready, E::ReadOnly]),
+            (Some(S::Error("x".into())), [failed, failed, E::Off]),
+            (Some(S::Error(String::new())), [failed, failed, E::Off]),
+        ];
+        for (state, want) in rows {
+            for (setting, want) in [Unknown, On, Off].into_iter().zip(want) {
+                let got =
+                    encryption_of(state.as_ref(), Some(E2eFailureKind::Server), setting, true);
+                assert_eq!(got, want, "{state:?} with {setting:?}");
+            }
+        }
+    }
+
+    /// `insecure` warns of a plain `http` server that is not this device,
+    /// and only while encryption is not off.
+    #[test]
+    fn insecure_is_plain_http_to_another_host() {
+        for (url, want) in [
+            ("http://chat.example.com", true),
+            ("https://chat.example.com", false),
+            ("http://127.0.0.1:3000", false),
+            ("http://localhost:3000", false),
+        ] {
+            let (actor, _rk) = actor_at(url);
+            assert_eq!(insecure(&actor, Encryption::Ready), want, "{url}");
+            assert_eq!(
+                insecure(&actor, Encryption::PassphraseNeeded { last_wrong: false }),
+                want,
+                "{url}"
+            );
+            assert!(!insecure(&actor, Encryption::Off), "{url}");
+        }
+    }
+
+    /// The answers of `encryption_unlock` and `encryption_passphrase_saved`
+    /// wait for the batch's publish: nothing reaches the caller while the
+    /// result is handled, both do once the batch is published.
+    #[test]
+    fn unlock_and_saved_are_answered_after_the_publish() {
+        let (mut actor, _rk) = actor_at("http://127.0.0.1:1");
+        let rt = crate::runtime::runtime().unwrap();
+        let _rt = rt.enter();
+        let (reply, mut unlocked) = oneshot::channel();
+        actor.e2e.unlocks.push(PendingUnlock {
+            id: 7,
+            task: rt.spawn(async {}).abort_handle(),
+            reply,
+        });
+        let generation = actor.e2e.generation;
+        done(
+            &mut actor,
+            E2eDone::Unlocked {
+                generation,
+                id: 7,
+                result: Ok(()),
+            },
+        );
+        let (reply, mut saved) = oneshot::channel();
+        done(
+            &mut actor,
+            E2eDone::Saved {
+                result: Ok(()),
+                reply,
+            },
+        );
+        assert!(unlocked.try_recv().is_err(), "answered before the publish");
+        assert!(saved.try_recv().is_err(), "answered before the publish");
+        assert!(actor.shared.state.get().is_none());
+        actor.after_batch();
+        assert!(actor.shared.state.get().is_some(), "no state published");
+        assert_eq!(unlocked.try_recv(), Ok(Ok(())));
+        assert_eq!(saved.try_recv(), Ok(Ok(())));
+    }
+
+    /// A stop aborts a running unlock (its passphrase goes with the task)
+    /// and answers its caller; its late result answers nobody.
+    #[test]
+    fn a_stop_aborts_the_unlock_and_answers_it() {
+        let (mut actor, _rk) = actor_at("http://127.0.0.1:1");
+        let rt = crate::runtime::runtime().unwrap();
+        let _rt = rt.enter();
+        let passphrase = Zeroizing::new("p".to_owned());
+        let task = rt.spawn(async move {
+            std::future::pending::<()>().await;
+            drop(passphrase);
+        });
+        let (reply, mut answer_rx) = oneshot::channel();
+        actor.e2e.unlocks.push(PendingUnlock {
+            id: 1,
+            task: task.abort_handle(),
+            reply,
+        });
+        stop(&mut actor);
+        super::super::rooms::flush(&mut actor);
+        assert_eq!(answer_rx.try_recv(), Ok(Err(FfiError::NotSignedIn)));
+        let joined =
+            rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), task).await });
+        assert!(joined.unwrap().unwrap_err().is_cancelled());
+        let generation = actor.e2e.generation;
+        done(
+            &mut actor,
+            E2eDone::Unlocked {
+                generation,
+                id: 1,
+                result: Ok(()),
+            },
+        );
+        assert!(actor.e2e.unlocks.is_empty());
+    }
+
+    /// A retry whose manager's worker has ended fails at once, and the
+    /// retries waiting when it ends fail then: none waits for a start that
+    /// never ends.
+    #[test]
+    fn a_retry_never_waits_for_an_ended_worker() {
+        let (mut actor, _rk) = actor_at("http://127.0.0.1:1");
+        let rx = with_manager(&mut actor, true).unwrap();
+        let n = queue_start(&mut actor).unwrap();
+        let (reply, mut waiting) = oneshot::channel();
+        actor.e2e.retry_waiters.push((n, reply));
+        drop(rx);
+        assert_eq!(queue_start(&mut actor), None);
+        let generation = actor.e2e.generation;
+        done(&mut actor, E2eDone::WorkerEnded { generation });
+        super::super::rooms::flush(&mut actor);
+        assert!(matches!(
+            waiting.try_recv(),
+            Ok(Err(FfiError::Internal { .. }))
+        ));
+        assert!(actor.e2e.retry_waiters.is_empty());
+        stop(&mut actor);
+    }
+
+    fn api_error() -> rocketchat::Error {
+        rocketchat::Error::Api {
+            status: 400,
+            error: None,
+            error_type: None,
+            message: None,
+            details: None,
+        }
+    }
+
+    /// Only the settings' fetch whose handle is kept counts: a stale
+    /// result leaves the newer fetch's handle. An answer without
+    /// `E2E_Enable` means the server does not publish it: no more fetches
+    /// in this workspace.
+    #[test]
+    fn a_stale_settings_fetch_keeps_the_newer_one() {
+        let (mut actor, _rk) = actor_at("http://127.0.0.1:1");
+        let rt = crate::runtime::runtime().unwrap();
+        let _rt = rt.enter();
+        let newer = rt.spawn(std::future::pending::<()>());
+        actor.e2e.settings_fetch = Some((2, newer.abort_handle()));
+        let epoch = actor.epoch;
+        done(
+            &mut actor,
+            E2eDone::Settings {
+                epoch,
+                seq: 1,
+                result: Err(api_error()),
+            },
+        );
+        assert_eq!(actor.e2e.settings_fetch.as_ref().map(|(s, _)| *s), Some(2));
+        assert_eq!(actor.e2e.settings_failures, 0);
+        done(
+            &mut actor,
+            E2eDone::Settings {
+                epoch,
+                seq: 2,
+                result: Ok(Vec::new()),
+            },
+        );
+        assert!(actor.e2e.settings_fetch.is_none());
+        assert!(settings_absent(&actor));
+        newer.abort();
+    }
+
+    fn wanted(id: &str, room: &str) -> WantedQuote {
+        WantedQuote {
+            id: id.to_owned(),
+            rooms: vec![room.to_owned()],
+        }
+    }
+
+    /// Wanted quotes wait in a bounded queue; ids an address may not carry,
+    /// and ids asked within the minute, are not queued. A failed fetch
+    /// queues no room and changes no epoch; fetched ones make their rooms
+    /// wait once, when the queue has drained.
+    #[test]
+    fn quote_fetches_queue_and_revisit_once() {
+        let (mut actor, _rk) = actor_at("http://127.0.0.1:1");
+        // No session handle: nothing starts, everything queues.
+        let _rx = with_manager(&mut actor, true);
+        let mut list: Vec<WantedQuote> = (0..MAX_QUOTE_QUEUE + 10)
+            .map(|i| wanted(&format!("q-{i}"), "r"))
+            .collect();
+        list.push(wanted(&"x".repeat(MAX_ID_LEN + 1), "r"));
+        list.push(wanted("", "r"));
+        fetch_quotes(&mut actor, list);
+        let q = &actor.e2e.quotes;
+        assert_eq!(q.queue.len(), MAX_QUOTE_QUEUE);
+        assert!(q.asked.is_empty());
+        assert!(!q.queued.contains_key(""));
+        assert!(!q.queued.keys().any(|k| k.len() > MAX_ID_LEN));
+        actor.e2e.quotes.queue.clear();
+        actor.e2e.quotes.queued.clear();
+        actor.e2e.quotes.tried("q-0".to_owned(), Instant::now());
+        fetch_quotes(&mut actor, vec![wanted("q-0", "r")]);
+        assert!(actor.e2e.quotes.queue.is_empty(), "asked again at once");
+
+        // Three in flight: a failure, then two fetched.
+        for (id, room) in [("a", "r1"), ("b", "r2"), ("c", "r3")] {
+            actor
+                .e2e
+                .quotes
+                .asked
+                .insert(id.to_owned(), vec![room.to_owned()]);
+        }
+        let epoch = actor.e2e.shown.epoch();
+        quote_fetched(&mut actor, "a".into(), Err(api_error()));
+        quote_fetched(&mut actor, "b".into(), Ok(Message::default()));
+        assert_eq!(actor.e2e.shown.epoch(), epoch);
+        assert!(actor.e2e.waiting.is_empty(), "visited before the drain");
+        quote_fetched(&mut actor, "c".into(), Ok(Message::default()));
+        assert_eq!(actor.e2e.shown.epoch(), epoch + 1);
+        assert_eq!(
+            actor.e2e.waiting.iter().collect::<Vec<_>>(),
+            ["r2", "r3"],
+            "only the rooms of what was fetched"
+        );
+        assert!(actor.e2e.quotes.cache.contains_key("b"));
+        stop(&mut actor);
+    }
+
+    fn sized(len: usize) -> Message {
+        Message {
+            msg: "m".repeat(len),
+            ..Default::default()
+        }
+    }
+
+    /// The quote cache holds at most [`MAX_QUOTE_CACHE`] messages and
+    /// [`MAX_QUOTE_BYTES`] by their weight, dropping the oldest; a message
+    /// heavier than the budget is not kept.
+    #[test]
+    fn the_quote_cache_is_bounded_by_count_and_weight() {
+        let mut q = QuoteFetches::default();
+        for i in 0..=MAX_QUOTE_CACHE {
+            q.keep(format!("m-{i}"), sized(1));
+        }
+        assert_eq!(q.cache.len(), MAX_QUOTE_CACHE);
+        assert!(!q.cache.contains_key("m-0"));
+        assert!(q.cache.contains_key(&format!("m-{MAX_QUOTE_CACHE}")));
+
+        let mut q = QuoteFetches::default();
+        let third = MAX_QUOTE_BYTES / 6;
+        for i in 0..4 {
+            q.keep(format!("big-{i}"), sized(third));
+        }
+        assert!(q.bytes <= MAX_QUOTE_BYTES);
+        assert!(!q.cache.contains_key("big-0"));
+        assert!(q.cache.contains_key("big-3"));
+        q.keep("huge".into(), sized(MAX_QUOTE_BYTES));
+        assert!(!q.cache.contains_key("huge"));
+        assert!(q.cache.contains_key("big-3"));
     }
 
     #[test]

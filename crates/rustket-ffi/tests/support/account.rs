@@ -393,7 +393,9 @@ pub fn signed_out(reason: SignedOutReason) -> impl Fn(&AccountSnapshot) -> bool 
 /// every call; `fail_token_get` fails reads of every entry but the store's
 /// probe and the E2E keys, `fail_delete` deletes of those entries; `get_gate` makes the next
 /// such read wait for the test, `delete_gate` the next such delete,
-/// `set_gate` the next write (of any entry, the probe's included).
+/// `set_gate` the next write (of any entry, the probe's included). The E2E
+/// entries' reads fail only with `fail_e2e_get` and wait only at
+/// `e2e_get_gate` (opt-in: a manager reads its key at every start).
 ///
 /// A held `get_gate`, `delete_gate` or `set_gate` blocks the process-wide keyring thread
 /// that runs every host store call, so every other test of the binary waits
@@ -406,6 +408,8 @@ pub struct HostStore {
     pub fail_set: AtomicBool,
     pub unavailable: AtomicBool,
     pub fail_token_get: AtomicBool,
+    pub fail_e2e_get: AtomicBool,
+    pub e2e_get_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     pub get_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     pub set_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     pub fail_delete: AtomicBool,
@@ -452,6 +456,18 @@ impl HostSecretStore for HostStore {
                 release.recv().unwrap();
             }
             if self.fail_token_get.load(Ordering::SeqCst) {
+                return Err(HostSecretStoreError::Failure {
+                    reason: "keystore read failed".into(),
+                });
+            }
+        }
+        if e2e {
+            let gate = self.e2e_get_gate.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                entered.send(()).unwrap();
+                release.recv().unwrap();
+            }
+            if self.fail_e2e_get.load(Ordering::SeqCst) {
                 return Err(HostSecretStoreError::Failure {
                     reason: "keystore read failed".into(),
                 });

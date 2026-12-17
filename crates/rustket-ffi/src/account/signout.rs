@@ -19,7 +19,7 @@ use rustket_core::ServerId;
 use rustket_core::accounts::{
     SecretPurge, account_e2e_pending_key, account_secret_keys, purge_secrets,
 };
-use rustket_core::config::TokenKind;
+use rustket_core::config::{AppConfig, TokenKind};
 use rustket_core::secrets::SecretBackend;
 use rustket_core::session::SessionHandle;
 
@@ -112,7 +112,7 @@ fn reason(raw: &str) -> SignedOutReason {
 /// generated E2E passphrase not saved yet. A sign-out the server ended keeps
 /// that one: it is the only copy, and the next sign-in unlocks the key
 /// backup with it (the desktop's `forget_keys`).
-fn secret_keys(sid: &ServerId, uid: &str, pending: bool) -> Vec<String> {
+pub(super) fn secret_keys(sid: &ServerId, uid: &str, pending: bool) -> Vec<String> {
     let mut keys = account_secret_keys(sid, uid).to_vec();
     if pending {
         keys.push(account_e2e_pending_key(sid, uid));
@@ -120,12 +120,39 @@ fn secret_keys(sid: &ServerId, uid: &str, pending: bool) -> Vec<String> {
     keys
 }
 
+/// Records that `uid`'s generated E2E passphrase stays in the secret store
+/// (a sign-out the server ended, another user's sign-in), so that the
+/// removal of the server deletes it and `encryption_pending_passphrase`
+/// sees it.
+pub(super) fn keep_passphrase(c: &mut AppConfig, sid: &ServerId, uid: &str) {
+    if let Some(e) = c.server_mut(sid)
+        && !e.e2e_kept_passphrases.iter().any(|u| u == uid)
+    {
+        e.e2e_kept_passphrases.push(uid.to_owned());
+    }
+}
+
+/// `uid`'s passphrase entry is no longer kept apart: deleted with `uid`'s
+/// other secrets (an explicit sign-out), or `uid` signed in again.
+pub(super) fn unkeep_passphrase(c: &mut AppConfig, sid: &ServerId, uid: &str) {
+    if let Some(e) = c.server_mut(sid) {
+        e.e2e_kept_passphrases.retain(|u| u != uid);
+    }
+}
+
 /// The account signs out: counts the sign-out (a token write of an earlier
 /// login, and a write of the E2E manager made before it, is skipped from now
 /// on), records the secrets of `uid` for deletion ([`secret_keys`]), so that
 /// they are never restored, and forgets the saved user, so that the next
-/// start shows the login without reading a token.
+/// start shows the login without reading a token. A passphrase not deleted
+/// (`pending` false) is recorded as kept ([`keep_passphrase`]). The E2E
+/// manager is stopped before (`e2e::stop`): a key write it refuses from now
+/// on is never followed by an upload of that key.
 fn mark_secrets(actor: &Actor, uid: Option<&str>, pending: bool) {
+    debug_assert!(
+        !super::e2e::is_running(actor),
+        "the E2E manager runs on past the sign-out"
+    );
     actor.shared.signouts.fetch_add(1, Ordering::SeqCst);
     let Some(uid) = uid else {
         return;
@@ -135,6 +162,11 @@ fn mark_secrets(actor: &Actor, uid: Option<&str>, pending: bool) {
         app.config.edit(|c| {
             for key in secret_keys(&sid, uid, pending) {
                 c.mark_secret_deletion(&key);
+            }
+            if pending {
+                unkeep_passphrase(c, &sid, uid);
+            } else {
+                keep_passphrase(c, &sid, uid);
             }
             if let Some(e) = c
                 .server_mut(&sid)
@@ -166,6 +198,7 @@ pub(super) fn logged_out(actor: &mut Actor, raw_reason: &str) {
     };
     let reason = reason(raw_reason);
     tracing::info!(server = %actor.sid, ?reason, "the server ended the session");
+    super::e2e::stop(actor);
     mark_secrets(actor, Some(&credentials.user_id), false);
     actor.rest = None;
     actor.reset_workspace();
@@ -224,6 +257,8 @@ fn logout(actor: &mut Actor, everywhere: bool, reply: Reply<()>, removing: bool)
         .as_ref()
         .map(|c| c.user_id.clone())
         .or(saved_uid);
+    // The manager first: no key write it starts from here on is uploaded.
+    super::e2e::stop(actor);
     mark_secrets(actor, uid.as_deref(), true);
 
     // Callers waiting for the login options get the fetch started below;
@@ -502,26 +537,34 @@ async fn purge_once(app: &Weak<AppShared>, writes: &tokio::sync::Mutex<()>) -> O
 async fn remove_server(app: &Arc<AppShared>, sid: ServerId) -> Result<(), FfiError> {
     let account = app.take_account(&sid)?;
     if let Some(account) = &account {
-        // A token write still pending (also of an actor that stopped)
-        // stores nothing.
-        account.shared.signouts.fetch_add(1, Ordering::SeqCst);
         let (reply, rx) = tokio::sync::oneshot::channel();
         if account
             .send(Cmd::SignOut(SignOutCmd::Remove { reply }))
             .is_ok()
         {
             // Answered once the signed-out state is published; the actor
-            // ends right after. An error means it ended meanwhile.
+            // ends right after. An error means it ended meanwhile. Its E2E
+            // manager stopped before it counted the sign-out (`logout`).
             let _ = rx.await;
         }
+        // A token write still pending (also of an actor that stopped, whose
+        // manager stopped with it) stores nothing.
+        account.shared.signouts.fetch_add(1, Ordering::SeqCst);
     }
     // The actor dropped its browser login when it ended; an account that
     // never ran one leaves nothing behind either.
     app.links.remove_server(&sid);
     let removed = app.config.edit(|c| {
-        if let Some(uid) = c.server(&sid).and_then(|e| e.user_id.clone()) {
-            for key in secret_keys(&sid, &uid, true) {
-                c.mark_secret_deletion(&key);
+        if let Some(e) = c.server(&sid) {
+            let kept = e.e2e_kept_passphrases.clone();
+            if let Some(uid) = e.user_id.clone() {
+                for key in secret_keys(&sid, &uid, true) {
+                    c.mark_secret_deletion(&key);
+                }
+            }
+            // The passphrases kept after a sign-out go with the server.
+            for uid in kept {
+                c.mark_secret_deletion(&account_e2e_pending_key(&sid, &uid));
             }
         }
         c.remove_server(&sid).is_some()

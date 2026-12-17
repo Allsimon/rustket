@@ -3432,12 +3432,12 @@ sends nothing encrypted.
 
 | Value | Meaning | Screen |
 |---|---|---|
-| `Off` | the server has encryption off (`E2E_Enable`), or the account is not signed in | nothing |
-| `Loading` | the keys are being loaded, the server's settings are not known yet, or no session runs | nothing, or a quiet progress mark |
+| `Off` | the server has encryption off (`E2E_Enable`) or does not publish the setting (it answered the settings' fetch without it), or the account is not signed in | nothing |
+| `Loading` | the keys are being loaded, the server's settings are not known yet (fetched again, 5 s doubling to 5 min), or no session runs | nothing, or a quiet progress mark |
 | `PassphraseNeeded { last_wrong }` | the server holds a key backup this device cannot open alone | ask for the encryption passphrase, `encryption_unlock`; `last_wrong`: "Incorrect E2E password" under the field |
 | `PassphraseToSave` | new keys were made on this device with a generated passphrase, the only way to open them on another device | show the passphrase (`encryption_passphrase`) until the person confirms (`encryption_passphrase_saved`); encrypted rooms work meanwhile |
 | `Ready` | the keys are loaded | nothing |
-| `ReadOnly` | the server turned encryption off while the device has the keys: old encrypted messages can be read, nothing is encrypted | nothing, or a note |
+| `ReadOnly` | the server turned encryption off while the device has the keys: old encrypted messages can be read, nothing is encrypted; a generated passphrase not saved yet is not offered meanwhile (the desktop's banner says "disabled") | nothing, or a note |
 | `Failed { failure, retrying }` | the keys could not be loaded: `Network`, `Server`, `Storage` (the device's secure storage), `KeysUnusable`, `Internal`; `retrying`: another attempt is scheduled by itself (5 s, doubling to 5 min; a resync retries too) | a line with the kind; a retry button (`encryption_retry`) when not `retrying` |
 
 `insecure` is true while `encryption` is not `Off` and the server's address
@@ -3447,37 +3447,54 @@ unprotected. Warn; nothing is refused.
 The calls on `Account` (each answers after a state that shows its outcome
 is published; one with a key operation runs it to its end even when the
 caller stops waiting; `NotSignedIn` signed out, `NotConnected` while no
-session runs; `Refused { EncryptionNotWaiting }` when the state does not
-fit):
+session runs; `Refused { EncryptionNotWaiting }` when the snapshot's
+`encryption` is not the one named: the calls agree with the snapshot):
 
 - `encryption_unlock(passphrase)`, in `PassphraseNeeded`: unlocks the
   backup and caches the key on the device; `Ready` after it. A wrong
   passphrase is `Refused { EncryptionPassphraseWrong }` with the state
-  already `PassphraseNeeded { last_wrong: true }`; `Cancelled` when the
-  session stopped meanwhile; `Network`, `Server`, `Internal` with fixed
-  texts otherwise. The passphrase is never stored or logged.
+  already `PassphraseNeeded { last_wrong: true }`; when the session stops
+  meanwhile (suspension, sign-out) the unlock is abandoned with its
+  passphrase and the call answers `NotConnected` (`NotSignedIn` after a
+  sign-out): ask again once it is back; `Network`, `Server`, `Internal`
+  with fixed texts otherwise. The passphrase is never stored or logged.
 - `encryption_passphrase()`, in `PassphraseToSave`: the generated
   passphrase (words separated by spaces). Keep it on screen only while it
   is shown; copy it only as sensitive.
 - `encryption_passphrase_saved()`, in `PassphraseToSave`: the device
-  forgets the passphrase; `Ready` after it.
+  forgets the passphrase; `Ready` after it. A local deletion: it completes
+  and answers by its outcome also when the session stops meanwhile.
 - `encryption_retry()`, in `Failed`: loads the keys again and answers when
-  that attempt ended (the state shows how).
+  that attempt ended (the state shows how); `Internal` at once when the
+  keys' worker has ended (not expected).
 - `encryption_pending_passphrase()`: whether a generated passphrase still
   waits to be saved; ask it before `logout` or `Rustket.remove_server` and
   warn that it is deleted with them (show it first while the state is
-  `PassphraseToSave`). It reads the device's storage when the keys are not
-  loaded and answers `true` when that cannot be read; it works also while
-  `Restoring` and `WaitingForSecrets`.
+  `PassphraseToSave`). Signed in (also `Suspended`): the signed-in user's,
+  from the keys in memory or else the device's storage. Otherwise (signed
+  out, `Restoring`, `WaitingForSecrets`): the passphrases the removal of the
+  server would delete: the saved user's while `Restoring` or
+  `WaitingForSecrets`, and those a sign-out the server ended or another
+  user's sign-in kept (below); `false` when there is none. Every read of the
+  device's storage that fails answers `true`. Signed out it only matters
+  before `remove_server` (signing in again as that user offers the
+  passphrase again; `logout` is refused signed out).
 
 Secrets: the private key (`rustket-e2e:<server>:<user>:private_key`) and a
 generated passphrase not saved yet (`…:pending_passphrase`) live in the
 host's secret store, never in a file. A sign-out the person chooses and the
 removal of the server delete both, with the token (the same pending
 deletion and retry as the token's); a sign-out the server ended deletes the
-key and keeps the passphrase, the only copy, for the next sign-in. A key
-write of a manager made before a sign-out is refused (it takes the lock of
-the token writes and compares the sign-out count). No passphrase, key or
+key and keeps the passphrase, the only copy, for the next sign-in, and so
+does another user's sign-in over a saved account for the user it replaces
+(its token and key deleted). The config's server entry lists the users
+whose passphrase is kept this way (`e2e_kept_passphrases`, the store
+cannot list its entries): the removal of the server deletes theirs too; the
+user's own sign-in, or explicit sign-out, takes them off the list. A
+sign-out stops the keys' manager before it counts the sign-out, so a key
+write it refuses is never followed by an upload of that key. A key write of
+a manager made before a sign-out is refused (it takes the lock of the token
+writes and compares the sign-out count). No passphrase, key or
 server text reaches a snapshot, an error, a `Debug` output or a log line.
 
 ##### Reading encrypted rooms
@@ -3492,8 +3509,13 @@ key state, every room with encrypted messages are done again in the next
 batch; nothing else is visited. Pages outside the room's timeline (a thread
 list's page, `message_list`'s pages, a quoted message fetched for a quote)
 are decrypted before their rows are built. A quote of a message found
-nowhere is fetched as the desktop fetches it (at most 6 at once, a failed
-one not again within a minute, 1024 kept), only while a session runs.
+nowhere is fetched as the desktop fetches it (at most 6 at once, an id not
+asked again within a minute, at most 1024 and 16 MiB kept, the oldest
+dropped), only while a session runs. The ids wait in a queue of at most 512
+(what does not fit is named again by the room's next pass); a failed fetch
+changes nothing, and once the queue has drained the rooms quoting what was
+fetched are done again once, so a room full of quotes costs one more pass,
+not one per answer.
 So a host that waits for the state after `encryption_unlock` then sees the
 rows turn into text as each room's key arrives; nothing has to be asked.
 

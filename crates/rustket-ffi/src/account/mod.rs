@@ -142,6 +142,9 @@ pub(crate) struct AccountShared {
     /// Grows with every sign-out (by the host or the server). A token write
     /// started before a sign-out is skipped (`login::store_token`).
     pub(crate) signouts: Arc<AtomicU64>,
+    /// Rooms visited by the passes that decrypt shown messages (`e2e`), for
+    /// the facade's tests of the work per publish.
+    pub(crate) e2e_room_visits: AtomicU64,
     /// The actor ended after a panic: commands fail with `AccountStopped`.
     stopped: AtomicBool,
     /// The account's downloads (`download`): their limit, the gate a
@@ -181,6 +184,7 @@ impl AccountShared {
             password_policy: Mutex::default(),
             signed_in: AtomicBool::new(false),
             signouts: Arc::default(),
+            e2e_room_visits: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             downloads: download::Downloads::new(),
             browser_dropped: AtomicBool::new(false),

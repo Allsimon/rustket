@@ -850,6 +850,9 @@ pub(super) fn logged_in(actor: &mut Actor, client: RestClient, r: LoginResult) -
     let sid = actor.sid.clone();
     let uid = r.user_id.clone();
     let username = r.me.as_ref().and_then(|m| m.username.clone());
+    // No E2E manager runs before a sign-in; were one left, it stops before
+    // the sign-out of the user replaced is counted below.
+    super::e2e::stop(actor);
     let edited = actor.with_app(|app| {
         app.config.edit(|c| {
             let old = c.server_mut(&sid).and_then(|e| {
@@ -857,32 +860,50 @@ pub(super) fn logged_in(actor: &mut Actor, client: RestClient, r: LoginResult) -
                 e.token_kind = Some(TokenKind::Login);
                 e.user_id.replace(uid.clone())
             });
-            // The secrets of this account are in use again; the token of the
-            // account it replaces is not.
+            // The secrets of this account are in use again (its kept
+            // passphrase too: its own paths cover it now); the token and
+            // the private key of the account it replaces are not, and that
+            // account's passphrase waiting to be saved is kept apart.
             c.clear_secret_deletions(&account_secret_keys(&sid, &uid));
             c.clear_secret_deletions(&[account_e2e_pending_key(&sid, &uid)]);
+            signout::unkeep_passphrase(c, &sid, &uid);
             let same = old.as_deref() == Some(uid.as_str());
-            let key = old
-                .filter(|o| *o != uid)
-                .map(|old| secret_key(&sid, &old))
-                .filter(|key| c.mark_secret_deletion(key));
-            (same, key)
+            let mut marked = Vec::new();
+            let replaced = old.as_ref().is_some_and(|o| *o != uid);
+            if let Some(old) = old.filter(|o| *o != uid) {
+                for key in signout::secret_keys(&sid, &old, false) {
+                    if c.mark_secret_deletion(&key) {
+                        marked.push(key);
+                    }
+                }
+                signout::keep_passphrase(c, &sid, &old);
+            }
+            (same, replaced, marked)
         })
     });
     match &edited {
         Some(Err(e)) => {
             tracing::warn!(server = %sid, error = %e, "the account was not recorded in the config");
         }
-        Some(Ok((_, Some(key)))) => {
-            let key = key.clone();
-            actor.with_app(|app| signout::request_purge(app, Some((&actor.shared, vec![key]))));
+        Some(Ok((_, replaced, marked))) => {
+            if *replaced {
+                // Another user's sign-out: a write still running for the
+                // user replaced (its token, a key of its manager) stores
+                // nothing from now on. Counted before this login's token
+                // write takes its count below.
+                actor.shared.signouts.fetch_add(1, Ordering::SeqCst);
+            }
+            if !marked.is_empty() {
+                let keys = marked.clone();
+                actor.with_app(|app| signout::request_purge(app, Some((&actor.shared, keys))));
+            }
         }
-        _ => {}
+        None => {}
     }
     // The downloads and the saved data of another user (or of a user not
     // known to be this one) are not this user's to read: removed, as at a
     // sign-out. The next pass opens a fresh cache once the deletion is done.
-    if !matches!(edited, Some(Ok((true, _)))) {
+    if !matches!(edited, Some(Ok((true, ..)))) {
         drop(super::download::signed_out(actor));
         super::cache::purge(actor);
     }

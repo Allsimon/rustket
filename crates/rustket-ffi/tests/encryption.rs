@@ -199,8 +199,10 @@ fn refused(r: Result<impl std::fmt::Debug, FfiError>) -> Refusal {
 }
 
 /// A server without encryption (or that does not say): no `e2e.*`
-/// request, the state `Off` (`Loading` while the settings are unknown),
-/// and the calls refuse.
+/// request, the state `Off` (`Loading` while the settings are unknown,
+/// `Off` once the server answered their fetch without them), and the calls
+/// refuse. Seen red (the unknown case): without the fetch's answer counted
+/// the state stays `Loading`.
 #[test]
 fn encryption_off_sends_nothing() {
     if proxied() {
@@ -233,6 +235,17 @@ fn encryption_off_sends_nothing() {
         // A fixed wait only bounds the window in which nothing may be asked.
         std::thread::sleep(Duration::from_millis(300));
         assert!(e2e_requests(&mock).is_empty(), "{:?}", e2e_requests(&mock));
+        if setting.is_none() {
+            // The fetch of the settings (after its 5 s backoff) brings no
+            // `E2E_Enable`: the server does not publish it.
+            wait_encryption(&s.rec, "off after the fetch", Encryption::Off);
+            assert!(!s.account.state().insecure);
+            assert_eq!(
+                refused(unlock(&s.account, "x")),
+                Refusal::EncryptionNotWaiting
+            );
+            assert!(e2e_requests(&mock).is_empty(), "{:?}", e2e_requests(&mock));
+        }
         drop(s);
     }
 }
@@ -277,6 +290,12 @@ fn wrong_then_right_passphrase() {
         refused(unlock(&s.account, &passphrase())),
         Refusal::EncryptionNotWaiting
     );
+    assert_eq!(pending(&s.account), Ok(false));
+    // No passphrase in memory and the entry cannot be read: it counts as
+    // waiting (seen red with an unreadable entry answering `false`).
+    store.fail_e2e_get.store(true, Ordering::SeqCst);
+    assert_eq!(pending(&s.account), Ok(true));
+    store.fail_e2e_get.store(false, Ordering::SeqCst);
     assert_eq!(pending(&s.account), Ok(false));
 }
 
@@ -672,8 +691,8 @@ fn failures_and_retry() {
 }
 
 /// While the account waits for the device's secure storage, whether a
-/// passphrase waits cannot be read: it counts as waiting. Signed out, the
-/// call refuses.
+/// passphrase waits cannot be read: it counts as waiting. Signed out by
+/// hand, nothing is kept: `false`.
 #[test]
 fn pending_passphrase_while_the_store_is_locked() {
     if proxied() {
@@ -709,7 +728,7 @@ fn pending_passphrase_while_the_store_is_locked() {
     assert_eq!(pending(&account), Ok(true));
     wait_encryption(&rec, "the keys again", Encryption::PassphraseToSave);
     assert_eq!(logout(&account), Ok(()));
-    assert_eq!(pending(&account), Err(FfiError::NotSignedIn));
+    assert_eq!(pending(&account), Ok(false));
 }
 
 // Reading: encrypted messages decrypted on this device (`docs/mobile.md`,
@@ -1439,4 +1458,516 @@ fn two_accounts_never_verify_each_others_messages() {
     assert!(shows_decrypted(&room_a.snapshot(), "x-1", "secret of a"));
     room_a.detach();
     room_b.detach();
+}
+
+// The fix round: what a sign-out keeps, the calls against the snapshot,
+// the quote fetches' work and limits.
+
+/// The users whose passphrase the config file of `sid` keeps (the config
+/// is saved on a thread of its own: wait for it).
+fn kept(dirs: &HostDirs, sid: &str) -> Vec<String> {
+    rustket_core::AppConfig::load(std::path::Path::new(&dirs.config_dir))
+        .unwrap()
+        .server(&ServerId(sid.to_owned()))
+        .map(|e| e.e2e_kept_passphrases.clone())
+        .unwrap_or_default()
+}
+
+/// The store's entries of server `sid`.
+fn entries_of(store: &HostStore, sid: &str) -> Vec<String> {
+    store
+        .entries()
+        .into_keys()
+        .map(|(_, k)| k)
+        .filter(|k| k.contains(sid))
+        .collect()
+}
+
+fn remove_server(rk: &Arc<Rustket>, sid: &str) {
+    let (rk, sid) = (rk.clone(), sid.to_owned());
+    block_on_foreign(async move { rk.remove_server(sid).await }).unwrap();
+}
+
+/// `fetchMyKeys` answers the key pair the account uploaded.
+fn serve_uploaded_keys(mock: &MockRc) {
+    let up = mock.requests_to("POST", "/api/v1/e2e.setUserPublicAndPrivateKeys")[0].json();
+    mock.route(
+        "GET",
+        "/api/v1/e2e.fetchMyKeys",
+        Reply::json(
+            200,
+            json!({
+                "public_key": up["public_key"],
+                "private_key": up["private_key"],
+                "success": true,
+            }),
+        ),
+    );
+}
+
+/// The server ends the session (the token is refused from now on).
+fn server_ends(mock: &MockRc, rec: &Recorder) {
+    let states = rec.seen.lock().unwrap().states.len();
+    mock.accept_token(false);
+    mock.kill();
+    rec.wait("signed out", |s| {
+        s.states[states..]
+            .iter()
+            .find(|x| signed_out(SignedOutReason::SessionExpired)(x))
+            .cloned()
+    });
+}
+
+/// A sign-out the server ended keeps the generated passphrase (the person
+/// may still save it) and remembers whose it is: signed out, the pending
+/// call sees it (also when it cannot be read); the same user's next sign-in
+/// unlocks the backup with it and takes it off the list; a second such
+/// sign-out lists it once; the removal of the server deletes it with
+/// everything else. Seen red: without the list the removal left the
+/// passphrase in the store and the call answered `NotSignedIn`.
+#[test]
+fn a_kept_passphrase_is_seen_and_goes_with_the_server() {
+    if proxied() {
+        return;
+    }
+    let (mock, _rooms) = mock(false);
+    let store = Arc::new(HostStore::default());
+    let s = signed_in(&mock, "e2e-kept", &store);
+    wait_encryption(&s.rec, "the new keys", Encryption::PassphraseToSave);
+    let words = generated(&s.account).unwrap();
+    serve_uploaded_keys(&mock);
+
+    server_ends(&mock, &s.rec);
+    wait_until("the key deleted", || {
+        stored(&store, &private_entry(&s.sid)).is_none()
+    });
+    assert_eq!(
+        stored(&store, &pending_entry(&s.sid)).as_deref(),
+        Some(words.as_str())
+    );
+    wait_until("the user listed", || kept(&s.dirs, &s.sid) == [UID]);
+    assert_eq!(pending(&s.account), Ok(true));
+    store.fail_e2e_get.store(true, Ordering::SeqCst);
+    assert_eq!(
+        pending(&s.account),
+        Ok(true),
+        "unreadable counts as waiting"
+    );
+    store.fail_e2e_get.store(false, Ordering::SeqCst);
+
+    // The same user again: the kept passphrase opens the backup.
+    mock.accept_token(true);
+    sign_in(&s.account, &s.rec);
+    wait_encryption(&s.rec, "the kept passphrase", Encryption::PassphraseToSave);
+    assert_eq!(generated(&s.account).unwrap(), words);
+    wait_until("the list emptied", || kept(&s.dirs, &s.sid).is_empty());
+    assert_eq!(
+        mock.requests_to("POST", "/api/v1/e2e.setUserPublicAndPrivateKeys")
+            .len(),
+        1,
+        "no second key pair"
+    );
+
+    server_ends(&mock, &s.rec);
+    wait_until("the key deleted again", || {
+        stored(&store, &private_entry(&s.sid)).is_none()
+    });
+    // Listed once (twice never equals this).
+    wait_until("the user listed once", || kept(&s.dirs, &s.sid) == [UID]);
+
+    remove_server(&s.rk, &s.sid);
+    wait_until("nothing of the server in the store", || {
+        entries_of(&store, &s.sid).is_empty()
+    });
+}
+
+/// A sign-in as another user over a saved account: the old user's token
+/// and private key are deleted, its passphrase waiting to be saved is kept
+/// and listed (deleted with the server). Seen red: the old private key
+/// stayed in the store.
+#[test]
+fn a_sign_in_as_another_user_drops_the_old_key() {
+    if proxied() {
+        return;
+    }
+    let (mock, _rooms) = mock(false);
+    let store = Arc::new(HostStore::default());
+    let (dirs, sid, words) = {
+        let s = signed_in(&mock, "e2e-other-user", &store);
+        wait_encryption(&s.rec, "the new keys", Encryption::PassphraseToSave);
+        let words = generated(&s.account).unwrap();
+        let sid = s.sid.clone();
+        wait_until("the stored token", || {
+            store.entries().contains_key(&token_entry(&sid))
+        });
+        (s.dirs.clone(), sid, words)
+    };
+    // The saved user's token is gone: the account starts signed out with
+    // that user still saved; another user signs in.
+    store.map.lock().unwrap().remove(&token_entry(&sid));
+    mock.set_user("u-other");
+    let rk = start_with_store(&dirs, &store);
+    let account = rk.account(sid.clone()).unwrap();
+    let rec = Recorder::new();
+    account.set_observer(Some(rec.clone()));
+    rec.wait_state("signed out", |x| {
+        matches!(x.phase, AccountPhase::SignedOut { .. })
+    });
+    let a = account.clone();
+    block_on_foreign(async move { a.reload_login_options().await }).unwrap();
+    sign_in(&account, &rec);
+    wait_until("the old key deleted", || {
+        stored(&store, &private_entry(&sid)).is_none()
+    });
+    assert_eq!(
+        stored(&store, &pending_entry(&sid)).as_deref(),
+        Some(words.as_str())
+    );
+    wait_until("the old user listed", || kept(&dirs, &sid) == [UID]);
+
+    remove_server(&rk, &sid);
+    wait_until("nothing of the server in the store", || {
+        entries_of(&store, &sid).is_empty()
+    });
+}
+
+/// With `E2E_Enable` off and the keys held the account is `ReadOnly`, and
+/// the calls agree with it: no unlock, no passphrase shown or confirmed
+/// (the desktop's banner says "disabled", not "save"). On again, the
+/// passphrase waits to be saved as before. Seen red: the passphrase call
+/// answered while the snapshot said `ReadOnly`.
+#[test]
+fn settings_off_with_keys_held_is_read_only() {
+    if proxied() {
+        return;
+    }
+    let setting = |mock: &MockRc, on: bool| {
+        mock.stream(
+            "stream-notify-all",
+            "public-settings-changed",
+            json!(["updated", {"_id": "E2E_Enable", "value": on}]),
+        );
+    };
+    {
+        let (mock, _rooms) = mock(true);
+        mock.set_setting("E2E_Enable", json!(false));
+        let store = Arc::new(HostStore::default());
+        let s = signed_in_with(&mock, "e2e-read-only", &store, |sid| cache_key(&store, sid));
+        wait_encryption(&s.rec, "read-only keys", Encryption::ReadOnly);
+        assert_eq!(
+            refused(unlock(&s.account, &passphrase())),
+            Refusal::EncryptionNotWaiting
+        );
+        assert_eq!(
+            refused(generated(&s.account)),
+            Refusal::EncryptionNotWaiting
+        );
+        assert!(!s.account.state().insecure);
+    }
+    let (mock, _rooms) = mock(false);
+    let store = Arc::new(HostStore::default());
+    let s = signed_in(&mock, "e2e-read-only-save", &store);
+    wait_encryption(&s.rec, "the new keys", Encryption::PassphraseToSave);
+    setting(&mock, false);
+    wait_encryption(&s.rec, "read-only", Encryption::ReadOnly);
+    assert_eq!(
+        refused(generated(&s.account)),
+        Refusal::EncryptionNotWaiting
+    );
+    assert_eq!(refused(saved(&s.account)), Refusal::EncryptionNotWaiting);
+    assert_eq!(pending(&s.account), Ok(true));
+    setting(&mock, true);
+    wait_encryption(&s.rec, "to save again", Encryption::PassphraseToSave);
+    assert!(generated(&s.account).is_ok());
+}
+
+/// `[ ](…?msg=id)` links to `ids`.
+fn quoting(mock: &MockRc, ids: &[String]) -> String {
+    ids.iter()
+        .map(|id| format!("[ ]({}/group/enc?msg={id})", mock.url()))
+        .collect::<Vec<_>>()
+        .join(" ")
+        + " about these"
+}
+
+/// `chat.getMessage`: ids starting with `k-` are plain messages of another
+/// room, the rest unknown (400, as Rocket.Chat answers).
+fn quote_route(mock: &MockRc) {
+    use support::rooms::{BOB, T0};
+    mock.route_fn("GET", "/api/v1/chat.getMessage", |r| {
+        let id = r.query_param("msgId").unwrap_or_default();
+        if id.starts_with("k-") {
+            let m = support::rooms::message("r-elsewhere", &id, T0, (BOB, "bob"), "quoted text");
+            Reply::json(200, json!({"message": m, "success": true}))
+        } else {
+            Reply::json(400, json!({"success": false}))
+        }
+    });
+}
+
+/// Rooms visited by the decrypting passes of `ENC`, whose `n` rows each
+/// quote five ids of `prefix`, from the pass that decrypted the rows until
+/// the quotes are settled; each id asked once.
+fn visits_for_quotes(n: usize, prefix: &str) -> u64 {
+    use support::rooms::{RoomRec, T0, open};
+
+    let (mock, rooms) = mock(true);
+    keyed(&mock, true, json!({}));
+    quote_route(&mock);
+    let rows: Vec<Value> = (0..n)
+        .map(|i| {
+            let ids: Vec<String> = (0..5).map(|j| format!("{prefix}-{i}-{j}")).collect();
+            encrypted(
+                &format!("row-{i}"),
+                T0 + 1_000 + i as i64,
+                &quoting(&mock, &ids),
+            )
+        })
+        .collect();
+    history(&rooms, rows);
+    let store = Arc::new(HostStore::default());
+    let s = signed_in_with(
+        &mock,
+        &format!("e2e-quote-work-{prefix}-{n}"),
+        &store,
+        |sid| cache_key(&store, sid),
+    );
+    wait_encryption(&s.rec, "the keys", Encryption::Ready);
+    let obs = RoomRec::new();
+    let room = open(&s.account, ENC, &obs).unwrap();
+    obs.wait_timeline("the rows decrypted", |t| {
+        (0..n).all(|i| shows_decrypted(t, &format!("row-{i}"), "about these"))
+    });
+    // From the pass that decrypted the rows (and named the quotes) on.
+    let before = s.account.encrypted_room_visits_for_tests();
+    let asked = || mock.requests_to("GET", "/api/v1/chat.getMessage");
+    wait_until("every quote asked", || asked().len() >= 5 * n);
+    if prefix.starts_with('k') {
+        obs.wait_timeline("the quotes shown", |t| {
+            (0..n)
+                .all(|i| enc_row(t, &format!("row-{i}")).is_some_and(|r| r.attachments.len() == 5))
+        });
+    } else {
+        // A fixed wait only bounds the window in which the failed answers
+        // must cause no pass.
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let mut ids: Vec<String> = asked()
+        .iter()
+        .filter_map(|r| r.query_param("msgId"))
+        .collect();
+    assert_eq!(ids.len(), 5 * n, "an id asked twice");
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 5 * n, "an id asked twice");
+    let visits = s.account.encrypted_room_visits_for_tests() - before;
+    room.detach();
+    visits
+}
+
+/// A room whose `n` rows each quote five messages the server does not
+/// have (or does) costs a number of passes that does not grow with `n`:
+/// failed fetches cause none, fetched ones one more once all have arrived.
+/// A pass decrypts at most each message of a room it visits once, so the
+/// decryptions grow linearly in `n` (counted: the rooms the passes visit,
+/// `encrypted_room_visits_for_tests`). Seen red: with every answer making
+/// the room wait again, the visits grew with `n` (one per round of six).
+#[test]
+fn quotes_cost_passes_that_do_not_grow_with_the_room() {
+    if proxied() {
+        return;
+    }
+    for prefix in ["u", "k"] {
+        let small = visits_for_quotes(4, prefix);
+        let large = visits_for_quotes(24, prefix);
+        // Fetched quotes: one revisit; any other batch that changes the
+        // room (its read state) adds one, whatever `n`.
+        assert!(
+            small <= 4 && large <= 4,
+            "{prefix}: {small} visits for 4 rows, {large} for 24"
+        );
+    }
+}
+
+/// The quote fetches' limits: at most six at once, an id longer than an
+/// address may carry never asked, a failed one not again within the
+/// minute. Seen red with each limit removed (twelve at once, the long id
+/// asked, the failed one asked again).
+#[test]
+fn quote_fetches_keep_their_limits() {
+    use support::rooms::{BOB, RoomRec, T0, open};
+
+    if proxied() {
+        return;
+    }
+    let (mock, rooms) = mock(true);
+    keyed(&mock, true, json!({}));
+    let gate = Gate::new();
+    mock.route(
+        "GET",
+        "/api/v1/chat.getMessage",
+        Reply::json(400, json!({"success": false})).held(&gate),
+    );
+    let ids: Vec<String> = (0..10).map(|i| format!("l-{i}")).collect();
+    let long = "x".repeat(256);
+    history(
+        &rooms,
+        vec![
+            encrypted("q-a", T0 + 1_000, &quoting(&mock, &ids[..5])),
+            encrypted("q-b", T0 + 2_000, &quoting(&mock, &ids[5..])),
+            encrypted(
+                "q-c",
+                T0 + 3_000,
+                &quoting(&mock, std::slice::from_ref(&long)),
+            ),
+        ],
+    );
+    let store = Arc::new(HostStore::default());
+    let s = signed_in_with(&mock, "e2e-quote-limits", &store, |sid| {
+        cache_key(&store, sid)
+    });
+    wait_encryption(&s.rec, "the keys", Encryption::Ready);
+    let obs = RoomRec::new();
+    let room = open(&s.account, ENC, &obs).unwrap();
+    let asked = |id: &str| {
+        mock.requests_to("GET", "/api/v1/chat.getMessage")
+            .iter()
+            .filter(|r| r.query_param("msgId").as_deref() == Some(id))
+            .count()
+    };
+    let all = || mock.requests_to("GET", "/api/v1/chat.getMessage").len();
+    wait_until("six fetches", || all() >= 6);
+    // A fixed wait only bounds the window in which no seventh may start.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(all(), 6);
+    gate.open();
+    wait_until("every quote asked", || all() >= 10);
+    assert_eq!(asked(&long), 0);
+
+    // A new message quotes a failed id and a new one: only the new one is
+    // asked.
+    let mut later = encrypted(
+        "q-d",
+        T0 + 4_000,
+        &quoting(&mock, &["l-0".to_owned(), "l-new".to_owned()]),
+    );
+    later["u"] = json!({"_id": BOB, "username": "bob", "name": "bob"});
+    mock.stream("stream-room-messages", "__my_messages__", json!([later]));
+    obs.wait_timeline("the new row", |t| shows_decrypted(t, "q-d", "about these"));
+    wait_until("the new id asked", || asked("l-new") == 1);
+    // A fixed wait only bounds the window in which the failed id must not
+    // be asked again.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(asked("l-0"), 1);
+    assert_eq!(all(), 11);
+    room.detach();
+}
+
+/// A thread list whose parent waits for the room's key shows it as
+/// encrypted, then as text once the key arrives (the list reads its
+/// undecrypted parents again). Seen red with the lists never read again.
+#[test]
+fn a_thread_list_reads_its_parent_again_when_the_key_arrives() {
+    use rustket_ffi::ThreadFilter;
+    use support::rooms::{ListRec, RoomRec, T0, ThreadRoutes, open, thread_list};
+
+    if proxied() {
+        return;
+    }
+    let (mock, rooms) = mock(true);
+    keyed(&mock, false, json!({}));
+    let threads = ThreadRoutes::install(&mock, &rooms);
+    let mut parent = encrypted("tp-1", T0 + 1_000, "listed secret");
+    parent["tcount"] = json!(1);
+    parent["tlm"] = json!(support::rooms::iso(T0 + 2_000));
+    let mut reply = encrypted("tp-2", T0 + 2_000, "reply");
+    reply["tmid"] = json!("tp-1");
+    history(&rooms, vec![parent, reply]);
+    let store = Arc::new(HostStore::default());
+    let s = signed_in_with(&mock, "e2e-list-reread", &store, |sid| {
+        cache_key(&store, sid)
+    });
+    wait_encryption(&s.rec, "the keys", Encryption::Ready);
+    let obs = RoomRec::new();
+    let room = open(&s.account, ENC, &obs).unwrap();
+    obs.wait_timeline("waiting rows", |t| {
+        encrypted_reason(t, "tp-1") == Some(EncryptedReason::Waiting)
+    });
+    let lobs = ListRec::new();
+    let list = thread_list(&room, ThreadFilter::All, "", &lobs).unwrap();
+    lobs.wait_list("the parent listed", |l| {
+        l.rows
+            .iter()
+            .any(|r| r.id == "tp-1" && texts(&r.preview.text).contains("preview.encrypted"))
+    });
+    let mut sub = support::rooms::sub_event(ENC);
+    sub["E2EKey"] = json!(field("node_wrapped"));
+    mock.stream(
+        "stream-notify-user",
+        &format!("{UID}/subscriptions-changed"),
+        json!(["updated", sub]),
+    );
+    lobs.wait_list("the parent decrypted", |l| {
+        l.rows
+            .iter()
+            .any(|r| r.id == "tp-1" && texts(&r.preview.text).contains("listed secret"))
+    });
+    drop((list, threads));
+    room.detach();
+}
+
+/// An encrypted file of a decrypted message is shown without an address
+/// (files are not decrypted here yet). Seen red with the passes' hook off:
+/// the row showed a file with the server's address.
+#[test]
+fn encrypted_files_of_decrypted_messages_have_no_address() {
+    use rustket_ffi::AttachmentContent;
+    use support::rooms::{RoomRec, T0, open};
+
+    if proxied() {
+        return;
+    }
+    let (mock, rooms) = mock(true);
+    keyed(&mock, true, json!({}));
+    let payload = json!({
+        "msg": "see the file",
+        "attachments": [{
+            "type": "file",
+            "title": "secret.pdf",
+            "title_link": "/file-upload/f-1/secret.pdf",
+            "title_link_download": true,
+            "encryption": {"key": {"k": "x", "kty": "oct"}, "iv": "aXY="},
+        }, {
+            "title": "secret.png",
+            "title_link": "/file-upload/f-2/secret.png",
+            "image_url": "/file-upload/f-2/secret.png",
+            "image_type": "image/png",
+            "encryption": {"key": {"k": "x", "kty": "oct"}, "iv": "aXY="},
+        }],
+    });
+    let mut m = encrypted("file-1", T0 + 1_000, "");
+    m["content"] = room_key().encrypt_json(&payload).unwrap().to_json();
+    history(&rooms, vec![m]);
+    let store = Arc::new(HostStore::default());
+    let s = signed_in_with(&mock, "e2e-read-files", &store, |sid| {
+        cache_key(&store, sid)
+    });
+    wait_encryption(&s.rec, "the keys", Encryption::Ready);
+    let obs = RoomRec::new();
+    let room = open(&s.account, ENC, &obs).unwrap();
+    let t = obs.wait_timeline("decrypted", |t| {
+        shows_decrypted(t, "file-1", "see the file")
+    });
+    let row = enc_row(&t, "file-1").unwrap();
+    for a in &row.attachments {
+        assert!(
+            !matches!(
+                a.content,
+                AttachmentContent::Image { .. } | AttachmentContent::File { .. }
+            ),
+            "a file with an address"
+        );
+        assert!(!format!("{a:?}").contains("file-upload"));
+    }
+    room.detach();
 }

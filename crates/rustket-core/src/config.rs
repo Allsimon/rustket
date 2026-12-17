@@ -174,6 +174,15 @@ pub struct ServerEntry {
         deserialize_with = "lenient_opt"
     )]
     pub status_expiry: Option<crate::quiet::StatusExpiry>,
+    /// Users of this server whose generated E2E passphrase (not saved yet)
+    /// stays in the secret store after the server ended their session or
+    /// another user signed in here, each once: the removal of the server
+    /// deletes those entries too. Read and written only by the mobile facade.
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_vec"
+    )]
+    pub e2e_kept_passphrases: Vec<String>,
     /// Unix seconds.
     pub added_at: i64,
     pub sort_order: i32,
@@ -865,6 +874,7 @@ const SERVER_KEYS: &[&str] = &[
     "pending_service",
     "status_hold",
     "status_expiry",
+    "e2e_kept_passphrases",
     "added_at",
     "sort_order",
 ];
@@ -1390,6 +1400,28 @@ mod tests {
         assert_eq!(names.len(), 1);
     }
 
+    /// The mobile facade's list of kept passphrases: absent from a file
+    /// while empty (the desktop's files stay as they were), and once emptied
+    /// it does not come back from the file it was loaded from.
+    #[test]
+    fn kept_passphrases_are_written_only_while_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = AppConfig::default();
+        let id = c.add_server(ServerEntry::new("https://chat.example.com", "Example"));
+        c.save(dir.path()).unwrap();
+        let text = || fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap();
+        assert!(!text().contains("e2e_kept_passphrases"));
+        c.server_mut(&id).unwrap().e2e_kept_passphrases = vec!["u1".into()];
+        c.save(dir.path()).unwrap();
+        let mut loaded = AppConfig::load(dir.path()).unwrap();
+        assert_eq!(loaded.server(&id).unwrap().e2e_kept_passphrases, ["u1"]);
+        loaded.server_mut(&id).unwrap().e2e_kept_passphrases.clear();
+        loaded.save(dir.path()).unwrap();
+        assert!(!text().contains("e2e_kept_passphrases"));
+        let again = AppConfig::load(dir.path()).unwrap();
+        assert!(again.server(&id).unwrap().e2e_kept_passphrases.is_empty());
+    }
+
     #[test]
     fn tolerant_of_missing_and_unknown_fields() {
         let c = AppConfig::parse(
@@ -1608,6 +1640,7 @@ mod tests {
             "u",
             &crate::service_sync::tests::toy(&[("a", Some("1"), 1)]),
         );
+        s.e2e_kept_passphrases = vec!["u".into()];
         c.add_server(s);
         c.ensure_device_id();
         c.mark_secret_deletion("rustket:s:u");
