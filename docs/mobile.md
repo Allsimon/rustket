@@ -32,7 +32,7 @@ generated at build time and never committed (`crates/rustket-ffi/uniffi.toml`).
 | M1 | Core changes for mobile | Done. Secrets, directories and the User-Agent; the session runner, the session-event dispatcher, the sync driver, the server probe and deep-link rules, the browser-login helpers and the system message texts live in `rustket-core`. |
 | M2 | Facade: server, login, rooms, messages | Done: adding and removing servers, password and two-factor login, browser login and `rocketchat://` links, restoring saved accounts, the room list, open rooms (history, live messages, sending, reading, assets), sign-out, suspend, resume and network changes (below), tested against mock servers and live against the dev server. Android uses the server, login, lifecycle and link parts, the room list and open rooms (M3); the iOS app calls none of it yet. Android has the Flow adapters for the screens (`AccountFlows`, `RoomFlows`). |
 | M3 | Minimal UI | Android: the app's shell, adding a server, signing in (password, two-factor, browser login through a Custom Tab, account confirmation), the room list (sections, folding, search, avatars, how the list is shown, the connection strip), an account screen with sign-out and removing a server, and the room: its messages (rich text, system messages, attachments: pictures, files, quotes, cards, link previews; reactions with custom emoji, thread reply counts, delivery), replies with a quote, paging, reading under rule B with the unread bar, and the composer; message actions (the long-press menu: reply in thread, quote, reactions with the quick row and the picker, who reacted, copy text, copy link, edit, follow and unfollow the thread, delete); threads (a thread opened from its summary, from "Replied in a thread" at that reply, from the menu and from the thread list; its replies, paging and composer with "Also send to channel"; the bell; read by the facade's rule; the room's Threads button with its unread indicator and the thread list with its pills, search, follow bells and paging); pictures and files (`Account.download`: a picture full screen with zoom, a file opened, saved or shared through the app's provider, a sound played in its card, a video on its own screen; photos, the camera's pictures and files sent from the composer's attach button through a "Send files" sheet, with the uploads strip above the composer) ([README](../mobile/android/README.md), App structure, Threads, Pictures and files). iOS: diagnostic screens only. |
-| M4 | Offline cache | In progress. The facade saves each signed-in account's state, room list and recent messages on the device, shows the state and the room list at a cold start before the server answers (`AccountSnapshot.saved_data`) and deletes the saved data at every sign-out, at another user's sign-in and at the removal of the server (Offline cache, below). Not yet: saved messages shown in a room, the write at a suspension, the Android screens. Suspend, resume and network changes are part of M2. |
+| M4 | Offline cache | In progress. The facade saves each signed-in account's state, room list and recent messages on the device, shows the state and the room list at a cold start before the server answers (`AccountSnapshot.saved_data`), shows a room's or a thread's saved messages until its first page arrives (`TimelineSnapshot.saved_rows`), writes what is shown at a suspension, and deletes the saved data at every sign-out, at another user's sign-in and at the removal of the server (Offline cache, below). Not yet: the Android screens. Suspend, resume and network changes are part of M2. |
 | M5 | Push notifications | Designed (below), not implemented. |
 
 ### The facade today
@@ -572,9 +572,11 @@ the notice.
 - Order at the end of a batch of the actor: the open rooms' timelines are
   published first, then the account state, then the room list, then the
   replies of the calls the batch answers. A few commands publish the state
-  themselves before that (suspend, which also replies before the batch's
-  timelines, a sign-in, a sign-out, a removal): their state comes before the
-  timelines of the same batch. So a state can arrive before the list of the
+  themselves before that (suspend, a sign-in, a sign-out, a removal): their
+  state comes before the timelines of the same batch. Suspend's own reply
+  comes last in the batch when the account has its offline cache open (after
+  the batch's changes were queued for the disk), else right after its state,
+  before the batch's timelines. So a state can arrive before the list of the
   same change (the state that ends a load before the loaded list): never
   derive the list's state from the account state.
 - `RoomSection.id` is stable (`unread`, `favorites`, `channels`, …,
@@ -653,7 +655,14 @@ the notice.
   the app). Besides: `has_more_before`, `loading_before`,
   `first_page_loaded` (the room's first page of history is in; rows that
   arrived meanwhile, a live message or the user's own send, do not make the
-  room loaded), `history_error`,
+  room loaded), `saved_rows` (rows from the data saved on the device are
+  shown because the first page has not arrived; Offline cache, below:
+  show them as they are, say they are saved, and report the rows on screen
+  again with `message_shown` when it turns false, since the facade ignores
+  reports while it is true; a report is judged by the timeline's state when
+  the facade handles it, so one sent while saved rows were on screen counts
+  if it is handled after the first page arrived, whose messages they then
+  are), `history_error`,
   `unread_divider_id` (draw the divider above that row; it stays where the
   user began to read while the room stays visible), `typing`, and the
   reading state (Marking read, below): `reading` and `first_unread_id`.
@@ -1677,7 +1686,9 @@ so that a cold start without a network shows the room list at once
 - What is saved: the own user, the server's information, the
   settings, the permissions and roles, the rooms and subscriptions, the
   custom emoji and statuses, the "Later" list, and the newest 100 messages
-  of each room or thread timeline the account loaded while live (at most
+  of each room or thread timeline the account loaded while live (a thread
+  loaded before the cache was open, or carried by a write that failed, only
+  from its next change; at most
   16 MiB a timeline, 50 MiB of messages and 400 timelines an account; the
   least recently used go first). Not saved: messages being sent, uploads,
   the sidebar's thread data, pictures, avatars and downloads (those are in
@@ -1703,9 +1714,37 @@ so that a cold start without a network shows the room list at once
   thread of its own (`rustket-cache`, one per open cache); the actor never
   waits for the disk. A write that fails (a full disk) is written again in
   full, after a pause in which nothing is collected or written: 10 seconds,
-  doubling while writes keep failing, at most 5 minutes; nothing is lost,
-  the next write carries everything. What is still queued when the account
-  ends (`Rustket` dropped, shutdown) is written before its thread stops.
+  doubling while writes keep failing, at most 5 minutes; for the account's
+  state, its rooms and its room timelines nothing is lost, the next write
+  carries them all; a thread timeline the failed write carried is written
+  again only at that thread's next change (Open items). What is still queued
+  when the account ends (`Rustket` dropped, shutdown) is written before its
+  thread stops.
+- At `suspend`: each account with its cache open queues, at the end of the
+  batch that handles the suspension, what that batch changed and the "Later"
+  list, and answers only then; an account whose cache is still being opened
+  (right after a sign-in, at a cold start) answers at the end of the batch
+  that ends the open (that batch writes everything when the account is
+  live), and one whose open fails, or that waits for a busy directory or has
+  no cache, answers at once. `suspend` then waits on a blocking thread until
+  that cache's queue is on disk, at most 1 s, for all accounts in parallel
+  and beside the sessions' close and the config's flush, never past the
+  call's own bound of about 3 s. When the second runs out, or an account has
+  not answered by that bound (it is suspended all the same; its session's
+  close is then not awaited), a debug line "the offline data may not be
+  saved before the app is suspended" names the server and the write goes on
+  by itself. So a process killed after `suspend` returned loses nothing of
+  what the cache had collected, unless that line was logged. That is not all
+  the account showed: nothing is collected in the pause after a failed write
+  (those changes wait for the next write), a thread timeline a failed write
+  carried is saved again only at its next change, and what is not saved by
+  rule (a timeline without its first page, a previewed room) never is.
+  Without a suspension a kill loses at most what was still queued (the
+  batches of the last moments; what the database committed stays, SQLite's
+  WAL with `synchronous = NORMAL`) and changes held back after a failed
+  write; the next start shows the data as last committed, and the first load
+  replaces it. Nothing in the suspension's write asks for a session: while
+  suspended, nothing connects (Lifecycle).
 - When it is read: when a user is signed in, the account opens that user's
   cache (in a task of its own, local disk only). At a cold start this
   happens right after the stored token was read: the saved state is applied
@@ -1716,13 +1755,43 @@ so that a cold start without a network shows the room list at once
   cannot be read (missing, or the store not usable yet) shows nothing saved
   and keeps the data; a sign-in of the same user then shows it, a sign-in
   of another user deletes it first.
+- Saved rows of a room or a thread: a timeline opened before its first page
+  while the account shows saved data or is not connected (also a live
+  account that lost its session) reads its saved rows, once per timeline
+  (in a task of its own; also while the writes are held after a failed
+  write). `open_room` and `open_thread` answer before they arrive: the
+  snapshot after them shows the saved rows with `saved_rows` true and
+  `first_page_loaded` false. They go through the same row builders and
+  limits as the server's rows. The first page is asked for as usual: when
+  it fails the rows stay and `history_error` is set; when it arrives it
+  replaces them (rows sent or received meanwhile stay) and `saved_rows`
+  turns false. `load_older` on saved rows asks for that first page again:
+  it fails with its error or loads it, and never leaves `loading_before`
+  set. A timeline replaced meanwhile (closed and opened again, reset) never
+  gets the rows read for the old one.
 - What a host does with it: while `saved_data` is set, show the saved room
   list with a line saying it is saved data (with `at_ms` as its time) and
   keep the usual connection line; a list that is not `loaded` but has rooms
-  is shown as it is. Rooms open from the saved list like any other room;
-  their messages come from the server (saved messages in a room are a later
-  step). Calls that need the server fail with their usual errors while it
-  cannot be reached; nothing is marked read from saved data.
+  is shown as it is. Rooms open from the saved list like any other room.
+  While `saved_rows` is set, show the rows (not a spinner for the first
+  page), say they are saved, and show no unread bar. Calls that need the
+  server fail with their usual errors while it cannot be reached: a send
+  shows a failed row with retry; nothing is sent by itself later.
+- Reading: nothing is marked read from saved data. While the account shows
+  saved data (`saved_data`) no automatic mark goes out. While a room or
+  thread timeline shows saved rows (`saved_rows`), `message_shown` on it is
+  ignored (nothing is recorded as seen, under either rule and for a
+  thread's rule) and no automatic mark goes out for it. Nor does one go out
+  for a room whose first page has not arrived while the account is not
+  connected (the saved rows may still be on their way: `open_room` answers
+  before they arrive): under rule A a visible room is marked only once the
+  first page replaced the saved rows, also when the host made it visible
+  straight after `open_room`. When `saved_rows` turns false the rows on
+  screen were not reported: report them again; the normal rules apply from
+  then on. A report is judged by the timeline's state when the facade
+  handles it: one made while saved rows were on screen still counts when it
+  is handled after the first page arrived (the same messages are then the
+  page's).
 - When it is deleted: at `logout` (before the call returns; it waits up to
   10 s, beside the revoke), at a sign-out the server ended (a rejected
   token, a forced logout, an expiry: at once, nobody waits), at
@@ -4136,7 +4205,10 @@ encrypted with a key that never leaves the device.
   row, a loaded page); a read mark shows in the room list once the server's
   update arrives. When `remove_server` returns, the account's last state is
   published; when `suspend` returns, every signed-in account that took the
-  command in time (2.7 s) shows `Suspended`.
+  command in time (2.7 s) shows `Suspended`, and what its offline cache had
+  collected is on disk unless a debug line says the data may not be saved
+  (the 1 s flush ran out, or the account answered too late; the pause
+  after a failed write and threads: Offline cache).
 - **Snapshots are whole; the newest wins.** `on_state`, `on_room_list` and
   `on_timeline` carry complete snapshots, coalesced per target: a slow
   observer gets only the newest and misses the ones in between. Notices and
@@ -5190,9 +5262,20 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
   session closes in the background within 2 s (a close can otherwise block
   on a full socket for the 60 s write timeout). A signed-in account becomes
   `Suspended` (connection `Offline`, sync `Idle`); other accounts keep their
-  phase. The call waits up to 1 s for the config to reach the disk, and
-  goes on regardless. It returns within about 3 s whatever the network does
-  and runs to completion;
+  phase. The call waits up to 1 s for the config to reach the disk and up to
+  1 s for each account's offline cache (in parallel, never past its bound):
+  an account with its cache open answers at the end of the batch that
+  handles the suspension, once that batch's changes and the "Later" list are
+  queued (one whose cache is still being opened answers once the open
+  ended), and `suspend` waits on a blocking thread until they are written. A
+  process killed after `suspend` returned loses nothing of what the cache
+  had collected (unless the debug line "the offline data may not be saved
+  before the app is suspended" says the flush ran out or the account
+  answered too late; what is held back after a failed write and a thread
+  timeline that write carried are not in it: Offline cache); one killed
+  without a suspension can lose the batches still queued, the last moments'
+  changes (Offline cache). The call goes on regardless. It returns within
+  about 3 s whatever the network does and runs to completion;
   `NotInitialized` before `start`; again while suspended it changes nothing.
 - **While suspended** no account has, starts or restarts a session: a
   login, a token read or `reconnect()` that completes meanwhile leaves the
@@ -5232,6 +5315,9 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
   minutes of polling, or ends the login (`BrowserLoginEnded`) when it
   expired meanwhile.
   A browser login started while suspended polls from the resume on.
+- **Shutdown** (the `Rustket` dropped): each account queues what its last
+  batch changed and the "Later" list, then its offline cache closes; its
+  thread writes the queue and stops. Nothing waits for it.
 - **Cold start.** `start` restores each saved account from its stored token
   and runs the full initial load: `last_sync` is not persisted. The data
   saved for offline reading shows first when the load has not arrived yet,
@@ -5259,7 +5345,11 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
   the facade tests run there on CI), and that two cache threads on one
   database after an actor's panic (the old one finishing its queue while the
   restarted actor opens) only wait for each other (SQLite's locking and its
-  5-second busy timeout).
+  5-second busy timeout). Known gap in the core's rule
+  (`rustket_core::cache::account`): a full write after a failed one lists
+  room timelines only, so a thread timeline that the failed write carried
+  is saved again only at that thread's next change (a kill before it shows
+  the thread's older saved rows, or none).
 
 - People slice: the iOS app uses none of it yet. `UserCard.member` is made
   from the viewer's permissions and the person's roles and does not look

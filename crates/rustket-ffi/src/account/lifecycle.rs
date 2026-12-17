@@ -16,13 +16,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use rustket_core::cache::CacheHandle;
 use rustket_core::workspace::ConnectionState;
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
 use super::actor::{Actor, Done};
 use super::session::{self, Closing};
-use super::{browser, login, restore, rooms};
+use super::{browser, cache, login, restore, rooms};
 use crate::dto::account::AccountPhase;
 use crate::{AppShared, FfiError, Rustket, runtime};
 
@@ -43,6 +44,9 @@ const ACCOUNT_DEBOUNCE: Duration = Duration::from_secs(10);
 const SUSPEND_LIMIT: Duration = Duration::from_millis(2_700);
 /// How long `suspend` waits for the config to reach the disk.
 const FLUSH_LIMIT: Duration = Duration::from_secs(1);
+/// How long `suspend` waits for an account's saved data to reach the disk
+/// (never past [`SUSPEND_LIMIT`]).
+const CACHE_FLUSH: Duration = Duration::from_secs(1);
 
 pub(crate) enum LifeCmd {
     /// Signed in: the live session reconnects now (and resyncs), or a new
@@ -54,10 +58,9 @@ pub(crate) enum LifeCmd {
     Shutdown,
     /// The app went to the background or came back: the account matches the
     /// app's flag as it is now ([`follow_app`]). `reply` gets the close still
-    /// running, once the state shows it.
-    Suspend {
-        reply: oneshot::Sender<Option<Closing>>,
-    },
+    /// running and the open offline cache, once the state shows it; with a
+    /// cache open, at the end of the batch ([`answer_suspends`]).
+    Suspend { reply: oneshot::Sender<SuspendAck> },
     /// Like `Suspend`, without a reply; with the flag clear an account that
     /// was not suspended reconnects its live session.
     Resume,
@@ -65,6 +68,15 @@ pub(crate) enum LifeCmd {
     Network,
     /// The facade's tests: the retry delay of a failed sync.
     TestRetryDelay(Duration),
+}
+
+/// An account's answer to `Suspend`.
+pub(crate) struct SuspendAck {
+    /// The session's close still running.
+    pub(crate) closing: Option<Closing>,
+    /// The account's open offline cache, its last batch of the suspension
+    /// queued: `suspend` waits for it to reach the disk (bounded).
+    pub(crate) cache: Option<CacheHandle>,
 }
 
 /// Results of spawned lifecycle work.
@@ -101,6 +113,9 @@ pub(super) struct LifeState {
     net_due: Option<(u64, AbortHandle)>,
     /// Numbers the deferred network actions.
     net_seq: u64,
+    /// `Suspend` replies held for the end of the batch, with the close each
+    /// one answers ([`answer_suspends`]).
+    acks: Vec<(oneshot::Sender<SuspendAck>, Option<Closing>)>,
 }
 
 impl LifeState {
@@ -210,6 +225,12 @@ impl NetState {
     fn cancel_deferred(&self) {
         self.debounce().deferred = None;
     }
+
+    /// Sets the app's flag as `suspend` and `resume` do.
+    #[cfg(test)]
+    pub(crate) fn set_suspended_for_tests(&self, on: bool) {
+        self.suspended.store(on, Ordering::SeqCst);
+    }
 }
 
 pub(super) fn handle(actor: &mut Actor, cmd: LifeCmd) -> ControlFlow<()> {
@@ -238,12 +259,27 @@ pub(super) fn handle(actor: &mut Actor, cmd: LifeCmd) -> ControlFlow<()> {
             if actor.is_signed_in() {
                 actor.ws.apply_connection(ConnectionState::Disconnected);
             }
+            cache::close(actor);
             return ControlFlow::Break(());
         }
         LifeCmd::Suspend { reply } => {
             let closing = app_suspended(actor).and_then(|s| follow_app(actor, s));
             actor.publish_state();
-            let _ = reply.send(closing);
+            if cache::is_open(actor) || cache::is_opening(actor) {
+                // Answered once this batch's changes are queued for the disk;
+                // with the open in flight, at the end of the batch that
+                // installs it (its pass writes everything), fails it or
+                // purges it. `suspend_all`'s deadline bounds the wait: an
+                // answer after it changes nothing for the caller (the
+                // account is suspended all the same; its close is then not
+                // awaited).
+                actor.life.acks.push((reply, closing));
+            } else {
+                let _ = reply.send(SuspendAck {
+                    closing,
+                    cache: None,
+                });
+            }
         }
         LifeCmd::Resume => {
             let Some(app_suspended) = app_suspended(actor) else {
@@ -277,6 +313,25 @@ pub(super) fn done(actor: &mut Actor, done: LifeDone) {
             }
         }
         LifeDone::NetworkDue { seq } => network_due(actor, seq, Instant::now()),
+    }
+}
+
+/// The end of `after_batch`, after the batch's pass queued what it
+/// collected and everything was published: the held `Suspend` replies get
+/// the open cache, with its last batch of the suspension queued first
+/// (`cache::suspended`). While the cache is still being opened they wait
+/// for the batch that ends the open. The disk work is `suspend_all`'s,
+/// never the actor's.
+pub(super) fn answer_suspends(actor: &mut Actor) {
+    if actor.life.acks.is_empty() || cache::is_opening(actor) {
+        return;
+    }
+    let cache = cache::suspended(actor);
+    for (reply, closing) in std::mem::take(&mut actor.life.acks) {
+        let _ = reply.send(SuspendAck {
+            closing,
+            cache: cache.clone(),
+        });
     }
 }
 
@@ -523,7 +578,8 @@ fn warm_resume(synced: bool, suspended_at: SystemTime, now: SystemTime) -> bool 
 
 /// `Rustket.suspend`: marks the app suspended, tells every account, then
 /// waits, all in parallel and until one deadline, for each account to take
-/// the command and for its close, and for the config's flush.
+/// the command, for its close and its saved data's flush ([`save`]), and
+/// for the config's flush.
 async fn suspend_all(app: Arc<AppShared>) -> Result<(), FfiError> {
     if !app.config.is_loaded() {
         return Err(FfiError::not_initialized("call Rustket.start first"));
@@ -546,12 +602,34 @@ async fn suspend_all(app: Arc<AppShared>) -> Result<(), FfiError> {
     // Whether each account took the command and its close ended in time.
     let closed = futures::future::join_all(acks.into_iter().map(|(sid, ack)| async move {
         let closed = match tokio::time::timeout_at(deadline, ack).await {
-            Ok(Ok(Some(closing))) => tokio::time::timeout_at(deadline, closing.wait())
-                .await
-                .is_ok(),
-            // Nothing to close, or the actor ended.
-            Ok(_) => true,
-            Err(_) => false,
+            Ok(Ok(SuspendAck { closing, cache })) => {
+                let close = async {
+                    match closing {
+                        Some(c) => tokio::time::timeout_at(deadline, c.wait()).await.is_ok(),
+                        None => true,
+                    }
+                };
+                let (closed, saved) = tokio::join!(close, save(cache, deadline));
+                if !saved {
+                    tracing::debug!(
+                        server = %sid,
+                        "the offline data may not be saved before the app is suspended"
+                    );
+                }
+                closed
+            }
+            // The actor ended.
+            Ok(Err(_)) => true,
+            // No answer by the deadline (busy, or its cache still opening):
+            // the account is suspended all the same, its close is not
+            // awaited and nothing of its saved data is flushed here.
+            Err(_) => {
+                tracing::debug!(
+                    server = %sid,
+                    "the offline data may not be saved before the app is suspended"
+                );
+                false
+            }
         };
         (sid, closed)
     }));
@@ -565,16 +643,42 @@ async fn suspend_all(app: Arc<AppShared>) -> Result<(), FfiError> {
     Ok(())
 }
 
+/// Waits until what `cache` has queued is on disk, on a blocking thread, at
+/// most [`CACHE_FLUSH`] and never past `deadline`. Whether it got there;
+/// true without a cache.
+async fn save(cache: Option<CacheHandle>, deadline: tokio::time::Instant) -> bool {
+    let Some(cache) = cache else {
+        return true;
+    };
+    let limit = flush_limit(deadline, tokio::time::Instant::now());
+    let flush = tokio::task::spawn_blocking(move || cache.flush_blocking(limit));
+    matches!(tokio::time::timeout_at(deadline, flush).await, Ok(Ok(true)))
+}
+
+/// How long a flush that starts at `now` may wait: [`CACHE_FLUSH`], cut at
+/// `deadline`.
+fn flush_limit(deadline: tokio::time::Instant, now: tokio::time::Instant) -> Duration {
+    CACHE_FLUSH.min(deadline.saturating_duration_since(now))
+}
+
 #[uniffi::export]
 impl Rustket {
     /// The app goes to the background. Call it from iOS's
     /// `applicationDidEnterBackground` (inside a background task) or
     /// Android's process-lifecycle `onStop`.
     ///
-    /// Every account's session closes (each within 2 s, in parallel) and
-    /// the config is written to disk (within 1 s); the call returns within
-    /// about 3 s whatever the network does, and runs to completion even
-    /// when the caller stops waiting. A signed-in account's state then says
+    /// Every account's session closes (each within 2 s, in parallel), what
+    /// each account's offline cache has collected is written to disk
+    /// (within 1 s each, in parallel; an account whose cache is still being
+    /// opened waits for the open first) and the config is written to disk
+    /// (within 1 s); the call returns within about 3 s whatever the network
+    /// does, and runs to completion even when the caller stops waiting.
+    /// Not promised to be on disk when it returns: what an account holds
+    /// back in the pause after a failed write, a thread timeline that a
+    /// failed write carried (saved again only at that thread's next
+    /// change), and the data of an account whose answer or flush passed the
+    /// bound (a debug line "the offline data may not be saved before the
+    /// app is suspended" names its server). A signed-in account's state then says
     /// `Suspended` (connection `Offline`, sync `Idle`); other accounts keep
     /// their phase. While suspended no account connects: a login, a stored
     /// token read or `Account.reconnect` that completes meanwhile leaves the
@@ -699,7 +803,7 @@ mod tests {
         app.net.suspended.store(suspended, Ordering::SeqCst);
         let (reply, mut ack) = oneshot::channel();
         assert!(handle(actor, LifeCmd::Suspend { reply }).is_continue());
-        ack.try_recv().unwrap()
+        ack.try_recv().unwrap().closing
     }
 
     /// A loaded workspace, as after a sync.
@@ -1071,6 +1175,105 @@ mod tests {
         assert!(FLUSH_LIMIT <= SUSPEND_LIMIT);
     }
 
+    /// The saved data's flush fits the bound of `suspend`, and never runs
+    /// past its deadline.
+    #[test]
+    fn the_saved_data_flush_fits_the_bound() {
+        assert!(CACHE_FLUSH <= SUSPEND_LIMIT);
+        let now = tokio::time::Instant::now();
+        assert_eq!(flush_limit(now + SUSPEND_LIMIT, now), CACHE_FLUSH);
+        let late = Duration::from_millis(300);
+        assert_eq!(flush_limit(now + late, now), late);
+        assert_eq!(flush_limit(now, now + late), Duration::ZERO);
+    }
+
+    /// `suspend` returns once what the account showed is on disk, or after
+    /// the flush's limit: a long write queued ahead of the suspension's makes
+    /// a `suspend` that does not wait return before it is there. Decided by
+    /// cause, as `suspend_flushes_the_config`: saved data missing when it
+    /// returned must be a flush that ran out of time.
+    #[test]
+    fn suspend_waits_for_the_saved_data() {
+        use rustket_core::cache::{Batch, CacheDb, CachedTimeline, TimelineKey};
+
+        use crate::account::cache::{self, tests::live_actor, tests::message};
+
+        let (_rk, app, _listener) = app();
+        let mut actor = live_actor(&app, "suspend-save");
+        let dir = app.offline.dir(&actor.sid);
+        let rt = runtime::runtime().unwrap();
+        {
+            let _rt = rt.enter();
+            actor.after_batch();
+        }
+        let cache = cache::suspended(&actor).unwrap();
+        assert!(cache.flush_blocking(WAIT));
+        // About 10 MiB of messages, written ahead of what follows.
+        let text = "x".repeat(100 * 1024);
+        let messages = (0..100u8)
+            .map(|i| {
+                let mut m = message(&format!("m-big-{i}"));
+                m.msg = text.clone();
+                m.ts = RcDate::from_millis(2_000 + i64::from(i));
+                m
+            })
+            .collect();
+        cache.write(Batch {
+            timelines: vec![CachedTimeline {
+                key: TimelineKey::room("r1"),
+                parent: None,
+                messages,
+            }],
+            ..Batch::default()
+        });
+        drop(cache);
+        // What only the suspension's last batch brings.
+        actor.ws.set_later_tracking(true);
+        actor.ws.set_message_starred(&message("m-later"), true);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        actor.shared.link().tx = Some(tx);
+        let account = Arc::new(Account {
+            server_id: actor.sid.clone(),
+            app: Arc::downgrade(&app),
+            shared: actor.shared.clone(),
+        });
+        app.accounts_lock().insert(actor.sid.clone(), account);
+
+        let started = Instant::now();
+        let suspending = rt.spawn(suspend_all(app.clone()));
+        let cmd = rt
+            .block_on(async { tokio::time::timeout(WAIT, rx.recv()).await })
+            .unwrap()
+            .unwrap();
+        let Cmd::Life(cmd) = cmd else {
+            panic!("not a lifecycle command");
+        };
+        let before = Instant::now();
+        {
+            let _rt = rt.enter();
+            assert!(handle(&mut actor, cmd).is_continue());
+            actor.after_batch();
+        }
+        let result = rt
+            .block_on(async { tokio::time::timeout(WAIT, suspending).await })
+            .unwrap()
+            .unwrap();
+        let returned = Instant::now();
+        assert_eq!(result, Ok(()));
+        let saved = CacheDb::open(&dir, "u1")
+            .ok()
+            .and_then(|(db, _)| db.load_state().ok())
+            .is_some_and(|s| s.later.messages.iter().any(|m| m.id == "m-later"));
+        if !saved {
+            let limit = (before + CACHE_FLUSH).min(started + SUSPEND_LIMIT);
+            assert!(
+                returned >= limit,
+                "suspend returned {:?} after the suspension, before the saved data was on disk",
+                returned - before
+            );
+        }
+    }
+
     /// An account busy for longer than it used to be given to answer still
     /// has its close awaited: the acknowledgement and the close share one
     /// deadline. On a paused clock, which only the runtime's waits move: the
@@ -1261,7 +1464,7 @@ mod tests {
         let generation = actor.session.generation;
         let (reply, mut ack) = oneshot::channel();
         assert!(handle(&mut actor, LifeCmd::Suspend { reply }).is_continue());
-        assert!(ack.try_recv().unwrap().is_none());
+        assert!(ack.try_recv().unwrap().closing.is_none());
         assert_eq!(phase(&actor), AccountPhase::SignedIn);
         assert_eq!(actor.session.generation, generation);
     }

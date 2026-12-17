@@ -322,8 +322,9 @@ impl Actor {
 
     /// The desktop's `after_update`: the offline cache's pass (it reads the
     /// pending changes), then takes the changes, lets the areas react,
-    /// publishes the state and the room list.
-    fn after_batch(&mut self) {
+    /// publishes the state and the room list; last, a suspension held for
+    /// the batch is answered.
+    pub(super) fn after_batch(&mut self) {
         cache::pass(self);
         let changes = self.ws.take_changes();
         rooms::after_changes(self, &changes);
@@ -332,6 +333,7 @@ impl Actor {
         search::after_batch(self, &changes);
         while self.timers.try_join_next().is_some() {}
         rooms::flush(self);
+        lifecycle::answer_suspends(self);
     }
 
     pub(super) fn is_signed_in(&self) -> bool {

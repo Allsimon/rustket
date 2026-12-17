@@ -267,6 +267,7 @@ impl Room {
             reading: crate::dto::timeline::RoomReading::NotWaiting,
             first_unread_id: None,
             thread: None,
+            saved_rows: false,
         }
     }
 }
@@ -369,7 +370,9 @@ impl Room {
     /// offers "mark read" (`mark_read`, which never waits); with a
     /// `first_unread_id`, or under `OlderMessages`, also "jump to first unread"
     /// (scroll to that row, paging back with `load_older` while the state is
-    /// `OlderMessages`). The guide (Rooms, Marking read) has the whole rule.
+    /// `OlderMessages`). While the timeline shows saved rows (its
+    /// `saved_rows`), reports are ignored: report the rows on screen again
+    /// when it turns false. The guide (Rooms, Marking read) has the whole rule.
     pub fn message_shown(&self, message_id: String) {
         self.post(RoomCmd::Shown {
             handle: self.handle,

@@ -5396,6 +5396,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rocketchat",
+ "rusqlite",
  "rustket-core",
  "rustket-l10n",
  "serde_json",

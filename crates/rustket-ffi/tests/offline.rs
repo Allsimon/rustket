@@ -345,7 +345,7 @@ fn saved_messages_never_reach_the_log() {
     const BODY: &str = "saved-body-c41e";
     let logs = logs();
     let mock = MockRc::start();
-    let _rooms = RoomsMock::install(&mock);
+    let rooms = RoomsMock::install(&mock);
     let subs: Vec<Value> = subscriptions()
         .into_iter()
         .map(|mut s| {
@@ -391,10 +391,24 @@ fn saved_messages_never_reach_the_log() {
         "/api/v1/subscriptions.get",
         Reply::json(200, subs).held(&gate),
     );
+    let history = Gate::new();
+    *rooms.history_gate.lock().unwrap() = Some(history.clone());
     let (_rk, account, rec) = second_run(&dirs, &store);
     rec.wait_state("saved data", showing_saved);
+    // The room shows its saved rows, which are reported.
+    let obs = RoomRec::new();
+    let room = open(&account, MAIN, &obs).unwrap();
+    let saved = obs.wait_timeline("the saved rows", |t| {
+        t.saved_rows && t.rows.iter().any(|r| r.id == "m-saved")
+    });
+    room.set_visible(true);
+    for r in &saved.rows {
+        room.message_shown(r.id.clone());
+    }
     gate.open();
+    history.open();
     rec.wait_list("the loaded rooms", |l| l.loaded);
+    obs.wait_timeline("the first page", |t| first_page(t) && !t.saved_rows);
     let a = account.clone();
     assert_eq!(
         block_on_foreign(async move { a.logout(false).await }),
@@ -402,9 +416,542 @@ fn saved_messages_never_reach_the_log() {
     );
     let outputs = logs.flushed_since_start();
     assert!(!outputs.is_empty());
+    // The reports of this account's saved rows went through their own line.
+    let server = format!("server={sid}");
+    assert!(
+        outputs
+            .iter()
+            .any(|o| { o.contains("rooms row reported: saved rows shown") && o.contains(&server) })
+    );
     for out in &outputs {
         for secret in [NAME, BODY, support::mock_rc::TOKEN] {
             assert!(!out.contains(secret), "{secret} in {out}");
         }
     }
+}
+
+/// A message that arrived live into an open room is on
+/// disk when `suspend` returns, unless the flush ran out of its limit
+/// (`suspend` logs that before it returns; then it is there a moment
+/// later). The exact flush is the unit test `suspend_waits_for_the_saved_data`
+/// (`src/account/lifecycle.rs`): the cache's thread writes at once by itself,
+/// so a missing flush fails this one only part of the time.
+#[test]
+fn suspend_writes_what_is_shown() {
+    use support::rooms::{
+        MAIN, RoomRec, RoomsMock, T0, first_page, live_message, open, push_message,
+    };
+
+    if proxied() {
+        return;
+    }
+    let logs = logs();
+    let mock = MockRc::start();
+    let _rooms = RoomsMock::install(&mock);
+    let (rk, account, dirs) = account_on(&mock, "offline-suspend");
+    let rec = Recorder::new();
+    account.set_observer(Some(rec.clone()));
+    sign_in(&account, &rec);
+    let sid = account.server_id();
+    // The cache is open (its schema written) before the test opens the file.
+    wait_saved(&dirs, &sid, |s| s.me.is_some());
+    let obs = RoomRec::new();
+    let _room = open(&account, MAIN, &obs).unwrap();
+    obs.wait_timeline("the first page", first_page);
+    push_message(&mock, live_message(MAIN, "m-shown", T0 + 500_000, "shown"));
+    obs.wait_timeline("the live message", |t| {
+        t.rows.iter().any(|r| r.id == "m-shown")
+    });
+    let r = rk.clone();
+    assert_eq!(block_on_foreign(async move { r.suspend().await }), Ok(()));
+    let key = rustket_core::cache::TimelineKey::room(MAIN);
+    let has_it = |db: &mut CacheDb| {
+        db.load_timeline(&key)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.messages.iter().any(|m| m.id == "m-shown"))
+    };
+    let given_up = log_count(
+        &logs,
+        &sid,
+        "the offline data may not be saved before the app is suspended",
+    ) > 0;
+    if given_up {
+        wait_saved_db(&dirs, &sid, UID, has_it);
+    } else {
+        let (mut db, _) = CacheDb::open(&saved_dir(&dirs, &sid), UID).unwrap();
+        assert!(has_it(&mut db), "not on disk when suspend returned");
+    }
+    let state = account.state();
+    assert_eq!(state.phase, AccountPhase::Suspended, "{state:?}");
+}
+
+/// With the cache file locked by another connection (`BEGIN IMMEDIATE`, so
+/// the cache's writes wait in their 5 s busy timeout), `suspend` still
+/// returns within its bound and logs that the data may not be saved: the
+/// flush is bounded. Meanwhile the account's actor answers other calls at
+/// once: the flush does not run on the actor. Seen to catch: a flush
+/// without its limit, a flush run by the actor.
+#[test]
+fn a_locked_cache_holds_up_neither_suspend_nor_the_account() {
+    use support::rooms::{MAIN, RoomRec, RoomsMock, first_page, open, sub_event};
+
+    if proxied() {
+        return;
+    }
+    let logs = logs();
+    let mock = MockRc::start();
+    let _rooms = RoomsMock::install(&mock);
+    let (rk, account, dirs) = account_on(&mock, "offline-suspend-locked");
+    let rec = Recorder::new();
+    account.set_observer(Some(rec.clone()));
+    sign_in(&account, &rec);
+    let sid = account.server_id();
+    wait_saved(&dirs, &sid, |s| s.me.is_some());
+    let obs = RoomRec::new();
+    let room = open(&account, MAIN, &obs).unwrap();
+    obs.wait_timeline("the first page", first_page);
+
+    let path = saved_dir(&dirs, &sid).join(FILE_NAME);
+    let lock = rusqlite::Connection::open(&path).unwrap();
+    lock.busy_timeout(Duration::from_secs(5)).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // A change the cache now has to write, and cannot. A batch with a room
+    // in it starts its transaction with a write, so the cache's thread waits
+    // in the busy timeout (a transaction that reads first fails at once).
+    let mut favourite = sub_event(MAIN);
+    favourite["f"] = json!(true);
+    mock.stream(
+        "stream-notify-user",
+        &format!("{UID}/subscriptions-changed"),
+        json!(["updated", favourite]),
+    );
+    wait_until("the favourite", || {
+        account
+            .room_list()
+            .sections
+            .iter()
+            .flat_map(|s| s.rooms.iter())
+            .any(|r| r.rid == MAIN && r.favorite)
+    });
+
+    let started = Instant::now();
+    let r = rk.clone();
+    let suspend = std::thread::spawn(move || block_on_foreign(async move { r.suspend().await }));
+    let mut slowest = Duration::ZERO;
+    while !suspend.is_finished() {
+        let asked = Instant::now();
+        let r = room.clone();
+        let _ = support::rooms::call(
+            "retry_send",
+            async move { r.retry_send("none".into()).await },
+        );
+        slowest = slowest.max(asked.elapsed());
+        assert!(started.elapsed() < WAIT, "suspend did not return");
+    }
+    let took = started.elapsed();
+    assert_eq!(suspend.join().unwrap(), Ok(()));
+    // The documented bound of `suspend` (3 s) with slack, under the 5 s
+    // that the cache's write waits for the lock.
+    assert!(took < Duration::from_millis(4_000), "suspend took {took:?}");
+    assert!(
+        slowest < Duration::from_millis(600),
+        "the account answered after {slowest:?} during the suspension"
+    );
+    assert!(
+        log_count(
+            &logs,
+            &sid,
+            "the offline data may not be saved before the app is suspended"
+        ) > 0,
+        "no line about the data that may not be saved"
+    );
+    // Released before anything can delete the account's directory.
+    lock.execute_batch("ROLLBACK").unwrap();
+    drop(lock);
+    let state = account.state();
+    assert_eq!(state.phase, AccountPhase::Suspended, "{state:?}");
+}
+
+// --- saved rows in rooms and threads ------------------------------------------
+
+/// How long a read mark that must not come is waited for.
+const NO_MARK: Duration = Duration::from_millis(500);
+
+/// The ids of a timeline's rows.
+fn row_ids(t: &rustket_ffi::TimelineSnapshot) -> Vec<String> {
+    t.rows.iter().map(|r| r.id.clone()).collect()
+}
+
+/// Waits (at most [`WAIT`]) until the saved rows of `key` hold message `id`.
+fn wait_saved_rows(dirs: &HostDirs, sid: &str, key: &rustket_core::cache::TimelineKey, id: &str) {
+    wait_saved_db(dirs, sid, UID, |db| {
+        db.load_timeline(key)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.messages.iter().any(|m| m.id == id))
+    });
+}
+
+/// The actor took every command sent through `room` before (its answer comes
+/// after them and after their batch).
+fn barrier(room: &Arc<rustket_ffi::room::Room>) {
+    let r = room.clone();
+    let b = support::rooms::call(
+        "retry_send",
+        async move { r.retry_send("none".into()).await },
+    );
+    assert!(matches!(
+        b,
+        Err(rustket_ffi::FfiError::InvalidArgument { .. })
+    ));
+}
+
+/// After a barrier, `count()` stays at `n` for [`NO_MARK`].
+fn no_mark(room: &Arc<rustket_ffi::room::Room>, n: usize, count: impl Fn() -> usize) {
+    barrier(room);
+    std::thread::sleep(NO_MARK);
+    assert_eq!(count(), n, "an unexpected read mark");
+}
+
+/// The live session drops and its WebSocket stays refused while REST works
+/// (the account is not the offline cache: it was live).
+fn session_down(mock: &MockRc, rec: &Recorder) {
+    let from = rec.seen.lock().unwrap().states.len();
+    mock.refuse_websocket(true);
+    mock.kill();
+    rec.wait("the session down", |st| {
+        st.states[from..]
+            .iter()
+            .find(|x| x.connection != rustket_ffi::Connection::Online)
+            .cloned()
+    });
+}
+
+/// The session comes back (the WebSocket accepted again) and its resync is
+/// applied: the open rooms' catch-up (row (a) of rule B) is over.
+fn session_back(account: &Account, mock: &MockRc, rec: &Recorder) {
+    let from = rec.seen.lock().unwrap().states.len();
+    mock.refuse_websocket(false);
+    account.reconnect();
+    rec.wait("a sync started and applied", |s| {
+        let states = &s.states[from.min(s.states.len())..];
+        let started = states
+            .iter()
+            .position(|x| x.sync == rustket_ffi::SyncStatus::Loading)?;
+        states[started..]
+            .iter()
+            .any(|x| {
+                x.sync == rustket_ffi::SyncStatus::Idle
+                    && x.connection == rustket_ffi::Connection::Online
+            })
+            .then_some(())
+    });
+}
+
+/// At a start without the server, a saved room opens
+/// with its saved rows (`saved_rows`, no first page); the first page fails
+/// and leaves them with the history error; "load older" answers an error
+/// and leaves nothing loading; once the server is back the page replaces
+/// them. Seen to catch: the seed not asked, `saved_rows` wrong after the
+/// page.
+#[test]
+fn a_saved_room_opens_with_its_saved_rows() {
+    use support::rooms::{MAIN, RoomRec, RoomsMock, first_page, mid, older, open};
+
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    let _rooms = RoomsMock::install(&mock);
+    let store = Arc::new(HostStore::default());
+    let (rk, account, dirs) = account_with_store(&mock, "offline-rows", &store);
+    let rec = Recorder::new();
+    account.set_observer(Some(rec.clone()));
+    sign_in(&account, &rec);
+    let sid = account.server_id();
+    let obs = RoomRec::new();
+    let room = open(&account, MAIN, &obs).unwrap();
+    let live = obs.wait_timeline("the first page", first_page);
+    assert!(!live.saved_rows);
+    let ids = row_ids(&live);
+    let key = rustket_core::cache::TimelineKey::room(MAIN);
+    wait_saved_rows(&dirs, &sid, &key, &mid(MAIN, 119));
+    drop((room, obs, rk, account));
+
+    mock.refuse(true);
+    let (_rk, account, rec) = second_run(&dirs, &store);
+    rec.wait_state("saved data", showing_saved);
+    let obs = RoomRec::new();
+    let room = open(&account, MAIN, &obs).unwrap();
+    let saved = obs.wait_timeline("the saved rows", |t| t.saved_rows);
+    assert!(!saved.first_page_loaded);
+    assert_eq!(row_ids(&saved), ids);
+    let failed = obs.wait_timeline("the failed first page", |t| {
+        t.history_error.is_some() && !t.loading_before
+    });
+    assert!(failed.saved_rows && !failed.first_page_loaded);
+    assert_eq!(row_ids(&failed), ids);
+    // "Load older" asks for the first page again: an error, nothing spins.
+    assert!(older(&room).is_err());
+    let after = room.snapshot();
+    assert!(!after.loading_before, "load older left a page loading");
+    assert!(after.saved_rows);
+    assert_eq!(row_ids(&after), ids);
+
+    mock.refuse(false);
+    account.reconnect();
+    let loaded = obs.wait_timeline("the first page", |t| t.first_page_loaded);
+    assert!(!loaded.saved_rows, "saved rows after the first page");
+    assert!(loaded.history_error.is_none());
+    assert_eq!(row_ids(&loaded), ids);
+}
+
+/// A live account under `rule_a` (`mark_read_on_open`) with `MAIN` saved
+/// and closed again, its session down (REST works) and its next history
+/// reply held: `MAIN` opened again shows its saved rows (made visible
+/// straight after `open_room` when `visible`, before the saved rows came).
+/// Returns the account's parts, the room, its observer and the gate of the
+/// history.
+struct DownRoom {
+    mock: MockRc,
+    _rk: Arc<Rustket>,
+    account: Arc<Account>,
+    rec: Arc<Recorder>,
+    room: Arc<rustket_ffi::room::Room>,
+    obs: Arc<support::rooms::RoomRec>,
+    gate: Gate,
+}
+
+fn saved_room_while_down(name: &str, rule_a: bool, visible: bool) -> DownRoom {
+    use support::rooms::{MAIN, RoomRec, RoomsMock, first_page, mid, open};
+
+    let mock = MockRc::start();
+    let rooms = RoomsMock::install(&mock);
+    rooms.answer_syncs(&mock);
+    let (rk, account, dirs) = account_on(&mock, name);
+    rk.set_mark_read_on_open(rule_a);
+    let rec = Recorder::new();
+    account.set_observer(Some(rec.clone()));
+    sign_in(&account, &rec);
+    account.set_unexplained_grace_for_tests(Duration::ZERO);
+    let sid = account.server_id();
+    let obs = RoomRec::new();
+    let room = open(&account, MAIN, &obs).unwrap();
+    obs.wait_timeline("the first page", first_page);
+    let key = rustket_core::cache::TimelineKey::room(MAIN);
+    wait_saved_rows(&dirs, &sid, &key, &mid(MAIN, 119));
+    drop((room, obs));
+
+    let gate = Gate::new();
+    *rooms.history_gate.lock().unwrap() = Some(gate.clone());
+    session_down(&mock, &rec);
+    let obs = RoomRec::new();
+    let room = open(&account, MAIN, &obs).unwrap();
+    if visible {
+        room.set_visible(true);
+    }
+    let saved = obs.wait_timeline("the saved rows", |t| t.saved_rows);
+    assert!(!saved.first_page_loaded);
+    assert!(!saved.rows.is_empty());
+    let state = account.state();
+    assert!(
+        state.saved_data.is_none(),
+        "the account was live: {state:?}"
+    );
+    DownRoom {
+        mock,
+        _rk: rk,
+        account,
+        rec,
+        room,
+        obs,
+        gate,
+    }
+}
+
+fn room_reads(mock: &MockRc) -> usize {
+    mock.requests_to("POST", "/api/v1/subscriptions.read").len()
+}
+
+fn report_all(room: &Arc<rustket_ffi::room::Room>, t: &rustket_ffi::TimelineSnapshot) {
+    for id in row_ids(t) {
+        room.message_shown(id);
+    }
+}
+
+/// Under rule B, a live account that lost its session
+/// (so not the offline cache) shows saved rows. Reports of them mark
+/// nothing, also once the first page replaced them, and also once the
+/// session is back and its resync applied; then the rows reported again
+/// mark the room. A report of the saved first unread row would be kept as
+/// seen through the reconnect's new viewing: the window after the resync
+/// pins the room's guard (`message_shown` with saved rows).
+#[test]
+fn saved_rows_are_never_read() {
+    use rustket_ffi::RoomReading;
+
+    if proxied() {
+        return;
+    }
+    let d = saved_room_while_down("offline-read-b", false, false);
+    let saved = d.room.snapshot();
+    assert!(saved.saved_rows);
+    d.room.set_visible(true);
+    report_all(&d.room, &saved);
+    no_mark(&d.room, 0, || room_reads(&d.mock));
+
+    d.gate.open();
+    d.obs
+        .wait_timeline("the first page", |t| t.first_page_loaded && !t.saved_rows);
+    // What was reported of the saved rows does not count.
+    no_mark(&d.room, 0, || room_reads(&d.mock));
+
+    session_back(&d.account, &d.mock, &d.rec);
+    let loaded = d.obs.wait_timeline("the room after the resync", |t| {
+        t.first_page_loaded && !t.loading_before && t.reading != RoomReading::CatchingUp
+    });
+    assert!(!loaded.saved_rows);
+    no_mark(&d.room, 0, || room_reads(&d.mock));
+    report_all(&d.room, &loaded);
+    wait_until("the read mark", || room_reads(&d.mock) == 1);
+}
+
+/// Under rule A, a visible room that shows saved rows is not marked
+/// on show; the first page replacing them marks it. Seen to catch:
+/// `readable` without the saved-rows guard.
+#[test]
+fn saved_rows_wait_for_the_page_under_rule_a() {
+    if proxied() {
+        return;
+    }
+    let d = saved_room_while_down("offline-read-a", true, false);
+    d.room.set_visible(true);
+    no_mark(&d.room, 0, || room_reads(&d.mock));
+    d.gate.open();
+    d.obs
+        .wait_timeline("the first page", |t| t.first_page_loaded && !t.saved_rows);
+    wait_until("the read mark", || room_reads(&d.mock) == 1);
+    let _ = (&d.account, &d.rec);
+}
+
+/// Under rule A, a room made visible straight after `open_room` (the
+/// usual order, before its saved rows arrive) on a live account whose
+/// session is down is not marked on show; once the session is back it is
+/// marked by the usual rule A (connected: the resync's fresh timeline is
+/// marked on show, and again when its page arrives, as the mock keeps the
+/// room unread). Seen to catch: `readable` without the "first page not
+/// loaded while not connected" guard.
+#[test]
+fn a_room_shown_before_its_saved_rows_waits_for_the_page_under_rule_a() {
+    if proxied() {
+        return;
+    }
+    let d = saved_room_while_down("offline-read-a-early", true, true);
+    no_mark(&d.room, 0, || room_reads(&d.mock));
+    session_back(&d.account, &d.mock, &d.rec);
+    d.gate.open();
+    d.obs
+        .wait_timeline("the first page", |t| t.first_page_loaded && !t.saved_rows);
+    wait_until("the read mark", || room_reads(&d.mock) >= 1);
+}
+
+/// A listed unread thread opened again while the
+/// session is down shows its saved replies; reports of them are ignored,
+/// also once the first page replaced them; once the session is back, the
+/// replies reported again mark the thread. The thread's evidence starts
+/// again with each timeline and viewing, so the catch-up and the
+/// reconnect's new viewing hide what the guard does here: the guard is
+/// pinned by `thread_reports_of_saved_rows_change_nothing`.
+#[test]
+fn saved_thread_rows_are_never_read() {
+    use support::rooms::{
+        BOB, RoomRec, RoomsMock, T0, THREADS, ThreadRoutes, iso, message, open_thread,
+        subscription, subscriptions_with,
+    };
+
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    let rooms = RoomsMock::install(&mock);
+    rooms.answer_syncs(&mock);
+    let threads = ThreadRoutes::install(&mock, &rooms);
+    // Parent p1 with two replies from bob; the thread is listed unread.
+    let ts = T0 + 200_000;
+    let mut p = message(THREADS, "p1", ts, (BOB, "bob"), "parent");
+    p["tcount"] = json!(2);
+    p["tlm"] = json!(iso(ts + 2_000));
+    p["replies"] = json!([BOB]);
+    let mut history = vec![(ts, p)];
+    for i in 1..=2 {
+        let mut r = message(
+            THREADS,
+            &format!("p1-r{i}"),
+            ts + i * 1000,
+            (BOB, "bob"),
+            "reply",
+        );
+        r["tmid"] = json!("p1");
+        history.push((ts + i * 1000, r));
+    }
+    rooms
+        .history
+        .lock()
+        .unwrap()
+        .entry(THREADS.to_owned())
+        .or_default()
+        .extend(history);
+    let mut sub = subscription(THREADS);
+    sub["tunread"] = json!(["p1"]);
+    mock.route(
+        "GET",
+        "/api/v1/subscriptions.get",
+        Reply::json(
+            200,
+            json!({"update": subscriptions_with(sub), "remove": [], "success": true}),
+        ),
+    );
+    let (_rk, account, dirs) = account_on(&mock, "offline-thread-read");
+    let rec = Recorder::new();
+    account.set_observer(Some(rec.clone()));
+    sign_in(&account, &rec);
+    account.set_unexplained_grace_for_tests(Duration::ZERO);
+    let sid = account.server_id();
+    // The cache is open: a thread loaded before is saved only at its next
+    // change (a full write holds the rooms' timelines, not the threads').
+    wait_saved(&dirs, &sid, |s| s.me.is_some());
+    let loaded = |t: &rustket_ffi::TimelineSnapshot| t.first_page_loaded && !t.loading_before;
+    let obs = RoomRec::new();
+    let th = open_thread(&account, THREADS, "p1", &obs).unwrap();
+    obs.wait_timeline("the thread's first page", loaded);
+    let key = rustket_core::cache::TimelineKey::thread(THREADS, "p1");
+    wait_saved_rows(&dirs, &sid, &key, "p1-r2");
+    drop((th, obs));
+
+    let gate = Gate::new();
+    *threads.page_gate.lock().unwrap() = Some(gate.clone());
+    session_down(&mock, &rec);
+    let marks = || mock.requests_to("POST", "/api/v1/chat.readThread").len();
+    let obs = RoomRec::new();
+    let th = open_thread(&account, THREADS, "p1", &obs).unwrap();
+    let saved = obs.wait_timeline("the saved replies", |t| {
+        t.saved_rows && t.rows.iter().any(|r| r.id == "p1-r2")
+    });
+    assert!(!saved.first_page_loaded);
+    th.set_visible(true);
+    report_all(&th, &saved);
+    th.message_shown("p1".into());
+    no_mark(&th, 0, marks);
+
+    gate.open();
+    obs.wait_timeline("the first page", |t| loaded(t) && !t.saved_rows);
+    no_mark(&th, 0, marks);
+
+    session_back(&account, &mock, &rec);
+    let page = obs.wait_timeline("the thread after the resync", loaded);
+    assert!(!page.saved_rows);
+    report_all(&th, &page);
+    th.message_shown("p1".into());
+    wait_until("the thread mark", || marks() == 1);
 }

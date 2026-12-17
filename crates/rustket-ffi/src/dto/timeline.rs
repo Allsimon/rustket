@@ -92,6 +92,14 @@ pub struct TimelineSnapshot {
     pub first_unread_id: Option<String>,
     /// Set on a thread handle, `None` on a room handle.
     pub thread: Option<ThreadInfo>,
+    /// Rows from the data saved on this device are shown because the first
+    /// page has not arrived (`first_page_loaded` is false while this is true;
+    /// rows sent meanwhile are not saved rows). The facade ignores
+    /// `message_shown` for this timeline and marks nothing read from its rows
+    /// meanwhile. When it turns false the page replaced them: report the rows
+    /// on screen again.
+    #[uniffi(default)]
+    pub saved_rows: bool,
 }
 
 /// What a room waits for before it is marked read by itself (rule B of the
@@ -666,6 +674,7 @@ pub(crate) fn snapshot(input: &TimelineInput<'_>, kept: &mut Excerpts) -> Option
         reading: input.reading,
         first_unread_id: input.first_unread_id.clone(),
         thread: None,
+        saved_rows: t.has_seeded(),
     })
 }
 
@@ -769,6 +778,7 @@ pub(crate) fn thread_snapshot(input: &ThreadInput<'_>) -> Option<TimelineSnapsho
             following,
             also_send_default: input.also_send_default,
         }),
+        saved_rows: t.has_seeded(),
     })
 }
 
@@ -3034,6 +3044,48 @@ mod tests {
     }
 
     const MIB: usize = 1 << 20;
+
+    /// Saved rows (the offline cache's seed of a timeline before its first
+    /// page) are built and bounded as the same messages from the server: an
+    /// id over 255 bytes is not shown, a long text, a long name and a wide
+    /// attachment are cut the same way, and only `saved_rows` differs.
+    #[test]
+    fn saved_rows_are_bounded_as_live_rows() {
+        let wide = "𝔵".repeat(300);
+        let messages = || {
+            vec![
+                msg(&"i".repeat(255), 0, "bob", json!({})),
+                ungated(&"i".repeat(256), 100, "bob", json!({})),
+                ungated(
+                    "long",
+                    200,
+                    "bob",
+                    json!({"msg": "x".repeat(MIB + 10),
+                        "u": {"_id": "id-bob", "username": "bob", "name": "n".repeat(MIB)}}),
+                ),
+                msg(
+                    "wide",
+                    300,
+                    "bob",
+                    json!({"attachments": [{"title": wide.clone(),
+                        "title_link": format!("https://l.example/{}", "p".repeat(7_900))}]}),
+                ),
+            ]
+        };
+        let mut live = open();
+        for m in messages() {
+            live.apply_message(m);
+        }
+        let mut saved = open();
+        assert!(saved.seed_cached_messages("r", None, None, messages()));
+        let (live, saved) = (snap(&live), snap(&saved));
+        assert!(saved.saved_rows && !live.saved_rows);
+        assert!(!saved.first_page_loaded);
+        assert_eq!(saved.rows, live.rows);
+        assert_eq!(saved.rows.len(), 3, "{:?}", ids(&saved));
+        let bytes = crate::dto::lowered(saved.clone());
+        assert!(bytes < 4 * MIB, "{bytes}");
+    }
 
     /// A message whose id is longer than 255 bytes is not shown; one of
     /// 255 bytes is. Before: a 4 MiB id was 4 194 446 bytes of row in every

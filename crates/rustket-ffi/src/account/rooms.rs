@@ -28,7 +28,7 @@ use rustket_core::reads::{mark_clears, newest_from_others};
 use rustket_core::sync::RoomSync;
 use rustket_core::timeline::{DeliveryState, PageTicket};
 use rustket_core::typing::TypingLabel;
-use rustket_core::workspace::Changes;
+use rustket_core::workspace::{Changes, ConnectionState};
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
@@ -2134,16 +2134,30 @@ fn new_viewing(actor: &mut Actor, rid: &str) {
 }
 
 /// A handle of the room is visible, the user is a member, the workspace is
-/// not the offline cache and, under rule B, the room does not wait for its
-/// first unread message to be seen (`reading`). Every automatic mark asks
-/// this first.
+/// not the offline cache, the timeline shows no saved rows ([`saved_rows`])
+/// nor may still get them (its first page not loaded while the account is
+/// not connected: the core's condition for reading them, which come a batch
+/// after the open) and, under rule B, the room does not wait for its first
+/// unread message to be seen (`reading`). Every automatic mark asks this
+/// first.
 fn readable(actor: &Actor, rid: &str) -> bool {
     let Some(room) = actor.rooms.rooms.get(rid).filter(|r| r.visible()) else {
         return false;
     };
     !actor.ws.from_cache()
+        && !saved_rows(actor, rid)
+        && !(*actor.ws.connection() != ConnectionState::Connected
+            && actor.ws.timeline(rid).is_some_and(|t| !t.pagination.loaded))
         && actor.ws.subscription(rid).is_some()
         && (mark_on_open(actor) || wait(actor, rid, room) == reading::Wait::No)
+}
+
+/// The timeline of `rid` shows rows saved on this device before its first
+/// page (`TimelineSnapshot::saved_rows`): nothing is read from them, also
+/// when the account was live and lost its connection (the workspace is not
+/// the offline cache then).
+fn saved_rows(actor: &Actor, rid: &str) -> bool {
+    actor.ws.timeline(rid).is_some_and(|t| t.has_seeded())
 }
 
 /// Rule B's wait of open room `rid` (`reading`'s table).
@@ -2619,11 +2633,17 @@ fn set_visible(actor: &mut Actor, handle: u64, visible: bool) {
 /// (`reading::shown_position`): it widens the range of what was seen
 /// (`reading::Seen`); an unknown message changes nothing. Under rule B a
 /// room that waited for this is marked now, as `set_visible` marks it
-/// under rule A; rule A only records it.
+/// under rule A; rule A only records it. Ignored while the timeline shows
+/// saved rows ([`saved_rows`]): the host reports again once the first page
+/// replaced them.
 fn message_shown(actor: &mut Actor, handle: u64, id: &str) {
     let Some(HandleOf::Room(rid)) = actor.rooms.handles.get(&handle).cloned() else {
         return;
     };
+    if saved_rows(actor, &rid) {
+        tracing::trace!(server = %actor.sid, rid, handle, "row reported: saved rows shown");
+        return;
+    }
     if id.len() > MAX_ID_LEN {
         // Longer than any shown row's id: unknown, before any lookup.
         tracing::trace!(server = %actor.sid, rid, handle, "row reported: not a shown row");
@@ -3469,6 +3489,51 @@ mod tests {
         );
         assert!(over(&actor));
         drop(listener);
+    }
+
+    /// While room `r1` shows saved rows (a live
+    /// account that is not connected, so not the offline cache), a report of
+    /// a shown row records nothing and the room is not readable; once the
+    /// first page replaced them, it is and a report counts. Seen to catch:
+    /// either guard removed, or keyed on `from_cache()`.
+    #[test]
+    fn reports_of_saved_rows_change_nothing() {
+        use crate::account::actor::tests::{app, next_done};
+        use crate::account::cache;
+        use crate::account::cache::tests::{live_actor, message, save_rows};
+
+        let (_rk, app, _listener) = app();
+        let mut actor = live_actor(&app, "seen-saved");
+        save_rows(&actor, &["m1", "m2"]);
+        let shared = RoomShared::new(actor.shared.notify_handle(), Arc::new(Quiet));
+        {
+            let _rt = runtime::runtime().unwrap().enter();
+            assert_eq!(open(&mut actor, "r1".into(), 1, shared), Ok(()));
+            cache::pass(&mut actor);
+        }
+        let Done::Cache(seed) = next_done(&mut actor) else {
+            panic!("not the seed");
+        };
+        cache::done(&mut actor, seed);
+        assert!(!actor.ws.from_cache());
+        assert!(saved_rows(&actor, "r1"));
+        let seen = |a: &Actor| format!("{:?}", a.rooms.rooms["r1"].read.seen);
+        let _rt = runtime::runtime().unwrap().enter();
+        set_visible(&mut actor, 1, true);
+        let before = seen(&actor);
+        message_shown(&mut actor, 1, "m2");
+        assert_eq!(seen(&actor), before, "a saved row was recorded as seen");
+        assert!(!readable(&actor, "r1"), "readable while saved rows show");
+
+        // The first page replaces them.
+        let cursor = actor.ws.begin_load_older("r1").unwrap();
+        actor
+            .ws
+            .finish_load_older("r1", cursor, Ok(vec![message("m1"), message("m2")]));
+        assert!(!saved_rows(&actor, "r1"));
+        assert!(readable(&actor, "r1"));
+        message_shown(&mut actor, 1, "m2");
+        assert_ne!(seen(&actor), before, "a report after the page was ignored");
     }
 
     #[test]

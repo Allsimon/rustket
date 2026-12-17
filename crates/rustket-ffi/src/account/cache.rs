@@ -6,7 +6,9 @@
 //! directories of removed servers go ([`sweep`]). While the saved data is
 //! shown (before the first load of the sign-in) the state says so
 //! (`AccountSnapshot::saved_data`). The directories are opened and deleted
-//! only here.
+//! only here. A suspension queues the last batch and hands the open cache
+//! to `suspend`, which waits for its flush ([`suspended`]); the actor's
+//! shutdown closes it ([`close`]).
 //!
 //! Nothing here waits in the actor: the open, the wait for a busy directory
 //! and every deletion run in tasks of their own and post back (`Done::Cache`)
@@ -22,8 +24,10 @@ use std::time::{Duration, Instant};
 
 use rustket_core::ServerId;
 use rustket_core::cache::account::AccountCache;
-use rustket_core::cache::account::{OpenOutcome, OpenRequest, Pass, PurgeJob, PurgedDirs};
-use rustket_core::cache::{CacheHandle, Opened, server_dir};
+use rustket_core::cache::account::{
+    OpenOutcome, OpenRequest, Pass, PurgeJob, PurgedDirs, SeedAsk, apply_seed,
+};
+use rustket_core::cache::{CacheHandle, CachedTimeline, Opened, server_dir};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -188,6 +192,8 @@ pub(super) struct CacheState {
     /// A task waits for the account's directory to become free.
     waiting: bool,
     hold: WriteHold,
+    /// Closed by the actor's shutdown: no pass opens or writes again.
+    closed: bool,
 }
 
 impl CacheState {
@@ -207,6 +213,13 @@ pub(crate) enum CacheDone {
         /// Boxed: an `Opened` is large.
         result: Box<Result<Opened, String>>,
     },
+    /// The saved rows of a timeline opened before its first page
+    /// ([`seeds`]); `None` when the cache has none or could not read them.
+    Seed {
+        ask: SeedAsk,
+        /// Boxed: saved rows are large.
+        rows: Option<Box<CachedTimeline>>,
+    },
     /// The account's directory is free: the next pass may open.
     Free,
 }
@@ -222,8 +235,16 @@ where
 
 /// The first step of `after_batch`, before the workspace's changes are
 /// taken: opens the cache of the signed-in user, waits for a busy
-/// directory, or writes what changed.
+/// directory, or writes what changed and asks for saved rows ([`seeds`]).
 pub(super) fn pass(actor: &mut Actor) {
+    pass_with(actor, true);
+}
+
+/// [`pass`]; `seeds`: also ask for saved rows (not at the shutdown).
+fn pass_with(actor: &mut Actor, seeds_too: bool) {
+    if actor.cache.closed {
+        return;
+    }
     let user = actor.credentials.as_ref().map(|c| c.user_id.clone());
     let offline = actor.offline.clone();
     let (pass, busy) = {
@@ -251,7 +272,33 @@ pub(super) fn pass(actor: &mut Actor) {
                 let batch = actor.cache.cache.collect(&actor.ws, now, None);
                 actor.cache.cache.write(batch);
             }
+            // Also while the writes are held: reading needs no write.
+            if seeds_too {
+                seeds(actor);
+            }
         }
+    }
+}
+
+/// Timelines opened without their first page while the saved data is shown
+/// or the account is not connected (the core's `seeds_wanted`, each
+/// instance once) get their saved rows: read in a task, posted back as
+/// `Seed` and applied by [`done`] only to the instance they were asked for.
+fn seeds(actor: &mut Actor) {
+    let asks = actor.cache.cache.seeds_wanted(&actor.ws);
+    if asks.is_empty() {
+        return;
+    }
+    let Some(handle) = actor.cache.cache.handle() else {
+        return;
+    };
+    for ask in asks {
+        let (handle, tx) = (handle.clone(), actor.done_tx.clone());
+        spawn(async move {
+            let rows = handle.timeline(ask.key.clone()).await.map(Box::new);
+            // A dropped actor drops it.
+            let _ = tx.send(Done::Cache(CacheDone::Seed { ask, rows }));
+        });
     }
 }
 
@@ -311,6 +358,14 @@ fn post_opened(
 pub(super) fn done(actor: &mut Actor, done: CacheDone) {
     match done {
         CacheDone::Opened { user, dir, result } => opened(actor, user, &dir, *result),
+        // Applied only to the timeline instance it was asked for (a late
+        // one, of an earlier sign-in or a reset timeline, is dropped), and
+        // only before its first page (`Timeline::seed_cached`).
+        CacheDone::Seed { ask, rows } => {
+            if let Some(rows) = rows {
+                apply_seed(&mut actor.ws, &ask, *rows);
+            }
+        }
         // The pass of this batch opens.
         CacheDone::Free => actor.cache.waiting = false,
     }
@@ -351,6 +406,38 @@ fn opened(actor: &mut Actor, user: String, dir: &Path, result: Result<Opened, St
             tracing::debug!(server = %sid, shown = r.shown, "offline data opened");
         }
     }
+}
+
+/// Whether the account's cache is open.
+pub(super) fn is_open(actor: &Actor) -> bool {
+    actor.cache.cache.is_open()
+}
+
+/// Whether the account's cache is being opened (an open in flight; not a
+/// wait for a busy directory).
+pub(super) fn is_opening(actor: &Actor) -> bool {
+    actor.cache.cache.is_opening()
+}
+
+/// The suspension, at the end of a batch whose pass queued what it
+/// collected: queues the last batch (Later's data) on the open cache and
+/// returns a clone of its handle, for `suspend` to flush off the actor.
+pub(super) fn suspended(actor: &Actor) -> Option<CacheHandle> {
+    let handle = actor.cache.cache.handle()?.clone();
+    handle.write(AccountCache::final_batch(&actor.ws, None));
+    Some(handle)
+}
+
+/// The actor's shutdown: what this batch changed is queued (the pass of an
+/// open cache, which asks for no saved rows), then the last batch, and the
+/// cache closes (its thread writes its queue and stops). No pass opens,
+/// writes or reads afterwards.
+pub(super) fn close(actor: &mut Actor) {
+    if actor.cache.cache.is_open() {
+        pass_with(actor, false);
+    }
+    actor.cache.closed = true;
+    std::mem::take(&mut actor.cache.cache).close(&actor.ws, None);
 }
 
 /// The account signs out or is removed: its cache state goes and its
@@ -483,4 +570,4 @@ pub(super) fn saved_data(actor: &Actor) -> Option<SavedData> {
 
 #[cfg(test)]
 #[path = "cache_tests.rs"]
-mod tests;
+pub(super) mod tests;

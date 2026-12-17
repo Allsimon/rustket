@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use rocketchat::Credentials;
 use rustket_core::cache::account::Pass;
-use rustket_core::cache::{Batch, CacheDb, CachedState};
+use rustket_core::cache::{Batch, CacheDb, CachedState, CachedTimeline};
 
 use super::*;
 use crate::AppShared;
@@ -515,4 +515,350 @@ fn logout_answers_only_after_the_saved_data_is_deleted() {
         .expect("no answer once the saved data was deleted")
         .unwrap();
     assert_eq!(answer, Ok(()));
+}
+
+// --- suspension and shutdown -------------------------------------------------
+
+/// An actor of server `name` with user `u1` signed in, its cache open
+/// (nothing saved before) and its workspace live: `u1` with room `r1`.
+/// No pass ran since the load.
+pub(in crate::account) fn live_actor(app: &Arc<AppShared>, name: &str) -> Actor {
+    let mut actor = signed_in(app, name);
+    pass(&mut actor);
+    let opened = next_cache(&mut actor);
+    done(&mut actor, opened);
+    assert!(actor.cache.cache.is_open());
+    go_live(&mut actor);
+    actor
+}
+
+/// The first load of `u1` with room `r1` applied to `actor`'s workspace.
+fn go_live(actor: &mut Actor) {
+    use rocketchat::RcDate;
+    use rocketchat::models::{Room, RoomType, Subscription, User};
+    use rustket_core::sync::InitialData;
+
+    let mut room: Room =
+        serde_json::from_value(serde_json::json!({"_id": "r1", "t": "c", "name": "one"})).unwrap();
+    room.t = RoomType::Channel;
+    actor.ws.apply_initial(InitialData {
+        me: User {
+            id: "u1".into(),
+            username: Some("ann".into()),
+            ..Default::default()
+        },
+        subscriptions: vec![Subscription {
+            id: "s1".into(),
+            rid: "r1".into(),
+            name: "one".into(),
+            t: RoomType::Channel,
+            open: true,
+            ..Default::default()
+        }],
+        rooms: vec![room],
+        next_since: Some(RcDate::now()),
+        ..Default::default()
+    });
+    assert!(rustket_core::cache::account::live(&actor.ws));
+}
+
+/// A message of room `r1`, as the server sends it.
+pub(in crate::account) fn message(id: &str) -> rocketchat::models::Message {
+    serde_json::from_value(serde_json::json!({
+        "_id": id, "rid": "r1", "msg": "text", "ts": {"$date": 1_000},
+        "_updatedAt": {"$date": 1_000}, "u": {"_id": "u2", "username": "bob"},
+    }))
+    .unwrap()
+}
+
+/// Whether the saved data of `u1` in `dir` satisfies `cond` now (the
+/// database opened and closed at once).
+fn saved_now(dir: &Path, cond: impl Fn(&CachedState) -> bool) -> bool {
+    CacheDb::open(dir, "u1")
+        .ok()
+        .and_then(|(db, _)| db.load_state().ok())
+        .is_some_and(|s| cond(&s))
+}
+
+/// The app suspended, then a `Suspend` handled by `actor`; the reply's
+/// receiver.
+fn suspend_cmd(
+    app: &AppShared,
+    actor: &mut Actor,
+) -> tokio::sync::oneshot::Receiver<crate::account::lifecycle::SuspendAck> {
+    use crate::account::lifecycle::{self, LifeCmd};
+
+    app.net.set_suspended_for_tests(true);
+    let (reply, ack) = tokio::sync::oneshot::channel();
+    let _rt = runtime::runtime().unwrap().enter();
+    assert!(lifecycle::handle(actor, LifeCmd::Suspend { reply }).is_continue());
+    ack
+}
+
+/// With a cache open the answer waits for the end of
+/// the batch and carries the cache, whose last batch of the suspension (the
+/// Later data, which no pass collected here) was queued before it.
+#[test]
+fn suspend_ack_carries_the_open_cache() {
+    use crate::account::lifecycle;
+
+    let (_rk, app, _listener) = app();
+    let mut actor = live_actor(&app, "suspend-ack");
+    let dir = app.offline.dir(&actor.sid);
+    actor.ws.set_later_tracking(true);
+    actor.ws.set_message_starred(&message("m-later"), true);
+    let mut ack = suspend_cmd(&app, &mut actor);
+    assert!(
+        ack.try_recv().is_err(),
+        "answered before the end of the batch"
+    );
+    lifecycle::answer_suspends(&mut actor);
+    let ack = ack.try_recv().expect("no answer at the end of the batch");
+    let cache = ack.cache.expect("the open cache was not handed over");
+    assert_eq!(cache.dir(), dir.as_path());
+    assert!(cache.flush_blocking(WAIT), "the flush did not end");
+    assert!(
+        saved_now(&dir, |s| s.later.messages.iter().any(|m| m.id == "m-later")),
+        "the last batch of the suspension was not queued"
+    );
+}
+
+/// The answer follows the pass of its batch: what the batch changed is
+/// queued before the cache is handed over, so its flush covers it.
+#[test]
+fn suspend_is_answered_after_the_pass_of_its_batch() {
+    let (_rk, app, _listener) = app();
+    let mut actor = live_actor(&app, "suspend-pass");
+    let dir = app.offline.dir(&actor.sid);
+    let mut ack = suspend_cmd(&app, &mut actor);
+    assert!(ack.try_recv().is_err(), "answered before the pass");
+    {
+        let _rt = runtime::runtime().unwrap().enter();
+        actor.after_batch();
+    }
+    let cache = ack
+        .try_recv()
+        .expect("no answer at the end of the batch")
+        .cache
+        .expect("the open cache was not handed over");
+    assert!(cache.flush_blocking(WAIT), "the flush did not end");
+    assert!(
+        saved_now(&dir, |s| s.me.as_ref().is_some_and(|m| m.id == "u1")
+            && s.subscriptions.iter().any(|x| x.rid == "r1")),
+        "the batch's changes were not queued before the answer"
+    );
+}
+
+/// Without an open cache the answer comes at once, as before the cache,
+/// and carries none.
+#[test]
+fn a_suspension_without_an_open_cache_answers_at_once() {
+    let (_rk, app, _listener) = app();
+    let mut actor = signed_in(&app, "suspend-none");
+    let mut ack = suspend_cmd(&app, &mut actor);
+    let ack = ack.try_recv().expect("the answer waited");
+    assert!(ack.cache.is_none());
+    assert!(ack.closing.is_none());
+}
+
+/// A suspension while the cache is still being opened (right after a
+/// sign-in, at a cold start) waits for the open: it is answered at the end
+/// of the batch that installs it, with the cache, whose flush then holds
+/// what the account showed (that batch's pass writes everything).
+#[test]
+fn a_suspension_during_the_open_waits_for_it() {
+    let (_rk, app, _listener) = app();
+    let mut actor = signed_in(&app, "suspend-opening");
+    let dir = app.offline.dir(&actor.sid);
+    go_live(&mut actor);
+    pass(&mut actor);
+    assert!(actor.cache.cache.is_opening());
+    let mut ack = suspend_cmd(&app, &mut actor);
+    {
+        let _rt = runtime::runtime().unwrap().enter();
+        actor.after_batch();
+    }
+    assert!(
+        ack.try_recv().is_err(),
+        "answered while the open was in flight"
+    );
+    let opened = next_cache(&mut actor);
+    {
+        let _rt = runtime::runtime().unwrap().enter();
+        done(&mut actor, opened);
+        actor.after_batch();
+    }
+    let cache = ack
+        .try_recv()
+        .expect("no answer at the end of the batch that installed the open")
+        .cache
+        .expect("the opened cache was not handed over");
+    assert!(cache.flush_blocking(WAIT), "the flush did not end");
+    assert!(
+        saved_now(&dir, |s| s.me.as_ref().is_some_and(|m| m.id == "u1")
+            && s.subscriptions.iter().any(|x| x.rid == "r1")),
+        "what the account showed was not saved"
+    );
+}
+
+/// A suspension during an open that fails is answered at the end of that
+/// batch, without a cache: nothing is saved and nothing waits.
+#[test]
+fn a_suspension_during_a_failed_open_answers_without_a_cache() {
+    let (_rk, app, _listener) = app();
+    let mut actor = signed_in(&app, "suspend-open-fails");
+    let dir = app.offline.dir(&actor.sid);
+    go_live(&mut actor);
+    pass(&mut actor);
+    let mut ack = suspend_cmd(&app, &mut actor);
+    {
+        let _rt = runtime::runtime().unwrap().enter();
+        actor.after_batch();
+    }
+    assert!(ack.try_recv().is_err());
+    // The open's real result is replaced by a failure.
+    drop(next_cache(&mut actor));
+    {
+        let _rt = runtime::runtime().unwrap().enter();
+        done(
+            &mut actor,
+            CacheDone::Opened {
+                user: "u1".into(),
+                dir: dir.clone(),
+                result: Box::new(Err("the disk is gone".into())),
+            },
+        );
+        actor.after_batch();
+    }
+    let answer = ack.try_recv().expect("no answer after the failed open");
+    assert!(answer.cache.is_none());
+    assert!(!actor.cache.cache.is_open() && !actor.cache.cache.is_opening());
+    assert!(
+        !saved_now(&dir, |s| s.me.is_some()),
+        "saved after a failed open"
+    );
+}
+
+/// The shutdown queues the batch's changes and closes the cache; no pass
+/// opens it again.
+#[test]
+fn shutdown_closes_the_cache() {
+    use crate::account::lifecycle::{self, LifeCmd};
+
+    let (_rk, app, _listener) = app();
+    let mut actor = live_actor(&app, "shutdown");
+    let dir = app.offline.dir(&actor.sid);
+    {
+        let _rt = runtime::runtime().unwrap().enter();
+        assert!(lifecycle::handle(&mut actor, LifeCmd::Shutdown).is_break());
+        actor.after_batch();
+    }
+    assert!(!actor.cache.cache.is_open(), "the cache stayed open");
+    assert!(
+        !actor.cache.cache.is_opening(),
+        "a pass after the shutdown opened it again"
+    );
+    assert!(done_within(&mut actor, QUIET).is_none());
+    // Its thread writes what was queued, then stops.
+    let deadline = Instant::now() + WAIT;
+    while !saved_now(&dir, |s| s.me.as_ref().is_some_and(|m| m.id == "u1")) {
+        assert!(
+            Instant::now() < deadline,
+            "the batch's changes were not written"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// --- saved rows -----------------------------------------------------------
+
+/// Writes rows `ids` of room `r1` ([`message`]) into the open cache of
+/// `actor` and waits until they are on disk.
+pub(in crate::account) fn save_rows(actor: &Actor, ids: &[&str]) {
+    use rustket_core::cache::TimelineKey;
+
+    save_timeline(
+        actor,
+        CachedTimeline {
+            key: TimelineKey::room("r1"),
+            parent: None,
+            messages: ids.iter().map(|id| message(id)).collect(),
+        },
+    );
+}
+
+/// Writes `timeline` into the open cache of `actor` and waits until it is
+/// on disk.
+pub(in crate::account) fn save_timeline(actor: &Actor, timeline: CachedTimeline) {
+    let handle = actor.cache.cache.handle().expect("the cache is open");
+    handle.write(Batch {
+        timelines: vec![timeline],
+        ..Batch::default()
+    });
+    assert!(handle.flush_blocking(WAIT), "the rows were not written");
+}
+
+/// The ids `r1`'s timeline shows from the saved data.
+fn seeded(actor: &Actor) -> Vec<String> {
+    actor
+        .ws
+        .timeline("r1")
+        .filter(|t| t.has_seeded())
+        .map(|t| t.iter().map(|i| i.message.id.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// A timeline opened before its first page while the
+/// account is not connected (here a live one: not the offline cache) gets
+/// its saved rows once, also while the writes are held after a failure; a
+/// seed of an earlier instance of the timeline is dropped; nothing is asked
+/// while connected or once the cache was closed.
+#[test]
+fn seeds_are_asked_once_and_stale_ones_dropped() {
+    use rustket_core::workspace::ConnectionState;
+
+    let (_rk, app, _listener) = app();
+    let mut actor = live_actor(&app, "seeds");
+    save_rows(&actor, &["m1", "m2"]);
+    actor.ws.apply_connection(ConnectionState::Connected);
+    actor.ws.open_room("r1");
+    pass(&mut actor);
+    assert!(
+        done_within(&mut actor, QUIET).is_none(),
+        "saved rows asked while connected"
+    );
+
+    actor.ws.apply_connection(ConnectionState::Disconnected);
+    assert!(!actor.ws.from_cache());
+    // A failed write holds the writes, not the reads.
+    actor.cache.hold.failed(Instant::now());
+    pass(&mut actor);
+    let first = next_cache(&mut actor);
+    assert!(matches!(first, CacheDone::Seed { rows: Some(_), .. }));
+    pass(&mut actor);
+    assert!(
+        done_within(&mut actor, QUIET).is_none(),
+        "the same timeline asked twice"
+    );
+
+    // Opened again before the answer: the answer is the old instance's.
+    actor.ws.close_room("r1");
+    actor.ws.open_room("r1");
+    done(&mut actor, first);
+    assert!(seeded(&actor).is_empty(), "a stale seed was applied");
+    pass(&mut actor);
+    let second = next_cache(&mut actor);
+    done(&mut actor, second);
+    assert_eq!(seeded(&actor), ["m1", "m2"]);
+
+    // A new instance wants its rows; the shutdown's close and the passes
+    // after it ask for nothing.
+    actor.ws.close_room("r1");
+    actor.ws.open_room("r1");
+    close(&mut actor);
+    pass(&mut actor);
+    assert!(
+        done_within(&mut actor, QUIET).is_none(),
+        "saved rows asked after the shutdown"
+    );
 }
