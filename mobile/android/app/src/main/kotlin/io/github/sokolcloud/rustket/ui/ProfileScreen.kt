@@ -202,7 +202,12 @@ private fun FieldPart(model: ProfileModel, state: ProfileState, profile: OwnProf
                 onValueChange = {
                     val fitted = ProfileRules.fit(value.text, it.text, max)
                     value = if (fitted == it.text) it else TextFieldValue(fitted, TextRange(fitted.length))
-                    if (fitted != shown) model.type(input, fitted)
+                    if (fitted != shown) {
+                        model.type(input, fitted)
+                        // The field shows what the model holds: a keystroke it refused (a write
+                        // started, sending stopped) does not stay on screen.
+                        if (ProfileRules.shown(model.state.value.form, profile, input) != fitted) value = TextFieldValue(shown, TextRange(shown.length))
+                    }
                 },
                 enabled = enabled,
                 label = { Text(label) },

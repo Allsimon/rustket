@@ -338,6 +338,7 @@
     <string name="mobile_profile_failed_why">个人资料未保存：%1$s</string>
     <string name="mobile_profile_invalid">个人资料无法按当前内容保存。请检查各字段。</string>
     <string name="mobile_profile_maybe_saved">你的个人资料可能已保存。请先检查，再重试。</string>
+    <string name="mobile_profile_pick_again">暂时无法使用这张图片。请稍后重新选择。</string>
     <string name="mobile_profile_saving">正在保存你的个人资料…</string>
     <string name="mobile_profile_unsaved">你的个人资料有未保存的更改。要放弃吗？</string>
     <string name="mobile_profile_username_elsewhere">请在网页版或桌面应用中更改你的用户名。</string>

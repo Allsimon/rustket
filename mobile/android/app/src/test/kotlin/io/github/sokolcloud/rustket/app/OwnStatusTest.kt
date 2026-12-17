@@ -145,7 +145,9 @@ class OwnStatusTest {
         // Taps meanwhile are not sent, not queued.
         m.setStatus(PresenceStatus.AWAY)
         m.keep()
-        m.type("hello")
+        // A keystroke meanwhile is refused: the field shows the model's text again.
+        assertFalse(m.type("hello"))
+        assertNull(m.state.value.typed)
         m.submitText()
         val before = reads.get()
         gate!!.complete(Unit)

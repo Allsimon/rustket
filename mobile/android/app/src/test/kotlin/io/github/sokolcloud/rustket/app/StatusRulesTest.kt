@@ -46,6 +46,9 @@ class StatusRulesTest {
         assertEquals(StatusClear.Never, StatusRules.clearOf(ClearPick.Never, now, bangkok))
         assertEquals(StatusClear.After(ClearAfter.TODAY, 420), StatusRules.clearOf(ClearPick.After(ClearAfter.TODAY), now, bangkok))
         assertEquals(StatusClear.After(ClearAfter.MIN30, -300), StatusRules.clearOf(ClearPick.After(ClearAfter.MIN30), now, ZoneId.of("America/New_York")))
+        // The offset of the moment of the call: New York in summer is UTC-4.
+        val summer = ms("America/New_York", 2026, 7, 15)
+        assertEquals(StatusClear.After(ClearAfter.MIN30, -240), StatusRules.clearOf(ClearPick.After(ClearAfter.MIN30), summer, ZoneId.of("America/New_York")))
         assertEquals(StatusClear.At(now + 1), StatusRules.clearOf(ClearPick.At(now + 1), now, bangkok))
         assertNull(StatusRules.clearOf(ClearPick.At(now), now, bangkok))
         assertNull(StatusRules.clearOf(ClearPick.At(now - 60_000), now, bangkok))

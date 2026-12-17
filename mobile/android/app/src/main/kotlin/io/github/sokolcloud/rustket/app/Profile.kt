@@ -207,6 +207,21 @@ object ProfileRules {
         else -> ErrorText.room(e)
     }
 
+    /**
+     * Why a picked picture cannot be taken now ([takes]: the model takes a tap), null when it can:
+     * changing the avatar off, sending off (not connected), or the profile not read yet, another
+     * write under way or a question on screen (choose it again).
+     */
+    fun pickRefused(s: ProfileState, takes: Boolean): LocalizedText? {
+        val p = s.profile
+        return when {
+            p != null && !p.avatar.change -> text("account.avatar_locked")
+            p != null && !p.canSend -> text("mobile.invite.not_connected")
+            p == null || !takes -> text("mobile.profile.pick_again")
+            else -> null
+        }
+    }
+
     /** The file `set_avatar` gets: the staged copy, as picked. */
     fun file(copy: StagedCopy): FileToSend = FileToSend(copy.file.absolutePath, copy.name, copy.mime)
 
@@ -332,13 +347,26 @@ class ProfileModel(
 
     /** "Choose a picture": [item] is copied within `avatar.max_bytes` and sent with `set_avatar`. */
     fun pickAvatar(item: PickedItem) {
-        val max: Long
-        synchronized(lock) {
+        var max = 0L
+        val refused: LocalizedText? = synchronized(lock) {
             val s = stateFlow.value
-            val p = s.profile ?: return
-            if (!takesATap(s) || !p.avatar.change) return
+            val p = s.profile
+            // A pick that cannot be sent now (it can come back after a process death, before the
+            // profile is read, or after sending stopped while the picker was open): said, nothing
+            // copied, nothing sent.
+            val why = ProfileRules.pickRefused(s, takesATap(s))
+            if (why != null || p == null) {
+                if (s.open && why != null) stateFlow.value = s.copy(said = ProfileSaid(ProfileWrite.AVATAR, why, error = true))
+                return@synchronized why
+            }
             max = if (p.avatar.maxBytes > Long.MAX_VALUE.toULong()) Long.MAX_VALUE else p.avatar.maxBytes.toLong()
             stateFlow.value = s.copy(busy = ProfileWrite.AVATAR, said = null)
+            null
+        }
+        if (refused != null) {
+            log("avatar pick not taken")
+            if (!stateFlow.value.open) post(text("mobile.profile.avatar_failed_why", "why" to refused))
+            return
         }
         actionScope.launch {
             val copy = try {

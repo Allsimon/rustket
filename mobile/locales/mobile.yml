@@ -1859,3 +1859,9 @@ mobile.profile.avatar_failed_why:
   es: "Avatar no cambiado: %{why}"
   th: "ไม่ได้เปลี่ยนรูปโปรไฟล์: %{why}"
   zh: "头像未更改：%{why}"
+mobile.profile.pick_again:
+  en: "The picture could not be used yet. Choose it again in a moment."
+  ru: "Пока не удалось использовать изображение. Выберите его снова чуть позже."
+  es: "Todavía no se pudo usar la imagen. Vuelve a elegirla en un momento."
+  th: "ยังใช้รูปภาพนี้ไม่ได้ โปรดเลือกอีกครั้งในอีกสักครู่"
+  zh: "暂时无法使用这张图片。请稍后重新选择。"

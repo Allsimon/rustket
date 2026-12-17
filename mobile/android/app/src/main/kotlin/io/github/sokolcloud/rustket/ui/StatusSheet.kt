@@ -46,6 +46,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -246,7 +247,9 @@ private fun TextPart(model: OwnStatusModel, state: OwnStatusState, options: Stat
             onValueChange = {
                 val fitted = StatusRules.fitText(field.text, it.text, max)
                 field = if (fitted == it.text) it else TextFieldValue(fitted, TextRange(fitted.length))
-                model.type(fitted)
+                // The field shows what the model holds: a keystroke it refused (a write started)
+                // does not stay on screen.
+                if (!model.type(fitted)) field = TextFieldValue(shown, TextRange(shown.length))
             },
             enabled = enabled,
             placeholder = { Text(str(R.string.status_menu_text_placeholder)) },
@@ -274,7 +277,8 @@ private fun TextPart(model: OwnStatusModel, state: OwnStatusState, options: Stat
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ClearChips(core: AppCore, model: OwnStatusModel, pick: ClearPick?, enabled: Boolean) {
-    var picking by remember { mutableStateOf(false) }
+    // Survives a rotation and the language's recreation (a date is not private).
+    var picking by rememberSaveable { mutableStateOf(false) }
     val formats = rememberRoomFormats()
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         val presets = listOf(
@@ -339,15 +343,16 @@ private fun DateTimePicker(clock: () -> Long, onPicked: (Long?) -> Unit, onDismi
             override fun isSelectableYear(year: Int): Boolean = year >= today.year
         },
     )
-    var date by remember { mutableStateOf<java.time.LocalDate?>(null) }
-    val chosen = date
+    // The picked day as an epoch day, kept across a rotation.
+    var day by rememberSaveable { mutableStateOf<Long?>(null) }
+    val chosen = day?.let(java.time.LocalDate::ofEpochDay)
     if (chosen == null) {
         DatePickerDialog(
             onDismissRequest = onDismiss,
             confirmButton = {
                 TextButton(
                     onClick = {
-                        dates.selectedDateMillis?.let { date = Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate() }
+                        dates.selectedDateMillis?.let { day = Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate().toEpochDay() }
                     },
                     enabled = dates.selectedDateMillis != null,
                 ) { Text(str(R.string.later_custom_set)) }

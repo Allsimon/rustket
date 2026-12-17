@@ -263,9 +263,14 @@ class OwnStatusModel(
         if (stateFlow.value.open) read()
     }
 
-    /** The field's text, as the user edits it (null: it shows the text of the state). */
-    fun type(text: String) = synchronized(lock) {
+    /**
+     * The field's text, as the user edits it (null: it shows the text of the state); taken only
+     * while a write takes a tap. False when refused: the field then shows the model's text again.
+     */
+    fun type(text: String): Boolean = synchronized(lock) {
+        if (!takesATap()) return false
         stateFlow.update { it.copy(typed = text) }
+        true
     }
 
     /** "Clear after": [pick], or none (the default). */

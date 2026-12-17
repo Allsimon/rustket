@@ -348,6 +348,7 @@
     <string name="mobile_profile_failed_why">Perfil no guardado: %1$s</string>
     <string name="mobile_profile_invalid">El perfil no se puede guardar así. Revisa los campos.</string>
     <string name="mobile_profile_maybe_saved">Puede que tu perfil se haya guardado. Compruébalo antes de volver a intentarlo.</string>
+    <string name="mobile_profile_pick_again">Todavía no se pudo usar la imagen. Vuelve a elegirla en un momento.</string>
     <string name="mobile_profile_saving">Guardando tu perfil…</string>
     <string name="mobile_profile_unsaved">Tu perfil tiene cambios sin guardar. ¿Descartarlos?</string>
     <string name="mobile_profile_username_elsewhere">Cambia tu nombre de usuario en la versión web o en la aplicación de escritorio.</string>

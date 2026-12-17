@@ -102,15 +102,19 @@ class AppSettingsLiveTest {
             core.openAppSettings(id)
             waitFor("the settings screen") { core.nav.value.appSettings == id }
 
-            core.setThemeMode(ThemeMode.DARK)
             val first = activity
-            waitFor("light icons on the dark app's status bar") {
+            fun lightIcons(): Boolean {
                 var light = true
                 instrumentation.runOnMainSync {
                     light = WindowCompat.getInsetsController(first.window, first.window.decorView).isAppearanceLightStatusBars
                 }
-                !light
+                return light
             }
+            // Light first, so that the dark check below cannot pass on an emulator that is already dark.
+            core.setThemeMode(ThemeMode.LIGHT)
+            waitFor("dark icons on the light app's status bar") { lightIcons() }
+            core.setThemeMode(ThemeMode.DARK)
+            waitFor("light icons on the dark app's status bar") { !lightIcons() }
 
             core.setLanguage(AppLanguage.RUSSIAN)
             waitFor("the activity made again") { resumedMain()?.takeIf { it !== first } != null }

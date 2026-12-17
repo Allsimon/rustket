@@ -353,6 +353,7 @@
     <string name="mobile_profile_failed_why">Профиль не сохранён: %1$s</string>
     <string name="mobile_profile_invalid">Профиль нельзя сохранить в таком виде. Проверьте поля.</string>
     <string name="mobile_profile_maybe_saved">Возможно, профиль сохранён. Проверьте его, прежде чем пробовать снова.</string>
+    <string name="mobile_profile_pick_again">Пока не удалось использовать изображение. Выберите его снова чуть позже.</string>
     <string name="mobile_profile_saving">Сохранение профиля…</string>
     <string name="mobile_profile_unsaved">В профиле есть несохранённые изменения. Отменить их?</string>
     <string name="mobile_profile_username_elsewhere">Имя пользователя можно изменить в веб-версии или в приложении для компьютера.</string>

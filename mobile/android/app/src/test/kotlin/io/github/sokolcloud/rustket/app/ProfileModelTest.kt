@@ -54,6 +54,9 @@ class ProfileModelTest {
     @Volatile private var readError: FfiException? = null
     @Volatile private var answer: () -> Unit = {}
     @Volatile private var gate: CompletableDeferred<Unit>? = null
+    @Volatile private var readGate: CompletableDeferred<Unit>? = null
+    @Volatile private var readAnswer: OwnProfile? = null
+    private val readsDone = AtomicInteger()
 
     @After
     fun stop() {
@@ -65,8 +68,15 @@ class ProfileModelTest {
     private val fake = object : ProfileCalls {
         override suspend fun profile(): OwnProfile {
             reads.incrementAndGet()
-            readError?.let { throw it }
-            return current
+            try {
+                // What this read answers is taken when it is asked.
+                val answer = readAnswer ?: current
+                readGate?.await()
+                readError?.let { throw it }
+                return answer
+            } finally {
+                readsDone.incrementAndGet()
+            }
         }
 
         // The facade's rules, as far as these tests need them.
@@ -187,8 +197,10 @@ class ProfileModelTest {
         waitUntil("the call") { calls.size == 1 }
         assertEquals(ProfileWrite.SAVE, m.state.value.busy)
         assertFalse(m.takesATap())
-        // Meanwhile nothing else is taken: no typing, no second save, no avatar write.
+        // Meanwhile nothing else is taken: no typing (the field shows the model's text again), no
+        // second save, no avatar write.
         m.type(ProfileInput.NAME, "X")
+        assertEquals(ProfileForm(nickname = "bob"), m.state.value.form)
         m.save()
         m.resetAvatar()
         m.pickAvatar(Picked(byteArrayOf(1, 2, 3)))
@@ -233,7 +245,13 @@ class ProfileModelTest {
         opened(m)
         m.type(ProfileInput.BIO, "new")
         answer = { throw FfiException.Network("down") }
+        gate = CompletableDeferred()
         m.save()
+        waitUntil("the call") { calls.size == 1 }
+        // Discard while the save runs: refused, so the unknown answer still has the edits to keep.
+        m.discard()
+        gate!!.complete(Unit)
+        gate = null
         val s = answered(m, 1)
         assertEquals(ProfileForm(bio = "new"), s.form)
         assertEquals("mobile.profile.maybe_saved", s.said!!.text.key)
@@ -466,5 +484,61 @@ class ProfileModelTest {
         answered(m, 2)
         assertEquals(1, posted.size)
         assertEquals(2, calls.size)
+    }
+
+    @Test
+    fun aSavesAnswerDropsAReadAskedBeforeIt() = runBlocking<Unit> {
+        val m = model()
+        opened(m)
+        m.type(ProfileInput.NICKNAME, "bob")
+        gate = CompletableDeferred()
+        m.save()
+        waitUntil("the save") { calls.size == 1 }
+        // A read asked while the save runs answers the profile as it was before.
+        readAnswer = ownProfile()
+        readGate = CompletableDeferred()
+        val before = reads.get()
+        m.stateChanged()
+        waitUntil("the read asked") { reads.get() > before }
+        val done = readsDone.get()
+        gate!!.complete(Unit)
+        answered(m, 1)
+        assertEquals("bob", m.state.value.profile!!.nickname.value)
+        readGate!!.complete(Unit)
+        // Ended: cancelled by the save's answer, or answered with the old profile.
+        waitUntil("the read ended") { readsDone.get() > done }
+        // A window in which the old profile must not come back.
+        val until = System.nanoTime() + 300_000_000
+        while (System.nanoTime() < until) {
+            assertEquals("bob", m.state.value.profile!!.nickname.value)
+            Thread.sleep(10)
+        }
+    }
+
+    @Test
+    fun aPickThatCannotBeTakenIsSaidAndNothingIsSent() = runBlocking<Unit> {
+        // Before the profile is read (after a process death the picker's answer can come first).
+        readGate = CompletableDeferred()
+        val m = model()
+        m.open()
+        waitUntil("the read asked") { reads.get() == 1 }
+        m.pickAvatar(Picked(byteArrayOf(1, 2)))
+        assertEquals("mobile.profile.pick_again", m.state.value.said!!.text.key)
+        assertNull(m.state.value.busy)
+        readGate!!.complete(Unit)
+        readGate = null
+        m.state.await("read") { it.profile != null }
+        // Sending stopped while the picker was open.
+        current = ownProfile(canSend = false)
+        m.stateChanged()
+        m.state.await("cannot send") { it.profile?.canSend == false }
+        m.pickAvatar(Picked(byteArrayOf(1, 2)))
+        assertEquals("mobile.invite.not_connected", m.state.value.said!!.text.key)
+        // The screen closed meanwhile: said as a notice.
+        m.close()
+        m.pickAvatar(Picked(byteArrayOf(1, 2)))
+        assertEquals("mobile.profile.avatar_failed_why", posted.single().key)
+        assertTrue(calls.isEmpty())
+        assertTrue(copies().isEmpty())
     }
 }

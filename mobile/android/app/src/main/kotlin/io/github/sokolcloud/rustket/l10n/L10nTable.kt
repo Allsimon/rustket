@@ -335,6 +335,7 @@ object L10nTable {
         "mobile.profile.failed_why" to L10nEntry(R.string.mobile_profile_failed_why, false, listOf("why")),
         "mobile.profile.invalid" to L10nEntry(R.string.mobile_profile_invalid, false, listOf()),
         "mobile.profile.maybe_saved" to L10nEntry(R.string.mobile_profile_maybe_saved, false, listOf()),
+        "mobile.profile.pick_again" to L10nEntry(R.string.mobile_profile_pick_again, false, listOf()),
         "mobile.profile.saving" to L10nEntry(R.string.mobile_profile_saving, false, listOf()),
         "mobile.profile.unsaved" to L10nEntry(R.string.mobile_profile_unsaved, false, listOf()),
         "mobile.profile.username_elsewhere" to L10nEntry(R.string.mobile_profile_username_elsewhere, false, listOf()),
