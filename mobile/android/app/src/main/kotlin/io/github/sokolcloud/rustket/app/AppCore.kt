@@ -132,6 +132,10 @@ class AccountEntry internal constructor(
     /** The own status's sheet ([OwnStatusModel]): in memory for the life of the process. */
     lateinit var status: OwnStatusModel
         internal set
+
+    /** The own profile's screen ([ProfileModel]): in memory for the life of the process. */
+    lateinit var profile: ProfileModel
+        internal set
     internal val jobs = mutableListOf<Job>()
 
     /** Whether the last login this app started here was a browser login (for its timeout). */
@@ -240,6 +244,8 @@ class AppCore(
     private val suggestCalls: SuggestCalls = SuggestCalls.FFI,
     /** The facade's own-status calls of an account (tests answer them). */
     private val statusCalls: (Account) -> StatusCalls = StatusCalls::of,
+    /** The facade's own-profile calls of an account (tests answer them). */
+    private val profileCalls: (Account) -> ProfileCalls = ProfileCalls::of,
     /** The device's time zone now (read at each use: it may change while the app runs). */
     private val zone: () -> ZoneId = ZoneId::systemDefault,
 ) {
@@ -325,6 +331,9 @@ class AppCore(
         null
     }
     private val ids = AtomicLong(1)
+
+    /** When this process made its core: a copy for an avatar older than that is an earlier process's. */
+    private val bornAtMs = System.currentTimeMillis()
 
     /** Links handed to [handleLink] (for the instrumented tests). */
     internal val linksTaken = AtomicInteger()
@@ -484,6 +493,8 @@ class AppCore(
                 cardFlow.value?.let { c -> if (c.over != nav && navFlow.value != c.over) closeCard(c) }
                 // The status sheet belongs to its account screen.
                 for (e in accountsFlow.value) if (!StatusSheetRules.onScreen(nav, e.serverId)) e.status.close()
+                // The profile's model lives while its screen is open (the screen opens it when drawn).
+                for (e in accountsFlow.value) if (!ProfileRules.onScreen(nav, e.serverId)) e.profile.close()
                 // So does the invite link's sheet (the link goes with it).
                 inviteLinkFlow.value?.let { l -> if (l.over != nav && navFlow.value != l.over) closeInviteLink(l) }
             }
@@ -1679,6 +1690,8 @@ class AppCore(
             val form = settingsForm(OpenRoom(screen.serverId, screen.rid))
             if (form != null && form.holdLeave()) return
         }
+        // The profile: with unsaved edits it asks first.
+        if (screen is Screen.Profile && entry(screen.serverId)?.profile?.holdLeave() == true) return
         back(screen)
     }
 
@@ -1708,14 +1721,34 @@ class AppCore(
 
     fun openAccountScreen(serverId: String) {
         dropRoomRequest()
-        updateNav { it.copy(selected = serverId, accountScreen = serverId, notices = null, appSettings = null) }
+        updateNav { it.copy(selected = serverId, accountScreen = serverId, notices = null, appSettings = null, profile = null) }
+    }
+
+    /** The own profile's screen, over the account screen of [serverId] (open: [openAccountScreen]). */
+    fun openProfile(serverId: String) = updateNav { it.copy(profile = serverId, appSettings = null, notices = null) }
+
+    /** The profile screen of [serverId] is drawn: its model reads the profile (a no-op while it is open). */
+    fun showProfile(serverId: String) {
+        val entry = entry(serverId) ?: return
+        if (ProfileRules.onScreen(navFlow.value, serverId)) entry.profile.open()
+    }
+
+    /** The answer to the profile's "Discard them?": the screen closes on yes. */
+    fun answerProfileDiscard(serverId: String, discard: Boolean) {
+        val entry = entry(serverId) ?: return
+        if (entry.profile.answerDiscard(discard)) back(Screen.Profile(serverId))
+    }
+
+    /** "Choose a picture" answered with [item]: copied and sent as the avatar of [serverId]. */
+    fun pickAvatar(serverId: String, item: PickedItem) {
+        entry(serverId)?.profile?.pickAvatar(item)
     }
 
     /** The third-party notices, over the account screen of [serverId] (open: [openAccountScreen]) or the settings over it. */
     fun openNotices(serverId: String) = updateNav { it.copy(notices = serverId) }
 
     /** The app's settings, over the account screen of [serverId] (open: [openAccountScreen]). */
-    fun openAppSettings(serverId: String) = updateNav { it.copy(appSettings = serverId, notices = null) }
+    fun openAppSettings(serverId: String) = updateNav { it.copy(appSettings = serverId, notices = null, profile = null) }
 
     /** Shows the app's theme mode at once and saves it (`set_app_settings`). */
     fun setThemeMode(mode: ThemeMode) = appSettingsModel.setTheme(mode)
@@ -1813,6 +1846,15 @@ class AppCore(
         return Staging.stage(root, item, maxBytes, extensionOf, active)
     }
 
+    /**
+     * Copies a picked picture for `set_avatar` into a directory of its own under the outgoing
+     * directory ([Staging.AVATAR_PREFIX]), never past [maxBytes]; on an I/O thread.
+     */
+    private suspend fun stageAvatar(item: PickedItem, maxBytes: Long): StagedCopy = withContext(Dispatchers.IO) {
+        val root = outgoingDir ?: throw java.io.IOException("no outgoing directory")
+        Staging.stage(root, item, maxBytes, extensionOf, { true }, prefix = Staging.AVATAR_PREFIX)
+    }
+
     /** A new file for the camera's picture, in a staging directory of its own; null without one. */
     fun cameraFile(): StagedCopy? {
         val root = outgoingDir ?: return null
@@ -1838,7 +1880,8 @@ class AppCore(
         val root = outgoingDir ?: return
         val keep = accountsFlow.value.flatMapTo(HashSet()) { it.staged.dirs() }
         scope.launch(Dispatchers.IO) {
-            val removed = Staging.sweep(root, keep, System.currentTimeMillis())
+            // An avatar's copy of an earlier process goes whatever its age: its call has answered or never will.
+            val removed = Staging.sweep(root, keep, System.currentTimeMillis(), avatarsBefore = bornAtMs)
             if (removed > 0) log("outgoing: $removed old copies removed")
         }
     }
@@ -2073,6 +2116,15 @@ class AppCore(
             post = ::post,
             log = log,
         )
+        entry.profile = ProfileModel(
+            profileCalls(account),
+            scope,
+            actionScope = scope,
+            stage = ::stageAvatar,
+            dropCopy = { deleteCopy(it.dir) },
+            post = ::post,
+            log = log,
+        )
         // The search starts closed: a filter the facade kept (a search open when the process
         // ended) is cleared.
         entry.filter.now("")
@@ -2080,7 +2132,10 @@ class AppCore(
         entry.jobs += scope.launch { entry.flows.notices.collect { onNotice(entry, it) } }
         // An open status sheet reads its options again when the account's state changes.
         entry.jobs += scope.launch {
-            entry.timedFlow.map { it.snapshot.revision }.distinctUntilChanged().conflate().collect { entry.status.stateChanged() }
+            entry.timedFlow.map { it.snapshot.revision }.distinctUntilChanged().conflate().collect {
+                entry.status.stateChanged()
+                entry.profile.stateChanged()
+            }
         }
         entry.jobs += scope.launch {
             // Off the main thread; a slow screen gets the newest list, not every one.
@@ -2103,6 +2158,7 @@ class AppCore(
     private fun closeEntry(entry: AccountEntry) {
         entry.jobs.forEach { it.cancel() }
         entry.status.close()
+        entry.profile.close()
         entry.downloads.drop()
         entry.staged.dropAll()
         audio?.stopWhere { it.serverId == entry.serverId }
@@ -2112,6 +2168,7 @@ class AppCore(
                 below = it.below.filter { l -> l.room.serverId != entry.serverId },
                 notices = it.notices?.takeIf { id -> id != entry.serverId },
                 appSettings = it.appSettings?.takeIf { id -> id != entry.serverId },
+                profile = it.profile?.takeIf { id -> id != entry.serverId },
                 opening = it.opening?.takeIf { o -> o.serverId != entry.serverId },
                 directory = it.directory?.takeIf { id -> id != entry.serverId },
                 searchAll = it.searchAll?.takeIf { id -> id != entry.serverId },

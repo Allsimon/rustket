@@ -292,6 +292,39 @@ class NavigationTest {
     }
 
     @Test
+    fun theProfileShowsOverTheAccountScreenAndBackReturnsToIt() {
+        val profile = NavState(selected = "a", accountScreen = "a", profile = "a")
+        assertEquals(Screen.Profile("a"), decide(AccountPhase.SignedIn, profile))
+        assertEquals(Screen.Profile("a"), decide(AccountPhase.Suspended, profile))
+        val after = ScreenRules.back(profile, Screen.Profile("a"))
+        assertEquals(NavState(selected = "a", accountScreen = "a"), after)
+        assertEquals(Screen.Account("a"), decide(AccountPhase.SignedIn, after!!))
+        assertEquals(NavState(selected = "a"), ScreenRules.back(profile, Screen.Account("a")))
+        // Only over its own account screen.
+        assertEquals(NavState(selected = "a"), ScreenRules.normal(profile.copy(accountScreen = null)))
+        assertEquals(NavState(selected = "a", accountScreen = "a"), ScreenRules.normal(profile.copy(profile = "b")))
+        assertEquals(Screen.Login("a"), decide(AccountPhase.SignedOut(null), profile))
+        // Its model lives while it is open; the status sheet belongs to the account screen itself.
+        assertTrue(ProfileRules.onScreen(profile, "a"))
+        assertFalse(ProfileRules.onScreen(profile, "b"))
+        assertFalse(ProfileRules.onScreen(NavState(selected = "a", accountScreen = "a"), "a"))
+        assertFalse(StatusSheetRules.onScreen(profile, "a"))
+    }
+
+    @Test
+    fun theProfileScreenSurvivesAProcessDeathWithoutItsEdits() {
+        val saved = SavedNav.of(NavState(selected = "a", accountScreen = "a", profile = "a"))
+        assertEquals("a", saved.profile)
+        val restored = saved.applyTo(NavState())
+        assertEquals(NavState(selected = "a", accountScreen = "a", profile = "a"), restored)
+        assertEquals(Screen.Profile("a"), decide(AccountPhase.SignedIn, restored))
+        // Only over the restored account screen of the restored workspace.
+        assertEquals(NavState(selected = "a"), SavedNav("a", null, null, profile = "a").applyTo(NavState()))
+        assertEquals(NavState(selected = "b"), SavedNav("b", null, "a", profile = "a").applyTo(NavState()))
+        assertNull(SavedNav.of(NavState(selected = "a", accountScreen = "a")).profile)
+    }
+
+    @Test
     fun theSavedNavigationRestoresTheRoomOfItsWorkspaceOnly() {
         val nav = NavState(selected = "a", room = OpenRoom("a", "R1"), diagnostics = true, addServer = AddServerRequest(4, null))
         val saved = SavedNav.of(nav)

@@ -227,6 +227,18 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
                             )
                         },
                     )
+                    // The arrow goes through backFrom: with unsaved edits it asks first.
+                    screen is Screen.Profile -> TopAppBar(
+                        navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.backFrom(screen) } },
+                        title = {
+                            Text(
+                                str(R.string.account_profile),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.semantics { heading() },
+                            )
+                        },
+                    )
                     screen is Screen.Notices -> TopAppBar(
                         navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
                         title = {
@@ -422,6 +434,7 @@ private fun Body(
         is Screen.Panel -> screen.serverId
         is Screen.Account -> screen.serverId
         is Screen.AppSettings -> screen.serverId
+        is Screen.Profile -> screen.serverId
         is Screen.Notices -> screen.serverId
         is Screen.Viewer -> screen.media.serverId
         is Screen.Video -> screen.media.serverId
@@ -484,6 +497,7 @@ private fun Screens(
             AccountScreen(core, entry, timed, onRemove = { onRemove(entry.serverId) }, scroll = accountScroll, padding = padding)
         }
         is Screen.AppSettings -> AppSettingsScreen(core, screen.serverId, settingsScroll, padding)
+        is Screen.Profile -> if (entry != null) ProfileScreen(core, entry, timed?.snapshot?.me, padding)
         is Screen.Notices -> NoticesScreen(padding)
         is Screen.Viewer -> key(screen.media) { ViewerScreen(core, screen, padding) }
         is Screen.Video -> key(screen.media) { VideoScreen(core, screen, padding) }

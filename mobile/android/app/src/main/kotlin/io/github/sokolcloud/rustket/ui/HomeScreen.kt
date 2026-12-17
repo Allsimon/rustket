@@ -81,6 +81,9 @@ fun AccountScreen(
                 Text(str(R.string.mobile_confirm_username, it), style = MaterialTheme.typography.bodyMedium)
             }
         }
+        OutlinedButton(onClick = { core.openProfile(entry.serverId) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+            Text(str(R.string.mobile_account_edit_profile))
+        }
         OutlinedButton(onClick = { core.openAppSettings(entry.serverId) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
             Text(str(R.string.settings_title))
         }

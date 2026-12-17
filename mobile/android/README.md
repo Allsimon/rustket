@@ -313,7 +313,16 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   change before the core's start written once it has, a burst during a write writing the last),
   `AppSettingsCoreTest` (`AppCore` over a real `Rustket`: the settings read before the start, a
   change made before it in the core once it has and in the next process's first value, a change
-  after it).
+  after it), `ProfileRulesTest` (the profile's rules: only touched and changed fields as edits,
+  Save exactly without errors, with changes and nothing sending, each field error's and
+  outcome's sentence, the rate limit's wait, when leaving asks, the inputs' limits in UTF-16
+  units, no value in a `toString`, an avatar's copy of an earlier process swept at the start),
+  `ProfileModelTest` (the profile screen's model over a fake facade: locked and cut fields take
+  nothing, the check on every change, one write at a time across save and the avatar writes,
+  each refusal's sentence with the edits kept, the unknown answer kept and nothing sent again,
+  nothing sent by a reopened or restored model, a profile changed underneath, a picture over
+  the limit refused before any call, the copy deleted after each answer, `avatar.change`,
+  `NotSignedIn` and `NotConnected`, "Discard them?" and a failure after leaving posted).
 - `LiveFlowTest` walks the app's path through `AccountFlows` and `RoomFlows` against the dev
   server: alice signs in, a private room made over REST appears, a message is sent and one from
   bob arrives, older pages, read, `use {}`/`detach()`, `onClosed`, suspend and resume, sign-out,
@@ -1194,7 +1203,7 @@ held on the device matched (the list then appears only with that answer).
   draft mark) when typing pauses (half a second), when the room is hidden or left and at once when
   the field empties, and fills an empty field when the room opens. The account screen shows the
   user (the own avatar with its presence dot, name, `@username`, the status and its text,
-  "Clears …"; the room list's top bar shows the same avatar), "Settings" (below) and "Set a status", which opens the
+  "Clears …"; the room list's top bar shows the same avatar), "Edit profile" (below), "Settings" (below) and "Set a status", which opens the
   status sheet (`ui/StatusSheet`, `app/OwnStatus`: `StatusRules`, `OwnStatusModel`; docs/mobile.md,
   "Own status"): the presences and custom statuses the facade offers, the text with the recent
   ones, "Clear after" where the server clears statuses, "Keep this status" while there is an
@@ -1202,7 +1211,17 @@ held on the device matched (the list then appears only with that answer).
   not known kept on screen as "may have been set" (the sheet stays open after a status pick and
   closes after a text was set; it lives in memory only, a process death brings it back closed);
   then the server's version (`AccountInfo.server_version`), the connection, sign-out and removing
-  the workspace. The app's settings (`ui/AppSettingsScreen`, `app/AppSettings`: `ThemeRules`,
+  the workspace. "Edit profile" opens the own profile (`ui/ProfileScreen`, `app/Profile`:
+  `ProfileRules`, `ProfileModel`; docs/mobile.md, "Own profile"), a screen over the account
+  screen (`NavState.profile`, saved over a process death without the edits, which live in memory
+  only): the avatar with "Choose a picture" (the system's photo picker; the picture is copied
+  into `outgoing/avatar-<random>` never past `avatar.max_bytes`, sent as picked, and its copy
+  deleted when the call answered, or at the next start after a process death) and "Use default";
+  name, nickname and bio as the facade gives them (an input, disabled when locked, read-only when
+  cut), the facade's `check_profile` under each field as the user types; the user name and the
+  e-mail shown; Save (one `save_profile` with the touched fields) and Discard; Back with changes
+  asks first. One write at a time, never repeated by the app; an answer after leaving is a
+  snackbar. The app's settings (`ui/AppSettingsScreen`, `app/AppSettings`: `ThemeRules`,
   `LanguageRules`, `ClockRules`, `AppSettingsModel`; docs/mobile.md, "App settings") are one
   screen over the account screen (`NavState.appSettings`, saved over a process death; Back
   returns to the account screen), shared by every account: Appearance (mode, language, time

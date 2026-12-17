@@ -110,6 +110,11 @@ data class NavState(
      */
     val appSettings: String? = null,
     /**
+     * The own profile's screen, over the account screen of this server (only while that is open:
+     * [ScreenRules.normal]). Saved: after a process death it shows again, without the edits.
+     */
+    val profile: String? = null,
+    /**
      * A picture or video on its own screen, over the room or thread it was opened from (only
      * while that is on screen: [ScreenRules.normal]). Not saved: after a process death the room
      * (or thread) shows.
@@ -184,6 +189,8 @@ data class SavedNav(
     val settings: SettingsEdits? = null,
     /** The app's settings over [accountScreen] ([NavState.appSettings]). */
     val appSettings: String? = null,
+    /** The own profile's screen over [accountScreen] ([NavState.profile]); never its edits. */
+    val profile: String? = null,
 ) {
     companion object {
         /**
@@ -236,6 +243,7 @@ data class SavedNav(
                 // Only for the form on top of the room's screens, and only what differs.
                 settings?.takeIf { panels?.top == PanelKind.EDIT && !it.isEmpty },
                 appSettings = nav.appSettings?.takeIf { it == nav.accountScreen },
+                profile = nav.profile?.takeIf { it == nav.accountScreen },
             )
         }
     }
@@ -252,6 +260,7 @@ data class SavedNav(
                 room = room,
                 accountScreen = accountScreen?.takeIf { it == selected },
                 appSettings = appSettings?.takeIf { it == selected && it == accountScreen },
+                profile = profile?.takeIf { it == selected && it == accountScreen },
                 thread = thread,
                 threadList = threadList,
                 create = create?.takeIf { it.serverId == selected && it.kind != NewKind.DIRECT },
@@ -331,6 +340,9 @@ sealed interface Screen {
     /** The app's settings (shared by every account), over the account screen. */
     data class AppSettings(val serverId: String) : Screen
 
+    /** The own profile and avatar, over the account screen. */
+    data class Profile(val serverId: String) : Screen
+
     /** The app's third-party notices, over the account screen or the app's settings over it. */
     data class Notices(val serverId: String) : Screen
 
@@ -348,7 +360,7 @@ sealed interface Screen {
 object ScreenRules {
     /**
      * [nav] with a thread and a thread list only over their own room (a room left or changed
-     * takes them along), the notices and the app's settings only over their account screen.
+     * takes them along), the notices, the app's settings and the profile only over their account screen.
      */
     fun normal(nav: NavState): NavState {
         var n = if (nav.thread == null || nav.thread.room == nav.room) nav else nav.copy(thread = null)
@@ -358,6 +370,7 @@ object ScreenRules {
         if (n.media != null && !mediaOver(n, n.media)) n = n.copy(media = null)
         n = normalBelow(n)
         if (n.appSettings != null && n.appSettings != n.accountScreen) n = n.copy(appSettings = null)
+        if (n.profile != null && n.profile != n.accountScreen) n = n.copy(profile = null)
         return if (n.notices == null || n.notices == n.accountScreen) n else n.copy(notices = null)
     }
 
@@ -654,6 +667,7 @@ object ScreenRules {
                 nav.accountScreen == id -> when (id) {
                     nav.notices -> Screen.Notices(id)
                     nav.appSettings -> Screen.AppSettings(id)
+                    nav.profile -> Screen.Profile(id)
                     else -> Screen.Account(id)
                 }
                 nav.room?.serverId == id && nav.media != null && mediaOver(nav, nav.media) -> when (nav.media.kind) {
@@ -703,7 +717,9 @@ object ScreenRules {
         // Back to the thread list or the search it was opened from, or to the room, as it was.
         is Screen.Thread -> nav.copy(thread = null)
         is Screen.ThreadList -> nav.copy(threadList = null, thread = null)
-        is Screen.Account -> nav.copy(accountScreen = null, notices = null, appSettings = null)
+        is Screen.Account -> nav.copy(accountScreen = null, notices = null, appSettings = null, profile = null)
+        // Back to the account screen (with unsaved edits the screen asks first: AppCore.backFrom).
+        is Screen.Profile -> nav.copy(profile = null)
         // Back to the account screen.
         is Screen.AppSettings -> nav.copy(appSettings = null, notices = null)
         // Back to the app's settings when they are under the notices, else to the account screen.

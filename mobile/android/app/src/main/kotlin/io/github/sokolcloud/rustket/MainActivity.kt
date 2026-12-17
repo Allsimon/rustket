@@ -180,6 +180,7 @@ class MainActivity : ComponentActivity() {
         outState.putString(KEY_ROOM, nav.room?.rid)
         outState.putString(KEY_ACCOUNT, nav.accountScreen)
         outState.putString(KEY_APP_SETTINGS, nav.appSettings)
+        outState.putString(KEY_PROFILE, nav.profile)
         // The rooms under it (opened from inside one another), the oldest first: their ids.
         if (nav.room != null && nav.below.isNotEmpty()) outState.putStringArray(KEY_BELOW, nav.below.map { it.rid }.toTypedArray())
         // What was over each of them: the screens of its details by kind, its search and its text.
@@ -320,6 +321,7 @@ class MainActivity : ComponentActivity() {
             searchAllText = state.getString(KEY_SEARCH_ALL_TEXT),
             settings = readSettings(state),
             appSettings = state.getString(KEY_APP_SETTINGS),
+            profile = state.getString(KEY_PROFILE),
         )
     }
 
@@ -474,6 +476,7 @@ private const val KEY_ROOM_SERVER = "nav.room.server"
 private const val KEY_ROOM = "nav.room.rid"
 private const val KEY_ACCOUNT = "nav.account"
 private const val KEY_APP_SETTINGS = "nav.app_settings"
+private const val KEY_PROFILE = "nav.profile"
 
 // The system bars: transparent, with enableEdgeToEdge's own scrims behind a three-button bar.
 private const val TRANSPARENT = android.graphics.Color.TRANSPARENT

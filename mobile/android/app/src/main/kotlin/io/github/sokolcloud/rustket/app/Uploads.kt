@@ -112,6 +112,9 @@ object Staging {
     /** A file name's most UTF-8 bytes (the facade cleans the name it sends to 200 bytes as well). */
     const val MAX_NAME_BYTES = 200
 
+    /** The start of the name of a directory that holds a picture for `set_avatar` (one call's copy, never an upload's). */
+    const val AVATAR_PREFIX = "avatar-"
+
     private const val MAX_EXTENSION = 16
     private val TYPE = Regex("^[a-z0-9][a-z0-9!#$&^_.+-]{0,62}/[a-z0-9][a-z0-9!#$&^_.+-]{0,62}$")
     private val EXTENSION = Regex("^[A-Za-z0-9]{1,$MAX_EXTENSION}$")
@@ -193,11 +196,11 @@ object Staging {
     /** Whether a size the system claims ([size]) is already over [maxBytes]: refused before any copy. */
     fun tooLarge(size: Long?, maxBytes: Long?): Boolean = size != null && maxBytes != null && maxBytes >= 0 && size > maxBytes
 
-    /** A new directory of its own under [root] (`<root>/<random>`). */
-    fun newDir(root: File): File {
+    /** A new directory of its own under [root] (`<root>/<prefix><random>`). */
+    fun newDir(root: File, prefix: String = ""): File {
         if (!root.isDirectory && !root.mkdirs() && !root.isDirectory) throw IOException("no outgoing directory")
         repeat(4) {
-            val dir = File(root, UUID.randomUUID().toString())
+            val dir = File(root, prefix + UUID.randomUUID().toString())
             if (dir.mkdir()) return dir
         }
         throw IOException("no staging directory")
@@ -215,9 +218,13 @@ object Staging {
      * [limit] bytes: one more byte stops the copy, removes it and throws [TooLargeException]
      * with [reportedMax] (the server's limit). [active] false (the item removed, the room left)
      * stops it and removes it too. Any failure removes what was written. [input] is closed.
+     * [prefix]: the start of the directory's name.
      */
-    fun copy(root: File, name: String, input: InputStream, limit: Long, reportedMax: Long, active: () -> Boolean): File = input.use { from ->
-        val dir = newDir(root)
+    fun copy(root: File, name: String, input: InputStream, limit: Long, reportedMax: Long, active: () -> Boolean): File =
+        copy(root, name, input, limit, reportedMax, active, prefix = "")
+
+    fun copy(root: File, name: String, input: InputStream, limit: Long, reportedMax: Long, active: () -> Boolean, prefix: String): File = input.use { from ->
+        val dir = newDir(root, prefix)
         try {
             val file = fileIn(dir, name)
             run {
@@ -247,16 +254,19 @@ object Staging {
      * its claimed size is over [maxBytes], then copied with the limit ([limit]). Throws
      * [TooLargeException] (with the item's name), [UnreadableException] for what fails once its
      * name is known (any failure of its provider, a runtime one too), what [PickedItem.describe]
-     * throws, or a cancellation; nothing stays then.
+     * throws, or a cancellation; nothing stays then. [prefix]: the start of the copy's directory name.
      */
-    fun stage(root: File, item: PickedItem, maxBytes: Long?, extensionOf: (String) -> String?, active: () -> Boolean): StagedCopy {
+    fun stage(root: File, item: PickedItem, maxBytes: Long?, extensionOf: (String) -> String?, active: () -> Boolean): StagedCopy =
+        stage(root, item, maxBytes, extensionOf, active, prefix = "")
+
+    fun stage(root: File, item: PickedItem, maxBytes: Long?, extensionOf: (String) -> String?, active: () -> Boolean, prefix: String): StagedCopy {
         val meta = item.describe()
         val mime = mime(meta.type)
         val name = name(meta.displayName, mime, extensionOf)
         val limit = limit(maxBytes)
         if (tooLarge(meta.size, maxBytes)) throw TooLargeException(maxBytes ?: limit, name)
         val file = try {
-            copy(root, name, item.open(), limit, maxBytes ?: limit, active)
+            copy(root, name, item.open(), limit, maxBytes ?: limit, active, prefix)
         } catch (e: CancellationException) {
             throw e
         } catch (e: TooLargeException) {
@@ -274,15 +284,18 @@ object Staging {
     /**
      * Removes what is under [root] that is not in [keep] (directories of uploads still listed,
      * by path) and was last changed more than [maxAgeMs] before [nowMs]: the copies an earlier
-     * process left. Returns how many went.
+     * process left. An avatar's copy ([AVATAR_PREFIX]) last changed before [avatarsBefore] (this
+     * process's start) goes whatever its age: no upload lists it, and the call it was made for
+     * has answered or never will. Returns how many went.
      */
-    fun sweep(root: File, keep: Set<File>, nowMs: Long, maxAgeMs: Long = DAY_MS): Int {
+    fun sweep(root: File, keep: Set<File>, nowMs: Long, maxAgeMs: Long = DAY_MS, avatarsBefore: Long = Long.MIN_VALUE): Int {
         val kept = keep.mapTo(HashSet()) { it.absoluteFile }
         var removed = 0
         for (child in root.listFiles().orEmpty()) {
             if (child.absoluteFile in kept) continue
             val newest = maxOf(child.lastModified(), child.listFiles()?.maxOfOrNull { it.lastModified() } ?: 0L)
-            if (nowMs - newest <= maxAgeMs) continue
+            val earlierAvatar = child.name.startsWith(AVATAR_PREFIX) && newest < avatarsBefore
+            if (!earlierAvatar && nowMs - newest <= maxAgeMs) continue
             if (child.deleteRecursively()) removed++
         }
         return removed
