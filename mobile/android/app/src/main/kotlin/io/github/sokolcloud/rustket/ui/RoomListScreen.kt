@@ -30,7 +30,6 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -77,8 +76,6 @@ import io.github.sokolcloud.rustket.app.SearchItem
 import io.github.sokolcloud.rustket.app.SearchLines
 import io.github.sokolcloud.rustket.app.TimedSnapshot
 import io.github.sokolcloud.rustket.app.text
-import io.github.sokolcloud.rustket.ffi.Connection
-import io.github.sokolcloud.rustket.ffi.SyncStatus
 import java.time.ZoneId
 import kotlinx.coroutines.CancellationException
 
@@ -94,7 +91,7 @@ fun RoomListScreen(core: AppCore, entry: AccountEntry, timed: TimedSnapshot, lis
             .consumeWindowInsets(padding)
             .imePadding(),
     ) {
-        Strip(core, entry, timed)
+        ConnectionStrip(core, entry, timed)
         val filter = search?.filter ?: ""
         HeldList(view, filter, listState) { content ->
             when {
@@ -416,41 +413,6 @@ private fun Pill(label: String, tone: BadgeTone, modifier: Modifier = Modifier) 
 @Composable
 private fun Dot(tone: BadgeTone, modifier: Modifier = Modifier) {
     Box(modifier.size(10.dp).clip(CircleShape).background(toneColors(tone).first))
-}
-
-/**
- * Above the list while the session is not online (or a sync waits to retry): what the account
- * screen says, with the countdown and "Retry now".
- */
-@Composable
-private fun Strip(core: AppCore, entry: AccountEntry, timed: TimedSnapshot) {
-    val snapshot = timed.snapshot
-    val delayMs = ListRules.stripDelayMs(snapshot)
-    // Since when the session has not been online, without a break.
-    val offline = ListRules.strip(snapshot, 0).isNotEmpty()
-    val since = remember(offline) { core.clock() }
-    val counting = snapshot.connection is Connection.Reconnecting || snapshot.sync is SyncStatus.Retrying
-    val waiting = offline && delayMs > 0
-    val now = rememberNow(core.clock, enabled = counting || waiting, periodMs = if (waiting && !counting) 250 else 1_000)
-    val lines = ListRules.strip(snapshot, (now - timed.receivedAtMs).coerceAtLeast(0))
-    // The delay is measured on the clock read now: `now` is refreshed only while it ticks, and a
-    // state without a delay must not wait for a tick that never comes.
-    if (lines.isEmpty() || delayMs > 0 && core.clock() - since < delayMs) return
-    Surface(color = MaterialTheme.colorScheme.secondaryContainer, modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-            for (line in lines) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(tr(line.text), style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        line.detail?.let { Text(tr(it), style = MaterialTheme.typography.bodySmall) }
-                    }
-                    if (line.retry) {
-                        TextButton(onClick = { core.reconnect(entry.serverId) }) { Text(str(R.string.connection_retry)) }
-                    }
-                }
-            }
-        }
-    }
 }
 
 @Composable

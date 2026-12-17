@@ -1,0 +1,573 @@
+//! The offline cache of an account (the core's `rustket_core::cache::account`
+//! rules): opened when a user is signed in, written after every batch once
+//! the workspace is live, deleted at every sign-out, at the sign-in of
+//! another user and at the removal of its server; at the start an account
+//! without a saved user deletes its leftovers (`restore::start`) and the
+//! directories of removed servers go ([`sweep`]). While the saved data is
+//! shown (before the first load of the sign-in) the state says so
+//! (`AccountSnapshot::saved_data`). The directories are opened and deleted
+//! only here. A suspension queues the last batch and hands the open cache
+//! to `suspend`, which waits for its flush ([`suspended`]); the actor's
+//! shutdown closes it ([`close`]).
+//!
+//! Nothing here waits in the actor: the open, the wait for a busy directory
+//! and every deletion run in tasks of their own and post back (`Done::Cache`)
+//! or report to [`OfflineShared`]. An open's result is never dropped: the
+//! actor gives it to the core, the drain of an ended actor
+//! (`login::revoke_queued`) or the open task itself (when both are gone)
+//! hands it to [`OfflineShared::stale`].
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use rustket_core::ServerId;
+use rustket_core::cache::account::AccountCache;
+use rustket_core::cache::account::{
+    OpenOutcome, OpenRequest, Pass, PurgeJob, PurgedDirs, SeedAsk, apply_seed,
+};
+use rustket_core::cache::{CacheHandle, CachedTimeline, Opened, server_dir};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+
+use super::actor::{Actor, Done};
+use crate::dto::account::SavedData;
+use crate::{AppShared, runtime};
+
+/// How long a sign-out or a removal waits for the saved data to be deleted
+/// (as the downloads, `download::SETTLE`).
+const SETTLE: Duration = Duration::from_secs(10);
+
+/// The first hold of the writes after a failed write.
+const HOLD_FIRST: Duration = Duration::from_secs(10);
+/// The longest hold.
+const HOLD_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// The offline caches of all accounts: an account's directory is
+/// `server_dir(base, sid)`, unique per server entry (a server added again
+/// gets a new id).
+pub(crate) struct OfflineShared {
+    /// `<data_dir>/offline`.
+    pub(crate) base: PathBuf,
+    /// Directories busy with a deletion (the core's rule: no open of a busy
+    /// directory). A leaf lock, held only for the map's own short
+    /// operations (`pass`'s busy check, `into_purge`, `stale_open`,
+    /// `deleting`, `deleted`, `busy`): nothing else is taken while it is
+    /// held, and nothing under it awaits, logs, calls the host or drops a
+    /// foreign object. A saved state is applied without it
+    /// (`AccountCache::install`).
+    purged: Mutex<PurgedDirs>,
+    /// Grows after every reported deletion ([`Self::wait_free`]).
+    freed: watch::Sender<u64>,
+}
+
+impl OfflineShared {
+    pub(crate) fn new(base: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            base,
+            purged: Mutex::default(),
+            freed: watch::Sender::new(0),
+        })
+    }
+
+    /// The cache directory of server `sid`.
+    pub(crate) fn dir(&self, sid: &ServerId) -> PathBuf {
+        server_dir(&self.base, sid)
+    }
+
+    /// The busy directories (a leaf lock, see the field).
+    pub(crate) fn lock(&self) -> MutexGuard<'_, PurgedDirs> {
+        self.purged.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One deletion of `dir` ended (whatever its result): reported to the
+    /// core's busy list, then the waiters wake.
+    pub(crate) fn deleted(&self, dir: &Path) {
+        self.lock().deleted(dir);
+        self.freed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Runs `job` to completion in a task of its own on the facade runtime
+    /// (callers include `Drop`, outside the runtime) and reports its end.
+    /// `None` without a runtime: the directory then stays busy.
+    pub(crate) fn spawn_delete(
+        self: &Arc<Self>,
+        job: PurgeJob,
+        sid: &ServerId,
+    ) -> Option<JoinHandle<()>> {
+        let rt = runtime::runtime().ok()?;
+        let (offline, sid) = (self.clone(), sid.clone());
+        Some(rt.spawn(async move {
+            let (dir, r) = job.run().await;
+            if let Err(e) = r {
+                tracing::warn!(server = %sid, error = %e, "cannot delete the offline data");
+            }
+            offline.deleted(&dir);
+        }))
+    }
+
+    /// Returns once `dir` is not busy with a deletion. Subscribes before it
+    /// checks, so that a deletion reported in between still wakes it.
+    pub(crate) async fn wait_free(&self, dir: &Path) {
+        let mut rx = self.freed.subscribe();
+        loop {
+            if !self.lock().busy(dir) {
+                return;
+            }
+            // The sender lives as long as `self`.
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// An open nobody installs (its actor ended, or it came for a directory
+    /// purged meanwhile): deleted again when its directory awaits it.
+    pub(crate) fn stale(
+        self: &Arc<Self>,
+        dir: &Path,
+        result: Result<Opened, String>,
+        sid: &ServerId,
+    ) {
+        let job = self.lock().stale_open(Some(dir), result);
+        if let Some(job) = job {
+            self.spawn_delete(job, sid);
+        }
+    }
+}
+
+/// Holds the writes after a failed write (a full disk): no collect and no
+/// write for 10 s, doubling while writes keep failing, at most 5 min.
+/// Nothing is lost: the core writes everything again after a failure.
+#[derive(Debug, Default)]
+pub(super) struct WriteHold {
+    /// The current step; `None` when no failure is remembered.
+    step: Option<Duration>,
+    /// When the current hold ends.
+    until: Option<Instant>,
+}
+
+impl WriteHold {
+    /// A pass that found the cache open, at `now`: `rewrote` when it found a
+    /// failed write. Returns whether the pass may collect and write.
+    pub(super) fn after_pass(&mut self, rewrote: bool, now: Instant) -> bool {
+        if rewrote {
+            self.failed(now);
+        } else {
+            self.ok(now);
+        }
+        self.may_write(now)
+    }
+
+    /// A pass found a failed write: the hold starts, or doubles.
+    pub(super) fn failed(&mut self, now: Instant) {
+        let step = self
+            .step
+            .map_or(HOLD_FIRST, |s| s.saturating_mul(2).min(HOLD_MAX));
+        self.step = Some(step);
+        self.until = Some(now + step);
+    }
+
+    /// Whether a pass at `now` may collect and write.
+    pub(super) fn may_write(&self, now: Instant) -> bool {
+        self.until.is_none_or(|until| now >= until)
+    }
+
+    /// A pass found no failure: the step is forgotten a full step after the
+    /// hold ended (the write after it had that long to fail).
+    pub(super) fn ok(&mut self, now: Instant) {
+        if let (Some(step), Some(until)) = (self.step, self.until)
+            && now >= until + step
+        {
+            *self = Self::default();
+        }
+    }
+}
+
+/// The account's cache state (a field of the actor).
+#[derive(Default)]
+pub(super) struct CacheState {
+    cache: AccountCache,
+    /// A task waits for the account's directory to become free.
+    waiting: bool,
+    hold: WriteHold,
+    /// Closed by the actor's shutdown: no pass opens or writes again.
+    closed: bool,
+}
+
+impl CacheState {
+    /// When the shown saved data was written.
+    fn saved_at(&self) -> Option<i64> {
+        self.cache.saved_at()
+    }
+}
+
+/// Results of the cache's spawned work. No `Debug`: `Opened` holds the
+/// saved messages.
+pub(crate) enum CacheDone {
+    /// The open a pass asked for, for `user` in `dir`.
+    Opened {
+        user: String,
+        dir: PathBuf,
+        /// Boxed: an `Opened` is large.
+        result: Box<Result<Opened, String>>,
+    },
+    /// The saved rows of a timeline opened before its first page
+    /// ([`seeds`]); `None` when the cache has none or could not read them.
+    Seed {
+        ask: SeedAsk,
+        /// Boxed: saved rows are large.
+        rows: Option<Box<CachedTimeline>>,
+    },
+    /// The account's directory is free: the next pass may open.
+    Free,
+}
+
+fn spawn<F>(fut: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    if let Ok(rt) = runtime::runtime() {
+        rt.spawn(fut);
+    }
+}
+
+/// The first step of `after_batch`, before the workspace's changes are
+/// taken: opens the cache of the signed-in user, waits for a busy
+/// directory, or writes what changed and asks for saved rows ([`seeds`]).
+pub(super) fn pass(actor: &mut Actor) {
+    pass_with(actor, true);
+}
+
+/// [`pass`]; `seeds`: also ask for saved rows (not at the shutdown).
+fn pass_with(actor: &mut Actor, seeds_too: bool) {
+    if actor.cache.closed {
+        return;
+    }
+    let user = actor.credentials.as_ref().map(|c| c.user_id.clone());
+    let offline = actor.offline.clone();
+    let (pass, busy) = {
+        let purged = offline.lock();
+        let pass =
+            actor
+                .cache
+                .cache
+                .pass(&offline.base, &actor.sid, user.as_deref(), None, &purged);
+        let busy = matches!(pass, Pass::Opening) && purged.busy(&offline.dir(&actor.sid));
+        (pass, busy)
+    };
+    match pass {
+        Pass::SignedOut | Pass::Failed => {}
+        Pass::Opening => {
+            if busy && !actor.cache.waiting {
+                actor.cache.waiting = true;
+                wait_free(actor);
+            }
+        }
+        Pass::Open(req) => open(actor, req),
+        Pass::Ready { rewrote } => {
+            let now = Instant::now();
+            if actor.cache.hold.after_pass(rewrote, now) {
+                let batch = actor.cache.cache.collect(&actor.ws, now, None);
+                actor.cache.cache.write(batch);
+            }
+            // Also while the writes are held: reading needs no write.
+            if seeds_too {
+                seeds(actor);
+            }
+        }
+    }
+}
+
+/// Timelines opened without their first page while the saved data is shown
+/// or the account is not connected (the core's `seeds_wanted`, each
+/// instance once) get their saved rows: read in a task, posted back as
+/// `Seed` and applied by [`done`] only to the instance they were asked for.
+fn seeds(actor: &mut Actor) {
+    let asks = actor.cache.cache.seeds_wanted(&actor.ws);
+    if asks.is_empty() {
+        return;
+    }
+    let Some(handle) = actor.cache.cache.handle() else {
+        return;
+    };
+    for ask in asks {
+        let (handle, tx) = (handle.clone(), actor.done_tx.clone());
+        spawn(async move {
+            let rows = handle.timeline(ask.key.clone()).await.map(Box::new);
+            // A dropped actor drops it.
+            let _ = tx.send(Done::Cache(CacheDone::Seed { ask, rows }));
+        });
+    }
+}
+
+/// Waits for the account's directory to become free, then posts `Free`;
+/// ends with the actor.
+fn wait_free(actor: &Actor) {
+    let (offline, tx) = (actor.offline.clone(), actor.done_tx.clone());
+    let dir = offline.dir(&actor.sid);
+    spawn(async move {
+        tokio::select! {
+            () = offline.wait_free(&dir) => {
+                let _ = tx.send(Done::Cache(CacheDone::Free));
+            }
+            () = tx.closed() => {}
+        }
+    });
+}
+
+/// Opens the cache a pass asked for, in a task of its own.
+fn open(actor: &Actor, req: OpenRequest) {
+    let (offline, tx, sid) = (
+        actor.offline.clone(),
+        actor.done_tx.clone(),
+        actor.sid.clone(),
+    );
+    spawn(async move {
+        let OpenRequest { dir, user, preload } = req;
+        let result = CacheHandle::open(dir.clone(), user.clone(), preload)
+            .await
+            .map_err(|e| e.to_string());
+        post_opened(&tx, &offline, &sid, user, dir, result);
+    });
+}
+
+/// Posts an open's result to the actor; when the actor and its drain are
+/// gone, the open is stale and handled here.
+fn post_opened(
+    tx: &mpsc::UnboundedSender<Done>,
+    offline: &Arc<OfflineShared>,
+    sid: &ServerId,
+    user: String,
+    dir: PathBuf,
+    result: Result<Opened, String>,
+) {
+    let done = Done::Cache(CacheDone::Opened {
+        user,
+        dir,
+        result: Box::new(result),
+    });
+    if let Err(mpsc::error::SendError(Done::Cache(CacheDone::Opened { dir, result, .. }))) =
+        tx.send(done)
+    {
+        offline.stale(&dir, *result, sid);
+    }
+}
+
+pub(super) fn done(actor: &mut Actor, done: CacheDone) {
+    match done {
+        CacheDone::Opened { user, dir, result } => opened(actor, user, &dir, *result),
+        // Applied only to the timeline instance it was asked for (a late
+        // one, of an earlier sign-in or a reset timeline, is dropped), and
+        // only before its first page (`Timeline::seed_cached`).
+        CacheDone::Seed { ask, rows } => {
+            if let Some(rows) = rows {
+                apply_seed(&mut actor.ws, &ask, *rows);
+            }
+        }
+        // The pass of this batch opens.
+        CacheDone::Free => actor.cache.waiting = false,
+    }
+}
+
+/// An open's result: installed (its saved state shown), failed (no cache in
+/// this run) or stale (deleted again when its directory was purged).
+fn opened(actor: &mut Actor, user: String, dir: &Path, result: Result<Opened, String>) {
+    let signed_in = actor.credentials.as_ref().map(|c| c.user_id.clone());
+    let offline = actor.offline.clone();
+    let sid = &actor.sid;
+    if !actor
+        .cache
+        .cache
+        .open_is_current(&user, signed_in.as_deref())
+    {
+        // Deleted again when its directory awaits it, else dropped (a std
+        // channel, not a foreign object).
+        offline.stale(dir, result, sid);
+        return;
+    }
+    // No lock held: applying the saved state may log.
+    match actor.cache.cache.install(&mut actor.ws, user, result) {
+        // `install` never answers it.
+        OpenOutcome::Stale { destroy } => {
+            if let Some(job) = destroy {
+                offline.spawn_delete(job, sid);
+            }
+        }
+        OpenOutcome::Failed(e) => {
+            tracing::warn!(server = %sid, error = %e, "offline data unavailable");
+        }
+        OpenOutcome::Ready(r) => {
+            if r.moved_aside.is_some() {
+                tracing::warn!(server = %sid, "unusable offline data moved aside");
+            }
+            // Nothing on mobile writes an outbox, uploads or a preload.
+            tracing::debug!(server = %sid, shown = r.shown, "offline data opened");
+        }
+    }
+}
+
+/// Whether the account's cache is open.
+pub(super) fn is_open(actor: &Actor) -> bool {
+    actor.cache.cache.is_open()
+}
+
+/// Whether the account's cache is being opened (an open in flight; not a
+/// wait for a busy directory).
+pub(super) fn is_opening(actor: &Actor) -> bool {
+    actor.cache.cache.is_opening()
+}
+
+/// The suspension, at the end of a batch whose pass queued what it
+/// collected: queues the last batch (Later's data) on the open cache and
+/// returns a clone of its handle, for `suspend` to flush off the actor.
+pub(super) fn suspended(actor: &Actor) -> Option<CacheHandle> {
+    let handle = actor.cache.cache.handle()?.clone();
+    handle.write(AccountCache::final_batch(&actor.ws, None));
+    Some(handle)
+}
+
+/// The actor's shutdown: what this batch changed is queued (the pass of an
+/// open cache, which asks for no saved rows), then the last batch, and the
+/// cache closes (its thread writes its queue and stops). No pass opens,
+/// writes or reads afterwards.
+pub(super) fn close(actor: &mut Actor) {
+    if actor.cache.cache.is_open() {
+        pass_with(actor, false);
+    }
+    actor.cache.closed = true;
+    std::mem::take(&mut actor.cache.cache).close(&actor.ws, None);
+}
+
+/// The account signs out or is removed: its cache state goes and its
+/// directory is deleted (busy until that is reported). Returns the
+/// directory, for [`settled`]. Call it in the same step as the sign-out.
+pub(super) fn purge(actor: &mut Actor) -> PathBuf {
+    let offline = actor.offline.clone();
+    let dir = offline.dir(&actor.sid);
+    let cache = std::mem::take(&mut actor.cache.cache);
+    actor.cache.hold = WriteHold::default();
+    let job = cache.into_purge(dir.clone(), &mut offline.lock());
+    offline.spawn_delete(job, &actor.sid);
+    dir
+}
+
+/// Waits (at most [`SETTLE`]) until `dir` is no longer busy: its deletion,
+/// and a late open's, reported.
+pub(super) async fn settled(offline: &OfflineShared, dir: &Path) {
+    let _ = tokio::time::timeout(SETTLE, offline.wait_free(dir)).await;
+}
+
+/// `remove_server`: waits for a deletion in flight, then deletes the
+/// directory itself (an account whose actor stopped never purged it); both
+/// within one [`SETTLE`]. When the bound passes the files may still be
+/// there: a deletion still running goes on, and the next start's sweep
+/// removes what is left. A directory still busy is left to its deletion.
+pub(super) async fn removed(offline: &Arc<OfflineShared>, sid: &ServerId) {
+    let deadline = tokio::time::Instant::now() + SETTLE;
+    let dir = offline.dir(sid);
+    let _ = tokio::time::timeout_at(deadline, offline.wait_free(&dir)).await;
+    {
+        let mut purged = offline.lock();
+        if purged.busy(&dir) {
+            return;
+        }
+        purged.deleting(dir.clone());
+    }
+    let (o, sid) = (offline.clone(), sid.clone());
+    let Ok(rt) = runtime::runtime() else {
+        return;
+    };
+    // A task of its own: it reports even when this caller stops waiting.
+    let task = rt.spawn(async move {
+        let d = dir.clone();
+        let r = tokio::task::spawn_blocking(move || rustket_core::cache::destroy(&d))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        if let Err(e) = r {
+            tracing::warn!(server = %sid, error = %e, "cannot delete the offline data");
+        }
+        o.deleted(&dir);
+    });
+    let _ = tokio::time::timeout_at(deadline, task).await;
+}
+
+/// The start's sweep (once per `Rustket`): deletes the directories under the
+/// base that belong to no configured server (their server was removed while
+/// a deletion could not finish). Lists the base first and reads the
+/// configured servers after it, so that a server added meanwhile is either
+/// not listed or kept. A directory busy with a deletion is left to it.
+pub(crate) fn sweep(app: &Arc<AppShared>) -> Option<JoinHandle<()>> {
+    let offline = app.offline.clone();
+    let app = Arc::downgrade(app);
+    let rt = runtime::runtime().ok()?;
+    Some(rt.spawn(async move {
+        let base = offline.base.clone();
+        let Ok(Ok(listed)) = tokio::task::spawn_blocking(move || directories(&base)).await else {
+            return;
+        };
+        if listed.is_empty() {
+            return;
+        }
+        // Nothing is deleted once the `Rustket` is gone or its config
+        // cannot be read.
+        let Some(configured) = app.upgrade().and_then(|app| {
+            app.config
+                .read(|c| {
+                    c.servers
+                        .iter()
+                        .map(|s| offline.dir(&s.id))
+                        .collect::<HashSet<PathBuf>>()
+                })
+                .ok()
+        }) else {
+            return;
+        };
+        for dir in listed {
+            if configured.contains(&dir) {
+                continue;
+            }
+            {
+                let mut purged = offline.lock();
+                if purged.busy(&dir) {
+                    continue;
+                }
+                purged.deleting(dir.clone());
+            }
+            let d = dir.clone();
+            let r = tokio::task::spawn_blocking(move || rustket_core::cache::destroy(&d))
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+            if let Err(e) = r {
+                tracing::warn!(error = %e, "cannot delete the offline data of a removed server");
+            }
+            offline.deleted(&dir);
+        }
+    }))
+}
+
+/// The directories directly under `base` (none when it is missing).
+fn directories(base: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let read = match std::fs::read_dir(base) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(read
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect())
+}
+
+/// `AccountSnapshot::saved_data`: set while the workspace shows saved data.
+pub(super) fn saved_data(actor: &Actor) -> Option<SavedData> {
+    actor.ws.from_cache().then(|| SavedData {
+        at_ms: actor.cache.saved_at(),
+    })
+}
+
+#[cfg(test)]
+#[path = "cache_tests.rs"]
+pub(super) mod tests;

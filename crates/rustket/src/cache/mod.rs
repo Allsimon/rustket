@@ -47,17 +47,21 @@ use std::time::{Duration, Instant};
 
 use iced::Task;
 use iced::futures::{SinkExt, Stream};
-use rocketchat::models::{Message as RcMessage, OutgoingMessage, Permission, Setting};
+use rocketchat::models::{Message as RcMessage, OutgoingMessage};
 use rocketchat::{RcDate, RestClient};
 use rust_i18n::t;
+pub use rustket_core::cache::account::cached_later;
+use rustket_core::cache::account::{
+    AccountCache, Epoch, OpenOutcome, Pass, PurgeJob, PurgedDirs, Restored, SeedAsk, apply_seed,
+    live,
+};
 use rustket_core::cache::{
-    Batch, CacheHandle, CachedState, CachedTimeline, FLUSH_BYTES_PER_TIMELINE,
-    MESSAGES_PER_TIMELINE, Opened, OutboxEntry, TimelineKey, server_dir,
+    Batch, CacheHandle, CachedTimeline, Opened, OutboxEntry, TimelineKey, server_dir,
 };
 use rustket_core::e2e::OutgoingEncrypted;
-use rustket_core::timeline::{DeliveryState, Timeline};
-use rustket_core::workspace::{Changes, ConnectionState};
-use rustket_core::{Dirty, ServerId, Workspace};
+use rustket_core::timeline::DeliveryState;
+use rustket_core::workspace::ConnectionState;
+use rustket_core::{ServerId, Workspace};
 use rustket_ui::widget::BannerKind;
 
 use crate::app::App;
@@ -71,9 +75,6 @@ const QUIT_FLUSH: Duration = Duration::from_secs(2);
 /// How far before a message's local time deletions are looked up (clock
 /// differences between the client and the server).
 const DELETED_LOOKBACK_MS: i64 = 15 * 60 * 1000;
-/// Minimum time between two writes of the sidebar's thread data (it changes
-/// with every thread parent update; quitting writes it too).
-const THREADS_WRITE_INTERVAL: Duration = Duration::from_secs(60);
 /// Tries of a queued message failing with a transient error (network,
 /// 5xx, rate limit) while connected before it is left failed: these go out
 /// with nobody watching (written offline, scheduled).
@@ -99,8 +100,6 @@ fn retries(e: &rocketchat::Error, tried: bool, tries: u32) -> bool {
     e.is_transient() && (!tried || tries < MAX_SEND_TRIES)
 }
 
-/// A timeline instance (see `Timeline::epoch`).
-type Epoch = (u64, u64);
 /// An outbox entry as last written: id, queued, maybe sent, error, send
 /// time, a hash of the text (scheduled texts can be edited) and the
 /// reactions to add once sent.
@@ -122,9 +121,11 @@ pub struct Caches {
     /// Bytes on disk of every server's cache (Settings → Storage).
     pub size: Option<u64>,
     pub clearing: bool,
-    /// Directories purged while their cache was still opening: deleted
-    /// again when the late open arrives.
-    purged: HashSet<PathBuf>,
+    /// Directories the running "Clear" deletes itself (busy in `purged`
+    /// until `Msg::Cleared`).
+    clearing_dirs: Vec<PathBuf>,
+    /// Directories busy with a deletion: none of them is opened meanwhile.
+    purged: PurgedDirs,
 }
 
 impl Caches {
@@ -133,7 +134,8 @@ impl Caches {
             base,
             size: None,
             clearing: false,
-            purged: HashSet::new(),
+            clearing_dirs: Vec::new(),
+            purged: PurgedDirs::default(),
         }
     }
 
@@ -150,22 +152,8 @@ pub fn default_base() -> Option<PathBuf> {
 /// Per-server cache state (`ServerState::cache`).
 #[derive(Debug, Default)]
 pub struct ServerCache {
-    handle: Option<CacheHandle>,
-    /// Account the open cache belongs to.
-    user: Option<String>,
-    /// Account whose cache is being opened.
-    opening: Option<String>,
-    /// Opening failed for this account (not retried in this run).
-    failed_for: Option<String>,
-    /// When the shown cache was written (Unix ms).
-    pub saved_at: Option<i64>,
-    /// Write every document and loaded timeline at the next chance (the
-    /// cache was opened after the initial load, or cleared).
-    needs_full: bool,
-    /// Timeline epoch and version last written.
-    captured: HashMap<TimelineKey, (Epoch, u64)>,
-    /// Cached messages asked for, per timeline epoch.
-    seed_asked: HashSet<(TimelineKey, Epoch)>,
+    /// The write, seed and open rules (`rustket_core::cache::account`).
+    core: AccountCache,
     /// The persisted outbox was put back into the workspace.
     outbox_restored: bool,
     /// What the outbox looked like when last written.
@@ -193,17 +181,6 @@ pub struct ServerCache {
     /// No queued message is sent before this (UTC ms; after a transient
     /// failure).
     retry_at: Option<i64>,
-    /// The `THREAD_INDEX` revision last written.
-    threads_rev: Option<u64>,
-    /// When the thread data was last written.
-    threads_written: Option<Instant>,
-    /// The `LATER` revision last written.
-    later_rev: Option<u64>,
-    /// When the Later data was last written.
-    later_written: Option<Instant>,
-    /// Later's messages as last written ([`later_key`]):
-    /// later writes carry only the ones that changed.
-    later_keys: HashMap<String, u64>,
 }
 
 impl ServerCache {
@@ -224,30 +201,33 @@ impl ServerCache {
 
     /// The next pass writes everything shown, as if nothing was written.
     fn write_all_again(&mut self) {
-        self.captured.clear();
-        self.needs_full = true;
+        self.core.rewrite_all();
         self.outbox_sig = None;
-        self.later_keys.clear();
     }
 
     /// The open cache (searches read it).
     pub fn handle(&self) -> Option<&CacheHandle> {
-        self.handle.as_ref()
+        self.core.handle()
     }
 
     pub fn is_open(&self) -> bool {
-        self.handle.is_some()
+        self.core.is_open()
     }
 
     /// Whether the cache is being opened for an account.
     pub fn is_opening(&self) -> bool {
-        self.opening.is_some()
+        self.core.is_opening()
+    }
+
+    /// When the shown cache was written (Unix ms).
+    pub fn saved_at(&self) -> Option<i64> {
+        self.core.saved_at()
     }
 
     /// Whether the outbox (and scheduled messages) of this account are kept
     /// on disk: caching is on and opening did not fail.
     pub fn persists(&self, caches: &Caches) -> bool {
-        caches.enabled() && self.failed_for.is_none()
+        caches.enabled() && !self.core.open_failed()
     }
 
     /// Whether a message waits to be sent automatically.
@@ -271,6 +251,9 @@ pub enum Msg {
     Size(u64),
     /// "Clear" finished (the first error, if any).
     Cleared(Result<(), String>),
+    /// A deletion of a cache directory ended (logout, removal, a late open
+    /// of a purged directory).
+    Deleted(PathBuf, Result<(), String>),
 }
 
 /// A queued message to send.
@@ -314,11 +297,6 @@ pub(crate) fn online(s: &ServerState) -> bool {
         && *s.workspace.connection() == ConnectionState::Connected
 }
 
-/// Data in the workspace came from the server in this session.
-fn live(ws: &Workspace) -> bool {
-    ws.last_sync().is_some() && !ws.from_cache()
-}
-
 /// Pending messages hold the plaintext until they are encrypted at send
 /// time, so only those of rooms known to be unencrypted are persisted. One
 /// read from disk stays while its room is not known yet (the cached rooms
@@ -354,357 +332,52 @@ pub fn after_update(
         // No cache: queued messages (due scheduled ones) still go out.
         return send_queued(s);
     };
-    let Some(user) = s.credentials.as_ref().map(|c| c.user_id.clone()) else {
-        return Task::none();
-    };
-    if s.cache.user.as_deref() != Some(user.as_str()) {
-        if s.cache.opening.as_deref() == Some(user.as_str()) {
-            return Task::none();
+    let user = s.credentials.as_ref().map(|c| c.user_id.clone());
+    match s
+        .cache
+        .core
+        .pass(base, &s.id, user.as_deref(), last_room, &caches.purged)
+    {
+        Pass::SignedOut | Pass::Opening => return Task::none(),
+        Pass::Failed => return send_queued(s),
+        Pass::Open(req) => {
+            // Another account (or the first pass): nothing of the old state
+            // is kept, the outbox's either.
+            let core = std::mem::take(&mut s.cache.core);
+            s.cache = ServerCache {
+                core,
+                ..Default::default()
+            };
+            let sid = s.id.clone();
+            let user = req.user.clone();
+            return Task::perform(
+                CacheHandle::open(req.dir, req.user, req.preload),
+                move |r| {
+                    wrap(Msg::Opened(
+                        sid.clone(),
+                        user.clone(),
+                        Box::new(r.map_err(|e| e.to_string())),
+                    ))
+                },
+            );
         }
-        if s.cache.failed_for.as_deref() == Some(user.as_str()) {
-            return send_queued(s);
+        Pass::Ready { rewrote } => {
+            if rewrote {
+                // A dropped batch: the outbox is written again too.
+                s.cache.outbox_sig = None;
+            }
         }
-        s.cache = ServerCache {
-            opening: Some(user.clone()),
-            ..Default::default()
-        };
-        let dir = server_dir(base, &s.id);
-        let preload = last_room.map(TimelineKey::room);
-        let sid = s.id.clone();
-        return Task::perform(CacheHandle::open(dir, user.clone(), preload), move |r| {
-            wrap(Msg::Opened(
-                sid.clone(),
-                user.clone(),
-                Box::new(r.map_err(|e| e.to_string())),
-            ))
-        });
     }
-    let Some(handle) = s.cache.handle.clone() else {
-        return Task::none();
-    };
-    if handle.take_write_failed() {
-        // A dropped batch: everything is written again.
-        s.cache.write_all_again();
-    }
-    let mut batch = Batch::default();
-    if live(&s.workspace) {
-        let full = std::mem::take(&mut s.cache.needs_full);
-        collect_documents(&s.workspace, full, &mut batch);
-        collect_timelines(&s.workspace, &mut s.cache, full, &mut batch);
-        collect_threads(s, full, Instant::now(), &mut batch);
-        collect_later(s, full, Instant::now(), &mut batch);
-    }
+    let threads = |ws: &Workspace| crate::workspace::threads::cached_threads(ws, &s.threads);
+    let mut batch = s
+        .cache
+        .core
+        .collect(&s.workspace, Instant::now(), Some(&threads));
     collect_outbox(s, &mut batch);
-    handle.write(batch);
-    let seeds = ask_seeds(s, &handle);
+    s.cache.core.write(batch);
+    let seeds = ask_seeds(s);
     let sends = send_queued(s);
     Task::batch([seeds, sends])
-}
-
-/// The sidebar's thread data (once the workspace is live) when it changed,
-/// at most every [`THREADS_WRITE_INTERVAL`] (right away with a full write).
-/// Changes are seen by revision: they may be marked after this pass took
-/// the workspace's pending changes (the thread config is applied later).
-fn collect_threads(s: &mut ServerState, full: bool, now: Instant, batch: &mut Batch) {
-    if !live(&s.workspace) {
-        return;
-    }
-    let rev = s.workspace.revision(Dirty::THREAD_INDEX);
-    let changed = s.cache.threads_rev != Some(rev);
-    let due = s
-        .cache
-        .threads_written
-        .is_none_or(|t| now.duration_since(t) >= THREADS_WRITE_INTERVAL);
-    if !full && !(changed && due) {
-        return;
-    }
-    s.cache.threads_rev = Some(rev);
-    s.cache.threads_written = Some(now);
-    batch.threads = Some(crate::workspace::threads::cached_threads(
-        &s.workspace,
-        &s.threads,
-    ));
-}
-
-/// The Later view's data ([`cached_later`]) once the workspace is live,
-/// when it changed, at most every [`THREADS_WRITE_INTERVAL`] (right away
-/// with a full write).
-fn collect_later(s: &mut ServerState, full: bool, now: Instant, batch: &mut Batch) {
-    if !live(&s.workspace) {
-        return;
-    }
-    let rev = s.workspace.revision(Dirty::LATER);
-    let changed = s.cache.later_rev != Some(rev);
-    let due = s
-        .cache
-        .later_written
-        .is_none_or(|t| now.duration_since(t) >= THREADS_WRITE_INTERVAL);
-    if !full && !(changed && due) {
-        return;
-    }
-    s.cache.later_rev = Some(rev);
-    s.cache.later_written = Some(now);
-    batch.later = Some(later_write(&s.workspace, &mut s.cache.later_keys, full));
-}
-
-/// A hash of everything of `m` a Later write keeps that changes: a write
-/// carries the messages whose hash changed.
-fn later_key(m: &rocketchat::models::Message) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    m.id.hash(&mut h);
-    m.updated_at.map(|d| d.timestamp_millis()).hash(&mut h);
-    m.msg.hash(&mut h);
-    m.e2e.hash(&mut h);
-    m.tcount.hash(&mut h);
-    m.tlm.map(|d| d.timestamp_millis()).hash(&mut h);
-    m.dcount.hash(&mut h);
-    m.pinned.hash(&mut h);
-    m.starred.as_ref().map(Vec::len).hash(&mut h);
-    m.temp.hash(&mut h);
-    if let Some(r) = &m.reactions {
-        for (k, v) in r {
-            k.hash(&mut h);
-            v.usernames.hash(&mut h);
-        }
-    }
-    m.replies.hash(&mut h);
-    h.finish()
-}
-
-/// The Later write: everything (`full`, or nothing written yet), else
-/// the messages that changed since the last write and the ones gone.
-fn later_write(
-    ws: &Workspace,
-    written: &mut HashMap<String, u64>,
-    full: bool,
-) -> rustket_core::cache::CachedLater {
-    let idx = ws.later_index();
-    let keys: HashMap<String, u64> = idx
-        .starred()
-        .chain(idx.copies())
-        .map(|m| (m.id.clone(), later_key(m)))
-        .collect();
-    if full || written.is_empty() {
-        *written = keys;
-        return cached_later(ws);
-    }
-    let mut l = cached_later_scans(ws);
-    l.delta = true;
-    l.messages = idx
-        .starred()
-        .chain(idx.copies())
-        .filter(|m| written.get(&m.id) != keys.get(&m.id))
-        .cloned()
-        .collect();
-    l.removed = written
-        .keys()
-        .filter(|id| !keys.contains_key(*id))
-        .cloned()
-        .collect();
-    *written = keys;
-    l
-}
-
-/// The rooms' Later scans, no messages. A room with a starred message
-/// dropped for the index's byte budget is written as never scanned: the
-/// stand-ins are not stored, so after a restart that room is scanned again
-/// at once (which rebuilds them) and none of its Later entries reads as an
-/// orphan before that.
-fn cached_later_scans(ws: &Workspace) -> rustket_core::cache::CachedLater {
-    let idx = ws.later_index();
-    let dropped: HashSet<&str> = idx.dropped().map(|(_, d)| d.rid.as_str()).collect();
-    rustket_core::cache::CachedLater {
-        scans: idx
-            .scans()
-            .map(|(rid, s)| {
-                let kept = !dropped.contains(rid);
-                rustket_core::cache::CachedLaterScan {
-                    rid: rid.to_owned(),
-                    scanned_at: s.scanned_at.filter(|_| kept),
-                    scanned_lm: s.lm.filter(|_| kept),
-                }
-            })
-            .collect(),
-        ..Default::default()
-    }
-}
-
-/// What the Later index holds: starred messages, reminder copies and the
-/// rooms' scans (messages pass `sanitize` when written).
-pub fn cached_later(ws: &Workspace) -> rustket_core::cache::CachedLater {
-    let idx = ws.later_index();
-    rustket_core::cache::CachedLater {
-        messages: idx.starred().chain(idx.copies()).cloned().collect(),
-        ..cached_later_scans(ws)
-    }
-}
-
-fn full_state(ws: &Workspace) -> CachedState {
-    CachedState {
-        me: ws.me().cloned(),
-        server_info: ws.server_info().cloned(),
-        settings: settings(ws),
-        permissions: permissions(ws),
-        roles: ws.roles().values().cloned().collect(),
-        subscriptions: ws.rooms().values().filter_map(|e| e.sub.clone()).collect(),
-        rooms: ws
-            .rooms()
-            .values()
-            .filter(|e| e.sub.is_some())
-            .filter_map(|e| e.room.clone())
-            .collect(),
-        custom_emoji: ws.emoji().custom().cloned().collect(),
-        custom_statuses: ws.custom_statuses().cloned().collect(),
-        saved_at: None,
-        // Written separately (`collect_threads`, `collect_later`).
-        threads: Default::default(),
-        later: Default::default(),
-        // Written beside it (`collect_documents`): a full write of the
-        // documents leaves the stored copies alone.
-        service_copies: Vec::new(),
-    }
-}
-
-fn permissions(ws: &Workspace) -> Vec<Permission> {
-    ws.permissions()
-        .iter()
-        .map(|(id, roles)| Permission {
-            id: id.clone(),
-            roles: roles.clone(),
-            updated_at: None,
-        })
-        .collect()
-}
-
-/// Documents of the changed areas (all of them after an initial load).
-fn collect_documents(ws: &Workspace, full: bool, batch: &mut Batch) {
-    let ch: &Changes = ws.pending_changes();
-    // The service copies go with the room rows that changed them (one
-    // batch, one transaction); a full write carries them too.
-    if full || ch.areas.contains(Dirty::SERVICE) {
-        batch.service_copies = Some(
-            ws.service_copies()
-                .map(|(rid, f)| (rid.to_owned(), f.clone()))
-                .collect(),
-        );
-    }
-    if full || ch.areas.contains(Dirty::ALL) {
-        batch.full = Some(Box::new(full_state(ws)));
-        return;
-    }
-    let a = ch.areas;
-    if a.contains(Dirty::ME) {
-        batch.me = ws.me().cloned();
-    }
-    if a.contains(Dirty::SERVER_INFO) {
-        batch.server_info = ws.server_info().cloned();
-    }
-    if a.contains(Dirty::SETTINGS) {
-        batch.settings = Some(settings(ws));
-    }
-    if a.contains(Dirty::PERMISSIONS) {
-        batch.permissions = Some(permissions(ws));
-    }
-    if a.contains(Dirty::ROLES) {
-        batch.roles = Some(ws.roles().values().cloned().collect());
-    }
-    if a.contains(Dirty::EMOJI) {
-        batch.custom_emoji = Some(ws.emoji().custom().cloned().collect());
-    }
-    if a.contains(Dirty::CUSTOM_STATUSES) {
-        batch.custom_statuses = Some(ws.custom_statuses().cloned().collect());
-    }
-    if a.contains(Dirty::ROOMS) {
-        for rid in &ch.rooms {
-            // Previewed rooms (no subscription) are not kept.
-            let entry = ws.room(rid).filter(|e| e.sub.is_some());
-            batch.rooms.push((
-                rid.clone(),
-                entry.and_then(|e| e.sub.clone()),
-                entry.and_then(|e| e.room.clone()),
-            ));
-        }
-    }
-}
-
-/// Public settings only: the workspace never takes private ones
-/// (`Workspace::apply_setting_event`).
-fn settings(ws: &Workspace) -> Vec<Setting> {
-    ws.settings()
-        .iter()
-        .map(|(id, value)| Setting {
-            id: id.to_owned(),
-            value: value.clone(),
-            ..Default::default()
-        })
-        .collect()
-}
-
-/// The newest messages of a loaded timeline (oldest first): at most
-/// [`MESSAGES_PER_TIMELINE`] and [`FLUSH_BYTES_PER_TIMELINE`], at least one.
-fn newest(t: &Timeline) -> Vec<RcMessage> {
-    let mut bytes = 0;
-    let mut out: Vec<RcMessage> = t
-        .iter()
-        .rev()
-        .filter(|i| !i.is_pending())
-        .take(MESSAGES_PER_TIMELINE)
-        .take_while(|i| {
-            let first = bytes == 0;
-            bytes += i.message.held_bytes();
-            first || bytes <= FLUSH_BYTES_PER_TIMELINE
-        })
-        .map(|i| i.message.clone())
-        .collect();
-    out.reverse();
-    out
-}
-
-/// Loaded timelines of joined rooms that changed since they were last
-/// written.
-fn collect_timelines(ws: &Workspace, cache: &mut ServerCache, full: bool, batch: &mut Batch) {
-    let ch = ws.pending_changes();
-    let joined = |rid: &str| ws.room(rid).is_some_and(|e| e.sub.is_some());
-    let rooms: Vec<String> = if full {
-        ws.rooms_with_timelines().into_iter().collect()
-    } else {
-        ch.timelines.iter().cloned().collect()
-    };
-    for rid in rooms {
-        let Some(t) = ws.timeline(&rid) else { continue };
-        if !t.pagination.loaded || !joined(&rid) {
-            continue;
-        }
-        let key = TimelineKey::room(rid.as_str());
-        let sig = (t.epoch(), t.version());
-        if cache.captured.get(&key) == Some(&sig) {
-            continue;
-        }
-        cache.captured.insert(key.clone(), sig);
-        batch.timelines.push(CachedTimeline {
-            key,
-            parent: None,
-            messages: newest(t),
-        });
-    }
-    for tmid in &ch.threads {
-        let Some(t) = ws.thread(tmid) else { continue };
-        if !t.pagination.loaded || !joined(t.rid()) {
-            continue;
-        }
-        let key = TimelineKey::thread(t.rid(), tmid.as_str());
-        let sig = (t.epoch(), t.version());
-        if cache.captured.get(&key) == Some(&sig) {
-            continue;
-        }
-        cache.captured.insert(key.clone(), sig);
-        batch.timelines.push(CachedTimeline {
-            key,
-            parent: t.parent().cloned(),
-            messages: newest(t),
-        });
-    }
 }
 
 /// Persists the outbox when it changed. Messages that appear while the
@@ -793,29 +466,12 @@ fn collect_outbox(s: &mut ServerState, batch: &mut Batch) {
 
 /// While the server is not reachable (or the cache is shown), timelines
 /// opened without their first page get their cached messages.
-fn ask_seeds(s: &mut ServerState, handle: &CacheHandle) -> Task<Message> {
-    let ws = &s.workspace;
-    if !(ws.from_cache() || *ws.connection() != ConnectionState::Connected) {
+fn ask_seeds(s: &mut ServerState) -> Task<Message> {
+    let Some(handle) = s.cache.core.handle().cloned() else {
         return Task::none();
-    }
-    let ch = ws.pending_changes();
-    let mut wanted: Vec<(TimelineKey, Epoch)> = Vec::new();
-    let unloaded = |t: &Timeline| !t.pagination.loaded && !t.has_seeded();
-    for rid in &ch.timelines {
-        if let Some(t) = ws.timeline(rid).filter(|t| unloaded(t)) {
-            wanted.push((TimelineKey::room(rid.as_str()), t.epoch()));
-        }
-    }
-    for tmid in &ch.threads {
-        if let Some(t) = ws.thread(tmid).filter(|t| unloaded(t)) {
-            wanted.push((TimelineKey::thread(t.rid(), tmid.as_str()), t.epoch()));
-        }
-    }
+    };
     let mut tasks = Vec::new();
-    for (key, epoch) in wanted {
-        if !s.cache.seed_asked.insert((key.clone(), epoch)) {
-            continue;
-        }
+    for SeedAsk { key, epoch } in s.cache.core.seeds_wanted(&s.workspace) {
         let (h, sid) = (handle.clone(), s.id.clone());
         let k = key.clone();
         tasks.push(Task::perform(
@@ -997,17 +653,7 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Message> {
             let Some(s) = app.servers.get_mut(&sid) else {
                 return Task::none();
             };
-            let ws = &mut s.workspace;
-            let current = match &key.tmid {
-                None => ws.timeline(&key.rid).map(Timeline::epoch),
-                Some(tmid) => ws.thread(tmid).map(Timeline::epoch),
-            };
-            if current == Some(epoch) {
-                let CachedTimeline {
-                    parent, messages, ..
-                } = *t;
-                ws.seed_cached_messages(&key.rid, key.tmid.as_deref(), parent, messages);
-            }
+            apply_seed(&mut s.workspace, &SeedAsk { key, epoch }, *t);
             Task::none()
         }
         Msg::Sent(sid, generation, r) => {
@@ -1112,10 +758,13 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Message> {
         }
         Msg::Cleared(r) => {
             app.offline.clearing = false;
+            for dir in std::mem::take(&mut app.offline.clearing_dirs) {
+                app.offline.purged.deleted(&dir);
+            }
             // What is shown is written again in full (the outbox too), after
             // the clear on each writer's queue; also after a partial failure.
             for s in app.servers.values_mut() {
-                if s.cache.handle.is_some() {
+                if s.cache.is_open() {
                     s.cache.write_all_again();
                 }
             }
@@ -1124,6 +773,13 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Message> {
                 Err(e) => app.toast(BannerKind::Error, t!("cache.clear_failed"), e),
             };
             Task::batch([toast, size_task(app)])
+        }
+        Msg::Deleted(dir, r) => {
+            if let Err(e) = r {
+                tracing::warn!(error = %e, "cannot delete the offline cache");
+            }
+            app.offline.purged.deleted(&dir);
+            Task::none()
         }
     }
 }
@@ -1136,55 +792,49 @@ fn on_opened(
 ) -> Task<Message> {
     let last_room = app.config.server(&sid).and_then(|e| e.last_room.clone());
     let active = app.active.as_ref() == Some(&sid);
-    let current = app.servers.get(&sid).is_some_and(|s| {
-        s.cache.opening.as_deref() == Some(user.as_str())
-            && s.credentials.as_ref().map(|c| c.user_id.as_str()) == Some(user.as_str())
-    });
-    if !current {
+    let dir = app.offline.base.as_ref().map(|b| server_dir(b, &sid));
+    let outcome = match app.servers.get_mut(&sid) {
+        Some(s) => {
+            let signed_in = s.credentials.as_ref().map(|c| c.user_id.clone());
+            s.cache.core.opened(
+                &mut s.workspace,
+                user,
+                signed_in.as_deref(),
+                r,
+                dir.as_deref(),
+                &mut app.offline.purged,
+            )
+        }
+        // Removed meanwhile.
+        None => OpenOutcome::Stale {
+            destroy: app.offline.purged.stale_open(dir.as_deref(), r),
+        },
+    };
+    let restored = match outcome {
         // Signed out, removed or another account meanwhile: the handle is
         // dropped; a cache purged while it was opening is deleted again
         // (the open may have recreated it).
-        let dir = app.offline.base.as_ref().map(|b| server_dir(b, &sid));
-        if let (Some(dir), Ok(o)) = (dir, r)
-            && app.offline.purged.remove(&dir)
-        {
-            return Task::perform(o.handle.destroy(), |r| {
-                if let Err(e) = r {
-                    tracing::warn!(error = %e, "cannot delete the offline cache");
-                }
-                Message::Noop
-            });
-        }
-        return Task::none();
-    }
-    let Some(s) = app.servers.get_mut(&sid) else {
-        return Task::none();
-    };
-    s.cache.opening = None;
-    let o = match r {
-        Ok(o) => o,
-        Err(e) => {
+        OpenOutcome::Stale { destroy: Some(job) } => return run_purge(job),
+        OpenOutcome::Stale { destroy: None } => return Task::none(),
+        OpenOutcome::Failed(e) => {
             tracing::warn!(server = %sid, error = %e, "offline cache unavailable");
-            s.cache.failed_for = Some(user);
             return Task::none();
         }
+        OpenOutcome::Ready(r) => *r,
     };
-    if let Some(path) = &o.report.moved_aside {
+    if let Some(path) = &restored.moved_aside {
         tracing::warn!(path = %path.display(), "unusable offline cache moved aside");
     }
-    let Opened {
-        handle,
-        state,
+    let Restored {
+        shown,
         outbox,
         interrupted_uploads,
         preloaded,
-        report: _,
-    } = o;
-    s.cache.handle = Some(handle);
-    s.cache.user = Some(user);
-    s.cache.needs_full = true;
-    s.cache.saved_at = state.saved_at;
-    let shown = !state.is_empty() && s.workspace.apply_cached(state);
+        moved_aside: _,
+    } = restored;
+    let Some(s) = app.servers.get_mut(&sid) else {
+        return Task::none();
+    };
     restore_outbox(s, outbox);
     let mut tasks = Vec::new();
     if !interrupted_uploads.is_empty() {
@@ -1302,26 +952,16 @@ pub fn purge(app: &mut App, sid: &ServerId) -> Task<Message> {
         .get_mut(sid)
         .map(|s| std::mem::take(&mut s.cache))
         .unwrap_or_default();
-    if cache.handle.is_none() && cache.opening.is_some() {
-        app.offline.purged.insert(dir.clone());
-    }
-    let handle = cache.handle;
-    Task::perform(
-        async move {
-            match handle {
-                Some(h) => h.destroy().await,
-                None => tokio::task::spawn_blocking(move || rustket_core::cache::destroy(&dir))
-                    .await
-                    .unwrap_or_else(|e| Err(std::io::Error::other(e))),
-            }
-        },
-        |r| {
-            if let Err(e) = r {
-                tracing::warn!(error = %e, "cannot delete the offline cache");
-            }
-            Message::Noop
-        },
-    )
+    let job = cache.core.into_purge(dir, &mut app.offline.purged);
+    run_purge(job)
+}
+
+/// Runs a deletion; its end is reported (`Msg::Deleted`) whatever the
+/// result, which frees the directory for the next open.
+fn run_purge(job: PurgeJob) -> Task<Message> {
+    Task::perform(job.run(), |(dir, r)| {
+        wrap(Msg::Deleted(dir, r.map_err(|e| e.to_string())))
+    })
 }
 
 /// Settings → Storage → "Clear": every server's cached data (unsent
@@ -1331,18 +971,28 @@ pub fn clear_all(app: &mut App) -> Task<Message> {
     let Some(base) = app.offline.base.clone() else {
         return Task::none();
     };
+    // A Clear in flight: as the disabled button (two clicks can reach
+    // `update` in one event batch).
+    if app.offline.clearing {
+        return Task::none();
+    }
     app.offline.clearing = true;
     let mut handles = Vec::new();
     let mut closed = Vec::new();
     for s in app.servers.values_mut() {
-        match s.cache.handle.clone() {
+        match s.cache.handle().cloned() {
             // Written again in full once cleared (`Msg::Cleared`): a full
             // write queued now would land before the clear.
             Some(h) => handles.push(h),
-            None if s.cache.opening.is_none() => closed.push(server_dir(&base, &s.id)),
+            None if !s.cache.is_opening() => closed.push(server_dir(&base, &s.id)),
             None => {}
         }
     }
+    // Busy until `Msg::Cleared`: none of them is opened meanwhile.
+    for dir in &closed {
+        app.offline.purged.deleting(dir.clone());
+    }
+    app.offline.clearing_dirs.extend(closed.iter().cloned());
     Task::perform(
         async move {
             let mut first: Result<(), String> = Ok(());
@@ -1395,24 +1045,18 @@ pub fn size_task(app: &App) -> Task<Message> {
 /// kept current live is current now).
 fn quit_batch(s: &ServerState) -> Batch {
     let names = crate::room::upload::running_names(s.id.as_str());
-    let threads = live(&s.workspace)
-        .then(|| crate::workspace::threads::cached_threads(&s.workspace, &s.threads));
-    let later = live(&s.workspace).then(|| cached_later(&s.workspace));
     Batch {
         interrupted_uploads: (!names.is_empty()).then_some(names),
-        threads,
-        later,
-        ..Default::default()
+        ..suspend_batch(s)
     }
 }
 
-/// What a suspension writes: what quitting writes, without the running
-/// uploads (the app names them at once; they were not cut by a quit).
+/// What a suspension writes (`AccountCache::close`): what quitting writes,
+/// without the running uploads (the app names them at once; they were not
+/// cut by a quit).
 fn suspend_batch(s: &ServerState) -> Batch {
-    Batch {
-        interrupted_uploads: None,
-        ..quit_batch(s)
-    }
+    let threads = |ws: &Workspace| crate::workspace::threads::cached_threads(ws, &s.threads);
+    AccountCache::final_batch(&s.workspace, Some(&threads))
 }
 
 /// Closes a server's cache without deleting it (the policy suspended the
@@ -1422,9 +1066,8 @@ fn suspend_batch(s: &ServerState) -> Batch {
 pub fn close(s: &mut ServerState) {
     let mut cache = std::mem::take(&mut s.cache);
     cache.abort_sends();
-    if let Some(h) = &cache.handle {
-        h.write(suspend_batch(s));
-    }
+    let threads = |ws: &Workspace| crate::workspace::threads::cached_threads(ws, &s.threads);
+    cache.core.close(&s.workspace, Some(&threads));
 }
 
 /// The app quits: running uploads are recorded (reported on the next
@@ -1432,7 +1075,7 @@ pub fn close(s: &mut ServerState) {
 /// (bounded wait).
 pub fn on_quit(app: &App) {
     for s in app.servers.values() {
-        let Some(h) = &s.cache.handle else { continue };
+        let Some(h) = s.cache.handle() else { continue };
         h.write(quit_batch(s));
         if !h.flush_blocking(QUIT_FLUSH) {
             tracing::warn!(server = %s.id, "offline cache not flushed before quitting");
@@ -1442,561 +1085,4 @@ pub fn on_quit(app: &App) {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use iced::futures::StreamExt;
-    use rocketchat::ServerUrl;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    use super::*;
-
-    /// A timeline write takes the newest messages up to
-    /// [`FLUSH_BYTES_PER_TIMELINE`] (at least the newest one), not all of
-    /// [`MESSAGES_PER_TIMELINE`] whatever they weigh; pending ones stay out.
-    #[test]
-    fn newest_stops_at_the_byte_budget_and_keeps_one() {
-        let at = |id: &str, ms: i64, mib: u32| RcMessage {
-            id: id.into(),
-            rid: "r".into(),
-            ts: rocketchat::RcDate::from_millis(ms),
-            weight: mib * 1024 * 1024,
-            ..Default::default()
-        };
-        let mut t = Timeline::new_room("r");
-        t.extend((0..10).map(|n| at(&format!("m{n}"), 1000 + n, 3)));
-        t.insert_pending(at("p", 5000, 30));
-        let ids: Vec<String> = newest(&t).into_iter().map(|m| m.id).collect();
-        assert_eq!(ids, ["m5", "m6", "m7", "m8", "m9"]);
-        t.extend([at("big", 2000, 40)]);
-        let ids: Vec<String> = newest(&t).into_iter().map(|m| m.id).collect();
-        assert_eq!(ids, ["big"]);
-        let mut light = Timeline::new_room("r");
-        light.extend((0..150).map(|n| at(&format!("l{n}"), 1000 + n, 0)));
-        assert_eq!(newest(&light).len(), MESSAGES_PER_TIMELINE);
-    }
-
-    /// A blip at the due time of an unattended message (scheduled, written
-    /// offline) is tried again with a growing wait; a refusal is not.
-    #[test]
-    fn transient_send_failures_are_tried_again() {
-        let blip = rocketchat::Error::Timeout("chat.sendMessage");
-        let refused = rocketchat::Error::Api {
-            status: 400,
-            error: Some("error-not-allowed".into()),
-            error_type: None,
-            message: None,
-            details: None,
-        };
-        assert!(retries(&blip, true, 0));
-        assert!(retries(&blip, true, MAX_SEND_TRIES - 1));
-        assert!(!retries(&blip, true, MAX_SEND_TRIES), "given up");
-        assert!(retries(&blip, false, MAX_SEND_TRIES), "skipped: not a try");
-        assert!(!retries(&refused, true, 0));
-        assert!(!retries(&refused, false, 0));
-        assert_eq!(retry_delay_ms(1, &blip), 15_000);
-        assert_eq!(retry_delay_ms(2, &blip), 30_000);
-        assert_eq!(retry_delay_ms(30, &blip), 300_000);
-        let limited = rocketchat::Error::RateLimited {
-            retry_after: Some(Duration::from_secs(600)),
-            message: None,
-        };
-        assert_eq!(retry_delay_ms(1, &limited), 600_000);
-    }
-
-    type Log = Arc<Mutex<Vec<(String, String)>>>;
-
-    /// A local HTTP server answering with `answer(path, body)` (status,
-    /// JSON) and logging every request in order.
-    async fn stub(answer: fn(&str, &str) -> (u16, String)) -> (ServerUrl, Log) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let log: Log = Arc::default();
-        let log2 = log.clone();
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let log = log2.clone();
-                tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let mut chunk = [0u8; 4096];
-                    let head_end = loop {
-                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break p + 4;
-                        }
-                        match sock.read(&mut chunk).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                        }
-                    };
-                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-                    let len = head
-                        .lines()
-                        .find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
-                            k.eq_ignore_ascii_case("content-length")
-                                .then(|| v.trim().parse::<usize>().ok())?
-                        })
-                        .unwrap_or(0);
-                    while buf.len() < head_end + len {
-                        match sock.read(&mut chunk).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                        }
-                    }
-                    let path = head
-                        .split_whitespace()
-                        .nth(1)
-                        .unwrap_or_default()
-                        .to_owned();
-                    let body = String::from_utf8_lossy(&buf[head_end..head_end + len]).to_string();
-                    let (status, json) = answer(&path, &body);
-                    log.lock().unwrap().push((path, body));
-                    let resp = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
-                        json.len()
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
-        (
-            ServerUrl::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
-            log,
-        )
-    }
-
-    fn answer(path: &str, body: &str) -> (u16, String) {
-        let fail = (400, r#"{"success":false,"error":"boom"}"#.to_owned());
-        if path.contains("chat.sendMessage") {
-            let v: serde_json::Value = serde_json::from_str(body).unwrap();
-            let m = &v["message"];
-            if m["_id"] == "bad" {
-                return fail;
-            }
-            let msg = serde_json::json!({"_id": m["_id"], "rid": m["rid"], "msg": m["msg"]});
-            return (
-                200,
-                serde_json::json!({"success": true, "message": msg}).to_string(),
-            );
-        }
-        if path.contains("chat.syncMessages") {
-            return (
-                200,
-                r#"{"success":true,"result":{"updated":[],"deleted":[{"_id":"gone"}]}}"#.to_owned(),
-            );
-        }
-        fail
-    }
-
-    fn queued(id: &str, rid: &str, ms: i64, check_deleted: bool) -> QueuedSend {
-        QueuedSend {
-            message: RcMessage {
-                id: id.into(),
-                rid: rid.into(),
-                msg: format!("text {id}"),
-                ts: RcDate::from_millis(ms),
-                ..Default::default()
-            },
-            enc: None,
-            check_deleted,
-        }
-    }
-
-    /// Closing the cache (suspension by the policy) aborts the send of
-    /// queued messages: no further queued message is posted.
-    #[test]
-    fn close_aborts_the_queued_send() {
-        let mut s = thread_server();
-        let (_task, handle) = Task::<Message>::future(std::future::pending()).abortable();
-        s.cache.send_task = Some(handle.clone());
-        close(&mut s);
-        assert!(handle.is_aborted());
-        assert!(s.cache.send_task.is_none());
-    }
-
-    fn thread_server() -> ServerState {
-        let entry = rustket_core::config::ServerEntry {
-            id: rustket_core::ServerId("s-cache-threads".into()),
-            url: "http://localhost:3000".into(),
-            ..Default::default()
-        };
-        let mut s = ServerState::from_entry(&entry, &Default::default()).unwrap();
-        s.workspace
-            .set_thread_config(rustket_core::config::ThreadsMode::UnreadKept, [("a", "k")]);
-        s
-    }
-
-    fn go_live(s: &mut ServerState) {
-        s.workspace.apply_initial(rustket_core::sync::InitialData {
-            me: rocketchat::models::User {
-                id: "me".into(),
-                username: Some("me".into()),
-                ..Default::default()
-            },
-            subscriptions: vec![rocketchat::models::Subscription {
-                id: "sub-a".into(),
-                rid: "a".into(),
-                name: "a".into(),
-                open: true,
-                lr: RcDate::from_millis(10),
-                ..Default::default()
-            }],
-            next_since: RcDate::from_millis(1),
-            ..Default::default()
-        });
-    }
-
-    fn thread_parent(id: &str, tcount: u64) -> RcMessage {
-        RcMessage {
-            id: id.into(),
-            rid: "a".into(),
-            ts: RcDate::from_millis(1),
-            tlm: RcDate::from_millis(10),
-            tcount: Some(tcount),
-            replies: Some(vec!["me".into()]),
-            updated_at: RcDate::from_millis(tcount as i64),
-            ..Default::default()
-        }
-    }
-
-    fn collect(
-        s: &mut ServerState,
-        full: bool,
-        at: Instant,
-    ) -> Option<rustket_core::cache::CachedThreads> {
-        let mut batch = Batch::default();
-        collect_threads(s, full, at, &mut batch);
-        batch.threads
-    }
-
-    /// A signed-in server with unencrypted room `a`, its outbox restored.
-    fn room_a_server() -> ServerState {
-        let mut s = thread_server();
-        s.workspace.apply_initial(rustket_core::sync::InitialData {
-            me: rocketchat::models::User {
-                id: "me".into(),
-                username: Some("me".into()),
-                ..Default::default()
-            },
-            subscriptions: vec![rocketchat::models::Subscription {
-                id: "sub-a".into(),
-                rid: "a".into(),
-                name: "a".into(),
-                open: true,
-                ..Default::default()
-            }],
-            rooms: vec![rocketchat::models::Room {
-                id: "a".into(),
-                name: Some("a".into()),
-                ..Default::default()
-            }],
-            next_since: RcDate::from_millis(1),
-            ..Default::default()
-        });
-        s.cache.outbox_restored = true;
-        s
-    }
-
-    /// The service copies are written when they change, in the batch of
-    /// the room rows that changed them, and with every full write; a row
-    /// that changes without changing them (the room turned unreadable)
-    /// leaves the stored copies alone.
-    #[test]
-    fn service_copies_go_out_with_the_rows_that_changed_them() {
-        use rocketchat::models::{RoomType, ServiceFields, Subscription, UserRef};
-        use rustket_core::workspace::Change;
-        let me = UserRef {
-            id: "me".into(),
-            username: Some("me".into()),
-            name: None,
-        };
-        let mut user = rocketchat::models::User {
-            id: "me".into(),
-            username: Some("me".into()),
-            ..Default::default()
-        };
-        user.settings = serde_json::from_value(serde_json::json!({
-            "preferences": { "dontAskAgainList": [
-                { "action": "rustket-service-room:svc", "label": "Rustket sync" },
-            ] },
-        }))
-        .unwrap();
-        let fields = ServiceFields::new("me");
-        let svc = |readable: bool| {
-            let cf = readable.then(|| fields.to_custom_fields());
-            let mut sub = Subscription {
-                id: "sub-svc".into(),
-                rid: "svc".into(),
-                name: "rustket-sync-me".into(),
-                t: RoomType::Private,
-                u: me.clone(),
-                roles: Some(vec!["owner".into()]),
-                custom_fields: cf.clone(),
-                ..Default::default()
-            };
-            sub.bounded.custom_fields_dropped = !readable;
-            let mut room = rocketchat::models::Room {
-                id: "svc".into(),
-                t: RoomType::Private,
-                u: Some(me.clone()),
-                users_count: Some(1),
-                custom_fields: cf,
-                ..Default::default()
-            };
-            room.bounded.custom_fields_dropped = !readable;
-            (sub, room)
-        };
-        let mut ws = Workspace::new();
-        ws.apply_me(user);
-        ws.take_changes();
-        let (sub, room) = svc(true);
-        ws.apply_subscription(Change::Inserted, sub);
-        ws.apply_room(Change::Inserted, room);
-        let mut batch = Batch::default();
-        collect_documents(&ws, false, &mut batch);
-        assert_eq!(
-            batch.service_copies,
-            Some(vec![("svc".into(), fields.clone())])
-        );
-        assert!(
-            batch
-                .rooms
-                .iter()
-                .any(|(rid, s, _)| rid == "svc" && s.is_some())
-        );
-        ws.take_changes();
-        let (sub, room) = svc(false);
-        ws.apply_subscription(Change::Updated, sub);
-        ws.apply_room(Change::Updated, room);
-        assert!(ws.service_data_unreadable());
-        let mut batch = Batch::default();
-        collect_documents(&ws, false, &mut batch);
-        assert!(batch.rooms.iter().any(|(rid, _, _)| rid == "svc"));
-        assert_eq!(batch.service_copies, None);
-        let mut batch = Batch::default();
-        collect_documents(&ws, true, &mut batch);
-        assert!(batch.full.is_some());
-        assert_eq!(batch.service_copies.map(|c| c.len()), Some(1));
-    }
-
-    #[test]
-    fn poll_reactions_survive_a_restart_with_the_outbox() {
-        use crate::room::composer::{poll_reactions_restore, poll_reactions_take};
-        let mut s = room_a_server();
-        let m = s.workspace.new_local_message("a", "poll", None, false);
-        let id = m.id.clone();
-        s.workspace.add_pending(m);
-        poll_reactions_restore(&s.id, &id, &[":one:".into(), ":two:".into()]);
-        let mut batch = Batch::default();
-        collect_outbox(&mut s, &mut batch);
-        let entries = batch.outbox.expect("written");
-        assert_eq!(entries[0].reactions, [":one:", ":two:"]);
-        // The process ends: the in-memory registry is gone.
-        assert!(poll_reactions_take(&s.id, &id).is_some());
-        let mut s2 = thread_server();
-        let mut stored = entries;
-        // Only option reactions come back from the file.
-        stored[0].reactions.push(":skull:".into());
-        restore_outbox(&mut s2, stored);
-        assert_eq!(
-            poll_reactions_take(&s2.id, &id),
-            Some(vec![":one:", ":two:"])
-        );
-    }
-
-    #[test]
-    fn scheduled_messages_are_persisted_restored_and_queued_when_due() {
-        use rustket_core::scheduled::MISSED_GRACE_MS;
-        let mut s = room_a_server();
-        let m = s
-            .workspace
-            .new_local_message("a", "later text", None, false);
-        let id = m.id.clone();
-        s.workspace.schedule_message(m, 5_000);
-        let mut batch = Batch::default();
-        collect_outbox(&mut s, &mut batch);
-        let entries = batch.outbox.expect("written");
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].send_at, Some(5_000));
-        assert!(!entries[0].queued);
-        // Unchanged: not written again; an edited text is.
-        let mut batch = Batch::default();
-        collect_outbox(&mut s, &mut batch);
-        assert!(batch.outbox.is_none());
-        s.workspace.set_scheduled_text(&id, "edited");
-        let mut batch = Batch::default();
-        collect_outbox(&mut s, &mut batch);
-        assert_eq!(batch.outbox.unwrap()[0].message.msg, "edited");
-        // A restart puts it back in the queue, not in the timeline.
-        let mut s2 = thread_server();
-        restore_outbox(&mut s2, entries);
-        assert_eq!(s2.workspace.scheduled().len(), 1);
-        assert_eq!(s2.workspace.outbox_items().count(), 0);
-        assert!(!s2.cache.is_queued(&id));
-        // Not connected: within the grace time it waits, later it is missed.
-        assert!(tick_scheduled(&mut s2, 5_000).is_empty());
-        assert_eq!(s2.workspace.scheduled().len(), 1);
-        assert_eq!(
-            tick_scheduled(&mut s2, 5_001 + MISSED_GRACE_MS),
-            Vec::<String>::new(),
-            "signed out: nothing happens"
-        );
-        // Sent now: a queued outbox entry, waiting for the connection.
-        let e = s2.workspace.take_scheduled_now(&id, 9_000).unwrap();
-        enqueue_scheduled(&mut s2, e.message);
-        assert!(s2.cache.is_queued(&id));
-        assert!(s2.workspace.scheduled().is_empty());
-        let item = s2.workspace.outbox_items().next().unwrap();
-        assert!(matches!(item.state, DeliveryState::Failed { .. }));
-        // Queued, it stays known as a scheduled one across a restart (its
-        // final failure goes back to the scheduled ones).
-        s2.cache.outbox_restored = true;
-        let mut batch = Batch::default();
-        collect_outbox(&mut s2, &mut batch);
-        let entries = batch.outbox.expect("written");
-        assert!(entries[0].queued && entries[0].scheduled && entries[0].send_at.is_none());
-        let mut s3 = thread_server();
-        restore_outbox(&mut s3, entries);
-        assert!(s3.cache.is_queued(&id) && s3.cache.scheduled.contains(&id));
-    }
-
-    #[test]
-    fn thread_data_is_written_live_and_throttled() {
-        let mut s = thread_server();
-        let t0 = Instant::now();
-        let min = |m: u64| t0 + Duration::from_secs(m * 60);
-        assert!(collect(&mut s, true, t0).is_none(), "not live yet");
-        go_live(&mut s);
-        assert!(collect(&mut s, false, t0).is_some(), "first live pass");
-        assert!(collect(&mut s, false, min(5)).is_none(), "nothing changed");
-        s.workspace
-            .apply_thread_parents(vec![thread_parent("k", 1)]);
-        let at = min(5);
-        assert_eq!(collect(&mut s, false, at).unwrap().parents.len(), 1);
-        s.workspace
-            .apply_thread_parents(vec![thread_parent("k", 2)]);
-        assert!(collect(&mut s, false, at).is_none(), "throttled");
-        assert!(collect(&mut s, true, at).is_some(), "a full write");
-        // A change marked after this pass took the pending changes (the
-        // thread config is applied after the cache pass) is still seen.
-        s.workspace.take_changes();
-        s.workspace.set_thread_config(
-            rustket_core::config::ThreadsMode::UnreadKept,
-            [("a", "k"), ("a", "k2")],
-        );
-        s.workspace.take_changes();
-        assert!(collect(&mut s, false, min(7)).is_some());
-        assert!(collect(&mut s, false, min(9)).is_none());
-    }
-
-    #[test]
-    fn writing_all_again_rewrites_later_in_full() {
-        let mut s = thread_server();
-        go_live(&mut s);
-        s.cache.later_keys.insert("gone".into(), 1);
-        s.cache.captured.insert(TimelineKey::room("a"), ((1, 1), 1));
-        s.cache.write_all_again();
-        assert!(s.cache.needs_full && s.cache.captured.is_empty());
-        let l = later_write(&s.workspace, &mut s.cache.later_keys, false);
-        assert!(!l.delta, "a full Later write, not a delta");
-        assert!(l.removed.is_empty());
-    }
-
-    #[test]
-    fn quitting_writes_the_thread_data_once_live() {
-        let mut s = thread_server();
-        assert!(quit_batch(&s).threads.is_none());
-        go_live(&mut s);
-        s.workspace
-            .apply_thread_parents(vec![thread_parent("k", 1)]);
-        let b = quit_batch(&s);
-        let t = b.threads.unwrap();
-        assert_eq!(t.parents.len(), 1);
-        assert!(b.interrupted_uploads.is_none());
-    }
-
-    /// Quitting records the running uploads (reported at the next start as
-    /// cut by the quit); a suspension does not: the app names them at once.
-    #[test]
-    fn a_suspension_does_not_record_running_uploads() {
-        let entry = rustket_core::config::ServerEntry {
-            id: rustket_core::ServerId("s-cache-suspend-uploads".into()),
-            url: "http://localhost:3000".into(),
-            ..Default::default()
-        };
-        let s = ServerState::from_entry(&entry, &Default::default()).unwrap();
-        let handle = crate::room::upload::register_pending(s.id.as_str(), "report.pdf");
-        assert_eq!(
-            quit_batch(&s).interrupted_uploads,
-            Some(vec!["report.pdf".to_owned()])
-        );
-        assert!(suspend_batch(&s).interrupted_uploads.is_none());
-        crate::room::upload::cancel_server(s.id.as_str());
-        assert!(handle.is_aborted());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn queued_messages_go_out_in_order_one_at_a_time() {
-        let (server, log) = stub(answer).await;
-        let tls = crate::session::tls_for(&[]).unwrap();
-        let rest = RestClient::new(server, &tls).unwrap();
-        let items = vec![
-            queued("a", "R1", 1_000, false),
-            queued("bad", "R1", 2_000, false),
-            queued("c", "R1", 3_000, false),
-            queued("d", "R2", 4_000, false),
-            queued("gone", "R3", 5_000_000, true),
-        ];
-        let results: Vec<Sent> = send_in_order(rest, items).collect().await;
-        let got: Vec<(&str, &str)> = results
-            .iter()
-            .map(|r| {
-                let o = match &r.outcome {
-                    Outcome::Sent(_) => "sent",
-                    Outcome::Deleted => "deleted",
-                    Outcome::Failed(_) => "failed",
-                    Outcome::Skipped(_) => "skipped",
-                };
-                (r.id.as_str(), o)
-            })
-            .collect();
-        assert_eq!(
-            got,
-            vec![
-                ("a", "sent"),
-                ("bad", "failed"),
-                ("c", "skipped"),
-                ("d", "sent"),
-                ("gone", "deleted"),
-            ]
-        );
-        let calls: Vec<String> = log
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(path, body)| {
-                let endpoint = path.split('?').next().unwrap_or_default().to_owned();
-                match serde_json::from_str::<serde_json::Value>(body) {
-                    Ok(v) if v["message"]["_id"].is_string() => {
-                        format!("{endpoint} {}", v["message"]["_id"].as_str().unwrap())
-                    }
-                    _ => endpoint,
-                }
-            })
-            .collect();
-        assert_eq!(
-            calls,
-            vec![
-                "/api/v1/chat.sendMessage a",
-                "/api/v1/chat.sendMessage bad",
-                // A failed send checks whether the message exists.
-                "/api/v1/chat.getMessage",
-                "/api/v1/chat.sendMessage d",
-                // Possibly delivered before quitting: looked up, then the
-                // deletions; never sent again.
-                "/api/v1/chat.getMessage",
-                "/api/v1/chat.syncMessages",
-            ]
-        );
-    }
-}
+mod tests;

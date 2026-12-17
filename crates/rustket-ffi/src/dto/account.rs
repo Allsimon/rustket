@@ -390,6 +390,21 @@ pub struct AccountSnapshot {
     /// What the signed-in user may start or browse; all false while signed
     /// out and until the server's permissions are loaded.
     pub abilities: Abilities,
+    /// The account shows data saved on this device because the server's
+    /// first load of this sign-in has not arrived: the room list (not
+    /// `loaded`), the own user (status offline), settings and permissions
+    /// as they were saved. `None` once that load is applied, and whenever
+    /// nothing saved is shown (signed out, no saved data).
+    #[uniffi(default)]
+    pub saved_data: Option<SavedData>,
+}
+
+/// What [`AccountSnapshot::saved_data`] shows.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SavedData {
+    /// When the shown data was last written (Unix ms); `None` when the
+    /// saved data does not say.
+    pub at_ms: Option<i64>,
 }
 
 /// What the signed-in user may do, from the server's permissions and the

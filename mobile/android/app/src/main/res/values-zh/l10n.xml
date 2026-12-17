@@ -40,6 +40,8 @@
     <string name="app_weekday_5">星期六</string>
     <string name="app_weekday_6">星期日</string>
     <string name="app_yesterday">昨天</string>
+    <string name="cache_updating">正在连接，显示已保存的数据…</string>
+    <string name="cache_updating_from">正在连接，显示 %1$s 保存的数据…</string>
     <string name="connection_connecting">正在连接…</string>
     <string name="connection_failed">无法连接：%1$s</string>
     <string name="connection_offline">离线</string>
@@ -149,6 +151,8 @@
     <string name="mobile_audio_playing">正在播放</string>
     <string name="mobile_audio_position">播放位置</string>
     <string name="mobile_audio_time">%2$s / %1$s</string>
+    <string name="mobile_cache_saved">显示已保存的数据</string>
+    <string name="mobile_cache_saved_from">显示 %1$s 保存的数据</string>
     <string name="mobile_card_local_time">当地时间 %1$s</string>
     <string name="mobile_card_message">发消息</string>
     <string name="mobile_card_unknown_user">此用户不存在或已被停用。</string>

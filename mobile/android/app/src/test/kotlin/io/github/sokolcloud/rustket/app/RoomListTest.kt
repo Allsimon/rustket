@@ -18,9 +18,11 @@ import io.github.sokolcloud.rustket.ffi.RoomPreview
 import io.github.sokolcloud.rustket.ffi.RoomRow
 import io.github.sokolcloud.rustket.ffi.RoomSection
 import io.github.sokolcloud.rustket.ffi.RoomSort
+import io.github.sokolcloud.rustket.ffi.SavedData
 import io.github.sokolcloud.rustket.ffi.SectionKind
 import io.github.sokolcloud.rustket.ffi.SyncStatus
 import io.github.sokolcloud.rustket.ffi.TextLabel
+import io.github.sokolcloud.rustket.ffi.TextValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -279,7 +281,11 @@ class RoomListTest {
         connection: Connection = Connection.Online,
         sync: SyncStatus = SyncStatus.Idle,
         user: String? = "u1",
-    ) = AccountSnapshot(1u, "s1", phase, connection, sync, user?.let { Me(it, null, null, PresenceStatus.ONLINE, null) }, null, Abilities(false, false, false, false, false))
+        saved: SavedData? = null,
+    ) = AccountSnapshot(
+        1u, "s1", phase, connection, sync, user?.let { Me(it, null, null, PresenceStatus.ONLINE, null) }, null,
+        Abilities(false, false, false, false, false), saved,
+    )
 
     @Test
     fun aWaitingLinkKeepsWaitingUntilItsRoomCanBeDecided() = runBlocking<Unit> {
@@ -312,6 +318,80 @@ class RoomListTest {
         // The reason only from the second attempt on.
         val first = ListRules.strip(state(connection = Connection.Reconnecting(1u, 1_000u, ErrorInfo(ErrorKind.Network, null))), 0)
         assertEquals("connection.reconnecting", first.single().text.key)
+    }
+
+    // The offline cache's strip (docs/mobile.md, "Offline cache").
+
+    private val at = SavedLine("11:04")
+    private val noTime = SavedLine(null)
+
+    private fun keys(lines: List<StatusLine>) = lines.map { it.text.key }
+
+    @Test
+    fun savedDataWhileConnectingIsOneLineWithoutRetry() {
+        val connecting = ListRules.strip(state(connection = Connection.Connecting), 0, at).single()
+        assertEquals("cache.updating_from", connecting.text.key)
+        assertEquals(TextValue.Text("11:04"), connecting.text.args.single { it.name == "time" }.value)
+        assertFalse(connecting.retry)
+        assertNull(connecting.detail)
+        assertEquals(listOf("cache.updating"), keys(ListRules.strip(state(connection = Connection.Connecting), 0, noTime)))
+        // Online with the first load running (the facade's saved_data is still set).
+        assertEquals(listOf("cache.updating_from"), keys(ListRules.strip(state(), 0, at)))
+        // A failed sync's line stays.
+        val retrying = state(sync = SyncStatus.Retrying(2u, 3_000u, ErrorInfo(ErrorKind.Timeout, null)))
+        assertEquals(listOf("cache.updating_from", "connection.sync_failed"), keys(ListRules.strip(retrying, 0, at)))
+        ListRules.strip(state(connection = Connection.Connecting), 0, at).forEach { assertResolvable(it.text) }
+        ListRules.strip(state(connection = Connection.Connecting), 0, noTime).forEach { assertResolvable(it.text) }
+    }
+
+    @Test
+    fun savedDataWhileTheAccountCannotConnectGoesUnderTheConnectionsLine() {
+        val reconnecting = ListRules.strip(state(connection = Connection.Reconnecting(3u, 5_000u, ErrorInfo(ErrorKind.Network, null))), 1_000, at)
+        assertEquals(listOf("connection.reconnecting_reason", "mobile.cache.saved_from"), keys(reconnecting))
+        assertTrue("the connection's retry stays", reconnecting[0].retry)
+        assertEquals("mobile.connection.next_attempt", reconnecting[0].detail?.key)
+        assertFalse(reconnecting[1].retry)
+        assertEquals(TextValue.Text("11:04"), reconnecting[1].text.args.single { it.name == "time" }.value)
+        assertEquals(listOf("connection.offline", "mobile.cache.saved_from"), keys(ListRules.strip(state(connection = Connection.Offline), 0, at)))
+        val failed = ListRules.strip(state(connection = Connection.Failed(ErrorInfo(ErrorKind.Tls, "x"))), 0, noTime)
+        assertEquals(listOf("connection.failed", "mobile.cache.saved"), keys(failed))
+        val suspended = state(phase = AccountPhase.Suspended, connection = Connection.Offline)
+        assertEquals(listOf("mobile.connection.suspended", "mobile.cache.saved_from"), keys(ListRules.strip(suspended, 0, at)))
+        // Suspended while the facade still says connecting: the suspension's line, not "while connecting".
+        val suspendedConnecting = state(phase = AccountPhase.Suspended, connection = Connection.Connecting)
+        assertEquals(listOf("mobile.connection.suspended", "mobile.cache.saved"), keys(ListRules.strip(suspendedConnecting, 0, noTime)))
+        (ListRules.strip(state(connection = Connection.Offline), 0, at) + failed).forEach { assertResolvable(it.text) }
+    }
+
+    @Test
+    fun withoutSavedDataTheStripIsAsBefore() {
+        assertEquals(emptyList<String>(), keys(ListRules.strip(state(), 0, null)))
+        assertEquals(listOf("connection.connecting"), keys(ListRules.strip(state(connection = Connection.Connecting), 0, null)))
+        assertEquals(listOf("connection.offline"), keys(ListRules.strip(state(connection = Connection.Offline), 0, null)))
+    }
+
+    @Test
+    fun theRoomScreensStripShowsOnlyWithASavedLine() {
+        // Not online and nothing saved: the room screen has no strip, the list has its line.
+        assertEquals(emptyList<String>(), keys(ListRules.strip(state(connection = Connection.Offline), 0, null, onlySaved = true)))
+        val retrying = state(sync = SyncStatus.Retrying(2u, 3_000u, ErrorInfo(ErrorKind.Timeout, null)))
+        assertEquals(emptyList<String>(), keys(ListRules.strip(retrying, 0, null, onlySaved = true)))
+        // A saved line: the whole strip, the connection's line and retry included.
+        val offline = ListRules.strip(state(connection = Connection.Failed(ErrorInfo(ErrorKind.Network, null))), 0, noTime, onlySaved = true)
+        assertEquals(listOf("connection.failed", "mobile.cache.saved"), keys(offline))
+        assertTrue(offline[0].retry)
+        assertEquals(listOf("cache.updating"), keys(ListRules.strip(state(connection = Connection.Connecting), 0, noTime, onlySaved = true)))
+    }
+
+    @Test
+    fun savedDataWhileOnlineWaitsAsAConnectionDoes() {
+        // A cold start with a network replaces the saved data within a moment: no flash.
+        assertEquals(ListRules.QUIET_STRIP_MS, ListRules.stripDelayMs(state(), at))
+        assertEquals(ListRules.QUIET_STRIP_MS, ListRules.stripDelayMs(state(connection = Connection.Connecting), at))
+        assertEquals(0L, ListRules.stripDelayMs(state(connection = Connection.Offline), at))
+        assertEquals(0L, ListRules.stripDelayMs(state(connection = Connection.Failed(ErrorInfo(ErrorKind.Tls, "x"))), noTime))
+        assertEquals(0L, ListRules.stripDelayMs(state(sync = SyncStatus.Retrying(1u, 3_000u, ErrorInfo(ErrorKind.Timeout, null))), at))
+        assertEquals(0L, ListRules.stripDelayMs(state()))
     }
 
     @Test

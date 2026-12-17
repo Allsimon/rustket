@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 
 use super::actor::{Actor, Cmd, Done, Reply};
 use super::browser::{self, BrowserLogin, LinkLogin};
+use super::cache::{CacheDone, OfflineShared};
 use super::{Account, AccountShared};
 use super::{session, signout};
 use crate::dto::account::{
@@ -578,11 +579,17 @@ pub(super) async fn revoke(client: &RestClient, failed: &str) {
 
 /// The actor ends (also by a panic: this runs while unwinding, so it must
 /// not panic): results still queued are dropped, a successful login among
-/// them revoked. Closes `done_rx` first, so that a task finishing later fails
-/// to send and revokes its login itself; a task on the global runtime then
+/// them revoked, an open of the offline cache handed to
+/// [`OfflineShared::stale`]. Closes `done_rx` first, so that a task finishing
+/// later fails to send and revokes its login (or hands over its open)
+/// itself; a task on the global runtime then
 /// receives until every send admitted before the close is in. Without the
 /// runtime nothing is revoked.
-pub(super) fn revoke_queued(mut done_rx: mpsc::UnboundedReceiver<Done>) {
+pub(super) fn revoke_queued(
+    mut done_rx: mpsc::UnboundedReceiver<Done>,
+    offline: Arc<OfflineShared>,
+    sid: ServerId,
+) {
     done_rx.close();
     let Ok(rt) = runtime::runtime() else {
         return;
@@ -596,6 +603,10 @@ pub(super) fn revoke_queued(mut done_rx: mpsc::UnboundedReceiver<Done>) {
                     revoke(&client, "revoking the login of an ended account failed").await;
                 }
                 Done::Browser(d) => browser::revoke_unused(d).await,
+                // Nobody installs it: deleted again when it was purged.
+                Done::Cache(CacheDone::Opened { dir, result, .. }) => {
+                    offline.stale(&dir, *result, &sid);
+                }
                 _ => {}
             }
         }
@@ -867,10 +878,12 @@ pub(super) fn logged_in(actor: &mut Actor, client: RestClient, r: LoginResult) -
         }
         _ => {}
     }
-    // The downloads of another user (or of a user not known to be this one)
-    // are not this user's to read: removed, as at a sign-out.
+    // The downloads and the saved data of another user (or of a user not
+    // known to be this one) are not this user's to read: removed, as at a
+    // sign-out. The next pass opens a fresh cache once the deletion is done.
     if !matches!(edited, Some(Ok((true, _)))) {
         drop(super::download::signed_out(actor));
+        super::cache::purge(actor);
     }
     let ended = actor.login.end_for_sign_in();
     actor.reset_workspace();

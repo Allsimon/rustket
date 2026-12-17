@@ -1,7 +1,9 @@
 package io.github.sokolcloud.rustket.app
 
+import io.github.sokolcloud.rustket.ffi.Abilities
 import io.github.sokolcloud.rustket.ffi.AccountInfo
 import io.github.sokolcloud.rustket.ffi.AccountPhase
+import io.github.sokolcloud.rustket.ffi.AccountSnapshot
 import io.github.sokolcloud.rustket.ffi.AuthRejection
 import io.github.sokolcloud.rustket.ffi.BrowserCompletion
 import io.github.sokolcloud.rustket.ffi.Connection
@@ -11,6 +13,7 @@ import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.Me
 import io.github.sokolcloud.rustket.ffi.PresenceStatus
+import io.github.sokolcloud.rustket.ffi.SavedData
 import io.github.sokolcloud.rustket.ffi.SignedOutReason
 import io.github.sokolcloud.rustket.ffi.StorageFailure
 import io.github.sokolcloud.rustket.ffi.SyncStatus
@@ -23,6 +26,9 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.ZonedDateTime
 
 /** Every error, connection, sync and login state to its sentence. */
 class TextsTest {
@@ -304,6 +310,36 @@ class TextsTest {
         assertEquals(TextValue.Count(3), t.args[1].value)
         assertEquals(TextValue.Count(4), t.args[2].value)
         assertNotEquals(TextValue.Text("m"), t.args[3].value)
+    }
+
+    private fun account(connection: Connection, saved: SavedData? = null, phase: AccountPhase = AccountPhase.SignedIn) =
+        AccountSnapshot(1u, "s1", phase, connection, SyncStatus.Idle, null, null, Abilities(false, false, false, false, false), saved)
+
+    @Test
+    fun savedDataShowsItsTimeOfDayTodayAndItsStampOnAnotherDay() {
+        val zone = ZoneId.of("Asia/Bangkok")
+        val today = LocalDate.of(2026, 12, 17)
+        val time = { ms: Long -> "time $ms" }
+        val stamp = { ms: Long -> "stamp $ms" }
+        // 2026-12-17 00:10 and 2026-12-16 23:50 in Bangkok (UTC+7): both 2026-12-16 in UTC.
+        val todayMs = ZonedDateTime.of(2026, 12, 17, 0, 10, 0, 0, zone).toInstant().toEpochMilli()
+        val lastNightMs = ZonedDateTime.of(2026, 12, 16, 23, 50, 0, 0, zone).toInstant().toEpochMilli()
+        assertEquals("time $todayMs", SavedText.label(todayMs, today, zone, time, stamp))
+        assertEquals("stamp $lastNightMs", SavedText.label(lastNightMs, today, zone, time, stamp))
+    }
+
+    @Test
+    fun theSavedLineComesFromTheAccountOrFromARoomsSavedRows() {
+        // The account's saved data, with its time when the facade gives one.
+        assertEquals(SavedLine("11:04"), SavedText.line(account(Connection.Offline, SavedData(1L)), savedRows = false, label = "11:04"))
+        assertEquals(SavedLine(null), SavedText.line(account(Connection.Connecting, SavedData(null)), savedRows = false, label = null))
+        assertEquals(SavedLine("11:04"), SavedText.line(account(Connection.Online, SavedData(1L)), savedRows = true, label = "11:04"))
+        // A room's saved rows while the account is live but not online: no time.
+        assertEquals(SavedLine(null), SavedText.line(account(Connection.Offline), savedRows = true, label = "11:04"))
+        assertEquals(SavedLine(null), SavedText.line(account(Connection.Offline, phase = AccountPhase.Suspended), savedRows = true, label = null))
+        // Online, the room's page on its way: nothing to say; nothing saved at all: nothing.
+        assertNull(SavedText.line(account(Connection.Online), savedRows = true, label = null))
+        assertNull(SavedText.line(account(Connection.Offline), savedRows = false, label = null))
     }
 
     private fun key(kind: ErrorKind) = ErrorText.of(ErrorInfo(kind, null)).key

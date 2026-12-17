@@ -1225,11 +1225,21 @@ fn shown_position(ws: &Workspace, rid: &str, tmid: &str, id: &str) -> Option<i64
 /// `Room.message_shown` on a thread handle: row `id` of the thread was on
 /// screen. Counted for the read rule only while that handle is visible and
 /// for a row it counts ([`shown_position`]): it raises the newest report and
-/// settles a fill-in. It never reaches the room's reading state.
+/// settles a fill-in. It never reaches the room's reading state. Ignored
+/// while the thread shows saved rows (`TimelineSnapshot::saved_rows`): the
+/// host reports again once the first page replaced them.
 pub(super) fn message_shown(actor: &mut Actor, handle: u64, id: &str) {
     let Some((rid, tmid)) = thread_of(actor, handle) else {
         return;
     };
+    if actor
+        .ws
+        .thread(&tmid)
+        .is_some_and(|t| t.rid() == rid && t.has_seeded())
+    {
+        tracing::trace!(server = %actor.sid, rid, tmid, handle, "thread row reported: saved rows shown");
+        return;
+    }
     if id.len() > MAX_ID_LEN {
         // Longer than any row's id: unknown, before any lookup.
         tracing::trace!(server = %actor.sid, rid, tmid, handle, "thread row reported: not a row");
@@ -1898,4 +1908,106 @@ fn also_send_default(ws: &Workspace, t: Option<&Timeline>, sent_here: bool) -> O
     let count = parent.and_then(|p| p.tcount).unwrap_or(0).max(loaded);
     let on = compose::also_send_default(ws, Some(count));
     Some(on && !(sent_here && compose::also_send_preference(ws) != "always"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use rocketchat::models::Paginated;
+    use rustket_core::cache::{CachedTimeline, TimelineKey};
+
+    use super::*;
+    use crate::account::actor::tests::{app, next_done};
+    use crate::account::cache;
+    use crate::account::cache::tests::{live_actor, message, save_timeline};
+    use crate::room::{RoomObserver, RoomShared};
+
+    struct Quiet;
+
+    impl RoomObserver for Quiet {
+        fn on_timeline(&self, _: TimelineSnapshot) -> Result<(), FfiError> {
+            Ok(())
+        }
+        fn on_closed(&self, _: crate::dto::timeline::RoomClosedReason) -> Result<(), FfiError> {
+            Ok(())
+        }
+        fn on_uploads(&self, _: Vec<crate::dto::upload::UploadRow>) -> Result<(), FfiError> {
+            Ok(())
+        }
+    }
+
+    /// Reply `id` of thread `p1` in room `r1`, at `ts` (ms).
+    fn reply(id: &str, ts: i64) -> Message {
+        let mut m = message(id);
+        m.tmid = Some("p1".into());
+        m.ts = rocketchat::RcDate::from_millis(ts);
+        m
+    }
+
+    /// While thread `p1` shows
+    /// saved replies (a live account that is not connected, so not the
+    /// offline cache), a report records nothing; once the first page
+    /// replaced them, a report counts. Seen to catch: the thread's guard
+    /// removed, or keyed on `from_cache()`.
+    #[test]
+    fn thread_reports_of_saved_rows_change_nothing() {
+        let (_rk, app, _listener) = app();
+        let mut actor = live_actor(&app, "thread-seen-saved");
+        let parent = message("p1");
+        let replies = vec![reply("p1-r1", 2_000), reply("p1-r2", 3_000)];
+        // The parent is a row of the room.
+        actor.ws.open_room("r1");
+        let cursor = actor.ws.begin_load_older("r1").unwrap();
+        actor
+            .ws
+            .finish_load_older("r1", cursor, Ok(vec![parent.clone()]));
+        save_timeline(
+            &actor,
+            CachedTimeline {
+                key: TimelineKey::thread("r1", "p1"),
+                parent: Some(parent),
+                messages: replies.clone(),
+            },
+        );
+        let shared = RoomShared::new(actor.shared.notify_handle(), Arc::new(Quiet));
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        {
+            let _rt = runtime::runtime().unwrap().enter();
+            open(&mut actor, "r1".into(), "p1".into(), 1, shared, tx);
+            assert!(
+                actor.rooms.handles.contains_key(&1),
+                "the thread did not open"
+            );
+            cache::pass(&mut actor);
+        }
+        let Done::Cache(seed) = next_done(&mut actor) else {
+            panic!("not the seed");
+        };
+        cache::done(&mut actor, seed);
+        assert!(!actor.ws.from_cache());
+        assert!(actor.ws.thread("p1").is_some_and(Timeline::has_seeded));
+        let seen = |a: &Actor| a.rooms.rooms["r1"].threads["p1"].read.seen;
+        let _rt = runtime::runtime().unwrap().enter();
+        set_visible(&mut actor, 1, true);
+        message_shown(&mut actor, 1, "p1-r2");
+        assert_eq!(seen(&actor), None, "a saved reply was recorded as seen");
+
+        // The first page replaces them.
+        actor.ws.begin_load_thread("p1").unwrap();
+        actor.ws.finish_load_thread(
+            "p1",
+            Ok(Paginated {
+                items: replies,
+                count: 2,
+                offset: 0,
+                total: 2,
+                raw_len: 2,
+                refused: 0,
+                dropped: 0,
+            }),
+        );
+        assert!(!actor.ws.thread("p1").is_some_and(Timeline::has_seeded));
+        message_shown(&mut actor, 1, "p1-r2");
+        assert_eq!(seen(&actor), Some(3_000));
+    }
 }

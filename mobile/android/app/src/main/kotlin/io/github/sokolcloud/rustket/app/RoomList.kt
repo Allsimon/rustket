@@ -342,25 +342,40 @@ object ListRules {
     /**
      * How long the strip waits before it shows [snapshot]'s lines: a suspension, a connection
      * being made and a first reconnect usually end within a second (every return from the
-     * background goes through them), so they show only once they last [QUIET_STRIP_MS]; a
+     * background goes through them), so they show only once they last [QUIET_STRIP_MS]; so does
+     * [saved] data while online (a cold start with a network replaces it within a moment). A
      * failure, a later attempt, no network and a failed sync show at once.
      */
-    fun stripDelayMs(snapshot: AccountSnapshot): Long {
+    fun stripDelayMs(snapshot: AccountSnapshot, saved: SavedLine? = null): Long {
         if (snapshot.sync is SyncStatus.Retrying) return 0
         val c = snapshot.connection
         return when {
             snapshot.phase is AccountPhase.Suspended -> QUIET_STRIP_MS
             c is Connection.Connecting -> QUIET_STRIP_MS
             c is Connection.Reconnecting && c.attempt <= 1u -> QUIET_STRIP_MS
+            c is Connection.Online && saved != null -> QUIET_STRIP_MS
             else -> 0
         }
     }
 
-    /** The strip above the list: whenever the session is not online, or a sync waits to retry. */
-    fun strip(snapshot: AccountSnapshot, elapsedMs: Long): List<StatusLine> {
+    /**
+     * The strip: whenever the session is not online, or a sync waits to retry. With [saved] data
+     * on screen ([SavedText.line]) it says so: while connecting (or online, the first load
+     * running) one line replaces the connection's, without retry; while the account cannot
+     * connect, under the connection's line. [onlySaved]: nothing without a saved line (the room
+     * screen, which has no connection strip otherwise).
+     */
+    fun strip(snapshot: AccountSnapshot, elapsedMs: Long, saved: SavedLine? = null, onlySaved: Boolean = false): List<StatusLine> {
         val lines = mutableListOf<StatusLine>()
-        if (snapshot.phase is AccountPhase.Suspended || snapshot.connection !is Connection.Online) {
-            lines += StatusText.connection(snapshot.phase, snapshot.connection, elapsedMs)
+        if (onlySaved && saved == null) return lines
+        val suspended = snapshot.phase is AccountPhase.Suspended
+        val c = snapshot.connection
+        when {
+            saved != null && !suspended && (c is Connection.Connecting || c is Connection.Online) -> lines += SavedText.updating(saved)
+            suspended || c !is Connection.Online -> {
+                lines += StatusText.connection(snapshot.phase, c, elapsedMs)
+                if (saved != null) lines += SavedText.saved(saved)
+            }
         }
         if (snapshot.sync is SyncStatus.Retrying) {
             StatusText.sync(snapshot.sync, snapshot.connection, elapsedMs)?.let { lines += it }

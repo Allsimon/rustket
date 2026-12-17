@@ -329,6 +329,18 @@ mobile.sync.idle:
   es: "Actualizado"
   th: "เป็นข้อมูลล่าสุดแล้ว"
   zh: "已是最新"
+mobile.cache.saved:
+  en: "Showing saved data"
+  ru: "Показаны сохранённые данные"
+  es: "Se muestran datos guardados"
+  th: "กำลังแสดงข้อมูลที่บันทึกไว้"
+  zh: "显示已保存的数据"
+mobile.cache.saved_from:
+  en: "Showing data saved at %{time}"
+  ru: "Показаны данные от %{time}"
+  es: "Se muestran datos guardados (%{time})"
+  th: "กำลังแสดงข้อมูลที่บันทึกไว้เมื่อ %{time}"
+  zh: "显示 %{time} 保存的数据"
 mobile.account.failed:
   en: "This workspace stopped after an error: %{error}"
   ru: "Рабочее пространство остановлено из-за ошибки: %{error}"

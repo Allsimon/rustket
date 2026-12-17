@@ -149,14 +149,14 @@ directory, i.e. `sdk.dir` or `ANDROID_HOME` and `ndkVersion`, unless it is alrea
   network reports), `AppCoreTest` (the app's core object over the REST stub: a login call's error, a
   sign-out's error, a refused link ending the pending browser login, a queued browser URL of an
   ended login, the reading rule, the server's version), `RoomListTest` (each field of a row to what
-  is drawn, folded sections, a list and its filter, the first load, the strip, links to rooms, the
-  room screen, the settings), `RoomTimeTest`, `PictureLoaderTest`, `LetterAvatarTest`, `SearchTest`,
+  is drawn, folded sections, a list and its filter, the first load, the strip and its saved line,
+  links to rooms, the room screen, the settings), `RoomTimeTest`, `PictureLoaderTest`, `LetterAvatarTest`, `SearchTest`,
   `RoomListCoreTest` (search, sign-out, rooms, drafts, the room's session and links over the stub),
   `RoomTimelineTest` (a message's text to what is drawn, grouping, days, the divider, the top,
-  the notes on what the core cut),
+  the notes on what the core cut, saved rows instead of the first page's spinner),
   `RoomReadingTest` (rows on screen and their reports, paging, staying in place, the unread bar, the
   jump), `RoomSessionTest` (the open room over a fake handle: visibility, detaching once, sending,
-  retry and discard, mark read, the jump, a new epoch, the core's draft, the uploads beside the timeline), `AttachmentsTest` (each
+  retry and discard, mark read, the jump, a new epoch, saved rows replaced by the page, the core's draft, the uploads beside the timeline), `AttachmentsTest` (each
   attachment kind to what is drawn, with missing fields, the nesting, a picture's place, sizes, the
   bounds of a row's texts, a file's address), `DownloadsTest` (one request per address for two
   askers, progress from another thread, cancel and its late progress, a failure kept until asked
@@ -1175,6 +1175,21 @@ held on the device matched (the list then appears only with that answer).
   (opened through the safe path). The accent is the brand blue, a shade darker so that it reads as text (`#1366E8`; `#ADC6FF`
   on `#002E69` in the dark scheme). A room archived while open stays
   on screen with its composer's line.
+- Saved data (`docs/mobile.md`, Offline cache): the facade shows the room list and a room's
+  recent messages from the device before the server answers; the app only shows it. The strip
+  (`ui/ConnectionStrip`, rules in `ListRules.strip` and `SavedText`) is drawn above the room list
+  and, only while it has a saved line, above a room or thread: with `AccountSnapshot.saved_data`
+  set (or a timeline's `saved_rows` while the account is not online), "Showing saved data while
+  connecting…" replaces the connecting line (also online while the first load runs, after the
+  same two-second pause as a connection being made, so that a cold start with a network does not
+  flash it), and under a reconnect, no network, a failure or a suspension "Showing saved data"
+  goes below the connection's line (the time it was saved: time of day today, else date and
+  time; none when the facade gives none). While `saved_rows` is set the room shows the saved rows
+  instead of the first page's spinner (`TimelineRules.loadingFirst`; the top line loads, then
+  fails with retry offline) and no unread bar; when it turns false in the same timeline the
+  session reports the rows on screen again (the facade ignored the reports meanwhile). Nothing
+  is sent, marked or retried because data is saved: every write stays a tap and fails as usual
+  while the server cannot be reached.
 - The logic of the screens (which screen, which sentence for an error or a state, where a link
   goes, the confirmation's accept delay, the lifecycle order) is in plain classes under `app/`,
   tested on the JVM (`app/*Test`).

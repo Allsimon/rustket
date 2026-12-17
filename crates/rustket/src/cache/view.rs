@@ -43,7 +43,7 @@ pub fn strip<'a, M: Clone + 'a>(
     if !ws.from_cache() && (connected || !room_cached) {
         return None;
     }
-    let when = saved_label(s.cache.saved_at, clock_24h);
+    let when = saved_label(s.cache.saved_at(), clock_24h);
     let updating = || match &when {
         Some(w) => t!("cache.updating_from", time = w),
         None => t!("cache.updating"),

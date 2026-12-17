@@ -20,7 +20,7 @@ use rustket_core::secrets::{SecretBackend, SecretStore as _, secret_key};
 use rustket_core::workspace::ConnectionState;
 
 use super::actor::{Actor, Cmd, Done};
-use super::{login, session};
+use super::{cache, login, session};
 use crate::dto::account::{AccountInfo, AccountPhase};
 use crate::secrets::{Secrets, SecretsBackend, SecretsStatus};
 use crate::{AppShared, FfiError};
@@ -131,12 +131,18 @@ pub(super) fn prepare(actor: &mut Actor, mode: &StartMode) {
     }
 }
 
-/// First thing in the actor task.
+/// First thing in the actor task. A saved account without a saved user
+/// deletes what its directory of saved data still holds (a deletion that
+/// failed, or that a process kill cut short); here rather than in
+/// [`prepare`], which runs under the app's locks.
 pub(super) fn start(actor: &mut Actor, mode: StartMode) {
     match mode {
         StartMode::SignedOut { .. } => {}
         StartMode::Restore if actor.phase == AccountPhase::Restoring => read_token(actor),
-        StartMode::Restore => login::reload_options(actor),
+        StartMode::Restore => {
+            cache::purge(actor);
+            login::reload_options(actor);
+        }
     }
 }
 

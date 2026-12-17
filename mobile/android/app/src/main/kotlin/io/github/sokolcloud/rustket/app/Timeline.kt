@@ -26,6 +26,16 @@ object DayRules {
     fun today(nowMs: Long, zone: ZoneId): LocalDate = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
 }
 
+object TimelineRules {
+    /**
+     * The first page is still loading and nothing is to be shown in its place (a spinner): also
+     * when a live message came meanwhile, but not while saved rows are shown (they stay on
+     * screen until the page replaces them).
+     */
+    fun loadingFirst(snapshot: TimelineSnapshot): Boolean =
+        snapshot.loadingBefore && !snapshot.firstPageLoaded && !snapshot.savedRows
+}
+
 /** What the top of the list shows (above the oldest loaded message). */
 sealed interface TopState {
     /** Older messages exist and none are loading: reaching here asks for them. */

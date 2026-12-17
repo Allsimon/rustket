@@ -184,8 +184,11 @@ pub struct Rustket {
 ///
 /// Lock order: `accounts`, then an account's actor link, then the config and
 /// the snapshot slots. Nothing takes `accounts` while holding another of them.
-/// `removing`, `purge` and `links` are leaves: nothing else is taken while one
-/// is held. The download gate of an account (`account::download`, an async
+/// `removing`, `purge`, `links` and `offline`'s busy directories
+/// (`OfflineShared::lock`) are leaves: nothing else is taken while one is
+/// held. `offline`'s is held only for its map's own short operations: nothing
+/// under it logs, awaits, calls the host or drops a foreign object (a saved
+/// state is applied without it). The download gate of an account (`account::download`, an async
 /// semaphore) is taken with none of these held and holds none of them.
 pub(crate) struct AppShared {
     pub(crate) config: ConfigStore,
@@ -221,8 +224,12 @@ pub(crate) struct AppShared {
     /// `HostDirs.cache_dir`: the downloads live in its `downloads`
     /// (`account::download`).
     pub(crate) cache_dir: PathBuf,
-    /// The start's sweep of the download directory ran (once per `Rustket`).
+    /// The start's sweeps of the download directory and of the offline
+    /// caches ran (once per `Rustket`).
     swept: AtomicBool,
+    /// The accounts' offline caches, under `HostDirs.data_dir`'s `offline`
+    /// (`account::cache`).
+    pub(crate) offline: Arc<account::cache::OfflineShared>,
 }
 
 impl Rustket {
@@ -259,6 +266,7 @@ impl Rustket {
             allow_cleartext: AtomicBool::new(false),
             cache_dir: PathBuf::from(&dirs.cache_dir),
             swept: AtomicBool::new(false),
+            offline: account::cache::OfflineShared::new(Path::new(&dirs.data_dir).join("offline")),
         });
         Ok(Arc::new(Self {
             dirs,
@@ -289,6 +297,7 @@ impl AppShared {
         account::signout::request_purge(self, None);
         if !self.swept.swap(true, Ordering::SeqCst) {
             account::download::sweep(self, since);
+            drop(account::cache::sweep(self));
         }
         accounts
     }

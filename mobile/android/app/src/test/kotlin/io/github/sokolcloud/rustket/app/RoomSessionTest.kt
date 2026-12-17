@@ -780,6 +780,54 @@ class RoomSessionTest {
     }
 
     @Test
+    fun savedRowsReplacedByThePageAreReportedAgain() = runBlocking<Unit> {
+        val s = opened()
+        s.screen(true)
+        s.viewing.await("visible") { it == 1L }
+        // Saved rows while the first page loads: reported, and the facade ignores the report.
+        room.publish(timeline(message("a", 1), message("u", 2), more = true, loading = true, saved = true))
+        s.view.await("saved rows") { it.snapshot?.savedRows == true }
+        s.layout(listOf(OnScreen("u", false)), 1u)
+        assertEquals(1, room.calls.count { it == "shown:u" })
+        // The page replaces them in the same timeline: the rows on screen are laid out and
+        // reported again.
+        room.publish(timeline(message("a", 1), message("u", 2), more = true))
+        s.viewing.await("laid out again") { it == 2L }
+        s.layout(listOf(OnScreen("u", false)), 1u)
+        assertEquals(2, room.calls.count { it == "shown:u" })
+        // From then on, once per appearance as usual.
+        s.layout(listOf(OnScreen("u", false)), 1u)
+        assertEquals(2, room.calls.count { it == "shown:u" })
+    }
+
+    @Test
+    fun aNewTimelineAfterSavedRowsReportsItsRowsOnce() = runBlocking<Unit> {
+        val s = opened()
+        s.screen(true)
+        s.viewing.await("visible") { it == 1L }
+        room.publish(timeline(message("u", 2), more = true, loading = true, saved = true))
+        s.view.await("saved rows") { it.snapshot?.savedRows == true }
+        s.layout(listOf(OnScreen("u", false)), 1u)
+        assertEquals(1, room.calls.count { it == "shown:u" })
+        // A new timeline (a reset) whose page came: it forgets by itself, no second viewing.
+        room.publish(timeline(message("u", 2), epoch = 2u))
+        s.view.await("epoch 2") { it.epoch == 2uL }
+        // A later snapshot of it: the one before has been handled in full.
+        room.publish(timeline(message("u", 2), message("v", 3), epoch = 2u))
+        s.view.await("epoch 2, two rows") { it.messages == 2 }
+        assertEquals(1L, s.viewing.value)
+        s.layout(listOf(OnScreen("u", false)), 2u)
+        s.layout(listOf(OnScreen("u", false)), 2u)
+        assertEquals(2, room.calls.count { it == "shown:u" })
+        // Saved rows that stay saved in one timeline: nothing reported again.
+        room.publish(timeline(message("u", 2), epoch = 3u, loading = true, saved = true))
+        s.view.await("epoch 3") { it.epoch == 3uL }
+        room.publish(timeline(message("u", 2), epoch = 3u, error = ErrorInfo(ErrorKind.Network, null), loaded = false, saved = true))
+        s.view.await("epoch 3 failed") { it.snapshot?.historyError != null }
+        assertEquals(1L, s.viewing.value)
+    }
+
+    @Test
     fun theFirstUnreadBelowTheRowsOnScreenIsTracked() = runBlocking<Unit> {
         val s = opened()
         s.screen(true)

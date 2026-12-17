@@ -258,6 +258,19 @@ class RoomReadingTest {
     private val unread = Indicator(0u, null, dot = false, highlighted = true, marked = true)
 
     @Test
+    fun noUnreadBarWhileTheRowsAreSaved() {
+        val channel = row("R", indicator = unread)
+        // Saved rows: nothing is read from them (docs/mobile.md, "Offline cache"), loading or failed.
+        val saved = timeline(message("o", 1), message("u", 2), more = true, loading = true, reading = RoomReading.OLDER_MESSAGES, saved = true)
+        assertNull(UnreadBarRules.bar(channel, saved, true))
+        val failed = saved.copy(loadingBefore = false, historyError = ErrorInfo(ErrorKind.Network, null))
+        assertNull(UnreadBarRules.bar(channel, failed, true, waitedLong = true))
+        assertNull(UnreadBarRules.bar(channel, failed.copy(reading = RoomReading.FIRST_UNREAD, firstUnreadId = "u"), true))
+        // The page replaced them: the bar as usual.
+        assertEquals(UnreadBar(null, canJump = true), UnreadBarRules.bar(channel, failed.copy(savedRows = false), true))
+    }
+
+    @Test
     fun theUnreadBarFollowsWhatTheRoomWaitsFor() {
         val channel = row("R", indicator = unread)
         val waiting = timeline(message("o", 1), message("u", 2), divider = "u", reading = RoomReading.FIRST_UNREAD, firstUnread = "u")
