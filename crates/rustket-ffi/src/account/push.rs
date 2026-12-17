@@ -271,7 +271,9 @@ fn drive(actor: &mut Actor) {
         return;
     }
     let Some(rest) = sendable(actor) else {
-        // No session: the server forgets the token with the login.
+        // No session now: nothing is sent (best effort; after a sign-out
+        // the server forgets the token with the login, after a suspension
+        // it keeps it).
         actor.push.stale = None;
         if actor.push.token.is_none() {
             actor.push.registered = None;
@@ -538,5 +540,77 @@ impl Account {
     #[doc(hidden)]
     pub fn set_push_retry_delay_for_tests(&self, delay: Duration) {
         let _ = self.send(Cmd::Push(PushCmd::TestRetryDelay(delay)));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    use rustket_core::ServerId;
+    use tokio::sync::oneshot;
+
+    use super::{PushCmd, handle};
+    use crate::account::AccountShared;
+    use crate::account::actor::tests::{app, bare_actor};
+    use crate::dto::push::{PushStatus, PushTokenKind};
+
+    /// Reads the account's published push status when the reply wakes it
+    /// (a oneshot's send wakes its receiver on the sending thread).
+    struct SeenAtReply {
+        shared: Arc<AccountShared>,
+        seen: Mutex<Option<PushStatus>>,
+    }
+
+    impl Wake for SeenAtReply {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            let status = self.shared.state.get().map(|s| s.push.status);
+            *self.seen.lock().unwrap() = status;
+        }
+    }
+
+    /// The token command's reply goes only once the state that shows the
+    /// token is published. Seen red with the handler's own publish removed,
+    /// and with the reply sent before the token is read.
+    #[test]
+    fn the_reply_follows_the_published_state() {
+        let (rk, app, _listener) = app();
+        let (mut actor, _cmd) = bare_actor(&app, ServerId("s1".into()), "http://127.0.0.1:1");
+        actor.publish_state();
+        futures::executor::block_on(rk.set_push_token(
+            PushTokenKind::Fcm,
+            "tok-a".to_owned(),
+            "app".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(
+            actor.shared.state.get().map(|s| s.push.status),
+            Some(PushStatus::NoToken)
+        );
+        let see = Arc::new(SeenAtReply {
+            shared: actor.shared.clone(),
+            seen: Mutex::new(None),
+        });
+        let waker = Waker::from(see.clone());
+        let (tx, mut rx) = oneshot::channel();
+        assert!(
+            Pin::new(&mut rx)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        handle(&mut actor, PushCmd::TokenChanged(Some(tx)));
+        assert!(matches!(
+            Pin::new(&mut rx).poll(&mut Context::from_waker(&waker)),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(*see.seen.lock().unwrap(), Some(PushStatus::Waiting));
     }
 }

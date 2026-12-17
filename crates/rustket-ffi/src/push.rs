@@ -120,7 +120,8 @@ impl Rustket {
     /// nothing, for an empty value or app name, a value longer than 4096
     /// bytes or an app name longer than 256. The token is stored and the
     /// accounts are told before the call first waits; it returns once every
-    /// account's state shows the token (`Waiting`, `Registered`, `ServerOff`),
+    /// account's state shows the token (`Waiting`, `Registered`, `Failed`,
+    /// `ServerOff`),
     /// never waiting for a server. A cancelled call stops only that wait.
     pub async fn set_push_token(
         &self,
@@ -162,8 +163,9 @@ impl Rustket {
     /// configured servers as `accounts()` does). `None` when the data is not
     /// a push of ours to show: more than 8 KiB in all; an `ejson` that is
     /// not a JSON object or whose `host` is no server address; a `host` that
-    /// no signed-in account here has (a signed-out account gets none), or
-    /// that two share when the push names no user (`userId`; an empty one
+    /// no account with a user here has (a signed-out account, whose config
+    /// entry has no user, gets none; one waiting for a new sign-in after its
+    /// stored token was missing keeps its user and does), or that two share when the push names no user (`userId`; an empty one
     /// counts as absent); a `userId` that the account's user is not; a map
     /// without `ejson` that has neither a title nor a text. The note is
     /// untrusted input even when it names an account: whoever holds the

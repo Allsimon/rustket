@@ -266,14 +266,22 @@ fn a_session_start_registers_again_after_an_hour() {
 /// A token that changes while a registration is in flight is registered
 /// after it, once; the state ends `Registered` for the new token, and the
 /// replaced one, which the answer put on the server, is removed. Seen red
-/// with `drive` not called after a registration's answer, and (the removal)
-/// with the stale token left out of `drive`.
+/// with `drive` not called after a registration's answer, (the removal)
+/// with the stale token left out of `drive`, and (the new token's
+/// registration waiting for the removal's answer) with no `return` after the
+/// stale removal in `drive`.
 #[test]
 fn a_token_changed_in_flight_is_registered_after_it() {
     let gate = Gate::new();
+    let removal = Gate::new();
     let Some(s) = setup("push-in-flight", true, |_| {}) else {
         return;
     };
+    s.mock.route(
+        "DELETE",
+        TOKEN_PATH,
+        Reply::json(200, json!({"success": true})).held(&removal),
+    );
     s.answer_next(registered_reply("tok-a").held(&gate));
     s.set("tok-a");
     s.wait_posts(1);
@@ -281,6 +289,10 @@ fn a_token_changed_in_flight_is_registered_after_it() {
     quiet();
     assert_eq!(s.posted().len(), 1, "two registrations in flight");
     gate.open();
+    wait_until("the removal", || !s.deleted().is_empty());
+    quiet();
+    assert_eq!(s.posted().len(), 1, "a registration beside the removal");
+    removal.open();
     s.wait_posts(2);
     s.wait_status(PushStatus::Registered);
     quiet();
@@ -785,25 +797,49 @@ fn no_registration_over_cleartext_the_host_switched_off() {
     assert_eq!(account.state().push.status, PushStatus::Waiting);
 }
 
-/// Once `set_push_token` or `clear_push_token` returns, `state()` shows it.
-/// Seen red with the calls not waiting for the actors' replies (the reply
-/// sent before the handler's own publish stayed green: the batch publishes
-/// right after it).
+/// Commands queued before a token call: an actor busy with them answers the
+/// call only after all of them, so a call that does not wait for it returns
+/// before its state changed.
+const BACKLOG: usize = 20_000;
+
+/// Once `set_push_token` or `clear_push_token` returns, every account's
+/// `state()` shows it, also when an actor has a backlog to work through
+/// first (so a call that does not wait fails every time). Two accounts,
+/// one signed in, one signed out. Seen red with `published` waiting for
+/// nothing, with only `set` or only `clear` not waiting, and with only the
+/// first account's reply awaited. The order inside the actor (published,
+/// then the reply) is the unit test
+/// `account::push::tests::the_reply_follows_the_published_state`.
 #[test]
 fn the_state_shows_a_returned_token_call() {
     let Some(s) = setup("push-state-call", true, |_| {}) else {
         return;
     };
-    for value in ["tok-a", "tok-b"] {
+    let mock2 = MockRc::start();
+    let _answers = push_routes(&mock2);
+    let second = s.rk.add_server(probe(&s.rk, mock2.url()).unwrap()).unwrap();
+    let accounts = [s.account.clone(), second];
+    // One account at a time is held back: a call that waits only for some
+    // accounts is caught whichever it skips.
+    let backlog = |busy: usize| {
+        for _ in 0..BACKLOG {
+            accounts[busy].advance_push_clock_for_tests(Duration::ZERO);
+        }
+    };
+    let statuses = || {
+        accounts
+            .iter()
+            .map(|a| a.state().push.status)
+            .collect::<Vec<_>>()
+    };
+    for busy in 0..accounts.len() {
         s.answer_next(Reply::hang());
-        s.set(value);
-        for _ in 0..40 {
-            assert_eq!(s.status(), PushStatus::Waiting);
-        }
+        backlog(busy);
+        s.set(&format!("tok-{busy}"));
+        assert_eq!(statuses(), [PushStatus::Waiting, PushStatus::Waiting]);
+        backlog(busy);
         s.clear();
-        for _ in 0..40 {
-            assert_eq!(s.status(), PushStatus::NoToken);
-        }
+        assert_eq!(statuses(), [PushStatus::NoToken, PushStatus::NoToken]);
     }
 }
 
@@ -845,4 +881,70 @@ fn a_signed_out_account_gets_no_push() {
     assert!(s.rk.push_note(data.clone()).is_some());
     s.logout();
     assert!(s.rk.push_note(data).is_none());
+}
+
+/// A registration of the already registered token is in flight when the
+/// host sets another token; its success leaves that token stale and its
+/// removal is in flight when the host sets the first token again: the
+/// first token is then not counted as registered (the server is deleting
+/// it) and is registered again after the removal. Seen red with the mark
+/// kept on a success for a token that changed meanwhile.
+#[test]
+fn a_token_set_again_during_its_removal_is_registered_again() {
+    let gate = Gate::new();
+    let removal = Gate::new();
+    let Some(s) = setup("push-set-again", true, |_| {}) else {
+        return;
+    };
+    s.set("tok-a");
+    s.wait_status(PushStatus::Registered);
+    s.account
+        .advance_push_clock_for_tests(Duration::from_secs(3600));
+    s.answer_next(registered_reply("tok-a").held(&gate));
+    s.suspend();
+    s.resume();
+    s.wait_posts(2);
+    s.mock.route(
+        "DELETE",
+        TOKEN_PATH,
+        Reply::json(200, json!({"success": true})).held(&removal),
+    );
+    s.set("tok-b");
+    gate.open();
+    wait_until("the removal", || !s.deleted().is_empty());
+    s.set("tok-a");
+    assert_eq!(s.status(), PushStatus::Waiting);
+    removal.open();
+    s.wait_posts(3);
+    s.wait_status(PushStatus::Registered);
+    assert_eq!(s.posted(), ["tok-a", "tok-a", "tok-a"]);
+    assert_eq!(s.deleted(), [json!({"token": "tok-a"})]);
+}
+
+/// A stale token (cleared while its registration was in flight) whose
+/// registration answers while the app is suspended is dropped: the next
+/// session does not remove it (one attempt, with the session the account
+/// has). Seen red with the stale token kept without a session.
+#[test]
+fn a_stale_token_without_a_session_is_not_removed_later() {
+    let gate = Gate::new();
+    let logs = logs();
+    let Some(s) = setup("push-stale-suspended", true, |_| {}) else {
+        return;
+    };
+    s.answer_next(registered_reply("tok-a").held(&gate));
+    s.set("tok-a");
+    s.wait_posts(1);
+    s.clear();
+    s.suspend();
+    gate.open();
+    wait_until("the registration's answer", || {
+        logs.flushed_since_start()
+            .iter()
+            .any(|l| l.contains("push token registered"))
+    });
+    s.resume();
+    quiet();
+    assert!(s.deleted().is_empty(), "removed in a later session");
+    assert_eq!(s.status(), PushStatus::NoToken);
 }

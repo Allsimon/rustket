@@ -5459,8 +5459,9 @@ code yet: the host hands in the token and the push's data map.
   changes nothing. **`Rustket.clear_push_token()`** forgets it. Both are
   async: they store the token (or clear it) and tell every account's actor
   before they first wait, then return once every account has published the
-  state that shows the call (`Waiting`, `Registered` unchanged for the same
-  token, `ServerOff`, `NoToken`), so `state()` matches a returned call.
+  state that shows the call (`Waiting`; `Registered` or `Failed` unchanged
+  for the same token; `ServerOff`; `NoToken`), so `state()` matches a
+  returned call; with two calls at once it shows the token stored last.
   Neither waits for a server; a cancelled call stops only its wait. The
   token is treated as the auth token is: never in a snapshot, an error
   text, a `Debug` output or a log line.
@@ -5498,12 +5499,16 @@ code yet: the host hands in the token and the push's data map.
   before a resumed session's first sync, or an answer that failed although
   the server took the token): when the person switches notifications off,
   the host also deletes the device token at the platform (Firebase's
-  `deleteToken`, iOS's `unregisterForRemoteNotifications`), so the
-  gateway's next send to it fails for good and the server drops the
-  record, and the host drops incoming pushes while its own switch is off.
+  `deleteToken`, iOS's `unregisterForRemoteNotifications`): through
+  Rustket's gateway, which answers a send to a token it knows to be gone
+  with 406, the server then drops the record at the next push (on other
+  routes that depends on the platform's answer); and the host drops
+  incoming pushes while its own switch is off, which is what makes the
+  switch reliable.
   A sign-out sends nothing (the server removes the login's record when the
-  revoke reaches it) and the next login registers again. Once the
-  `Rustket` is gone an actor still running sends nothing.
+  revoke reaches it) and the next login registers again. A token call
+  still queued when the `Rustket` is gone changes nothing (an answer or a
+  sync already in the actor's batch may still send one request).
   Nothing is sent while the app is suspended; the resume's session start
   registers (within the hour only when the token or the login changed).
   After a registration, once per session, `push.info` gives
@@ -5512,12 +5517,15 @@ code yet: the host hands in the token and the push's data map.
   session started; works while suspended and before the accounts are
   restored (after `start`: it reads the configured servers as `accounts()`
   does). It is the one place that decides which account a push is for: the
-  signed-in account whose server address equals the push's `host`
-  (normalised as an added server's address is; a signed-out account gets
-  no push, also when its revoke did not reach the server); with a
+  account with a user whose server address equals the push's `host`
+  (normalised as an added server's address is). A signed-out account,
+  whose config entry has no user (a sign-out, also when its revoke did not
+  reach the server, or the server's), gets no push; an account that waits
+  for a new sign-in (its stored token was missing at the start) keeps its
+  user and still does, and a host that opens it lands on its sign-in. With a
   `userId` key that is not empty the account's user must be that one (an
-  empty one counts as absent); without it the only signed-in account on
-  that server (two: `None`). `None` too for data over 8 KiB, an `ejson` that is
+  empty one counts as absent); without it the only such account on that
+  server (two: `None`). `None` too for data over 8 KiB, an `ejson` that is
   not a JSON object or whose `host` is no server address (one with
   credentials in it included), a server no account has, and a map without
   `ejson` that has neither a title nor a text. Every string is bounded where
