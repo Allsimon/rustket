@@ -16,6 +16,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -63,6 +64,7 @@ class PushCoreTest {
         for (l in logs) {
             assertFalse(l, l.contains(MARKER_TEXT) || l.contains(MARKER_TOKEN) || l.contains("r1") || l.contains("Bob"))
         }
+        assertPushLogsPlain(logs)
     }
 
     private fun core(waitMs: Long = AppCore.PUSH_START_WAIT_MS): AppCore {
@@ -223,7 +225,74 @@ class PushCoreTest {
         core.setNotifications(false)
         core.setNotifications(true)
         withTimeout(10_000) { asked.await() }
+        // Spent only when an activity shows the dialog (a process without one keeps the ask).
+        assertFalse(platform.asked)
+        core.permissionLaunched()
         assertTrue(platform.asked)
+    }
+
+    /** A started core, in the foreground, with one account signed in on the stub (no session: its WebSocket answers 404). */
+    private suspend fun signedIn(core: AppCore): Pair<String, RestStub> {
+        val s = RestStub().also { stubs += it }
+        s.route("POST", "/api/v1/login", RestStub.Reply.fixture(200, "login_success.json"))
+        s.route("POST", "/api/v1/logout", RestStub.Reply.json(200, """{"status":"success","data":{}}"""))
+        core.launch()
+        core.toForeground()
+        core.lifecycle.state.await("started") { it == StartState.Started }
+        core.probe(s.url).use { core.addServer(it) }
+        val entry = core.accounts.value.single()
+        entry.timed.await("signed out with options") { it.snapshot.phase is AccountPhase.SignedOut && it.snapshot.login?.options != null }
+        core.loginPassword(entry.serverId, "alice", "alicepass")
+        entry.timed.await("signed in") { it.snapshot.phase == AccountPhase.SignedIn }
+        return entry.serverId to s
+    }
+
+    @Test
+    fun aSignInAsksOnceAndASignOutCancelsTheAccountsNotifications() = runBlocking<Unit> {
+        platform.mayAskNow = true
+        val core = core()
+        val asks = java.util.concurrent.atomic.AtomicInteger()
+        scope.launch { core.permissionAsks.collect { asks.incrementAndGet() } }
+        val (sid, _) = signedIn(core)
+        waitUntil("asked after the sign-in") { asks.get() == 1 }
+        // The activity showed the dialog: spent.
+        core.permissionLaunched()
+        platform.shelf.tags += listOf("$sid|r1", "$sid|", "plain")
+        core.logout(sid)
+        waitUntil("the account's notifications cancelled") { "$sid|r1" in platform.shelf.cancelled && "$sid|" in platform.shelf.cancelled }
+        assertTrue("plain" in platform.shelf.tags)
+        // Signed in again: not asked again (a window in which nothing may happen).
+        val entry = core.accounts.value.single()
+        entry.timed.await("signed out") { it.snapshot.phase is AccountPhase.SignedOut }
+        core.loginPassword(sid, "alice", "alicepass")
+        entry.timed.await("signed in again") { it.snapshot.phase == AccountPhase.SignedIn }
+        Thread.sleep(300)
+        assertEquals(1, asks.get())
+    }
+
+    @Test
+    fun aTappedRoomTheListLacksEndsOnTheListAndAsksTheServerNothing() = runBlocking<Unit> {
+        val core = core()
+        val (sid, s) = signedIn(core)
+        val entry = core.accounts.value.single()
+        // The account's list, loaded, without the room. The stub has no session, so the facade
+        // never loads one: the test stands in for the load, also over a list the facade
+        // publishes meanwhile.
+        val loaded = RoomListView.EMPTY.copy(revision = 1u, loaded = true)
+        scope.launch { entry.viewFlow.collect { if (!it.loaded) entry.viewFlow.value = loaded } }
+        entry.viewFlow.await("the list loaded") { it.loaded }
+        val before = s.requests.size
+        core.openPush(PushTap.ACTION, sid, "tapped-room-id", "tapped-thread-id")
+        core.messages.await("not in your list") { list -> list.any { it.text.key == "mobile.link.room_not_found" } }
+        val nav = core.nav.value
+        assertEquals(sid, nav.selected)
+        assertNull(nav.room)
+        assertNull(nav.opening)
+        assertNull(core.roomRequest.value)
+        // A window in which no request for the room may go out.
+        Thread.sleep(300)
+        val after = s.requests.drop(before)
+        assertFalse(after.toString(), after.any { r -> listOf(r.path, r.query.orEmpty(), r.body).any { "tapped-" in it } })
     }
 
     @Test

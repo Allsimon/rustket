@@ -402,13 +402,13 @@
     <string name="mobile_push_channel_messages">Messages</string>
     <string name="mobile_push_channel_other">Other</string>
     <string name="mobile_push_not_in_build">This build of the app cannot receive notifications.</string>
-    <string name="mobile_push_official_gateway">This server sends notifications only to Rocket.Chat\'s own apps.</string>
+    <string name="mobile_push_official_gateway">This server sends notifications only to Rocket.Chat\'s official apps.</string>
     <string name="mobile_push_open_system">Open system settings</string>
-    <string name="mobile_push_state_failed">The server did not accept this device; the app tries again later</string>
+    <string name="mobile_push_state_failed">Registration failed; the app tries again later</string>
     <string name="mobile_push_state_no_token">Not receiving notifications</string>
-    <string name="mobile_push_state_registered">Receives notifications</string>
+    <string name="mobile_push_state_registered">Registered with the server</string>
     <string name="mobile_push_state_server_off">This server does not send notifications</string>
-    <string name="mobile_push_state_waiting">Waiting for the connection to the server</string>
+    <string name="mobile_push_state_waiting">Registration pending</string>
     <string name="mobile_push_switch">Show notifications of new messages</string>
     <string name="mobile_refusal_app_command">This command cannot be run in this app yet.</string>
     <string name="mobile_refusal_command_not_sent">Commands cannot be sent as a message.</string>

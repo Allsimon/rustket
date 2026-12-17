@@ -5615,7 +5615,10 @@ pieces and the emulator's debug hook):
   (`message-id-only`). Switching notifications off (or the system blocking
   them) clears the token (`clear_push_token`) and deletes it at Firebase
   (`deleteToken`); the app also drops incoming pushes while its switch is
-  off.
+  off. A clear is marked on the device until Firebase's delete succeeded,
+  and tried again at the start and at each return to the foreground while
+  marked (the facade's `DELETE push.token` is best effort, the platform's
+  delete is what makes it stick); each Firebase call is bounded (30 s).
 - **A process started for a push opens no session**: `begin_suspended()`
   before `start`; the first activity's start resumes.
 - **Showing**: a data message goes to `push_note`; a room's message is not

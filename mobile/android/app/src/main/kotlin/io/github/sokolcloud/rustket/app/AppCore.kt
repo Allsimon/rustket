@@ -415,7 +415,7 @@ class AppCore(
 
     private val pushAllowedFlow = MutableStateFlow(push.allowed())
     private val permissionAskChannel = Channel<Unit>(Channel.CONFLATED)
-    private val pushTokens = PushTokens(scope, push.configured, push::allowed, push::messaging, pushCalls, log)
+    private val pushTokens = PushTokens(scope, push.configured, push::allowed, push::messaging, pushCalls, push.prefs, log = log)
     private val pushCancels = PushCancels(push.shelf)
     private val pushCount = AtomicLong()
 
@@ -683,10 +683,16 @@ class AppCore(
         if (PermissionRules.askOnSwitchOn(on, push.configured && push.mayAsk())) askPermission()
     }
 
+    /** Asks an activity to show the system's dialog; marked as asked only when one does ([permissionLaunched]). */
     private fun askPermission() {
-        push.prefs.markPermissionAsked()
         permissionAskChannel.trySend(Unit)
     }
+
+    /**
+     * An activity showed the system's permission dialog: the one ask after a sign-in is spent.
+     * Not before: an ask made in a process with no activity (started for a push) waits for one.
+     */
+    fun permissionLaunched() = push.prefs.markPermissionAsked()
 
     /** The settings' "Notifications" section, from the switch, the system and each signed-in account's state. */
     val pushSection: Flow<PushSection> = combine(

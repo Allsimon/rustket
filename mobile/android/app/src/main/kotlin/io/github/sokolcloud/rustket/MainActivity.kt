@@ -398,7 +398,7 @@ class MainActivity : ComponentActivity() {
      */
     private fun takePush(intent: Intent, restored: Boolean) {
         if (intent.action != PushTap.ACTION) return
-        if (!restored) {
+        if (PushTap.toOpen(intent.action, intent.flags, restored)) {
             core.openPush(
                 intent.action,
                 intent.getStringExtra(PushTap.EXTRA_ACCOUNT),
@@ -450,7 +450,10 @@ private fun NotificationPermission(core: AppCore) {
     LaunchedEffect(owner) {
         owner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             core.permissionAsks.collect {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    core.permissionLaunched()
+                    launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
             }
         }
     }

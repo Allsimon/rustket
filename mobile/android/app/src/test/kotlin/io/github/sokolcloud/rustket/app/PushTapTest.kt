@@ -1,7 +1,10 @@
 package io.github.sokolcloud.rustket.app
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** A notification's tap ([PushTap]): every extra is untrusted, whoever sent the intent. */
@@ -49,5 +52,36 @@ class PushTapTest {
         assertEquals("ж".repeat(127), PushTap.id("ж".repeat(127)))
         assertNull(PushTap.id("ж".repeat(128)))
         assertNull(PushTap.id(null))
+    }
+
+    @Test
+    fun twoRoomsNeverShareATapIntent() {
+        // Tags whose hashes are equal (a sender can pick such a room id) still differ in the data address.
+        assertEquals("acc|Aa".hashCode(), "acc|BB".hashCode())
+        assertNotEquals(PushTap.dataFor("acc|Aa"), PushTap.dataFor("acc|BB"))
+        // One address per tag, whatever the tag holds: nothing cut, nothing that two tags could share.
+        val tags = listOf("acc|r1", "acc|r1 ", "acc|r1%20", "acc|r1/x", "acc|r1#x", "acc|r1?x", "acc|", "plain", "acc|ж")
+        assertEquals(tags.size, tags.map(PushTap::dataFor).toSet().size)
+        for (tag in tags) {
+            val data = PushTap.dataFor(tag)
+            assertTrue(data, data.startsWith("${PushTap.DATA_SCHEME}:"))
+            assertEquals(tag, java.net.URLDecoder.decode(data.removePrefix("${PushTap.DATA_SCHEME}:"), "UTF-8"))
+        }
+        // A tap's intent is never taken for a rocketchat:// link.
+        val data = PushTap.dataFor("acc|r1")
+        assertNull(LinkGate.linkToHandle(PushTap.ACTION, PushTap.DATA_SCHEME, data, 0, handled = false, restored = false))
+        assertNull(LinkGate.linkToHandle(LinkGate.ACTION_VIEW, PushTap.DATA_SCHEME, data, 0, handled = false, restored = false))
+    }
+
+    @Test
+    fun aTapIsOpenedOnceNotFromRecentsNorRestored() {
+        assertTrue(PushTap.toOpen(PushTap.ACTION, 0, restored = false))
+        // Reopened from Recents: Android replays the task's first intent.
+        assertFalse(PushTap.toOpen(PushTap.ACTION, LinkGate.FLAG_FROM_HISTORY, restored = false))
+        assertFalse(PushTap.toOpen(PushTap.ACTION, LinkGate.FLAG_FROM_HISTORY or 0x10000000, restored = false))
+        assertTrue(PushTap.toOpen(PushTap.ACTION, 0x10000000, restored = false))
+        assertFalse(PushTap.toOpen(PushTap.ACTION, 0, restored = true))
+        assertFalse(PushTap.toOpen("android.intent.action.VIEW", 0, restored = false))
+        assertFalse(PushTap.toOpen(null, 0, restored = false))
     }
 }

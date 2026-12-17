@@ -10,12 +10,27 @@ import java.util.concurrent.atomic.AtomicInteger
 const val MARKER_TOKEN = "TOKEN-c0ffee-SECRET"
 const val MARKER_TEXT = "TEXT-of-the-push-SECRET"
 
-/** Firebase's token calls: counted; [failNext] makes the next call throw. */
+/** What the next token call does instead of answering. */
+enum class Misstep { FAIL, CANCEL, HANG }
+
+/**
+ * Firebase's token calls: counted; [failNext] makes the next token call throw, [next] makes it
+ * fail, be cancelled or never answer; [failNextDelete] makes the next delete throw. [deletes]
+ * counts the deletes that succeeded, [deleteTries] every one.
+ */
 class FakeMessaging(var token: String = MARKER_TOKEN) : PushMessaging {
     val tokens = AtomicInteger()
     val deletes = AtomicInteger()
+    val deleteTries = AtomicInteger()
 
     @Volatile var failNext = false
+
+    @Volatile var next: Misstep? = null
+
+    @Volatile var failNextDelete = false
+
+    /** The next delete never answers (a process that dies before it). */
+    @Volatile var hangNextDelete = false
 
     override suspend fun token(): String {
         tokens.incrementAndGet()
@@ -23,11 +38,45 @@ class FakeMessaging(var token: String = MARKER_TOKEN) : PushMessaging {
             failNext = false
             throw java.io.IOException("SERVICE_NOT_AVAILABLE $token")
         }
+        when (next.also { next = null }) {
+            Misstep.FAIL -> throw java.io.IOException("SERVICE_NOT_AVAILABLE $token")
+            Misstep.CANCEL -> throw kotlinx.coroutines.CancellationException("the task was cancelled")
+            Misstep.HANG -> kotlinx.coroutines.awaitCancellation()
+            null -> Unit
+        }
         return token
     }
 
     override suspend fun deleteToken() {
+        deleteTries.incrementAndGet()
+        if (failNextDelete) {
+            failNextDelete = false
+            throw java.io.IOException("SERVICE_NOT_AVAILABLE")
+        }
+        if (hangNextDelete) {
+            hangNextDelete = false
+            kotlinx.coroutines.awaitCancellation()
+        }
         deletes.incrementAndGet()
+    }
+}
+
+/** The device's push values in memory; one instance stands for the device across "processes". */
+class MemoryPrefs : PushPrefs {
+    @Volatile var asked = false
+
+    @Volatile var pending = false
+
+    override fun permissionAsked() = asked
+
+    override fun markPermissionAsked() {
+        asked = true
+    }
+
+    override fun clearPending() = pending
+
+    override fun setClearPending(pending: Boolean) {
+        this.pending = pending
     }
 }
 
@@ -35,6 +84,9 @@ class FakeMessaging(var token: String = MARKER_TOKEN) : PushMessaging {
 class FakePushCalls : PushCalls {
     val given: MutableList<String> = CopyOnWriteArrayList()
     val clears = AtomicInteger()
+
+    /** The next `clearToken` throws (after being counted). */
+    @Volatile var failNextClear = false
 
     @Volatile var answer: (Map<String, String>) -> PushNote? = { null }
 
@@ -44,6 +96,10 @@ class FakePushCalls : PushCalls {
 
     override suspend fun clearToken() {
         clears.incrementAndGet()
+        if (failNextClear) {
+            failNextClear = false
+            throw java.io.IOException("the facade's clear failed")
+        }
     }
 
     override fun note(data: Map<String, String>): PushNote? = answer(data)
@@ -70,15 +126,9 @@ class FakePush(override val configured: Boolean = true) : PushPlatform {
     val shown: MutableList<PushShown> = CopyOnWriteArrayList()
     override val shelf = FakeShelf()
 
-    @Volatile var asked = false
+    override val prefs = MemoryPrefs()
 
-    override val prefs = object : PushPrefs {
-        override fun permissionAsked() = asked
-
-        override fun markPermissionAsked() {
-            asked = true
-        }
-    }
+    val asked: Boolean get() = prefs.asked
 
     override fun allowed() = allowedNow
 
@@ -118,3 +168,17 @@ fun note(
     text = text,
     group = 0,
 )
+
+/**
+ * Every log line of push is one of its fixed forms: a counter, the note's kind, an exception's
+ * class; nothing taken from a push or a token (not a part of it, not its length or hash).
+ */
+private val PUSH_LOG = Regex(
+    "push (token (given|cleared)|token: [A-Za-z]+|\\d+ (dropped: the core has not started|(not )?shown \\((MESSAGE|ID_ONLY|PLAIN|null)\\)|: [A-Za-z]+))",
+)
+
+fun assertPushLogsPlain(logs: List<String>) {
+    for (line in logs) {
+        if (line.startsWith("push")) org.junit.Assert.assertTrue(line, PUSH_LOG.matches(line))
+    }
+}

@@ -23,7 +23,11 @@ class PushTokensTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val messaging = FakeMessaging()
     private val calls = FakePushCalls()
+    private val prefs = MemoryPrefs()
     private val logs = CopyOnWriteArrayList<String>()
+
+    /** The text of each event the flow handled. */
+    private val traced = CopyOnWriteArrayList<String>()
 
     @Volatile private var allowed = true
 
@@ -34,13 +38,23 @@ class PushTokensTest {
     fun stop() {
         scope.cancel()
         for (l in logs) assertFalse(l, l.contains(MARKER_TOKEN))
+        assertPushLogsPlain(logs)
     }
 
-    private fun tokens(configured: Boolean = true) =
-        PushTokens(scope, configured, {
-            reads.incrementAndGet()
-            allowed
-        }, { messaging }, calls) { logs += it }
+    private fun tokens(configured: Boolean = true, on: CoroutineScope = scope, timeoutMs: Long = PushTokens.FIREBASE_TIMEOUT_MS) =
+        PushTokens(
+            on,
+            configured,
+            {
+                reads.incrementAndGet()
+                allowed
+            },
+            { messaging },
+            calls,
+            prefs,
+            firebaseTimeoutMs = timeoutMs,
+            trace = { traced += it.toString() },
+        ) { logs += it }
 
     @Test
     fun aTokenIsGivenOnceEverythingHolds() {
@@ -187,12 +201,124 @@ class PushTokensTest {
     }
 
     @Test
-    fun noEventCarriesTheTokenInItsText() {
+    fun aFailedDeleteIsTriedAgainAtTheNextCheck() {
+        val t = tokens()
+        t.switch(true)
+        t.started()
+        waitUntil("the token given") { calls.given.size == 1 }
+        messaging.failNextDelete = true
+        t.switch(false)
+        waitUntil("the failure logged") { logs.any { it.contains("IOException") } }
+        assertEquals(1, messaging.deleteTries.get())
+        assertTrue("the clear is still pending", prefs.pending)
+        // The next check clears again (one try), and this delete succeeds.
+        t.check()
+        waitUntil("cleared") { logs.contains("push token cleared") }
+        assertEquals(2, messaging.deleteTries.get())
+        assertEquals(1, messaging.deletes.get())
+        assertFalse(prefs.pending)
+        // Done: a further check while off touches nothing (a window in which nothing may happen).
+        t.check()
+        Thread.sleep(300)
+        assertEquals(2, messaging.deleteTries.get())
+    }
+
+    @Test
+    fun aClearCutShortByTheProcessEndIsMadeByTheNextProcess() {
+        val first = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val t1 = tokens(on = first)
+        t1.switch(true)
+        t1.started()
+        waitUntil("the token given") { calls.given.size == 1 }
+        // Switched off; the process ends before Firebase's delete answers.
+        messaging.hangNextDelete = true
+        t1.switch(false)
+        waitUntil("the delete under way") { messaging.deleteTries.get() == 1 }
+        first.cancel()
+        assertTrue(prefs.pending)
+        // The next process (the same device's values) starts with the switch off: it clears again.
+        val t2 = tokens()
+        t2.switch(false)
+        t2.started()
+        waitUntil("deleted at Firebase") { messaging.deletes.get() == 1 }
+        waitUntil("no longer pending") { !prefs.pending }
+        assertEquals(2, calls.clears.get())
+        assertEquals(1, messaging.tokens.get())
+    }
+
+    @Test
+    fun aPendingClearGoesWhenATokenIsWantedAgain() {
+        prefs.pending = true
+        val t = tokens()
+        t.switch(true)
+        t.started()
+        waitUntil("the token given") { calls.given.size == 1 }
+        assertFalse(prefs.pending)
+        assertEquals(0, messaging.deleteTries.get())
+        assertEquals(0, calls.clears.get())
+    }
+
+    @Test
+    fun aFailedFacadeClearStillDeletesAtFirebase() {
+        val t = tokens()
+        t.switch(true)
+        t.started()
+        waitUntil("the token given") { calls.given.size == 1 }
+        calls.failNextClear = true
+        t.switch(false)
+        waitUntil("deleted at Firebase") { messaging.deletes.get() == 1 }
+        waitUntil("the facade's failure logged") { logs.any { it.contains("IOException") } }
+        assertEquals(1, calls.clears.get())
+        assertFalse(prefs.pending)
+    }
+
+    @Test
+    fun aCancelledFirebaseCallEndsOnlyItsEvent() {
+        messaging.next = Misstep.CANCEL
+        val t = tokens()
+        t.switch(true)
+        t.started()
+        waitUntil("the cancellation logged") { logs.any { it.contains("CancellationException") } }
+        assertTrue(calls.given.isEmpty())
+        // The flow goes on: the next check asks again.
+        t.check()
+        waitUntil("given at the next check") { calls.given.size == 1 }
+        t.switch(false)
+        waitUntil("cleared") { messaging.deletes.get() == 1 }
+    }
+
+    @Test
+    fun aFirebaseCallThatDoesNotAnswerFailsInTime() {
+        messaging.next = Misstep.HANG
+        val t = tokens(timeoutMs = 200)
+        t.switch(true)
+        t.started()
+        waitUntil("the timeout logged") { logs.any { it.contains("FirebaseTimeout") } }
+        assertTrue(calls.given.isEmpty())
+        t.check()
+        waitUntil("given at the next check") { calls.given.size == 1 }
+    }
+
+    @Test
+    fun theTokenIsNeverInWhatTheFlowCarriesLogsOrHolds() {
         val t = tokens()
         t.switch(true)
         t.started()
         t.newToken(MARKER_TOKEN)
-        waitUntil("given") { calls.given.size == 2 }
-        assertFalse(t.toString().contains(MARKER_TOKEN))
+        waitUntil("given twice") { calls.given.size == 2 }
+        messaging.failNext = true
+        t.check()
+        waitUntil("the failure logged") { logs.any { it.contains("IOException") } }
+        t.switch(false)
+        waitUntil("cleared") { messaging.deletes.get() == 1 }
+        assertTrue("every event traced", traced.size >= 5 && traced.any { it.contains("NewToken") })
+        for (text in traced + logs + t.toString()) assertFalse(text, text.contains(MARKER_TOKEN))
+        // Nothing it keeps holds the token.
+        for (field in PushTokens::class.java.declaredFields) {
+            field.isAccessible = true
+            val value = field.get(t)
+            assertFalse(field.name, value is String && value.contains(MARKER_TOKEN))
+            assertFalse(field.name, value.toString().contains(MARKER_TOKEN))
+        }
     }
 }

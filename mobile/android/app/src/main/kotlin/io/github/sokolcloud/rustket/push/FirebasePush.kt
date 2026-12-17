@@ -66,7 +66,8 @@ private suspend fun <T> Task<T>.await(): T = suspendCancellableCoroutine { cont 
         val error = task.exception
         when {
             error != null -> cont.resumeWithException(error)
-            task.isCanceled -> cont.cancel()
+            // An ordinary failure, not a cancellation of the caller: the token flow goes on.
+            task.isCanceled -> cont.resumeWithException(java.io.IOException("Firebase task cancelled"))
             else -> cont.resume(task.result)
         }
     }

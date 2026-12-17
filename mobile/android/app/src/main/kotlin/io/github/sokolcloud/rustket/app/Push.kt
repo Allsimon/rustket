@@ -9,8 +9,11 @@ import io.github.sokolcloud.rustket.ffi.PushTokenKind
 import io.github.sokolcloud.rustket.ffi.Rustket
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 
 // Push notifications (docs/mobile.md, Push notifications). Nothing of a push (title, text, name,
 // id) and nothing of the device token reaches a log line, a saved state or a toString(): the
@@ -64,11 +67,19 @@ interface NotificationShelf {
     fun cancel(tag: String)
 }
 
-/** What the app keeps on the device about push: only whether it asked for the permission once. */
+/**
+ * What the app keeps on the device about push: whether it asked for the permission once, and
+ * whether a clear of the token still waits for Firebase's delete. Never the token.
+ */
 interface PushPrefs {
     fun permissionAsked(): Boolean
 
     fun markPermissionAsked()
+
+    /** A clear (the switch off, notifications blocked) was begun and Firebase's delete has not yet succeeded. */
+    fun clearPending(): Boolean
+
+    fun setClearPending(pending: Boolean)
 }
 
 /** The platform's side of push (Android's notifications and Firebase); tests fake it. */
@@ -113,6 +124,10 @@ interface PushPlatform {
                 override fun permissionAsked() = true
 
                 override fun markPermissionAsked() = Unit
+
+                override fun clearPending() = false
+
+                override fun setClearPending(pending: Boolean) = Unit
             }
 
             override fun show(shown: PushShown) = Unit
@@ -127,9 +142,13 @@ interface PushPlatform {
  * at each return to the foreground ([check]) and whenever Firebase reports a new one
  * ([newToken]). When the switch goes off or the system no longer allows them after a token was
  * given (or at the first check of a process with the switch on and notifications blocked), the
- * token is cleared in the facade and deleted at Firebase. Nothing touches Firebase while the
- * switch is off or the build has no project. Events are handled one at a time, in order, on
- * [scope]. The token is never logged or kept here.
+ * token is cleared in the facade and deleted at Firebase. A clear is marked on the device
+ * ([PushPrefs.clearPending]) before it begins and unmarked only once Firebase's delete succeeded:
+ * while marked and no token is wanted, the start and each check clear again (one try each), in
+ * this process or the next; a token wanted again unmarks it. Otherwise nothing touches Firebase
+ * while the switch is off or the build has no project. Each Firebase call is bounded by
+ * [firebaseTimeoutMs] (run out: a failure); a failed or cancelled call ends only its event. Events
+ * are handled one at a time, in order, on [scope]. The token is never logged or kept here.
  */
 class PushTokens(
     scope: CoroutineScope,
@@ -137,6 +156,10 @@ class PushTokens(
     private val allowed: () -> Boolean,
     private val messaging: () -> PushMessaging,
     private val calls: PushCalls,
+    private val prefs: PushPrefs,
+    private val firebaseTimeoutMs: Long = FIREBASE_TIMEOUT_MS,
+    /** Each event as it is handled (tests read what the flow carries). */
+    private val trace: (Any) -> Unit = {},
     private val log: (String) -> Unit = {},
 ) {
     private sealed interface Event {
@@ -164,16 +187,21 @@ class PushTokens(
     init {
         scope.launch {
             for (e in events) {
+                trace(e)
                 try {
                     handle(e)
                 } catch (e: CancellationException) {
-                    throw e
+                    // The scope's end stops the flow; a call that was cancelled ends only its event.
+                    if (!isActive) throw e
+                    log("push token: ${e.javaClass.simpleName}")
                 } catch (e: Exception) {
                     log("push token: ${e.javaClass.simpleName}")
                 }
             }
         }
     }
+
+    override fun toString(): String = "PushTokens(started=$started, switch=$switchOn, given=$given)"
 
     fun started() {
         events.trySend(Event.Started)
@@ -206,11 +234,23 @@ class PushTokens(
             }
         }
         if (wanted()) {
-            give(messaging().token())
-        } else if (started && configured && (given || switchOn == true && !blockedCleared)) {
+            // Wanted again: a clear still pending is moot (the token is given anew).
+            if (prefs.clearPending()) prefs.setClearPending(false)
+            give(firebase { messaging().token() })
+        } else if (started && configured && (given || switchOn == true && !blockedCleared || switchOn != null && prefs.clearPending())) {
             clear()
         }
     }
+
+    /** A Firebase call, bounded: one that does not answer in time fails. */
+    private suspend fun <T> firebase(call: suspend () -> T): T = try {
+        withTimeout(firebaseTimeoutMs) { call() }
+    } catch (e: TimeoutCancellationException) {
+        throw FirebaseTimeout()
+    }
+
+    /** A Firebase call ran out of time. */
+    class FirebaseTimeout : Exception("Firebase did not answer in time")
 
     private suspend fun give(token: String) {
         calls.setToken(token)
@@ -222,12 +262,20 @@ class PushTokens(
     private suspend fun clear() {
         given = false
         blockedCleared = true
+        prefs.setClearPending(true)
         try {
             calls.clearToken()
         } finally {
-            messaging().deleteToken()
+            // Also when the facade's clear failed: the delete at Firebase is what makes it stick.
+            firebase { messaging().deleteToken() }
+            prefs.setClearPending(false)
             log("push token cleared")
         }
+    }
+
+    companion object {
+        /** How long one Firebase call may take before it counts as failed. */
+        const val FIREBASE_TIMEOUT_MS = 30_000L
     }
 }
 
@@ -249,6 +297,24 @@ object PushTap {
 
     /** The facade's longest id (`MAX_ID_LEN`, bytes of UTF-8). */
     const val MAX_ID_BYTES = 255
+
+    /** The scheme of a tap's data address ([dataFor]); never a `rocketchat://` link. */
+    const val DATA_SCHEME = "rustket-push"
+
+    /**
+     * The tap intent's data address for notification [tag]: one per tag, never the same for two
+     * (the tag is percent-encoded whole), so two rooms' intents are never `filterEquals` and never
+     * share a pending intent. Not read back: the extras say what to open.
+     */
+    fun dataFor(tag: String): String = "$DATA_SCHEME:" + java.net.URLEncoder.encode(tag, "UTF-8")
+
+    /**
+     * Whether an intent with [action] and [flags] opens what its extras say: not a restored
+     * activity's old intent ([restored]) and not one replayed from Recents
+     * ([LinkGate.FLAG_FROM_HISTORY]), as for a link ([LinkGate.linkToHandle]).
+     */
+    fun toOpen(action: String?, flags: Int, restored: Boolean): Boolean =
+        action == ACTION && !restored && flags and LinkGate.FLAG_FROM_HISTORY == 0
 
     /** [value] as an id: not empty, at most [MAX_ID_BYTES] bytes, no control characters. */
     fun id(value: String?): String? {

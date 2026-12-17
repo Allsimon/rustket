@@ -397,13 +397,13 @@
     <string name="mobile_push_channel_messages">ข้อความ</string>
     <string name="mobile_push_channel_other">อื่นๆ</string>
     <string name="mobile_push_not_in_build">แอปรุ่นบิลด์นี้ไม่สามารถรับการแจ้งเตือนได้</string>
-    <string name="mobile_push_official_gateway">เซิร์ฟเวอร์นี้ส่งการแจ้งเตือนไปยังแอปของ Rocket.Chat เท่านั้น</string>
+    <string name="mobile_push_official_gateway">เซิร์ฟเวอร์นี้ส่งการแจ้งเตือนไปยังแอปทางการของ Rocket.Chat เท่านั้น</string>
     <string name="mobile_push_open_system">เปิดการตั้งค่าระบบ</string>
-    <string name="mobile_push_state_failed">เซิร์ฟเวอร์ไม่ยอมรับอุปกรณ์นี้ แอปจะลองอีกครั้งในภายหลัง</string>
+    <string name="mobile_push_state_failed">ลงทะเบียนไม่สำเร็จ แอปจะลองอีกครั้งในภายหลัง</string>
     <string name="mobile_push_state_no_token">ไม่ได้รับการแจ้งเตือน</string>
-    <string name="mobile_push_state_registered">รับการแจ้งเตือน</string>
+    <string name="mobile_push_state_registered">ลงทะเบียนกับเซิร์ฟเวอร์แล้ว</string>
     <string name="mobile_push_state_server_off">เซิร์ฟเวอร์นี้ไม่ส่งการแจ้งเตือน</string>
-    <string name="mobile_push_state_waiting">กำลังรอการเชื่อมต่อกับเซิร์ฟเวอร์</string>
+    <string name="mobile_push_state_waiting">การลงทะเบียนยังไม่เสร็จ</string>
     <string name="mobile_push_switch">แสดงการแจ้งเตือนข้อความใหม่</string>
     <string name="mobile_refusal_app_command">ยังเรียกใช้คำสั่งนี้ในแอปนี้ไม่ได้</string>
     <string name="mobile_refusal_command_not_sent">ไม่สามารถส่งคำสั่งเป็นข้อความได้</string>

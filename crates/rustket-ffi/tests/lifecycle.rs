@@ -514,6 +514,23 @@ fn resume_before_start_undoes_begin_suspended() {
     assert_eq!(mock.ddp_connections(), connections + 1);
 }
 
+/// Once `start` has loaded the config, `begin_suspended` does nothing: a
+/// server added after it (whose account reads the app's flag when it
+/// starts) signs in and starts its session.
+#[test]
+fn begin_suspended_after_start_does_nothing() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    let rk = start(&dirs("life-begin-late"));
+    rk.begin_suspended();
+    let account = rk.add_server(probe(&rk, mock.url()).unwrap()).unwrap();
+    assert_eq!(login(&account, "alice", "pw"), Ok(LoginOutcome::SignedIn));
+    wait_until("online", || online(&account.state()));
+    assert_eq!(mock.ddp_connections(), 1);
+}
+
 #[test]
 fn login_finishing_while_suspended_starts_no_session() {
     if proxied() {

@@ -147,12 +147,15 @@ directory, i.e. `sdk.dir` or `ANDROID_HOME` and `ndkVersion`, unless it is alrea
   generated sentence), `LinkRouterTest` (every `LinkOutcome`, a link handled once),
   `AppLifecycleTest` (rotation is no move to the background, the process's first start is a move
   to the foreground, the order of the lifecycle calls, network reports), the push classes
-  (`PushTokensTest`: the token's conditions and transitions; `PushRulesTest`: the notification
-  rules over a table of notes; `PushTapTest`: the tap's extras with hostile values;
-  `PushSettingsTest`: the settings' lines, the permission's rules, the cancels; `PushCoreTest`:
-  `AppCore` over a real `Rustket`, a start that resumes nothing until an activity starts, a push
-  waiting for the start, the wiring of the token, the tap, the cancels and the section; none of
-  them lets a marker token or text reach the log), `AppCoreTest` (the app's core object over the REST stub: a login call's error, a
+  (`PushTokensTest`: the token's conditions and transitions, a clear retried after a failed
+  delete or in the next process, a failed, cancelled or unanswered Firebase call, the token in
+  nothing the flow carries, logs or holds; `PushRulesTest`: the notification rules over a table
+  of notes; `PushTapTest`: the tap's extras with hostile values, one data address per room, no
+  replay from Recents; `PushSettingsTest`: the settings' lines, the permission's rules, the
+  cancels; `PushCoreTest`: `AppCore` over a real `Rustket`, a start that resumes nothing until an
+  activity starts, a push waiting for the start, the wiring of the token, the tap (a room the list
+  lacks asks the server nothing), the ask after a sign-in, the cancels and the section; none of
+  them lets a marker token or text reach the log, and every push log line has a fixed form), `AppCoreTest` (the app's core object over the REST stub: a login call's error, a
   sign-out's error, a refused link ending the pending browser login, a queued browser URL of an
   ended login, the reading rule, the server's version), `RoomListTest` (each field of a row to what
   is drawn, folded sections, a list and its filter, the first load, the strip and its saved line,
@@ -1133,6 +1136,11 @@ the device token (`getToken`), at the start and at each return to the foreground
 messages' titles and texts pass through Firebase on their way from the gateway unless the server
 is set to send ids only (`message-id-only`; the notification then says "New message"). Switching notifications off clears the token in the core (`clearPushToken`) and
 deletes it at Firebase (`deleteToken`); so does a system that no longer allows notifications.
+A clear is marked on the device (`clear_pending` in the shared preferences `push`) before it
+begins and unmarked only once Firebase's delete succeeded: while it is marked and no token is
+wanted, the start and each return to the foreground clear again (one try each), also in a later
+process. Each Firebase call has 30 s; one that runs out, fails or is cancelled ends only its own
+event.
 
 **The pieces** (logic in `app/Push.kt` with JVM tests, Android in `push/`):
 
@@ -1140,10 +1148,13 @@ deletes it at Firebase (`deleteToken`); so does a system that no longer allows n
   switch is on and the system allows notifications (`areNotificationsEnabled`: the
   `POST_NOTIFICATIONS` permission from Android 13, the app's notifications not blocked before);
   at the start, at each return to the foreground and with Firebase's `onNewToken`; it goes to
-  `setPushToken(FCM, token, <package name>)`. It is never logged, stored or kept in a state.
+  `setPushToken(FCM, token, <package name>)`. It is never logged, stored or kept in a state;
+  every push log line has one of a few fixed forms (a counter, the note's kind, an exception's
+  class), which the tests check.
 - The permission (Android 13 and later) is asked when the person turns the switch on, and once
-  after a sign-in while the switch is on and it was never asked (the one value the app keeps for
-  push: `permission_asked` in the shared preferences `push`). Refused, the settings say that
+  after a sign-in while the switch is on and it was never asked (`permission_asked` in the shared
+  preferences `push`, set when an activity shows the system's dialog, so an ask made in a process
+  with no activity waits for one). Refused, the settings say that
   notifications are blocked and offer the system's notification settings of the app.
 - `PushService` (`FirebaseMessagingService`, not exported) hands a message's data to
   `AppCore.pushArrived`: it waits for the core's start (at most 5 s, else the push is dropped),
@@ -1156,7 +1167,10 @@ deletes it at Firebase (`deleteToken`); so does a system that no longer allows n
   plain note such as the server's test push), made when first needed. The log gets a counter
   and the note's kind, never a title, text, name, id or token.
 - A tap opens `MainActivity` with the action `io.github.sokolcloud.rustket.action.OPEN_PUSH` and
-  the account, room and thread ids as extras (an immutable pending intent). `MainActivity` is
+  the account, room and thread ids as extras (an immutable pending intent, request code 0; its
+  data address `rustket-push:<tag, percent-encoded>` makes each room's intent its own, so two
+  rooms never share one). A tap is opened once: not again on a recreation or a restore, nor when
+  Android replays it from Recents (`FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`). `MainActivity` is
   exported, so `PushTap` checks the extras whoever sent them (each at most 255 bytes, no control
   characters, the account one of the app's, a thread only with its room); the room is opened by
   the list's normal path (`RoomRequest`, `listOnly`): a room the list lacks is not asked of the
@@ -1169,7 +1183,7 @@ deletes it at Firebase (`deleteToken`); so does a system that no longer allows n
 - Settings, "Notifications": the switch (`AppSettings.notifications`, the config's
   `ui.desktop_notifications`), a line when the build cannot receive notifications, a line and a
   button when the system blocks them, and each signed-in account's `push` state in words, with a
-  note when `officialGateway` is true (the server sends only to Rocket.Chat's own apps).
+  note when `officialGateway` is true (the server sends only to Rocket.Chat's official apps).
 
 **Trying it on the emulator** (no Google services there): debug builds have
 `push/PushFeedReceiver` (in `src/debug`, guarded by `android.permission.DUMP`, which only the

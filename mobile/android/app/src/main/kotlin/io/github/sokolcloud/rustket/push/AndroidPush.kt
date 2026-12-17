@@ -16,6 +16,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
+import androidx.core.net.toUri
 import io.github.sokolcloud.rustket.MainActivity
 import io.github.sokolcloud.rustket.R
 import io.github.sokolcloud.rustket.app.LanguageRules
@@ -69,6 +70,11 @@ class AndroidPush(
         override fun permissionAsked(): Boolean = store.getBoolean(KEY_ASKED, false)
 
         override fun markPermissionAsked() = store.edit { putBoolean(KEY_ASKED, true) }
+
+        override fun clearPending(): Boolean = store.getBoolean(KEY_CLEAR_PENDING, false)
+
+        // Written at once: the flag must outlive a process that dies before the delete.
+        override fun setClearPending(pending: Boolean) = store.edit(commit = true) { putBoolean(KEY_CLEAR_PENDING, pending) }
     }
 
     override fun show(shown: PushShown) {
@@ -127,9 +133,13 @@ class AndroidPush(
         manager.notify(tag, 0, notification)
     }
 
-    /** Opens `MainActivity` with the app's action and the room's ids; immutable. */
+    /**
+     * Opens `MainActivity` with the app's action and the room's ids; immutable. The data address
+     * carries the tag ([PushTap.dataFor]), so two rooms' intents differ by `filterEquals` and never
+     * share one pending intent (request code 0 for all).
+     */
     private fun tapIntent(shown: PushShown): PendingIntent {
-        val intent = Intent(context, MainActivity::class.java).setAction(PushTap.ACTION)
+        val intent = Intent(context, MainActivity::class.java).setAction(PushTap.ACTION).setData(PushTap.dataFor(shown.tag).toUri())
         shown.target?.let { t ->
             intent.putExtra(PushTap.EXTRA_ACCOUNT, t.accountId)
             t.roomId?.let { intent.putExtra(PushTap.EXTRA_ROOM, it) }
@@ -137,7 +147,7 @@ class AndroidPush(
         }
         return PendingIntent.getActivity(
             context,
-            shown.tag.hashCode(),
+            0,
             intent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
@@ -163,5 +173,6 @@ class AndroidPush(
     private companion object {
         const val PREFS = "push"
         const val KEY_ASKED = "permission_asked"
+        const val KEY_CLEAR_PENDING = "clear_pending"
     }
 }
