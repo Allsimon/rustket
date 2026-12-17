@@ -6,8 +6,6 @@
 //! on [`RelayBasis::Foreign`]. Every other reply is built from a fixed status that is
 //! not 406.
 
-use serde_json::{Map, Value};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Service {
     Gcm,
@@ -35,19 +33,29 @@ pub enum Route {
 ///
 /// Every `apn` request is relayed: the sender for Apple comes with the iOS app, and
 /// then an `apn` request whose `topic` is our app is routed to it here.
-pub fn route(service: Service, _token: &str, _options: &Map<String, Value>) -> Route {
+pub fn route(service: Service, _token: &str) -> Route {
     match service {
         Service::Gcm => Route::Firebase,
         Service::Apn => Route::Relay,
     }
 }
 
-/// An answer to the Rocket.Chat server.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An answer to the Rocket.Chat server. Its `Debug` shows the status and the body's
+/// length only: a relayed body may echo a token.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Reply {
     status: u16,
     body: Vec<u8>,
     content_type: Option<String>,
+}
+
+impl std::fmt::Debug for Reply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reply")
+            .field("status", &self.status)
+            .field("body_len", &self.body.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Reply {
@@ -113,7 +121,6 @@ pub enum RelayBasis {
 }
 
 /// What came back from Rocket.Chat's gateway.
-#[derive(Debug)]
 pub enum UpstreamAnswer {
     Answered {
         status: u16,
@@ -121,13 +128,38 @@ pub enum UpstreamAnswer {
         body: Vec<u8>,
         content_type: Option<String>,
     },
-    /// A network error, a timeout or an answer that is not HTTP.
+    /// A network error or an answer that is not HTTP.
     Failed,
+    /// The request's deadline left no time, or ran out.
+    TimedOut,
 }
 
+impl std::fmt::Debug for UpstreamAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UpstreamAnswer::Answered { status, body, .. } => f
+                .debug_struct("Answered")
+                .field("status", status)
+                .field("body_len", &body.len())
+                .finish_non_exhaustive(),
+            UpstreamAnswer::Failed => f.write_str("Failed"),
+            UpstreamAnswer::TimedOut => f.write_str("TimedOut"),
+        }
+    }
+}
+
+/// The answer for a relayed request. A status Rocket.Chat cannot use (outside
+/// 200..=599, or a redirect, which its fetch would follow without a `Location`)
+/// becomes 502, which it retries.
 pub fn relay_reply(answer: UpstreamAnswer, basis: RelayBasis) -> Reply {
     match answer {
         UpstreamAnswer::Failed => Reply::fixed(Fixed::BadGateway),
+        UpstreamAnswer::TimedOut => Reply::fixed(Fixed::Unavailable),
+        UpstreamAnswer::Answered { status, .. }
+            if !(200..=599).contains(&status) || (300..400).contains(&status) =>
+        {
+            Reply::fixed(Fixed::BadGateway)
+        }
         UpstreamAnswer::Answered { status: 406, .. } if basis == RelayBasis::Unsure => {
             Reply::fixed(Fixed::Unavailable)
         }
@@ -158,6 +190,8 @@ pub enum FailKind {
     Timeout,
     NoAccessToken,
     TooLarge,
+    /// Too many probes in flight.
+    ProbeBudget,
 }
 
 impl FailKind {
@@ -175,6 +209,7 @@ impl FailKind {
             FailKind::Timeout => "timeout",
             FailKind::NoAccessToken => "no-access-token",
             FailKind::TooLarge => "message-too-large",
+            FailKind::ProbeBudget => "probe-budget",
         }
     }
 }
@@ -187,6 +222,18 @@ pub enum SendOutcome {
     SenderIdMismatch,
     InvalidArgument,
     Failed(FailKind),
+}
+
+impl SendOutcome {
+    /// The `FcmError` code of a token-is-not-ours answer.
+    pub fn not_ours_code(self) -> Option<&'static str> {
+        match self {
+            SendOutcome::Unregistered => Some("UNREGISTERED"),
+            SendOutcome::SenderIdMismatch => Some("SENDER_ID_MISMATCH"),
+            SendOutcome::InvalidArgument => Some("INVALID_ARGUMENT"),
+            _ => None,
+        }
+    }
 }
 
 /// The answer for a real send of a token cached ours.
@@ -237,8 +284,40 @@ mod tests {
     }
 
     #[test]
+    fn unusable_upstream_statuses_become_502() {
+        for s in [101, 199, 301, 302, 307, 399, 600, 999] {
+            for basis in [RelayBasis::Foreign, RelayBasis::Unsure] {
+                assert_eq!(relay_reply(answered(s), basis).status(), 502, "{s}");
+            }
+        }
+        assert_eq!(
+            relay_reply(UpstreamAnswer::TimedOut, RelayBasis::Foreign).status(),
+            503
+        );
+    }
+
+    #[test]
+    fn debug_shows_no_body() {
+        let r = relay_reply(
+            UpstreamAnswer::Answered {
+                status: 500,
+                body: b"echo TOKENMARKER".to_vec(),
+                content_type: None,
+            },
+            RelayBasis::Foreign,
+        );
+        assert!(!format!("{r:?}").contains("TOKENMARKER"));
+        let a = UpstreamAnswer::Answered {
+            status: 500,
+            body: b"echo TOKENMARKER".to_vec(),
+            content_type: None,
+        };
+        assert!(!format!("{a:?}").contains("TOKENMARKER"));
+    }
+
+    #[test]
     fn upstream_answers_pass_on_foreign_basis() {
-        for s in [200, 401, 406, 422, 500, 302] {
+        for s in [200, 401, 406, 422, 500, 599] {
             assert_eq!(relay_reply(answered(s), RelayBasis::Foreign).status(), s);
         }
         assert_eq!(
@@ -272,8 +351,7 @@ mod tests {
 
     #[test]
     fn apn_is_relayed_gcm_goes_to_firebase() {
-        let m = Map::new();
-        assert_eq!(route(Service::Apn, "t", &m), Route::Relay);
-        assert_eq!(route(Service::Gcm, "t", &m), Route::Firebase);
+        assert_eq!(route(Service::Apn, "t"), Route::Relay);
+        assert_eq!(route(Service::Gcm, "t"), Route::Firebase);
     }
 }

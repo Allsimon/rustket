@@ -7,33 +7,40 @@ use std::time::Duration;
 pub const MAX_HEAD_BYTES: usize = 16 * 1024;
 /// Most headers in one request head.
 pub const MAX_HEADERS: usize = 64;
-/// The request head must arrive within this time.
-pub const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// The request head must arrive within this time (Rocket.Chat writes it at once).
+pub const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Largest request body; a longer one is answered 413.
-pub const MAX_BODY_BYTES: usize = 256 * 1024;
-/// The request body must arrive within this time.
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
+/// The request body must arrive within this time (and within the request's deadline).
 pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
-/// The whole handling of one push request; then 503.
-pub const HANDLING_TIMEOUT: Duration = Duration::from_secs(40);
+/// Every push request is answered within this time from the end of its head.
+/// Rocket.Chat's fetch gives up after 20 s and never retries a failed fetch, so an
+/// answer must come well before that; at the deadline the answer is 503 (retried).
+pub const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
+/// An outbound call gets what is left of the deadline less this margin.
+pub const OUTBOUND_MARGIN: Duration = Duration::from_millis(500);
+/// Connect timeout of every outbound call.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Push requests in work at once; one more is answered 503 without reading its body.
 pub const MAX_IN_WORK: usize = 256;
-/// Open client connections at once; more are closed at once.
+/// Firebase probes in flight at once; beyond it a request is relayed as unsure.
+pub const MAX_PROBES_IN_FLIGHT: usize = 32;
+/// Open client connections at once; a further one waits in the kernel's backlog.
 pub const MAX_CONNECTIONS: usize = 1024;
-/// Requests in flight may end within this time after a stop signal.
-pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+/// After a stop signal, requests in work may end for this long (each ends by its own
+/// deadline); whatever is still open then is answered 503.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(15 + 3);
+/// Writing an answer may take at most this long.
+pub const ANSWER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// After an answer, unread request bytes are drained for at most this long, so that
+/// closing the socket does not reset the connection before the client read the answer.
+pub const LINGER: Duration = Duration::from_secs(1);
 
 /// Largest push token accepted, in bytes.
 pub const MAX_TOKEN_BYTES: usize = 4096;
 
-/// Upstream (Rocket.Chat's gateway): connect and whole-request timeouts.
-pub const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-pub const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(20);
 /// Upstream answer bodies are passed back cut to this size.
 pub const MAX_UPSTREAM_BODY: usize = 4 * 1024;
-
-/// Google (token endpoint and FCM): connect and whole-request timeouts.
-pub const GOOGLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-pub const GOOGLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Google's answers are read up to this size.
 pub const MAX_GOOGLE_BODY: usize = 64 * 1024;
 
@@ -42,7 +49,8 @@ pub const TOKEN_CACHE_ENTRIES: usize = 100_000;
 /// How long a token stays known as not ours, in seconds.
 pub const NOT_OURS_TTL_SECS: u64 = 24 * 3600;
 
-/// An access token is used until this many seconds before its end.
+/// An access token is used until this many seconds before its end (at most half
+/// its lifetime).
 pub const ACCESS_TOKEN_MARGIN_SECS: u64 = 300;
 /// After a failed refresh, the next attempt waits this many seconds.
 pub const REFRESH_PAUSE_SECS: u64 = 5;
@@ -63,19 +71,23 @@ pub const MAX_SHORT_TITLE: usize = 256;
 pub const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
 pub const MAX_SECRET_FILE_BYTES: u64 = 4 * 1024;
 
+/// The counts of tokens classified ours and not ours are logged at most this often.
+pub const CLASSIFICATION_REPORT_SECS: u64 = 3600;
+/// Refused connections and accept failures are logged at most this often.
+pub const REFUSAL_REPORT_SECS: u64 = 60;
+
 /// The durations and counts the service runs with.
 #[derive(Clone, Debug)]
 pub struct Limits {
     pub head_read_timeout: Duration,
     pub body_read_timeout: Duration,
-    pub handling_timeout: Duration,
+    pub request_deadline: Duration,
+    pub outbound_margin: Duration,
+    pub connect_timeout: Duration,
     pub max_in_work: usize,
+    pub max_probes: usize,
     pub max_connections: usize,
     pub shutdown_grace: Duration,
-    pub upstream_connect_timeout: Duration,
-    pub upstream_timeout: Duration,
-    pub google_connect_timeout: Duration,
-    pub google_timeout: Duration,
 }
 
 impl Default for Limits {
@@ -83,14 +95,13 @@ impl Default for Limits {
         Self {
             head_read_timeout: HEAD_READ_TIMEOUT,
             body_read_timeout: BODY_READ_TIMEOUT,
-            handling_timeout: HANDLING_TIMEOUT,
+            request_deadline: REQUEST_DEADLINE,
+            outbound_margin: OUTBOUND_MARGIN,
+            connect_timeout: CONNECT_TIMEOUT,
             max_in_work: MAX_IN_WORK,
+            max_probes: MAX_PROBES_IN_FLIGHT,
             max_connections: MAX_CONNECTIONS,
             shutdown_grace: SHUTDOWN_GRACE,
-            upstream_connect_timeout: UPSTREAM_CONNECT_TIMEOUT,
-            upstream_timeout: UPSTREAM_TIMEOUT,
-            google_connect_timeout: GOOGLE_CONNECT_TIMEOUT,
-            google_timeout: GOOGLE_TIMEOUT,
         }
     }
 }
@@ -99,20 +110,22 @@ impl Default for Limits {
 mod tests {
     use super::*;
 
+    // Rocket.Chat gives up after 20 s without a retry.
+    const _: () = assert!(REQUEST_DEADLINE.as_secs() < 20);
+
     #[test]
     fn constants_are_as_specified() {
-        assert_eq!(MAX_BODY_BYTES, 262_144);
-        assert_eq!(HEAD_READ_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(MAX_BODY_BYTES, 65_536);
+        assert_eq!(HEAD_READ_TIMEOUT, Duration::from_secs(5));
         assert_eq!(BODY_READ_TIMEOUT, Duration::from_secs(10));
-        assert_eq!(HANDLING_TIMEOUT, Duration::from_secs(40));
+        assert_eq!(REQUEST_DEADLINE, Duration::from_secs(15));
+        assert_eq!(OUTBOUND_MARGIN, Duration::from_millis(500));
+        assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(3));
+        assert_eq!(SHUTDOWN_GRACE, REQUEST_DEADLINE + Duration::from_secs(3));
         assert_eq!(MAX_IN_WORK, 256);
-        assert_eq!(SHUTDOWN_GRACE, Duration::from_secs(10));
+        assert_eq!(MAX_PROBES_IN_FLIGHT, 32);
         assert_eq!(MAX_TOKEN_BYTES, 4096);
-        assert_eq!(UPSTREAM_CONNECT_TIMEOUT, Duration::from_secs(5));
-        assert_eq!(UPSTREAM_TIMEOUT, Duration::from_secs(20));
         assert_eq!(MAX_UPSTREAM_BODY, 4096);
-        assert_eq!(GOOGLE_CONNECT_TIMEOUT, Duration::from_secs(5));
-        assert_eq!(GOOGLE_TIMEOUT, Duration::from_secs(15));
         assert_eq!(MAX_GOOGLE_BODY, 65_536);
         assert_eq!(TOKEN_CACHE_ENTRIES, 100_000);
         assert_eq!(NOT_OURS_TTL_SECS, 86_400);
@@ -121,8 +134,13 @@ mod tests {
         assert_eq!(MAX_ACCESS_TOKEN_BYTES, 8192);
         assert_eq!(MAX_DATA_BYTES, 3072);
         assert_eq!(MAX_KEY_FILE_BYTES, 65_536);
+        assert_eq!(CLASSIFICATION_REPORT_SECS, 3600);
         let d = Limits::default();
         assert_eq!(d.max_in_work, MAX_IN_WORK);
-        assert_eq!(d.handling_timeout, HANDLING_TIMEOUT);
+        assert_eq!(d.request_deadline, REQUEST_DEADLINE);
+        assert_eq!(d.shutdown_grace, SHUTDOWN_GRACE);
+        assert_eq!(d.head_read_timeout, HEAD_READ_TIMEOUT);
+        assert_eq!(d.connect_timeout, CONNECT_TIMEOUT);
+        assert_eq!(d.max_probes, MAX_PROBES_IN_FLIGHT);
     }
 }

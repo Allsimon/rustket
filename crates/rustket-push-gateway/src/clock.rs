@@ -1,14 +1,18 @@
-//! Wall-clock seconds, injectable for tests (access-token lifetimes, cache expiry).
+//! Clocks, injectable for tests: wall-clock seconds (the JWT's `iat`/`exp`) and
+//! monotonic seconds (lifetimes, pauses, cache expiry, report intervals).
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub trait Clock: Send + Sync {
     /// Seconds since the Unix epoch.
     fn now(&self) -> u64;
+    /// Seconds on a clock that never goes back.
+    fn mono(&self) -> u64;
 }
 
-/// The system clock.
+/// The system clocks.
 #[derive(Debug, Default)]
 pub struct SystemClock;
 
@@ -19,28 +23,46 @@ impl Clock for SystemClock {
             .map(|d| d.as_secs())
             .unwrap_or(0)
     }
+
+    fn mono(&self) -> u64 {
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_secs()
+    }
 }
 
-/// A clock that moves only when told to.
+/// Clocks that move only when told to.
 #[derive(Debug)]
-pub struct ManualClock(AtomicU64);
+pub struct ManualClock {
+    wall: AtomicU64,
+    mono: AtomicU64,
+}
 
 impl ManualClock {
     pub fn new(start: u64) -> Self {
-        Self(AtomicU64::new(start))
+        Self {
+            wall: AtomicU64::new(start),
+            mono: AtomicU64::new(0),
+        }
     }
 
+    /// Moves both clocks forward.
     pub fn advance(&self, secs: u64) {
-        self.0.fetch_add(secs, Ordering::SeqCst);
+        self.wall.fetch_add(secs, Ordering::SeqCst);
+        self.mono.fetch_add(secs, Ordering::SeqCst);
     }
 
-    pub fn set(&self, secs: u64) {
-        self.0.store(secs, Ordering::SeqCst);
+    /// Sets the wall clock only (a clock step, forward or back).
+    pub fn set_wall(&self, secs: u64) {
+        self.wall.store(secs, Ordering::SeqCst);
     }
 }
 
 impl Clock for ManualClock {
     fn now(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+        self.wall.load(Ordering::SeqCst)
+    }
+
+    fn mono(&self) -> u64 {
+        self.mono.load(Ordering::SeqCst)
     }
 }

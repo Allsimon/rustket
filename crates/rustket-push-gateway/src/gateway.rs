@@ -1,23 +1,24 @@
 //! One push request from start to answer: path, bounds, body, decision, sending.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 
+use crate::body::{parse_fcm_options, parse_routing, replace_lone_surrogates};
 use crate::cache::{Known, TokenCache, TokenHash};
 use crate::clock::Clock;
 use crate::config::Config;
 use crate::decision::{
-    Fixed, ProbeVerdict, RelayBasis, Reply, Route, SendOutcome, Service, UpstreamAnswer,
+    FailKind, Fixed, ProbeVerdict, RelayBasis, Reply, Route, SendOutcome, Service, UpstreamAnswer,
     probe_verdict, relay_reply, route, send_reply,
 };
 use crate::fcm::{Firebase, build_data};
 use crate::http::{Body, BodyError, Head};
-use crate::limits::{Limits, MAX_BODY_BYTES, MAX_TOKEN_BYTES};
+use crate::limits::{CLASSIFICATION_REPORT_SECS, Limits, MAX_BODY_BYTES};
 use crate::net::{ClientBuildError, client};
 use crate::oauth::{AccessTokens, Signer};
 use crate::upstream::Upstream;
@@ -40,13 +41,34 @@ struct Trace {
     short_hash: String,
 }
 
+/// The answer of `--probe` about one token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeReport {
+    Ours,
+    /// With the `FcmError` code.
+    NotOurs(&'static str),
+    /// With the kind of failure.
+    Unknown(&'static str),
+}
+
+/// Tokens classified by probes since the start, reported at `info` at most hourly.
+struct Counts {
+    ours: AtomicU64,
+    not_ours: AtomicU64,
+    /// Monotonic time of the last report (the start at first).
+    reported: AtomicU64,
+}
+
 pub struct Gateway {
     config: Config,
     limits: Limits,
     upstream: Upstream,
     firebase: Option<Firebase>,
     cache: TokenCache,
+    clock: Arc<dyn Clock>,
     in_work: Arc<Semaphore>,
+    probes: Arc<Semaphore>,
+    counts: Counts,
 }
 
 impl Gateway {
@@ -55,19 +77,19 @@ impl Gateway {
         limits: Limits,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, StartError> {
-        let upstream = Upstream::new(
-            client(limits.upstream_connect_timeout, limits.upstream_timeout)?,
-            config.upstream.clone(),
-        );
+        let upstream = Upstream::new(client(limits.connect_timeout)?, config.upstream.clone());
         let firebase = match config.fcm.take() {
             None => None,
             Some(f) => {
-                let google = client(limits.google_connect_timeout, limits.google_timeout)?;
+                let google = client(limits.connect_timeout)?;
                 let tokens = Arc::new(AccessTokens::new(
                     Signer::new(&f.account),
                     f.token_url.clone(),
                     google.clone(),
                     clock.clone(),
+                    limits
+                        .request_deadline
+                        .saturating_sub(limits.outbound_margin),
                 ));
                 let fb = Firebase::new(
                     google,
@@ -87,11 +109,18 @@ impl Gateway {
         tracing::info!(upstream_host = %upstream.host(), "upstream");
         Ok(Self {
             in_work: Arc::new(Semaphore::new(limits.max_in_work)),
+            probes: Arc::new(Semaphore::new(limits.max_probes)),
+            counts: Counts {
+                ours: AtomicU64::new(0),
+                not_ours: AtomicU64::new(0),
+                reported: AtomicU64::new(clock.mono()),
+            },
             config,
             limits,
             upstream,
             firebase,
-            cache: TokenCache::new(clock),
+            cache: TokenCache::new(clock.clone()),
+            clock,
         })
     }
 
@@ -105,6 +134,10 @@ impl Gateway {
 
     pub fn cache(&self) -> &TokenCache {
         &self.cache
+    }
+
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
     }
 
     fn target(&self, path: &str) -> Target {
@@ -129,7 +162,8 @@ impl Gateway {
         }
     }
 
-    pub async fn handle<S>(&self, head: &Head, body: &mut Body<'_, S>) -> Reply
+    /// Answers one request; a push is answered by `deadline` (503 then).
+    pub async fn handle<S>(&self, head: &Head, body: &mut Body<'_, S>, deadline: Instant) -> Reply
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -150,14 +184,14 @@ impl Gateway {
                     route: "none",
                     short_hash: String::new(),
                 };
-                let work = self.push(service, head, body, &mut trace);
-                let reply = tokio::time::timeout(self.limits.handling_timeout, work)
+                let work = self.push(service, head, body, deadline, &mut trace);
+                let reply = tokio::time::timeout_at(deadline, work)
                     .await
                     .unwrap_or_else(|_| {
                         tracing::warn!(
                             service = service.as_str(),
                             token = %trace.short_hash,
-                            "request took too long"
+                            "request reached its deadline"
                         );
                         Reply::fixed_status(Fixed::Unavailable)
                     });
@@ -179,6 +213,7 @@ impl Gateway {
         service: Service,
         head: &Head,
         body: &mut Body<'_, S>,
+        deadline: Instant,
         trace: &mut Trace,
     ) -> Reply
     where
@@ -194,13 +229,17 @@ impl Gateway {
             Err(BodyError::Timeout) => return Reply::fixed_status(Fixed::RequestTimeout),
             Err(BodyError::Closed) => return Reply::fixed_status(Fixed::BadRequest),
         };
-        let Some((token, options)) = parse_request(&bytes) else {
+        let Some(routing) = parse_routing(&bytes, self.config.workspaces.is_some()) else {
             return Reply::fixed_status(Fixed::Unprocessable);
         };
+        let token = routing.token;
         let hash: TokenHash = Sha256::digest(token.as_bytes()).into();
         trace.short_hash = short_hash(&hash);
         if let Some(allowed) = &self.config.workspaces {
-            let ok = matches!(options.get("uniqueId"), Some(Value::String(id)) if allowed.iter().any(|a| a == id));
+            let ok = routing
+                .unique_id
+                .as_ref()
+                .is_some_and(|id| allowed.iter().any(|a| a == id));
             if !ok {
                 trace.route = "refused";
                 return Reply::fixed_status(Fixed::Unauthorized);
@@ -210,38 +249,79 @@ impl Gateway {
         let Some(fb) = &self.firebase else {
             trace.route = "relay";
             return self
-                .relay(service, bytes, auth, RelayBasis::Foreign, trace)
+                .relay(
+                    service,
+                    bytes,
+                    auth,
+                    RelayBasis::Foreign,
+                    None,
+                    deadline,
+                    trace,
+                )
                 .await;
         };
-        if route(service, &token, &options) == Route::Relay {
+        if route(service, &token) == Route::Relay {
             trace.route = "relay";
             return self
-                .relay(service, bytes, auth, RelayBasis::Foreign, trace)
+                .relay(
+                    service,
+                    bytes,
+                    auth,
+                    RelayBasis::Foreign,
+                    None,
+                    deadline,
+                    trace,
+                )
                 .await;
         }
         match self.cache.get(&hash) {
             Some(Known::NotOurs) => {
                 trace.route = "relay";
-                self.relay(service, bytes, auth, RelayBasis::Foreign, trace)
-                    .await
+                self.relay(
+                    service,
+                    bytes,
+                    auth,
+                    RelayBasis::Foreign,
+                    Some(&hash),
+                    deadline,
+                    trace,
+                )
+                .await
             }
             Some(Known::Ours) => {
                 trace.route = "fcm";
-                self.send(fb, &token, &options, &hash, trace).await
+                self.send(fb, &token, &bytes, &hash, deadline, trace).await
             }
             None => {
                 trace.route = "probe";
-                match probe_verdict(fb.probe(&token).await) {
+                let verdict = match self.probes.clone().try_acquire_owned() {
+                    Ok(_slot) => probe_verdict(
+                        fb.probe(&token, deadline, self.limits.outbound_margin)
+                            .await,
+                    ),
+                    Err(_) => ProbeVerdict::Unknown(FailKind::ProbeBudget),
+                };
+                match verdict {
                     ProbeVerdict::Ours => {
                         self.cache.set(hash, Known::Ours);
+                        self.count(Known::Ours);
                         trace.route = "probe+fcm";
-                        self.send(fb, &token, &options, &hash, trace).await
+                        self.send(fb, &token, &bytes, &hash, deadline, trace).await
                     }
                     ProbeVerdict::NotOurs => {
                         self.cache.set(hash, Known::NotOurs);
+                        self.count(Known::NotOurs);
                         trace.route = "probe+relay";
-                        self.relay(service, bytes, auth, RelayBasis::Foreign, trace)
-                            .await
+                        self.relay(
+                            service,
+                            bytes,
+                            auth,
+                            RelayBasis::Foreign,
+                            Some(&hash),
+                            deadline,
+                            trace,
+                        )
+                        .await
                     }
                     ProbeVerdict::Unknown(kind) => {
                         tracing::warn!(
@@ -250,29 +330,77 @@ impl Gateway {
                             "probe failed; relaying without a 406"
                         );
                         trace.route = "probe+relay-unsure";
-                        self.relay(service, bytes, auth, RelayBasis::Unsure, trace)
-                            .await
+                        self.relay(
+                            service,
+                            bytes,
+                            auth,
+                            RelayBasis::Unsure,
+                            None,
+                            deadline,
+                            trace,
+                        )
+                        .await
                     }
                 }
             }
         }
     }
 
+    fn count(&self, known: Known) {
+        let c = &self.counts;
+        match known {
+            Known::Ours => c.ours.fetch_add(1, Ordering::Relaxed),
+            Known::NotOurs => c.not_ours.fetch_add(1, Ordering::Relaxed),
+        };
+        let now = self.clock.mono();
+        let last = c.reported.load(Ordering::Relaxed);
+        if now >= last.saturating_add(CLASSIFICATION_REPORT_SECS)
+            && c.reported
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::info!(
+                ours = c.ours.load(Ordering::Relaxed),
+                not_ours = c.not_ours.load(Ordering::Relaxed),
+                "tokens classified since start"
+            );
+        }
+    }
+
+    /// Relays; `recheck` names a gcm token relayed as not ours, whose 406 is held back
+    /// if a concurrent probe has meanwhile found it ours.
+    #[allow(clippy::too_many_arguments)]
     async fn relay(
         &self,
         service: Service,
         bytes: Vec<u8>,
         auth: Option<&[u8]>,
-        basis: RelayBasis,
+        mut basis: RelayBasis,
+        recheck: Option<&TokenHash>,
+        deadline: Instant,
         trace: &Trace,
     ) -> Reply {
-        let answer = self.upstream.relay(service, bytes, auth).await;
-        if matches!(answer, UpstreamAnswer::Failed) {
-            tracing::warn!(
+        let answer = self
+            .upstream
+            .relay(service, bytes, auth, deadline, self.limits.outbound_margin)
+            .await;
+        match answer {
+            UpstreamAnswer::Failed => tracing::warn!(
                 service = service.as_str(),
                 token = %trace.short_hash,
                 "upstream unreachable"
-            );
+            ),
+            UpstreamAnswer::TimedOut => tracing::warn!(
+                service = service.as_str(),
+                token = %trace.short_hash,
+                "upstream did not answer in time"
+            ),
+            UpstreamAnswer::Answered { status: 406, .. }
+                if recheck.is_some_and(|h| self.cache.get(h) == Some(Known::Ours)) =>
+            {
+                basis = RelayBasis::Unsure;
+            }
+            UpstreamAnswer::Answered { .. } => {}
         }
         relay_reply(answer, basis)
     }
@@ -281,15 +409,26 @@ impl Gateway {
         &self,
         fb: &Firebase,
         token: &str,
-        options: &Map<String, Value>,
+        bytes: &[u8],
         hash: &TokenHash,
+        deadline: Instant,
         trace: &Trace,
     ) -> Reply {
-        let Ok(data) = build_data(options, fb.content) else {
+        // Our own path decodes the strings of `options`: from a copy without lone
+        // surrogates, which serde_json refuses.
+        let fixed = replace_lone_surrogates(bytes);
+        let Some(options) = parse_fcm_options(&fixed) else {
+            return Reply::fixed_status(Fixed::Unprocessable);
+        };
+        let Ok(data) = build_data(&options, fb.content) else {
             tracing::warn!(token = %trace.short_hash, "message too large even in its short form");
             return Reply::fixed_status(Fixed::Unprocessable);
         };
-        let outcome = fb.send(token, &data).await;
+        drop(options);
+        drop(fixed);
+        let outcome = fb
+            .send(token, &data, deadline, self.limits.outbound_margin)
+            .await;
         match outcome {
             SendOutcome::Sent => {}
             SendOutcome::Unregistered | SendOutcome::SenderIdMismatch => {
@@ -305,23 +444,23 @@ impl Gateway {
         }
         send_reply(outcome)
     }
-}
 
-/// `{"token": <non-empty string of at most 4096 bytes>, "options": <object>}`.
-fn parse_request(bytes: &[u8]) -> Option<(String, Map<String, Value>)> {
-    let Value::Object(mut root) = serde_json::from_slice::<Value>(bytes).ok()? else {
-        return None;
-    };
-    let Some(Value::String(token)) = root.remove("token") else {
-        return None;
-    };
-    let Some(Value::Object(options)) = root.remove("options") else {
-        return None;
-    };
-    if token.is_empty() || token.len() > MAX_TOKEN_BYTES {
-        return None;
+    /// `--probe`: what Firebase says about one token, with the same `validate_only`
+    /// call as a request's probe. Nothing is cached or relayed.
+    pub async fn probe_token(&self, token: &str) -> ProbeReport {
+        let Some(fb) = &self.firebase else {
+            return ProbeReport::Unknown("firebase-not-configured");
+        };
+        let deadline = Instant::now() + self.limits.request_deadline;
+        let outcome = fb.probe(token, deadline, self.limits.outbound_margin).await;
+        match probe_verdict(outcome) {
+            ProbeVerdict::Ours => ProbeReport::Ours,
+            ProbeVerdict::NotOurs => {
+                ProbeReport::NotOurs(outcome.not_ours_code().unwrap_or("UNKNOWN"))
+            }
+            ProbeVerdict::Unknown(kind) => ProbeReport::Unknown(kind.as_str()),
+        }
     }
-    Some((token, options))
 }
 
 /// The first 8 hex digits of a token's SHA-256, for logs.
@@ -332,33 +471,6 @@ pub fn short_hash(hash: &TokenHash) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn request_shape() {
-        assert!(parse_request(br#"{"token":"t","options":{}}"#).is_some());
-        assert!(parse_request(br#"{"token":"t","options":{},"extra":1}"#).is_some());
-        for bad in [
-            &br#"{"token":"","options":{}}"#[..],
-            br#"{"options":{}}"#,
-            br#"{"token":"t"}"#,
-            br#"{"token":"t","options":[]}"#,
-            br#"{"token":1,"options":{}}"#,
-            br#"[]"#,
-            b"not json",
-        ] {
-            assert!(parse_request(bad).is_none());
-        }
-        let long = format!(
-            r#"{{"token":"{}","options":{{}}}}"#,
-            "a".repeat(MAX_TOKEN_BYTES)
-        );
-        assert!(parse_request(long.as_bytes()).is_some());
-        let long = format!(
-            r#"{{"token":"{}","options":{{}}}}"#,
-            "a".repeat(MAX_TOKEN_BYTES + 1)
-        );
-        assert!(parse_request(long.as_bytes()).is_none());
-    }
 
     #[test]
     fn short_hash_is_eight_hex_digits() {

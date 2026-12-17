@@ -3,6 +3,7 @@
 //! everything else is relayed as received to Rocket.Chat's gateway. See
 //! `docs/push-gateway.md`.
 
+pub mod body;
 pub mod cache;
 pub mod clock;
 pub mod config;

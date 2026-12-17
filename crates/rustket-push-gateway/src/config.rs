@@ -32,6 +32,8 @@ pub enum ConfigError {
         path: PathBuf,
         kind: std::io::ErrorKind,
     },
+    #[error("the {what} file {} is not a regular file", path.display())]
+    NotAFile { what: &'static str, path: PathBuf },
     #[error("the {what} file {} is larger than {limit} bytes", path.display())]
     TooLarge {
         what: &'static str,
@@ -78,6 +80,7 @@ struct RawConfig {
     path_secret_file: Option<PathBuf>,
     upstream: Option<String>,
     workspaces: Option<Vec<String>>,
+    allow_from: Option<Vec<String>>,
     fcm: Option<RawFcm>,
 }
 
@@ -97,7 +100,60 @@ pub struct Config {
     /// Without a trailing slash.
     pub upstream: String,
     pub workspaces: Option<Vec<String>>,
+    /// When set, only peers inside one of these networks are served.
+    pub allow_from: Option<Vec<AllowNet>>,
     pub fcm: Option<FcmConfig>,
+}
+
+/// An address or a network (`10.0.0.0/24`) in `allow_from`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllowNet {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl AllowNet {
+    /// `<address>` or `<address>/<prefix>`, IPv4 or IPv6.
+    pub fn parse(s: &str) -> Option<Self> {
+        let (a, p) = match s.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (s, None),
+        };
+        let addr: IpAddr = a.parse().ok()?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match p {
+            None => max,
+            Some(p) if !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit()) => {
+                p.parse::<u8>().ok().filter(|n| *n <= max)?
+            }
+            Some(_) => return None,
+        };
+        Some(Self { addr, prefix })
+    }
+
+    /// Whether `ip` is inside; an IPv4 address mapped into IPv6 counts as IPv4.
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, ip.to_canonical()) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                let mask = u32::MAX
+                    .checked_shl(32 - u32::from(self.prefix))
+                    .unwrap_or(0);
+                u32::from(net) & mask == u32::from(ip) & mask
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                let mask = u128::MAX
+                    .checked_shl(128 - u32::from(self.prefix))
+                    .unwrap_or(0);
+                u128::from(net) & mask == u128::from(ip) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Whether a peer may be served under `allow_from`.
+pub fn peer_allowed(allow: Option<&[AllowNet]>, ip: IpAddr) -> bool {
+    allow.is_none_or(|nets| nets.iter().any(|n| n.contains(ip)))
 }
 
 impl fmt::Debug for Config {
@@ -107,6 +163,7 @@ impl fmt::Debug for Config {
             .field("path_secret", &"<redacted>")
             .field("upstream", &self.upstream)
             .field("workspaces", &self.workspaces)
+            .field("allow_from", &self.allow_from)
             .field("fcm", &self.fcm)
             .finish()
     }
@@ -203,17 +260,34 @@ impl Config {
                 return Err(invalid("workspaces", "an entry must not be empty"));
             }
         }
+        let allow_from = match &raw.allow_from {
+            None => None,
+            Some(list) if list.is_empty() => {
+                return Err(invalid("allow_from", "must not be empty when set"));
+            }
+            Some(list) => Some(
+                list.iter()
+                    .map(|e| AllowNet::parse(e))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| {
+                        invalid(
+                            "allow_from",
+                            "each entry must be an IP address or an address/prefix",
+                        )
+                    })?,
+            ),
+        };
         let fcm = match raw.fcm {
             None => None,
             Some(f) => Some(FcmConfig {
                 account: ServiceAccount::load(&f.service_account)?,
                 content: f.content.unwrap_or(Content::Full),
                 token_url: match f.token_url {
-                    Some(u) => base_url("fcm.token_url", &u)?,
+                    Some(u) => test_url("fcm.token_url", &u)?,
                     None => GOOGLE_TOKEN_URL.to_string(),
                 },
                 api_base: match f.api_base {
-                    Some(u) => base_url("fcm.api_base", &u)?,
+                    Some(u) => test_url("fcm.api_base", &u)?,
                     None => FCM_API_BASE.to_string(),
                 },
             }),
@@ -223,6 +297,7 @@ impl Config {
             secret_digest: Sha256::digest(secret.as_bytes()).into(),
             upstream,
             workspaces: raw.workspaces,
+            allow_from,
             fcm,
         })
     }
@@ -287,6 +362,13 @@ fn read_bounded(path: &Path, what: &'static str, limit: u64) -> Result<Vec<u8>, 
         path: path.to_path_buf(),
         kind: e.kind(),
     };
+    // A FIFO or a device would block or never end.
+    if !std::fs::metadata(path).map_err(err)?.is_file() {
+        return Err(ConfigError::NotAFile {
+            what,
+            path: path.to_path_buf(),
+        });
+    }
     let file = std::fs::File::open(path).map_err(err)?;
     let mut out = Vec::new();
     file.take(limit + 1).read_to_end(&mut out).map_err(err)?;
@@ -300,9 +382,24 @@ fn read_bounded(path: &Path, what: &'static str, limit: u64) -> Result<Vec<u8>, 
     Ok(out)
 }
 
+/// The test-only URLs (`[fcm] token_url`, `api_base`): as [`base_url`], and to a
+/// loopback host only, so that a configuration cannot send the access token elsewhere.
+fn test_url(key: &'static str, value: &str) -> Result<String, ConfigError> {
+    let (url, loopback) = parse_url(key, value)?;
+    if !loopback {
+        return Err(invalid(key, "exists for tests: only a loopback host"));
+    }
+    check_url(key, &url, loopback)
+}
+
 /// `https` (or `http` to a loopback host), no user-info, query or fragment; the
 /// trailing slash dropped.
 fn base_url(key: &'static str, value: &str) -> Result<String, ConfigError> {
+    let (url, loopback) = parse_url(key, value)?;
+    check_url(key, &url, loopback)
+}
+
+fn parse_url(key: &'static str, value: &str) -> Result<(url::Url, bool), ConfigError> {
     let url = url::Url::parse(value).map_err(|_| invalid(key, "must be an absolute URL"))?;
     let loopback = match url.host() {
         Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip).is_loopback(),
@@ -310,6 +407,10 @@ fn base_url(key: &'static str, value: &str) -> Result<String, ConfigError> {
         Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
         None => return Err(invalid(key, "must name a host")),
     };
+    Ok((url, loopback))
+}
+
+fn check_url(key: &'static str, url: &url::Url, loopback: bool) -> Result<String, ConfigError> {
     match url.scheme() {
         "https" => {}
         "http" if loopback => {}
@@ -341,8 +442,9 @@ fn toml_error(text: &str, e: &toml::de::Error) -> ConfigError {
     let named = |prefix: &str| -> Option<String> {
         let rest = msg.strip_prefix(prefix)?;
         let name = rest.split('`').next()?;
+        // A name as long as a path secret is not printed: it may be one.
         let safe = !name.is_empty()
-            && name.len() <= 64
+            && name.len() < MIN_PATH_SECRET
             && name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.');
@@ -563,5 +665,96 @@ mod tests {
         let e = ServiceAccount::from_json(base("abcd", marker).as_bytes()).expect_err("pem");
         assert!(e.to_string().contains("private_key") && !e.to_string().contains(marker));
         assert!(!format!("{e:?}").contains(marker));
+    }
+
+    #[test]
+    fn allow_from_rules() {
+        let c = Config::from_toml(&cfg(
+            "allow_from = [\"10.0.0.5\", \"10.1.0.0/16\", \"::1\", \"fd00::/8\", \"0.0.0.0/0\"]\n",
+        ))
+        .expect("valid");
+        assert_eq!(c.allow_from.as_ref().map(Vec::len), Some(5));
+        for bad in [
+            "[]",
+            "[\"10.0.0.0/33\"]",
+            "[\"::/129\"]",
+            "[\"host.example\"]",
+            "[\"10.0.0.0/\"]",
+            "[\"10.0.0.0/+8\"]",
+            "[\"10.0.0.1 \"]",
+        ] {
+            let e = Config::from_toml(&cfg(&format!("allow_from = {bad}\n"))).expect_err(bad);
+            assert!(e.to_string().starts_with("allow_from:"), "{e}");
+        }
+        let net = |s: &str| AllowNet::parse(s).expect(s);
+        let ip = |s: &str| s.parse::<IpAddr>().expect(s);
+        assert!(net("10.0.0.0/24").contains(ip("10.0.0.255")));
+        assert!(!net("10.0.0.0/24").contains(ip("10.0.1.0")));
+        assert!(net("10.0.0.5").contains(ip("10.0.0.5")));
+        assert!(!net("10.0.0.5").contains(ip("10.0.0.6")));
+        assert!(net("0.0.0.0/0").contains(ip("192.0.2.1")));
+        assert!(net("10.0.0.0/8").contains(ip("::ffff:10.2.3.4")));
+        assert!(net("fd00::/8").contains(ip("fd12::1")));
+        assert!(!net("fd00::/8").contains(ip("fe80::1")));
+        assert!(!net("::1").contains(ip("127.0.0.1")));
+        assert!(net("::/0").contains(ip("2001:db8::1")));
+        assert!(peer_allowed(None, ip("192.0.2.1")));
+        assert!(!peer_allowed(Some(&[net("127.0.0.1")]), ip("192.0.2.1")));
+    }
+
+    #[test]
+    fn test_urls_only_to_loopback() {
+        for (u, ok) in [
+            ("http://127.0.0.1:9/token", true),
+            ("https://localhost/x", true),
+            ("https://oauth2.example.org/token", false),
+            ("http://10.0.0.1/token", false),
+        ] {
+            let t = cfg(&format!(
+                "[fcm]\nservice_account = \"/nonexistent-rpg\"\ntoken_url = \"{u}\"\n"
+            ));
+            let e = Config::from_toml(&t).expect_err("no key file").to_string();
+            // the URL is checked after the key file; check the URL rule directly too
+            assert!(e.contains("service account file"), "{e}");
+            assert_eq!(test_url("fcm.token_url", u).is_ok(), ok, "{u}");
+        }
+    }
+
+    #[test]
+    fn a_key_name_like_a_secret_is_not_printed() {
+        let e = Config::from_toml(&cfg(&format!(
+            "{} = 1\n",
+            "Zyxwvutsrqponmlkjihgfedcba987654"
+        )))
+        .expect_err("unknown");
+        assert_eq!(e.to_string(), "configuration line 3: unknown key `(a key)`");
+        let e = Config::from_toml(&cfg(&format!("{} = 1\n", "z".repeat(31)))).expect_err("unknown");
+        assert!(e.to_string().contains(&"z".repeat(31)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_refused_without_blocking() {
+        let dir = std::env::temp_dir().join(format!("rpg-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let fifo = dir.join("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        let e = Config::load(&fifo).expect_err("fifo").to_string();
+        assert!(e.contains("not a regular file"), "{e}");
+        let t = format!(
+            "listen = \"127.0.0.1:1\"\npath_secret_file = {:?}\n",
+            fifo.to_str().expect("utf8")
+        );
+        assert!(
+            Config::from_toml(&t)
+                .expect_err("fifo")
+                .to_string()
+                .contains("not a regular file")
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

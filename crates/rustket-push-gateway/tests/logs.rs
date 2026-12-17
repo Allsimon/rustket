@@ -113,6 +113,10 @@ async fn no_secret_reaches_a_log_line() {
         .await;
     gw.post("gcm", Some(AUTH), &body(&tok("foreign-406"), options("f2")))
         .await;
+    // an hour later the next classification brings the counts line
+    gw.clock.advance(3600);
+    gw.post("gcm", Some(AUTH), &body(&tok("ours-later"), options("l")))
+        .await;
     // probe unknown: relayed unsure
     google.set_probe(&tok("unsure-406"), Fcm::Code(503, "UNAVAILABLE"));
     gw.post("gcm", Some(AUTH), &body(&tok("unsure-406"), options("u")))
@@ -160,6 +164,51 @@ async fn no_secret_reaches_a_log_line() {
     )
     .await;
     raw(gw.addr, b"GET /healthz HTTP/1.1\r\n\r\n").await;
+    // heads that are refused before routing, each with the secret path
+    let p = push_path("gcm");
+    raw(
+        gw.addr,
+        format!("POST {p} HTTP/1.1\r\nAuthorization: {AUTH}\r\nBad Header\r\n\r\n").as_bytes(),
+    )
+    .await;
+    let mut long = format!("POST {p} HTTP/1.1\r\nX: ").into_bytes();
+    long.extend(std::iter::repeat_n(b'a', 20_000));
+    long.extend_from_slice(b"\r\n\r\n");
+    raw(gw.addr, &long).await;
+    raw(
+        gw.addr,
+        format!("POST {p} HTTP/1.1\r\nAuthorization: {AUTH}\r\n\r\n").as_bytes(),
+    )
+    .await;
+    raw(
+        gw.addr,
+        format!("POST {p} HTTP/1.1\r\nAuthorization: {AUTH}\r\nContent-Length: 1000000\r\n\r\n")
+            .as_bytes(),
+    )
+    .await;
+    // a lone surrogate, to a token cached ours and to a foreign one
+    let lone = |t: &str| {
+        format!(r#"{{"token":"{t}","options":{{"title":"{TITLE}@ud83d","text":"{TEXT}@udc00"}}}}"#)
+            .replace('@', "\\")
+    };
+    gw.cache_set(&tok("lone"), Known::Ours);
+    google.set_token_mode(TokenMode::Ok { expires_in: 3600 });
+    gw.clock.advance(10);
+    gw.post("gcm", Some(AUTH), lone(&tok("lone")).as_bytes())
+        .await;
+    gw.post("apn", Some(AUTH), lone(&tok("lone-apn")).as_bytes())
+        .await;
+    // a peer outside allow_from
+    let fenced = start_gateway(Setup {
+        upstream: up.url(),
+        allow_from: Some(vec!["10.0.0.0/8".into()]),
+        ..Setup::default()
+    })
+    .await;
+    fenced
+        .post("gcm", Some(AUTH), &body(&tok("fenced"), options("fe")))
+        .await;
+    drop(fenced);
     drop(gw);
     drop(relay_only);
 
@@ -176,6 +225,21 @@ async fn no_secret_reaches_a_log_line() {
         lines
             .iter()
             .any(|l| l.contains("access token refresh failed"))
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("tokens classified since start")
+                && l.contains(" INFO ")
+                && l.contains("ours=2")
+                && l.contains("not_ours=1")),
+        "the hourly counts line"
+    );
+    assert!(
+        lines.iter().any(
+            |l| l.contains("refused a peer outside allow_from") && l.contains("peer=127.0.0.1")
+        ),
+        "the refused peer line"
     );
     for line in &lines {
         for marker in [

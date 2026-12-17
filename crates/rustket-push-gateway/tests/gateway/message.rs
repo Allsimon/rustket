@@ -179,14 +179,14 @@ async fn size_rule_through_the_gateway() {
         Value::Object(sent_data(&sent)),
         json!({"ejson": short_ejson("h/", "m")})
     );
-    // a 200 KiB text
-    let text = "x".repeat(200 * 1024);
+    // a 60 KiB text (the body limit is 64 KiB)
+    let text = "x".repeat(60 * 1024);
     let (s, _) = gw
         .post(
             "gcm",
             None,
             &body(
-                "size-200k",
+                "size-60k",
                 json!({"payload": payload, "text": text, "title": "T", "badge": 4}),
             ),
         )
@@ -234,4 +234,53 @@ async fn wrong_types_are_skipped_not_refused() {
     assert_eq!(s, 200);
     let (_, sent) = google.sends().pop().expect("sent");
     assert_eq!(Value::Object(sent_data(&sent)), json!({}));
+}
+
+/// The reviewer's case: Rocket.Chat cut a text after 236 characters, in the middle of
+/// an emoji's surrogate pair.
+fn lone_body(token: &str) -> Vec<u8> {
+    format!(
+        r##"{{"token":"{token}","options":{{"title":"#r\ud83d...","text":"{}\ud83d...","payload":{{"host":"h/","messageId":"m","sender":{{"name":"\udc00x"}}}},"badge":1}}}}"##,
+        "x".repeat(236)
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn lone_surrogates_reach_firebase_as_replacement_characters() {
+    let (up, google, gw) = setup(None).await;
+    let (s, _) = gw.post("gcm", None, &lone_body("lone-ours")).await;
+    assert_eq!(s, 200);
+    let (_, sent) = google.sends().pop().expect("sent");
+    let data = sent_data(&sent);
+    assert_eq!(data.get("title"), Some(&json!("#r\u{fffd}...")));
+    assert_eq!(
+        data.get("message"),
+        Some(&json!(format!("{}\u{fffd}...", "x".repeat(236))))
+    );
+    assert_eq!(data["ejson"]["sender"]["name"], "\u{fffd}x");
+    assert_eq!(up.count(), 0);
+    // a token cached ours is sent the same way
+    gw.cache_set("lone-cached", rustket_push_gateway::cache::Known::Ours);
+    assert_eq!(gw.post("gcm", None, &lone_body("lone-cached")).await.0, 200);
+    assert_eq!(google.sends_for("lone-cached"), 1);
+}
+
+#[tokio::test]
+async fn lone_surrogates_are_relayed_as_received() {
+    let (up, google, gw) = setup(None).await;
+    // probed not ours, then relayed
+    google.set_probe("lone-foreign", Fcm::Code(403, "SENDER_ID_MISMATCH"));
+    let b = lone_body("lone-foreign");
+    assert_eq!(gw.post("gcm", Some("Bearer "), &b).await.0, 200);
+    // cached not ours
+    assert_eq!(gw.post("gcm", Some("Bearer "), &b).await.0, 200);
+    let apn = lone_body("lone-apn");
+    assert_eq!(gw.post("apn", Some("Bearer "), &apn).await.0, 200);
+    let recs = up.records();
+    assert_eq!(recs.len(), 3);
+    assert_eq!(recs[0].body, b);
+    assert_eq!(recs[1].body, b);
+    assert_eq!(recs[2].body, apn);
+    assert_eq!(google.sends().len(), 0);
 }

@@ -1,21 +1,34 @@
 //! `rustket-push-gateway <config.toml>` serves until SIGTERM or Ctrl-C;
-//! `rustket-push-gateway --check <config.toml>` validates the configuration and exits.
+//! `rustket-push-gateway --check <config.toml>` validates the configuration and exits;
+//! `rustket-push-gateway --probe <config.toml>` reads one push token from standard input
+//! and says whether the configured Firebase project accepts it.
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use rustket_push_gateway::clock::SystemClock;
+use rustket_push_gateway::gateway::ProbeReport;
+use rustket_push_gateway::limits::MAX_TOKEN_BYTES;
 use rustket_push_gateway::{Config, Gateway, Limits};
 
 const LOG_ENV: &str = "RUSTKET_PUSH_GATEWAY_LOG";
-const USAGE: &str = "usage: rustket-push-gateway <config.toml> | --check <config.toml>";
+const USAGE: &str = "usage: rustket-push-gateway <config.toml> | --check <config.toml> | --probe <config.toml> (token on standard input)";
+
+#[derive(PartialEq, Eq)]
+enum Mode {
+    Serve,
+    Check,
+    Probe,
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (check, path) = match args.as_slice() {
-        [flag, p] if flag == "--check" => (true, PathBuf::from(p)),
-        [p] if !p.starts_with('-') => (false, PathBuf::from(p)),
+    let (mode, path) = match args.as_slice() {
+        [flag, p] if flag == "--check" => (Mode::Check, PathBuf::from(p)),
+        [flag, p] if flag == "--probe" => (Mode::Probe, PathBuf::from(p)),
+        [p] if !p.starts_with('-') => (Mode::Serve, PathBuf::from(p)),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -28,9 +41,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if check {
-        println!("ok");
-        return ExitCode::SUCCESS;
+    match mode {
+        Mode::Check => {
+            println!("ok");
+            return ExitCode::SUCCESS;
+        }
+        Mode::Probe => return probe(config),
+        Mode::Serve => {}
     }
     let filter = tracing_subscriber::EnvFilter::try_from_env(LOG_ENV)
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
@@ -50,6 +67,63 @@ fn main() -> ExitCode {
         }
     };
     runtime.block_on(run(config))
+}
+
+/// `--probe`: no log output at all (the token must not reach one), one line on
+/// standard output; exit 0 ours, 1 not ours, 2 could not find out.
+fn probe(config: Config) -> ExitCode {
+    let mut input = Vec::new();
+    let read = std::io::stdin()
+        .lock()
+        .take(MAX_TOKEN_BYTES as u64 + 64)
+        .read_to_end(&mut input);
+    let token = match (read, std::str::from_utf8(&input)) {
+        (Ok(_), Ok(t)) => t.trim(),
+        _ => {
+            eprintln!("cannot read a token from standard input");
+            return ExitCode::from(2);
+        }
+    };
+    if token.is_empty() || token.len() > MAX_TOKEN_BYTES || token.contains(char::is_whitespace) {
+        eprintln!("standard input must hold one push token");
+        return ExitCode::from(2);
+    }
+    if config.fcm.is_none() {
+        eprintln!("the configuration has no [fcm] section");
+        return ExitCode::from(2);
+    }
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(_) => {
+            eprintln!("cannot start the runtime");
+            return ExitCode::from(2);
+        }
+    };
+    let report = runtime.block_on(async {
+        let gateway = Gateway::new(config, Limits::default(), Arc::new(SystemClock)).ok()?;
+        Some(gateway.probe_token(token).await)
+    });
+    match report {
+        Some(ProbeReport::Ours) => {
+            println!("ours");
+            ExitCode::SUCCESS
+        }
+        Some(ProbeReport::NotOurs(code)) => {
+            println!("not ours ({code})");
+            ExitCode::from(1)
+        }
+        Some(ProbeReport::Unknown(kind)) => {
+            println!("could not find out ({kind})");
+            ExitCode::from(2)
+        }
+        None => {
+            println!("could not find out (client)");
+            ExitCode::from(2)
+        }
+    }
 }
 
 async fn run(config: Config) -> ExitCode {

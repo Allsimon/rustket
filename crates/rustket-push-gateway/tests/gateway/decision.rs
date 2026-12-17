@@ -141,7 +141,8 @@ async fn row3_timeout_and_no_access_token_are_503() {
     let up = Upstream::start().await;
     let google = Google::start().await;
     let limits = Limits {
-        google_timeout: Duration::from_millis(300),
+        request_deadline: Duration::from_millis(1000),
+        outbound_margin: Duration::from_millis(200),
         ..Limits::default()
     };
     let gw = start_gateway(Setup {
@@ -330,4 +331,75 @@ async fn the_406_rule_over_every_combination() {
     }
     assert_eq!(checked, 5 * 6 * 6 * 6);
     assert!(seen_406 > 0);
+}
+
+async fn wait_until(what: &str, f: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !f() {
+        assert!(tokio::time::Instant::now() < deadline, "waited for {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn probes_beyond_the_budget_relay_as_unsure() {
+    let up = Upstream::start().await;
+    let google = Google::start().await;
+    let gw = Arc::new(
+        start_gateway(Setup {
+            upstream: up.fake.url(),
+            google: Some(google.fake.url()),
+            limits: Some(Limits {
+                max_probes: 1,
+                ..Limits::default()
+            }),
+            ..Setup::default()
+        })
+        .await,
+    );
+    google.set_probe("budget-slow", Fcm::Delay(Duration::from_millis(1500)));
+    let g = gw.clone();
+    let slow = tokio::spawn(async move { g.post("gcm", None, &gcm("budget-slow")).await.0 });
+    wait_until("the slow probe", || google.probes_for("budget-slow") == 1).await;
+    up.set("budget-other", 406);
+    assert_eq!(gw.post("gcm", None, &gcm("budget-other")).await.0, 503);
+    assert_eq!(google.probes_for("budget-other"), 0);
+    assert_eq!(up.count_for("budget-other"), 1);
+    assert_eq!(gw.cache_get("budget-other"), None);
+    assert_eq!(slow.await.expect("task"), 200);
+    // the slot is free again
+    assert_eq!(gw.post("gcm", None, &gcm("budget-after")).await.0, 200);
+    assert_eq!(google.probes_for("budget-after"), 1);
+}
+
+#[tokio::test]
+async fn a_406_is_held_back_when_the_token_was_found_ours_meanwhile() {
+    use rustket_push_gateway::Gateway;
+    use sha2::Digest;
+    let gate: Arc<std::sync::OnceLock<Arc<Gateway>>> = Arc::new(std::sync::OnceLock::new());
+    let g = gate.clone();
+    let up = Fake::start(move |r| {
+        // a concurrent probe of the same token finds it ours while this relay runs
+        if r.json()["token"] == "race"
+            && let Some(gw) = g.get()
+        {
+            gw.cache()
+                .set(sha2::Sha256::digest(b"race").into(), Known::Ours);
+        }
+        Action::status(406)
+    })
+    .await;
+    let google = Google::start().await;
+    let gw = start_gateway(Setup {
+        upstream: up.url(),
+        google: Some(google.fake.url()),
+        ..Setup::default()
+    })
+    .await;
+    assert!(gate.set(gw.gateway.clone()).is_ok());
+    gw.cache_set("race", Known::NotOurs);
+    gw.cache_set("calm", Known::NotOurs);
+    assert_eq!(gw.post("gcm", None, &gcm("race")).await.0, 503);
+    assert_eq!(gw.cache_get("race"), Some(Known::Ours));
+    assert_eq!(gw.post("gcm", None, &gcm("calm")).await.0, 406);
 }

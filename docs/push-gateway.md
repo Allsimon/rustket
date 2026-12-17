@@ -11,8 +11,10 @@ Rocket.Chat's gateway. Colleagues who use the official apps on the same server
 keep getting their pushes.
 
 It is a small service for one or a few workspaces, run beside the Rocket.Chat
-server on a private address. It is not a public service: its only protection is
-the secret in its path (and, optionally, the workspace list).
+server. It is not a public service: its port must be reachable by the Rocket.Chat
+server only (loopback, a private network with a firewall, or `allow_from`). The
+secret in its path is a second line, not the only one (see "Where the secret
+travels").
 
 The crate is `crates/rustket-push-gateway`: a library (everything, tested) and a
 binary of the same name. It depends on no other crate of the workspace.
@@ -32,19 +34,38 @@ Connection: close
 ```
 
 `apn` requests also carry `options.topic` (the app's bundle id); a `gcm` request
-says nothing about the app. Each token is a separate request. The server reads
-the answer's status: 2xx is done; 406 deletes the token everywhere at once; 401
-and 422 are logged and not retried; anything else is retried after 1, 2, 4, 8
-and 16 minutes (a network error ends the chain).
+says nothing about the app. Each token is a separate request.
+
+What the server does with the answer:
+
+| Answer | The server |
+|---|---|
+| 2xx | done |
+| 406 | deletes the token everywhere at once |
+| 401, 422 | logs it, no retry |
+| any other HTTP status | retries after 1, 2, 4, 8 and 16 minutes, then gives up |
+| a refused connection, a reset, no answer within 20 s | never retries: the push is lost |
+
+So the gateway answers within 15 s (see Bounds), and a gateway that is down loses
+every push sent meanwhile (see Running it).
 
 With the default settings and no enterprise licence the body carries the
 message text (up to 240 characters), the sender's names and the room's name
 and id: the gateway sees message content.
 
+Rocket.Chat cuts a title or a text by UTF-16 units, so a body can hold half of a
+surrogate pair as a `\u` escape. A relayed request never needs its strings
+decoded: the gateway reads only the token (and `options.uniqueId` when
+`workspaces` is set) and forwards the bytes it received. For a send through
+Firebase it decodes `options` from a copy in which every surrogate escape that is
+not half of a valid pair is replaced by the escape of U+FFFD.
+
 ## Routes
 
 `P` is `/k/<path_secret>`; the server's setting is
-`Push_gateway = http://<host>:<port>/k/<path_secret>`.
+`Push_gateway = http://<host>:<port>/k/<path_secret>`, **without a trailing
+slash** (Rocket.Chat appends `/push/…` as it is: a trailing slash gives `//push`,
+a 404 for every push).
 
 | Request | Answer |
 |---|---|
@@ -62,11 +83,13 @@ Named constants in `src/limits.rs`, each tested:
 
 | Bound | Value | Beyond it |
 |---|---|---|
-| Request head | 16 KiB, 64 headers, within 10 s | 431; a head that does not arrive is closed without an answer |
-| Body | `Content-Length` required (no chunked bodies), at most 256 KiB, within 10 s | 411; 413 before any of it is read; 408 |
-| Whole handling of a request | 40 s | 503 |
+| Request head | 16 KiB, 64 headers, within 5 s of the connection's accept | 431; a head that does not arrive is closed without an answer |
+| Body | `Content-Length` required (no chunked bodies), at most 64 KiB, within 10 s | 411; 413 before any of it is read; 408 |
+| A push request, from its head to its answer | 15 s (Rocket.Chat gives up after 20 s) | 503 |
+| Each outbound call (token, probe, send, relay) | what is left of the 15 s less 0.5 s; connect 3 s | see Relaying and The decision |
 | Push requests in work at once | 256 | 503 at once, the body not read |
-| Open connections | 1024 | closed at once |
+| Firebase probes in flight | 32 | the request is relayed as unsure (an upstream 406 becomes 503) |
+| Open connections | 1024 | the next connection waits in the listen backlog until one closes (never reset) |
 | Body shape | `{"token": <non-empty string ≤ 4096 bytes>, "options": <object>}` | 422 (not retried) |
 
 Unknown fields anywhere are kept: a relayed request is forwarded as the exact
@@ -87,9 +110,11 @@ wanted, is a reverse proxy's job.
 `POST <upstream>/push/<gcm|apn>/send` with the received body, `Content-Type:
 application/json` and the received `Authorization` header (none if none came).
 No other inbound header is forwarded, no redirect is followed. Connect timeout
-5 s, whole request 20 s. The upstream's status goes back as it is, with its body
-cut to 4 KiB (and its `Content-Type`). A network error, a timeout or an answer
-that is not HTTP: 502, empty body.
+3 s; the whole call gets what is left of the request's 15 s less 0.5 s. The
+upstream's status goes back as it is, with its body cut to 4 KiB (and its
+`Content-Type`), except a status Rocket.Chat cannot use (below 200, 3xx, above
+599), which becomes 502. A network error, a connect timeout or an answer that is
+not HTTP: 502; the request's deadline: 503. Both are retried.
 
 The outbound clients ignore proxy settings from the environment
 (`HTTP_PROXY` and the like): a gateway must not send tokens through a proxy it
@@ -101,10 +126,12 @@ Every `apn` request is relayed (the sender for Apple comes with the iOS app; the
 one place that decides is `decision::route`). For a `gcm` request a token is ours
 exactly when our Firebase project accepts it. A cache keeps the answer per
 token's SHA-256 (never the token), in memory, at most 100 000 entries (least
-recently used out): `Ours` without expiry, `NotOurs` for 24 hours.
+recently used out): `Ours` without expiry, `NotOurs` for 24 hours. A `NotOurs`
+answer never replaces an `Ours` entry.
 
-Firebase's error answers are classified by the `errorCode` of the
-`error.details[]` entry whose `@type` ends in `FcmError`. "Not ours" codes:
+Firebase's error answers are classified by the `errorCode` of the first
+`error.details[]` entry whose `@type` is exactly
+`type.googleapis.com/google.firebase.fcm.v1.FcmError`. "Not ours" codes:
 `UNREGISTERED`, `SENDER_ID_MISMATCH` and, for the probe only, `INVALID_ARGUMENT`
 (the probe's message is constant, so only the token can be wrong).
 
@@ -112,8 +139,8 @@ Firebase's error answers are classified by the `errorCode` of the
 |---|---|---|
 | 1. No `[fcm]` table | relay | upstream's, unchanged |
 | 2. Cached `NotOurs` | relay | upstream's, unchanged |
-| 3. Cached `Ours` | send through Firebase | success 200; `UNREGISTERED` **406** and the entry leaves the cache; `SENDER_ID_MISMATCH` 503 and the entry leaves; `INVALID_ARGUMENT` 422; anything else 503 (`QUOTA_EXCEEDED`, `UNAVAILABLE`, `INTERNAL`, `THIRD_PARTY_AUTH_ERROR`, HTTP 401 or 403 without a code, an unreadable answer, a network error, a timeout, no access token); after an HTTP 401 the access token is dropped |
-| 4. Not cached | a **probe**: `validate_only` with the constant message `{"token": …, "data": {"probe": "1"}}` | success: cache `Ours`, go on as in 3; a "not ours" code: cache `NotOurs`, relay, upstream's answer unchanged; anything else: relay, nothing cached, and an upstream **406 becomes 503** |
+| 3. Cached `Ours` | send through Firebase | success 200; `UNREGISTERED` **406** and the entry leaves the cache; `SENDER_ID_MISMATCH` 503 and the entry leaves; `INVALID_ARGUMENT` 422; anything else 503 (`QUOTA_EXCEEDED`, `UNAVAILABLE`, `INTERNAL`, `THIRD_PARTY_AUTH_ERROR`, HTTP 401 or 403 without a code, an unreadable answer, a network error, the deadline, no access token); after an HTTP 401 the access token is dropped |
+| 4. Not cached | a **probe**: `validate_only` with the constant message `{"token": …, "data": {"probe": "1"}}` | success: cache `Ours`, go on as in 3; a "not ours" code: cache `NotOurs`, relay, upstream's answer unchanged; anything else (or 32 probes already in flight): relay, nothing cached, and an upstream **406 becomes 503** |
 
 **The 406 rule.** 406 makes the server delete the token. The gateway answers
 406 only (a) for a token cached `Ours` that Firebase reported `UNREGISTERED` on
@@ -126,7 +153,9 @@ the relay (`RelayBasis::Foreign` or `Unsure`) as a parameter; a table test runs
 every combination of classification, upstream answer and Firebase outcome.
 
 Two requests for the same unknown token at once may both probe; no lock is held
-across a network call and the results agree.
+across a network call. Should their answers differ, `Ours` stays, and a `gcm`
+relay made as not ours checks the cache again before it passes a 406 on: a token
+found ours meanwhile gets 503 instead.
 
 ## The Firebase message
 
@@ -151,7 +180,8 @@ across a network call and the results agree.
 | `soundname` | `options.sound` | a non-empty string |
 | `notId` | `options.notId` in decimal | an integer other than 0 |
 
-Wrong types are skipped, never an error; nulls inside `payload` stay.
+Wrong types are skipped, never an error; nulls inside `payload` stay. `options`
+is parsed once, into these fields and the raw text of `payload`.
 
 **Short form.** Firebase refuses data over 4096 bytes. When the bytes of all keys
 and values pass 3072, or with `content = "id-only"`, the gateway sends
@@ -165,10 +195,14 @@ limit the answer would be 422. Lengths are tested before anything is copied.
 **Access token.** A JWT signed with the service account's key (RS256, `kid` the
 key's id, `scope` `https://www.googleapis.com/auth/firebase.messaging`, valid one
 hour) is exchanged at `https://oauth2.googleapis.com/token`, whatever the key
-file's `token_uri` says. The token is kept until 5 minutes before its end; one
-refresh at a time (others wait for it); after a failed refresh the next attempt
-comes no sooner than 5 s later, and callers in between get 503 at once.
-Timeouts for Google: connect 5 s, whole request 15 s; answers read up to 64 KiB.
+file's `token_uri` says. The token is used until 5 minutes before its end (or
+until half its lifetime is left, if that is shorter), measured on the monotonic
+clock, so a change of the system time moves nothing. One refresh at a time, in a
+task of its own: the requests that arrive meanwhile wait for it, each until its
+own deadline, and a request that gives up does not cancel it for the others.
+After a failed refresh the next attempt comes no sooner than 5 s later; in
+between a token cached ours gets 503 at once and an unknown token is relayed as
+unsure. Connect timeout 3 s; answers read up to 64 KiB.
 
 ## Configuration
 
@@ -180,20 +214,35 @@ path_secret = "…"                  # required: at least 32 characters of A-Z a
 # path_secret_file = "/run/secrets/path"   # instead of path_secret (trimmed)
 upstream = "https://gateway.rocket.chat"   # optional, this default
 # workspaces = ["<uniqueId>"]      # optional: only these Rocket.Chat workspace ids
+# allow_from = ["10.0.0.5", "10.0.0.0/24", "::1"]   # optional: only these peers
 
 [fcm]                              # optional: without it the gateway only relays
 service_account = "/run/secrets/fcm.json"  # Google's service-account JSON, at most 64 KiB
 # content = "full"                 # "full" (default) or "id-only"
 ```
 
-- URLs (`upstream`; `[fcm] token_url` and `api_base`, which exist for tests):
-  `https`, or `http` to a loopback host; no user name, query or fragment; a
-  trailing slash is dropped.
+- `listen` should be an address only the Rocket.Chat server can reach (the
+  gateway logs a warning at start when it is not a loopback address).
+- `allow_from`: IP addresses and networks (`address/prefix`, IPv4 or IPv6; an
+  IPv4 peer that arrives as an IPv6-mapped address counts as IPv4). A peer outside
+  them is closed right after the accept, before anything is read, and gives up
+  its connection slot at once. Refused peers are counted in one `warn` line at
+  most once a minute, which names only the peer at hand. An empty list is an
+  error. It adds a check by address in the gateway itself; a firewall in front
+  is still the better place.
+- URLs: `upstream` is `https`, or `http` to a loopback host; no user name, query
+  or fragment; a trailing slash is dropped. `[fcm] token_url` and `api_base`
+  exist for tests and take a loopback host only, so that a configuration cannot
+  send the access token elsewhere.
+- The configuration, secret and key files must be regular files (a FIFO or a
+  device is refused before it is opened).
 - The key file needs `client_email`, `private_key` (PEM, PKCS#8, RSA),
   `private_key_id` and `project_id` (`[a-z0-9-]{4,40}`); other fields are
   ignored. It is read and the key parsed once at start: a bad key stops the start.
 - Error texts name the key and the rule, never a value of the secret, the key
-  file or the key; the configuration types print `<redacted>` for them.
+  file or the key (an unknown key's name is printed only when it is shorter than
+  32 characters, since a longer one may be a misplaced secret); the
+  configuration types print `<redacted>` for them.
 
 ## Logs and storage
 
@@ -201,11 +250,15 @@ service_account = "/run/secrets/fcm.json"  # Google's service-account JSON, at m
 
 - At start: the listen address, the upstream's host, whether Firebase is
   configured and its `project_id`.
+- At `info`, at most once an hour: how many tokens the probes found ours and not
+  ours since the start. "ours=0" after Rustket phones have received pushes means
+  the key belongs to another Firebase project (see Roll-out).
 - Per request at `debug`: the service, the route taken (`relay`, `probe+fcm`,
   `fcm`, `probe+relay`, `probe+relay-unsure`, `refused`), the first 8 hex digits
   of the token's SHA-256, the status answered and the time taken.
-- At `warn`: failures by kind (upstream unreachable, a Firebase error code, the
-  token refresh failed) with the same short hash and no text from the other side.
+- At `warn`: failures by kind (upstream unreachable or late, a Firebase error
+  code, the token refresh failed, the deadline, peers refused by `allow_from`)
+  with the same short hash and no text from the other side.
 - Never, at any level: a push token, the `Authorization` header, the access
   token, the JWT, the private key, the path secret or the request path, a title,
   a text or a payload, a user, room or message id, a body of a request or an
@@ -214,21 +267,69 @@ service_account = "/run/secrets/fcm.json"  # Google's service-account JSON, at m
 Nothing is stored on disk. The token cache is in memory, keyed by hash, and is
 empty after a restart (the first push of each token probes again).
 
+## What the gateway sees, and what leaves the machine
+
+- The gateway receives each push as Rocket.Chat sends it: the push token, the
+  workspace's access token (in `Authorization`), and in the default setting the
+  message text, the sender's names, the room's name and id and the message id.
+- To Rocket.Chat's gateway (`upstream`) goes every relayed request as received:
+  the official apps' and iOS pushes, tokens that are not ours, and also an
+  **own** token with its whole notification when a probe could not decide
+  (Google slow or down, the key revoked, too many probes).
+- To Google go the probes (the token and a constant message) and, for our own
+  tokens, the message's `data` (in `full` mode the title, the text and the
+  payload: names, room, ids; in `id-only` mode only the host and the message id),
+  plus the access-token exchange signed with the service account's key.
+- Nothing else leaves the machine; nothing is written to disk.
+
+## Where the secret travels
+
+The path secret is part of the `Push_gateway` setting, so:
+
+- It crosses the network in clear unless the gateway is behind TLS.
+- Rocket.Chat writes the gateway's full URL, secret included, to its own error
+  log whenever a connection to the gateway fails (refused, reset, a timeout).
+  That log is as secret as the setting itself.
+
+Hence the rule above: the port is reachable by the Rocket.Chat server only.
+
 ## Running it
+
+Build only this package, so that the binary is the one the tests ran against
+(a workspace build unifies reqwest's features with other crates):
+
+```sh
+cargo build --release -p rustket-push-gateway
+```
 
 ```sh
 rustket-push-gateway --check /etc/rustket-push-gateway.toml   # validates all, prints "ok"
 rustket-push-gateway /etc/rustket-push-gateway.toml           # serves until SIGTERM or Ctrl-C
+rustket-push-gateway --probe /etc/rustket-push-gateway.toml < token.txt
 ```
 
-Exit codes: 0 after a clean stop, 2 for a usage or configuration error, 1 when it
-cannot start. On a stop it no longer accepts connections and lets requests in
-flight end for at most 10 s.
+`--probe` reads one push token from standard input (never from the command line,
+where other users and the shell history would see it), asks Firebase with the
+same `validate_only` probe and prints one line: `ours` (exit 0),
+`not ours (<FcmError code>)` (exit 1) or `could not find out (<kind>)` (exit 2).
+It prints and logs nothing of the token.
+
+Exit codes of the server: 0 after a clean stop, 2 for a usage or configuration
+error, 1 when it cannot start. On a stop it no longer accepts connections and
+lets requests in work end for 18 s (the request deadline and 3 s); whatever is
+still open then is answered 503 (retried by the server) before its connection
+is closed.
+
+**While the gateway is down or restarting, every push is lost**: a refused
+connection is never retried by Rocket.Chat. Run it under a supervisor that
+restarts it at once (systemd `Restart=always`, `RestartSec=1`), and give it a file
+limit above its connection cap (`LimitNOFILE=4096`). The host needs the system's
+CA certificates: Google and Rocket.Chat's gateway are verified through them.
 
 On the Rocket.Chat server (Administration, Push):
 
-- `Push_gateway` = `http://<gateway host>:<port>/k/<path_secret>`, with
-  `Push_enable_gateway` on.
+- `Push_gateway` = `http://<gateway host>:<port>/k/<path_secret>` (no trailing
+  slash), with `Push_enable_gateway` on.
 - Gateway mode needs the workspace registered with Rocket.Chat Cloud and its
   terms accepted: the server uses a gateway only with `Register_Server` and
   `Cloud_Service_Agree_PrivacyTerms` on, and only a registered workspace sends
@@ -237,22 +338,46 @@ On the Rocket.Chat server (Administration, Push):
 - Rocket.Chat reads these settings when `Push_enable` is switched off and on, or
   at a restart.
 
-Roll-out in two steps: first relay-only (no `[fcm]` table): the official apps'
-pushes must keep arriving exactly as before. Then add the Firebase key.
-
 Trying it on the dev server: `dev/setup-push-gateway.sh <gateway URL>` switches
 the dev server to gateway mode, `dev/setup-push-gateway.sh --off` restores it.
+
+## Roll-out
+
+1. Relay only (no `[fcm]` table): point the server at the gateway. The official
+   apps' pushes must keep arriving exactly as before.
+2. Before adding the key, check it belongs to the app's Firebase project:
+   - `project_id` in the key file equals `project_id` in the app's
+     `google-services.json`;
+   - copy the push token of a phone with Rustket installed into a file and run
+     `--probe` with the configuration that has the `[fcm]` table: it must say
+     `ours`. `not ours (SENDER_ID_MISMATCH)`
+     means another project's key: stop here, since such a gateway would relay
+     Rustket's tokens as foreign ones.
+3. Add the `[fcm]` table and restart the gateway. A test push to a Rustket phone
+   logs `route="probe+fcm"` at `debug`, one to an official Android app
+   `route="probe+relay"`; both phones show the push. The hourly counts line shows
+   `ours` above 0.
+
+## Roll-back
+
+Set `Push_gateway` back to `https://gateway.rocket.chat`, then switch
+`Push_enable` off and on (or restart Rocket.Chat). The official apps get their
+pushes from Rocket.Chat's gateway again; Rustket phones get none until the
+gateway is back.
 
 ## Failure behaviour
 
 | Situation | Answer | The server |
 |---|---|---|
-| Upstream unreachable, timed out, not HTTP | 502 | retries |
+| Upstream unreachable, connect timeout, not HTTP, a status it cannot use | 502 | retries |
+| Upstream or Firebase not done within the request's 15 s | 503 | retries |
 | Firebase or the token endpoint failing for a token known ours | 503 | retries |
-| Probe failed, upstream answered 406 | 503 | retries; the token is not deleted |
-| Too many requests at once, handling over 40 s | 503 | retries |
+| Probe failed (or over its budget), upstream answered 406 | 503 | retries; the token is not deleted |
+| Too many requests at once | 503 | retries |
+| Stopped with the request still in work after 18 s | 503 | retries |
 | Bad body | 422 | does not retry |
 | Foreign workspace | 401 | does not retry |
+| Gateway down, restarting, or the port refused | no answer | does not retry: the push is lost |
 
 ## Not built yet
 

@@ -1,17 +1,20 @@
 //! The Firebase message (data only) and the `messages:send` call.
 
-use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
 
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
+use tokio::time::Instant;
 
+use crate::body::{FcmOptions, compact_within, payload_ids};
 use crate::config::Content;
 use crate::decision::{FailKind, SendOutcome};
 use crate::limits::{
     MAX_DATA_BYTES, MAX_GOOGLE_BODY, MAX_SHORT_HOST, MAX_SHORT_MESSAGE_ID, MAX_SHORT_TITLE,
 };
-use crate::net::read_capped;
-use crate::oauth::AccessTokens;
+use crate::net::{budget, read_capped};
+use crate::oauth::{AccessTokens, TokenFailure};
 
 /// The `data` map of a message, in the order the keys were added.
 pub type Data = Vec<(&'static str, String)>;
@@ -21,9 +24,8 @@ pub type Data = Vec<(&'static str, String)>;
 pub struct TooLarge;
 
 /// Builds the `data` map from a request's `options` (keys as Rocket.Chat's own
-/// Firebase sender uses them). Lengths are tested before anything is copied or
-/// serialised.
-pub fn build_data(options: &Map<String, Value>, content: Content) -> Result<Data, TooLarge> {
+/// Firebase sender uses them). Lengths are tested before anything is copied.
+pub fn build_data(options: &FcmOptions<'_>, content: Content) -> Result<Data, TooLarge> {
     if content == Content::Full
         && let Some(d) = full_form(options)
     {
@@ -59,12 +61,12 @@ impl Budget {
         true
     }
 
-    /// Adds `value` serialised, if its serialisation fits.
-    fn add_json(&mut self, key: &'static str, value: &Value) -> bool {
+    /// Adds `payload` as compact JSON, if that fits.
+    fn add_payload(&mut self, key: &'static str, payload: &RawValue) -> bool {
         if self.used + key.len() > MAX_DATA_BYTES {
             return false;
         }
-        match serialize_bounded(value, self.room(key)) {
+        match compact_within(payload, self.room(key)) {
             Some(s) => {
                 self.used += key.len() + s.len();
                 self.data.push((key, s));
@@ -75,109 +77,72 @@ impl Budget {
     }
 }
 
-fn non_empty_str(v: Option<&Value>) -> Option<&str> {
-    match v {
-        Some(Value::String(s)) if !s.is_empty() => Some(s),
-        _ => None,
-    }
-}
-
-/// A number with an integer value other than 0, in decimal.
-fn non_zero_int(v: Option<&Value>) -> Option<String> {
-    let n = match v {
-        Some(Value::Number(n)) => n,
-        _ => return None,
-    };
-    if let Some(i) = n.as_i64() {
-        (i != 0).then(|| i.to_string())
-    } else if let Some(u) = n.as_u64() {
-        (u != 0).then(|| u.to_string())
-    } else {
-        let f = n.as_f64()?;
-        (f.is_finite() && f.fract() == 0.0 && f != 0.0 && f.abs() < 9.0e15)
-            .then(|| format!("{f:.0}"))
-    }
-}
-
 /// The optional keys after `title` and `message`, in table order.
-fn tail_entries(options: &Map<String, Value>) -> Vec<(&'static str, String)> {
-    let gcm = options.get("gcm").and_then(|g| g.as_object());
-    let mut out = Vec::new();
-    // These are short or bounded by the caller's budget; each is length-tested in `add`.
-    let image = gcm.and_then(|g| non_empty_str(g.get("image")));
-    let style = gcm.and_then(|g| non_empty_str(g.get("style")));
-    if let Some(s) = image.filter(|s| s.len() <= MAX_DATA_BYTES) {
-        out.push(("image", s.to_string()));
-    }
-    if let Some(s) = style.filter(|s| s.len() <= MAX_DATA_BYTES) {
-        out.push(("style", s.to_string()));
-    }
-    if let Some(n) = non_zero_int(options.get("badge")) {
-        out.push(("msgcnt", n));
-    }
-    if let Some(s) = non_empty_str(options.get("sound")).filter(|s| s.len() <= MAX_DATA_BYTES) {
-        out.push(("soundname", s.to_string()));
-    }
-    if let Some(n) = non_zero_int(options.get("notId")) {
-        out.push(("notId", n));
-    }
-    out
+fn tail_entries<'o>(o: &'o FcmOptions<'_>) -> [(&'static str, Option<&'o str>); 5] {
+    [
+        ("image", o.image.as_deref()),
+        ("style", o.style.as_deref()),
+        ("msgcnt", o.badge.as_deref()),
+        ("soundname", o.sound.as_deref()),
+        ("notId", o.not_id.as_deref()),
+    ]
 }
 
-fn full_form(options: &Map<String, Value>) -> Option<Data> {
+fn full_form(o: &FcmOptions<'_>) -> Option<Data> {
     let mut b = Budget::new();
-    if let Some(p @ Value::Object(_)) = options.get("payload")
-        && !b.add_json("ejson", p)
+    if let Some(p) = o.payload
+        && !b.add_payload("ejson", p)
     {
         return None;
     }
-    if let Some(t) = non_empty_str(options.get("title"))
+    if let Some(t) = &o.title
         && !b.add("title", t)
     {
         return None;
     }
-    if let Some(t) = non_empty_str(options.get("text"))
+    if let Some(t) = &o.text
         && !b.add("message", t)
     {
         return None;
     }
-    for (k, v) in tail_entries(options) {
-        if !b.add(k, &v) {
+    for (k, v) in tail_entries(o) {
+        if let Some(v) = v
+            && !b.add(k, v)
+        {
             return None;
         }
     }
     Some(b.data)
 }
 
-fn short_form(options: &Map<String, Value>) -> Result<Data, TooLarge> {
+fn short_form(o: &FcmOptions<'_>) -> Result<Data, TooLarge> {
     let mut b = Budget::new();
-    match options.get("payload") {
-        Some(Value::Object(p)) => {
+    match o.payload {
+        Some(p) => {
+            let (host, message_id) = payload_ids(p);
             let mut e = Map::new();
-            if let Some(Value::String(h)) = p.get("host")
-                && h.len() <= MAX_SHORT_HOST
-            {
-                e.insert("host".into(), Value::String(h.clone()));
+            if let Some(h) = host.filter(|h| h.len() <= MAX_SHORT_HOST) {
+                e.insert("host".into(), Value::String(h));
             }
-            if let Some(Value::String(m)) = p.get("messageId")
-                && m.len() <= MAX_SHORT_MESSAGE_ID
-            {
-                e.insert("messageId".into(), Value::String(m.clone()));
+            if let Some(m) = message_id.filter(|m| m.len() <= MAX_SHORT_MESSAGE_ID) {
+                e.insert("messageId".into(), Value::String(m));
             }
             e.insert(
                 "notificationType".into(),
                 Value::String("message-id-only".into()),
             );
-            if !b.add_json("ejson", &Value::Object(e)) {
+            if !b.add("ejson", &Value::Object(e).to_string()) {
                 return Err(TooLarge);
             }
-            for (k, v) in tail_entries(options) {
-                b.add(k, &v);
+            for (k, v) in tail_entries(o) {
+                if let Some(v) = v {
+                    b.add(k, v);
+                }
             }
         }
-        _ => {
+        None => {
             // A test push: only its title, cut.
-            if let Some(t) = non_empty_str(options.get("title")) {
+            if let Some(t) = &o.title {
                 b.add("title", cut(t, MAX_SHORT_TITLE));
             }
         }
@@ -195,35 +160,6 @@ pub fn cut(s: &str, max: usize) -> &str {
         end -= 1;
     }
     &s[..end]
-}
-
-struct Limited {
-    buf: Vec<u8>,
-    limit: usize,
-}
-
-impl Write for Limited {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        if self.buf.len() + data.len() > self.limit {
-            return Err(std::io::Error::other("limit"));
-        }
-        self.buf.extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Compact JSON of `v`, or `None` as soon as it passes `limit` bytes.
-fn serialize_bounded(v: &Value, limit: usize) -> Option<String> {
-    let mut w = Limited {
-        buf: Vec::new(),
-        limit,
-    };
-    serde_json::to_writer(&mut w, v).ok()?;
-    String::from_utf8(w.buf).ok()
 }
 
 /// The JSON body of a real send.
@@ -244,6 +180,9 @@ pub fn probe_body(token: &str) -> Vec<u8> {
         .into_bytes()
 }
 
+/// The `@type` of the `error.details` entry that carries Firebase's error code.
+pub const FCM_ERROR_TYPE: &str = "type.googleapis.com/google.firebase.fcm.v1.FcmError";
+
 /// Classifies a `messages:send` answer by the `FcmError` code in `error.details`.
 pub fn classify(status: u16, body: &[u8]) -> SendOutcome {
     if (200..300).contains(&status) {
@@ -255,9 +194,7 @@ pub fn classify(status: u16, body: &[u8]) -> SendOutcome {
             .as_array()?
             .iter()
             .find(|d| {
-                d.get("@type")
-                    .and_then(|t| t.as_str())
-                    .is_some_and(|t| t.ends_with("FcmError"))
+                d.get("@type").and_then(|t| t.as_str()) == Some(FCM_ERROR_TYPE)
                     && d.get("errorCode").is_some_and(|c| c.is_string())
             })
             .and_then(|d| d.get("errorCode")?.as_str().map(str::to_string))
@@ -306,17 +243,28 @@ impl Firebase {
         }
     }
 
-    pub async fn probe(&self, token: &str) -> SendOutcome {
-        self.post(probe_body(token)).await
+    pub async fn probe(&self, token: &str, deadline: Instant, margin: Duration) -> SendOutcome {
+        self.post(probe_body(token), deadline, margin).await
     }
 
-    pub async fn send(&self, token: &str, data: &Data) -> SendOutcome {
-        self.post(message_body(token, data)).await
+    pub async fn send(
+        &self,
+        token: &str,
+        data: &Data,
+        deadline: Instant,
+        margin: Duration,
+    ) -> SendOutcome {
+        self.post(message_body(token, data), deadline, margin).await
     }
 
-    async fn post(&self, body: Vec<u8>) -> SendOutcome {
-        let Ok(access) = self.tokens.get().await else {
-            return SendOutcome::Failed(FailKind::NoAccessToken);
+    async fn post(&self, body: Vec<u8>, deadline: Instant, margin: Duration) -> SendOutcome {
+        let access = match self.tokens.get(deadline, margin).await {
+            Ok(a) => a,
+            Err(TokenFailure::Deadline) => return SendOutcome::Failed(FailKind::Timeout),
+            Err(_) => return SendOutcome::Failed(FailKind::NoAccessToken),
+        };
+        let Some(time) = budget(deadline, margin) else {
+            return SendOutcome::Failed(FailKind::Timeout);
         };
         let mut auth = String::with_capacity(7 + access.len());
         auth.push_str("Bearer ");
@@ -324,6 +272,7 @@ impl Firebase {
         let sent = self
             .http
             .post(&self.send_url)
+            .timeout(time)
             .header("authorization", auth)
             .header("content-type", "application/json")
             .body(body)
@@ -336,7 +285,7 @@ impl Firebase {
         };
         let status = resp.status().as_u16();
         if status == 401 {
-            self.tokens.drop_token(&access).await;
+            self.tokens.drop_token(&access);
         }
         if (200..300).contains(&status) {
             return SendOutcome::Sent;
@@ -353,11 +302,15 @@ impl Firebase {
 mod tests {
     use super::*;
 
-    fn opts(v: Value) -> Map<String, Value> {
-        match v {
-            Value::Object(m) => m,
-            _ => panic!("object"),
-        }
+    fn opts(v: Value) -> Value {
+        v
+    }
+
+    /// `build_data` over `options` given as JSON.
+    fn data(options: Value, content: Content) -> Result<Data, TooLarge> {
+        let body = json!({"token": "t", "options": options}).to_string();
+        let o = crate::body::parse_fcm_options(body.as_bytes()).expect("options");
+        build_data(&o, content)
     }
 
     fn size(d: &Data) -> usize {
@@ -411,6 +364,21 @@ mod tests {
             classify(500, b"<html>"),
             SendOutcome::Failed(FailKind::Unreadable)
         );
+        // two FcmError details: the first counts
+        let two = json!({"error": {"details": [
+            {"@type": FCM_ERROR_TYPE, "errorCode": "QUOTA_EXCEEDED"},
+            {"@type": FCM_ERROR_TYPE, "errorCode": "UNREGISTERED"}]}});
+        assert_eq!(
+            classify(404, two.to_string().as_bytes()),
+            SendOutcome::Failed(FailKind::QuotaExceeded)
+        );
+        // a type that only ends like FcmError does not count
+        let other = json!({"error": {"details": [
+            {"@type": "x.NotAnFcmError", "errorCode": "UNREGISTERED"}]}});
+        assert_eq!(
+            classify(404, other.to_string().as_bytes()),
+            SendOutcome::Failed(FailKind::OtherCode)
+        );
         // error.status alone is not a code
         let b = json!({"error": {"status": "NOT_FOUND"}}).to_string();
         assert_eq!(
@@ -425,23 +393,23 @@ mod tests {
             "title": 5, "text": ["x"], "payload": "str", "badge": "3", "sound": "",
             "notId": 0, "gcm": {"image": 1, "style": null}
         }));
-        assert_eq!(build_data(&o, Content::Full), Ok(vec![]));
+        assert_eq!(data(o.clone(), Content::Full), Ok(vec![]));
         let o = opts(json!({"badge": 2.0, "notId": -7, "gcm": "x"}));
         assert_eq!(
-            build_data(&o, Content::Full),
+            data(o.clone(), Content::Full),
             Ok(vec![
                 ("msgcnt", "2".to_string()),
                 ("notId", "-7".to_string())
             ])
         );
         let o = opts(json!({"badge": 1.5}));
-        assert_eq!(build_data(&o, Content::Full), Ok(vec![]));
+        assert_eq!(data(o.clone(), Content::Full), Ok(vec![]));
     }
 
     #[test]
     fn nulls_inside_payload_stay() {
         let o = opts(json!({"payload": {"name": null, "tmid": null}}));
-        let d = build_data(&o, Content::Full).expect("fits");
+        let d = data(o.clone(), Content::Full).expect("fits");
         assert_eq!(
             d,
             vec![("ejson", "{\"name\":null,\"tmid\":null}".to_string())]
@@ -456,10 +424,10 @@ mod tests {
         // ejson "{}" adds 5+2 bytes: make room for it
         let at = "a".repeat(MAX_DATA_BYTES - 7 - 7);
         let o2 = opts(json!({"text": at, "payload": {}}));
-        let d = build_data(&o2, Content::Full).expect("fits");
+        let d = data(o2.clone(), Content::Full).expect("fits");
         assert_eq!(size(&d), MAX_DATA_BYTES);
         assert!(d.iter().any(|(k, _)| *k == "message"));
-        let d = build_data(&o, Content::Full).expect("short");
+        let d = data(o.clone(), Content::Full).expect("short");
         assert!(d.iter().all(|(k, _)| *k != "message"));
         assert_eq!(
             d,
@@ -490,14 +458,14 @@ mod tests {
             ("soundname", "default".to_string()),
             ("notId", "9".to_string()),
         ];
-        assert_eq!(build_data(&o, Content::Full), Ok(want.clone()));
-        assert_eq!(build_data(&o, Content::IdOnly), Ok(want));
+        assert_eq!(data(o.clone(), Content::Full), Ok(want.clone()));
+        assert_eq!(data(o.clone(), Content::IdOnly), Ok(want));
         // host and messageId over their limits are left out; a long image does not fit
         let o = opts(json!({
             "payload": {"host": "h".repeat(MAX_SHORT_HOST + 1), "messageId": "m".repeat(129)},
             "gcm": {"image": "i".repeat(3050)}, "sound": "s"
         }));
-        let d = build_data(&o, Content::IdOnly).expect("short");
+        let d = data(o.clone(), Content::IdOnly).expect("short");
         assert_eq!(
             d,
             vec![
@@ -511,7 +479,7 @@ mod tests {
         let o = opts(
             json!({"payload": {"host": "h".repeat(MAX_SHORT_HOST), "messageId": "m".repeat(128)}}),
         );
-        let d = build_data(&o, Content::IdOnly).expect("short");
+        let d = data(o.clone(), Content::IdOnly).expect("short");
         assert!(d[0].1.contains(&"h".repeat(MAX_SHORT_HOST)) && d[0].1.contains(&"m".repeat(128)));
     }
 
@@ -519,11 +487,11 @@ mod tests {
     fn test_push_short_form_is_the_cut_title() {
         let title = format!("{}é", "a".repeat(255));
         let o = opts(json!({"title": title, "text": "x".repeat(5000)}));
-        let d = build_data(&o, Content::Full).expect("short");
+        let d = data(o.clone(), Content::Full).expect("short");
         assert_eq!(d, vec![("title", "a".repeat(255))]);
         let o = opts(json!({"title": "@user", "text": "This is a push test message"}));
         assert_eq!(
-            build_data(&o, Content::IdOnly),
+            data(o.clone(), Content::IdOnly),
             Ok(vec![("title", "@user".to_string())])
         );
     }

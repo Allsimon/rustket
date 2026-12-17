@@ -47,6 +47,11 @@ async fn unknown_paths_are_404_and_send_nothing() {
         "/push/gcm/send".to_string(),
         "/".to_string(),
         "/healthz/x".to_string(),
+        "/k/wrong-secret-0123456789abcdefghijklmn/push/apn/send".to_string(),
+        format!("/k/{upper}/push/apn/send"),
+        format!("/k/{}/push/apn/send", &SECRET[..SECRET.len() - 1]),
+        format!("/k/{SECRET}/push/apn/send/"),
+        "/push/apn/send".to_string(),
     ];
     for p in &paths {
         let (s, b) = post_raw(gw.addr, p, Some(b"Bearer "), &body).await;
@@ -128,8 +133,92 @@ async fn slow_head_is_closed() {
     let (_up, _google, gw) = setup(Some(limits)).await;
     let mut s = TcpStream::connect(gw.addr).await.expect("connect");
     s.write_all(b"POST /k/").await.expect("part");
+    // closed without an answer, soon after the head timeout (not by the client giving up)
+    let mut out = Vec::new();
+    let read = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::io::AsyncReadExt::read_to_end(&mut s, &mut out),
+    )
+    .await;
+    assert!(
+        read.is_ok(),
+        "the gateway did not close the connection in time"
+    );
+    assert!(out.is_empty(), "closed without an answer");
+}
+
+#[tokio::test]
+async fn the_default_head_timeout_is_five_seconds() {
+    assert_eq!(Limits::default().head_read_timeout, Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn connections_over_the_cap_wait_instead_of_being_reset() {
+    let limits = Limits {
+        max_connections: 4,
+        ..Limits::default()
+    };
+    let (up, _google, gw) = setup(Some(limits)).await;
+    let mut idle = Vec::new();
+    for _ in 0..4 {
+        idle.push(TcpStream::connect(gw.addr).await.expect("connect"));
+    }
+    let body = fixture("dm.apn.json");
+    let mut s = TcpStream::connect(gw.addr)
+        .await
+        .expect("connect over the cap");
+    let mut req = format!(
+        "POST {} HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+        push_path("apn"),
+        body.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(&body);
+    s.write_all(&req).await.expect("request");
+    // While the four hold every slot, the fifth is neither served nor reset.
+    let mut first = [0u8; 1];
+    let early = tokio::time::timeout(
+        Duration::from_millis(300),
+        tokio::io::AsyncReadExt::read(&mut s, &mut first),
+    )
+    .await;
+    assert!(
+        early.is_err(),
+        "answered or closed while over the cap: {early:?}"
+    );
+    assert_eq!(up.count(), 0);
+    // One idle connection closes: the waiting one is accepted and served.
+    drop(idle.pop());
     let (status, _) = read_answer(&mut s).await;
-    assert_eq!(status, 0, "closed without an answer");
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn peers_outside_allow_from_are_closed_unread() {
+    let up = Fake::start(|_| Action::status(200)).await;
+    let gw = start_gateway(Setup {
+        upstream: up.url(),
+        allow_from: Some(vec!["10.0.0.0/8".into(), "::1".into()]),
+        limits: Some(Limits {
+            max_connections: 1,
+            ..Limits::default()
+        }),
+        ..Setup::default()
+    })
+    .await;
+    // more refused peers than slots: none keeps one
+    for _ in 0..3 {
+        let (s, _) = gw.post("apn", None, &fixture("dm.apn.json")).await;
+        assert_eq!(s, 0, "closed without an answer");
+    }
+    assert_eq!(up.count(), 0);
+    let gw = start_gateway(Setup {
+        upstream: up.url(),
+        allow_from: Some(vec!["127.0.0.0/8".into()]),
+        ..Setup::default()
+    })
+    .await;
+    assert_eq!(gw.post("apn", None, &fixture("dm.apn.json")).await.0, 200);
 }
 
 #[tokio::test]
@@ -264,7 +353,8 @@ async fn whole_handling_is_bounded() {
     let (_open, gate) = tokio::sync::watch::channel(false);
     let up = Fake::start(move |_| Action::Hang(gate.clone())).await;
     let limits = Limits {
-        handling_timeout: Duration::from_millis(300),
+        request_deadline: Duration::from_millis(500),
+        outbound_margin: Duration::ZERO,
         ..Limits::default()
     };
     let gw = start_gateway(Setup {
@@ -273,7 +363,45 @@ async fn whole_handling_is_bounded() {
         ..Setup::default()
     })
     .await;
+    let started = std::time::Instant::now();
     assert_eq!(gw.post("gcm", None, &fixture("dm.gcm.json")).await.0, 503);
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn a_stop_answers_what_is_left_503_at_the_end_of_its_grace() {
+    let (_open, gate) = tokio::sync::watch::channel(false);
+    let up = Fake::start(move |_| Action::Hang(gate.clone())).await;
+    let gw = start_gateway(Setup {
+        upstream: up.url(),
+        limits: Some(Limits {
+            shutdown_grace: Duration::from_millis(300),
+            ..Limits::default()
+        }),
+        ..Setup::default()
+    })
+    .await;
+    let addr = gw.addr;
+    let b = fixture("dm.apn.json");
+    let pending = tokio::spawn(async move { post_raw(addr, &push_path("apn"), None, &b).await.0 });
+    up.wait_count(1).await;
+    let started = std::time::Instant::now();
+    let stopping = tokio::spawn(gw.stop());
+    assert_eq!(pending.await.expect("task"), 503);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    tokio::time::timeout(WAIT, stopping)
+        .await
+        .expect("stopped")
+        .expect("task");
+}
+
+#[tokio::test]
+async fn the_default_grace_outlasts_the_deadline() {
+    let d = Limits::default();
+    assert_eq!(
+        d.shutdown_grace,
+        d.request_deadline + Duration::from_secs(3)
+    );
 }
 
 #[tokio::test]

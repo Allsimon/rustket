@@ -49,7 +49,7 @@ impl TokenCache {
     }
 
     pub fn get(&self, key: &TokenHash) -> Option<Known> {
-        let now = self.clock.now();
+        let now = self.clock.mono();
         let mut map = self.lock();
         match map.get(key).copied() {
             Some(Entry::Ours) => Some(Known::Ours),
@@ -62,14 +62,22 @@ impl TokenCache {
         }
     }
 
+    /// Records a verdict. `NotOurs` never replaces `Ours`: two probes of one token
+    /// that disagree leave it ours (only a real send's answer removes that).
     pub fn set(&self, key: TokenHash, known: Known) {
+        let mut map = self.lock();
         let entry = match known {
             Known::Ours => Entry::Ours,
-            Known::NotOurs => Entry::NotOurs {
-                until: self.clock.now().saturating_add(NOT_OURS_TTL_SECS),
-            },
+            Known::NotOurs => {
+                if matches!(map.peek(&key), Some(Entry::Ours)) {
+                    return;
+                }
+                Entry::NotOurs {
+                    until: self.clock.mono().saturating_add(NOT_OURS_TTL_SECS),
+                }
+            }
         };
-        self.lock().put(key, entry);
+        map.put(key, entry);
     }
 
     pub fn remove(&self, key: &TokenHash) {
@@ -102,12 +110,26 @@ mod tests {
         let c = TokenCache::new(clock.clone());
         c.set(key(1), Known::Ours);
         c.set(key(2), Known::NotOurs);
+        // a wall-clock step changes nothing
+        clock.set_wall(0);
+        assert_eq!(c.get(&key(2)), Some(Known::NotOurs));
         clock.advance(NOT_OURS_TTL_SECS - 1);
         assert_eq!(c.get(&key(2)), Some(Known::NotOurs));
         clock.advance(1);
         assert_eq!(c.get(&key(2)), None);
         clock.advance(10 * NOT_OURS_TTL_SECS);
         assert_eq!(c.get(&key(1)), Some(Known::Ours));
+    }
+
+    #[test]
+    fn not_ours_never_replaces_ours() {
+        let c = TokenCache::new(Arc::new(ManualClock::new(0)));
+        c.set(key(1), Known::Ours);
+        c.set(key(1), Known::NotOurs);
+        assert_eq!(c.get(&key(1)), Some(Known::Ours));
+        c.set(key(2), Known::NotOurs);
+        c.set(key(2), Known::Ours);
+        assert_eq!(c.get(&key(2)), Some(Known::Ours));
     }
 
     #[test]

@@ -370,9 +370,13 @@ impl Fcm {
 
 #[derive(Clone)]
 pub enum TokenMode {
-    Ok { expires_in: u64 },
+    Ok {
+        expires_in: u64,
+    },
     Fail(u16),
     Delay(Duration, u64),
+    /// This status and body, as they are.
+    Raw(u16, Vec<u8>),
 }
 
 pub struct GoogleState {
@@ -516,6 +520,7 @@ fn google_handle(st: &GoogleState, r: &Recorded) -> Action {
             TokenMode::Ok { expires_in } => issue(expires_in),
             TokenMode::Fail(status) => Action::json(status, json!({"error": "x"})),
             TokenMode::Delay(d, expires_in) => Action::Delay(d, Box::new(issue(expires_in))),
+            TokenMode::Raw(status, body) => Action::body(status, body),
         };
     }
     if r.path == format!("/v1/projects/{PROJECT}/messages:send") {
@@ -612,6 +617,7 @@ pub struct Setup {
     pub google: Option<String>,
     pub content: Option<&'static str>,
     pub workspaces: Option<Vec<String>>,
+    pub allow_from: Option<Vec<String>>,
     pub limits: Option<Limits>,
 }
 
@@ -623,6 +629,9 @@ pub async fn start_gateway(setup: Setup) -> Gw {
     );
     if let Some(ws) = &setup.workspaces {
         text.push_str(&format!("workspaces = {}\n", json!(ws)));
+    }
+    if let Some(a) = &setup.allow_from {
+        text.push_str(&format!("allow_from = {}\n", json!(a)));
     }
     if let Some(g) = &setup.google {
         let sa = dir.join("sa.json");

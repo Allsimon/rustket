@@ -5,21 +5,23 @@
 //! read only when the handler asks for it, up to a limit and within a time.
 
 use std::future::Future;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
+use crate::clock::Clock;
+use crate::config::peer_allowed;
 use crate::decision::{Fixed, Reply};
 use crate::gateway::Gateway;
-use crate::limits::{MAX_BODY_BYTES, MAX_HEAD_BYTES, MAX_HEADERS};
-
-/// After an answer, unread request bytes are drained for at most this long, so that
-/// closing the socket does not reset the connection before the client read the answer.
-pub const LINGER: Duration = Duration::from_secs(1);
+use crate::limits::{
+    ANSWER_WRITE_TIMEOUT, LINGER, MAX_BODY_BYTES, MAX_HEAD_BYTES, MAX_HEADERS, REFUSAL_REPORT_SECS,
+};
 
 /// A parsed request head. No `Debug`: the path holds the secret and the header the
 /// server's credential.
@@ -260,11 +262,15 @@ pub fn encode(reply: &Reply) -> Vec<u8> {
 }
 
 async fn answer(stream: &mut TcpStream, reply: &Reply, drain: bool) {
-    if stream.write_all(&encode(reply)).await.is_err() {
+    let written = tokio::time::timeout(ANSWER_WRITE_TIMEOUT, async {
+        stream.write_all(&encode(reply)).await?;
+        stream.flush().await?;
+        stream.shutdown().await
+    })
+    .await;
+    if !matches!(written, Ok(Ok(()))) {
         return;
     }
-    let _ = stream.flush().await;
-    let _ = stream.shutdown().await;
     if drain {
         let mut sink = [0u8; 8192];
         let mut left = MAX_BODY_BYTES * 2;
@@ -280,7 +286,11 @@ async fn answer(stream: &mut TcpStream, reply: &Reply, drain: bool) {
     }
 }
 
-async fn serve_connection(mut stream: TcpStream, gateway: Arc<Gateway>) {
+async fn serve_connection(
+    mut stream: TcpStream,
+    gateway: Arc<Gateway>,
+    mut force: watch::Receiver<bool>,
+) {
     let _ = stream.set_nodelay(true);
     let limits = gateway.limits().clone();
     let mut buf = Vec::with_capacity(1024);
@@ -304,40 +314,109 @@ async fn serve_connection(mut stream: TcpStream, gateway: Arc<Gateway>) {
         // Closed, or the head did not arrive in time: close without an answer.
         Ok(Err(HeadError::Closed)) | Err(_) => return,
     };
+    let deadline = Instant::now() + limits.request_deadline;
     let rest = buf.split_off(used);
     let mut body = Body::new(&mut stream, &head, rest);
-    let reply = gateway.handle(&head, &mut body).await;
-    let drain = !body.complete;
+    // At the end of a stop's grace the request is answered 503 rather than cut.
+    let forced = async {
+        let _ = force.wait_for(|f| *f).await;
+    };
+    let (reply, drain) = tokio::select! {
+        reply = gateway.handle(&head, &mut body, deadline) => {
+            let drain = !body.complete;
+            (reply, drain)
+        }
+        _ = forced => (Reply::fixed_status(Fixed::Unavailable), true),
+    };
     answer(&mut stream, &reply, drain).await;
 }
 
-/// Serves until `shutdown` resolves; then stops accepting and lets connections in
-/// flight end for at most the grace period.
+/// Counts refusals (peers outside `allow_from`, failed accepts) and logs them at most
+/// once per interval, each line naming only the one peer at hand.
+struct Refusals {
+    clock: Arc<dyn Clock>,
+    count: u64,
+    last: Option<u64>,
+}
+
+impl Refusals {
+    fn note(&mut self, what: &'static str, peer: Option<IpAddr>, kind: Option<std::io::ErrorKind>) {
+        self.count += 1;
+        let now = self.clock.mono();
+        if self
+            .last
+            .is_some_and(|t| now < t.saturating_add(REFUSAL_REPORT_SECS))
+        {
+            return;
+        }
+        self.last = Some(now);
+        let count = std::mem::take(&mut self.count);
+        match (peer, kind) {
+            (Some(peer), _) => tracing::warn!(%peer, count, "{what}"),
+            (None, Some(kind)) => tracing::warn!(?kind, count, "{what}"),
+            (None, None) => tracing::warn!(count, "{what}"),
+        }
+    }
+}
+
+/// Serves until `shutdown` resolves; then stops accepting, lets connections in flight
+/// end for at most the grace period, and answers what is left 503.
+///
+/// A connection slot is taken before `accept()`, so a connection over the cap waits in
+/// the listen backlog instead of being reset.
 pub async fn serve<F>(listener: TcpListener, gateway: Arc<Gateway>, shutdown: F)
 where
     F: Future<Output = ()>,
 {
     let limits = gateway.limits().clone();
+    let allow = gateway.config().allow_from.clone();
+    if let Ok(addr) = listener.local_addr()
+        && !addr.ip().is_loopback()
+    {
+        tracing::warn!(
+            "the listen address is not loopback: keep its port reachable by the Rocket.Chat server only"
+        );
+    }
     let connections = Arc::new(Semaphore::new(limits.max_connections));
+    let (force_tx, force_rx) = watch::channel(false);
+    let mut refused = Refusals {
+        clock: gateway.clock().clone(),
+        count: 0,
+        last: None,
+    };
+    let mut failed = Refusals {
+        clock: gateway.clock().clone(),
+        count: 0,
+        last: None,
+    };
     let mut tasks = JoinSet::new();
+    let mut slot: Option<OwnedSemaphorePermit> = None;
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => match connections.clone().try_acquire_owned() {
-                    Ok(permit) => {
-                        let gw = gateway.clone();
-                        tasks.spawn(async move {
-                            serve_connection(stream, gw).await;
-                            drop(permit);
-                        });
+            permit = connections.clone().acquire_owned(), if slot.is_none() => {
+                // The semaphore is never closed.
+                slot = permit.ok();
+            }
+            accepted = listener.accept(), if slot.is_some() => match accepted {
+                Ok((stream, peer)) => {
+                    if !peer_allowed(allow.as_deref(), peer.ip()) {
+                        drop(stream);
+                        refused.note("refused a peer outside allow_from", Some(peer.ip().to_canonical()), None);
+                        continue;
                     }
-                    Err(_) => drop(stream),
-                },
+                    let Some(permit) = slot.take() else { continue };
+                    let gw = gateway.clone();
+                    let force = force_rx.clone();
+                    tasks.spawn(async move {
+                        serve_connection(stream, gw, force).await;
+                        drop(permit);
+                    });
+                }
                 Err(e) => {
-                    tracing::warn!(kind = ?e.kind(), "accept failed");
+                    failed.note("accept failed", None, Some(e.kind()));
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             },
@@ -349,8 +428,18 @@ where
     })
     .await;
     if drained.is_err() {
-        tracing::warn!(open = tasks.len(), "stopping with requests still in flight");
-        tasks.abort_all();
+        tracing::warn!(
+            open = tasks.len(),
+            "stop: answering requests still in work 503"
+        );
+        let _ = force_tx.send(true);
+        let answered = tokio::time::timeout(ANSWER_WRITE_TIMEOUT + LINGER, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+        if answered.is_err() {
+            tasks.abort_all();
+        }
     }
 }
 

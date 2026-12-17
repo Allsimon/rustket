@@ -1,9 +1,14 @@
 //! The access token (test 4).
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use rustket_push_gateway::Config;
 use rustket_push_gateway::cache::Known;
+use rustket_push_gateway::clock::ManualClock;
+use rustket_push_gateway::oauth::{AccessTokens, Signer, TokenFailure};
 use serde_json::json;
+use tokio::time::Instant;
 
 use crate::support::*;
 
@@ -158,4 +163,129 @@ async fn jwt_header_claims_and_signature() {
         })
     );
     assert_eq!(*google.state.forms_ok.lock().expect("lock"), vec![true]);
+}
+
+fn tokens_for(google: &Google) -> (AccessTokens, std::path::PathBuf) {
+    let dir = temp_dir();
+    let sa = dir.join("sa.json");
+    std::fs::write(&sa, service_account_json(PROJECT)).expect("write sa");
+    let g = google.fake.url();
+    let text = format!(
+        "listen = \"127.0.0.1:0\"\npath_secret = \"{SECRET}\"\n[fcm]\nservice_account = {}\ntoken_url = \"{g}/token\"\napi_base = \"{g}\"\n",
+        json!(sa.to_str().expect("utf8"))
+    );
+    let mut config = Config::from_toml(&text).expect("config");
+    let fcm = config.fcm.take().expect("fcm");
+    let http = rustket_push_gateway::net::client(Duration::from_secs(3)).expect("client");
+    let tokens = AccessTokens::new(
+        Signer::new(&fcm.account),
+        fcm.token_url.clone(),
+        http,
+        Arc::new(ManualClock::new(START)),
+        Duration::from_secs(5),
+    );
+    (tokens, dir)
+}
+
+#[tokio::test]
+async fn a_refresh_outlives_the_request_that_started_it() {
+    for cancel in [false, true] {
+        let google = Google::start().await;
+        google.set_token_mode(TokenMode::Delay(Duration::from_millis(600), 3600));
+        let (tokens, dir) = tokens_for(&google);
+        if cancel {
+            // the first caller is dropped (its connection went away)
+            let first = tokio::time::timeout(
+                Duration::from_millis(150),
+                tokens.get(Instant::now() + WAIT, Duration::ZERO),
+            )
+            .await;
+            assert!(first.is_err());
+        } else {
+            // the first caller reaches its deadline
+            let first = tokens
+                .get(Instant::now() + Duration::from_millis(150), Duration::ZERO)
+                .await;
+            assert_eq!(first.err(), Some(TokenFailure::Deadline));
+        }
+        let second = tokens
+            .get(Instant::now() + WAIT, Duration::ZERO)
+            .await
+            .expect("the same refresh's token");
+        assert_eq!(&*second, format!("{ACCESS_PREFIX}1"));
+        assert_eq!(google.token_calls(), 1, "cancel {cancel}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[tokio::test]
+async fn no_time_left_starts_no_refresh() {
+    let google = Google::start().await;
+    let (tokens, dir) = tokens_for(&google);
+    let r = tokens
+        .get(
+            Instant::now() + Duration::from_millis(100),
+            Duration::from_millis(500),
+        )
+        .await;
+    assert_eq!(r.err(), Some(TokenFailure::Deadline));
+    // a window in which no refresh may reach Google
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(google.token_calls(), 0);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn a_clock_set_back_after_a_failure_does_not_extend_the_pause() {
+    let (_up, google, gw) = setup().await;
+    google.set_token_mode(TokenMode::Fail(500));
+    gw.cache_set("back", Known::Ours);
+    assert_eq!(gw.post("gcm", None, &req("back")).await.0, 503);
+    google.set_token_mode(TokenMode::Ok { expires_in: 3600 });
+    // the wall clock goes back an hour while five seconds pass
+    gw.clock.set_wall(START - 3600);
+    gw.clock.advance(5);
+    assert_eq!(gw.post("gcm", None, &req("back")).await.0, 200);
+    assert_eq!(google.token_calls(), 2);
+    // and the token's lifetime does not follow the wall clock either
+    gw.clock.set_wall(START + 100_000);
+    assert_eq!(gw.post("gcm", None, &req("back")).await.0, 200);
+    assert_eq!(google.token_calls(), 2);
+}
+
+#[tokio::test]
+async fn a_short_lifetime_still_serves_several_requests() {
+    let (_up, google, gw) = setup().await;
+    google.set_token_mode(TokenMode::Ok { expires_in: 120 });
+    gw.cache_set("short", Known::Ours);
+    for _ in 0..5 {
+        assert_eq!(gw.post("gcm", None, &req("short")).await.0, 200);
+    }
+    assert_eq!(google.token_calls(), 1);
+    // used until half its lifetime is left
+    gw.clock.advance(59);
+    assert_eq!(gw.post("gcm", None, &req("short")).await.0, 200);
+    assert_eq!(google.token_calls(), 1);
+    gw.clock.advance(1);
+    assert_eq!(gw.post("gcm", None, &req("short")).await.0, 200);
+    assert_eq!(google.token_calls(), 2);
+}
+
+#[tokio::test]
+async fn token_answers_that_cannot_be_read_are_failures() {
+    let (_up, google, gw) = setup().await;
+    gw.cache_set("unread", Known::Ours);
+    let mut big = json!({"access_token": "ya29.big", "expires_in": 3600, "pad": ""}).to_string();
+    big.insert_str(big.len() - 2, &"p".repeat(64 * 1024));
+    for answer in [
+        big.into_bytes(),
+        br#"{"access_token":"ya29.nolife","token_type":"Bearer"}"#.to_vec(),
+        br#"{"access_token":"ya29.strlife","expires_in":"3600"}"#.to_vec(),
+        br#"{"access_token":"ya29.neg","expires_in":-1}"#.to_vec(),
+    ] {
+        google.set_token_mode(TokenMode::Raw(200, answer));
+        assert_eq!(gw.post("gcm", None, &req("unread")).await.0, 503);
+        gw.clock.advance(10);
+    }
+    assert_eq!(google.state.sends.lock().expect("lock").len(), 0);
 }

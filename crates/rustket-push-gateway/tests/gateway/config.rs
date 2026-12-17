@@ -52,17 +52,23 @@ fn test_urls_follow_the_upstream_rules() {
     let c = with_fcm(
         &dir,
         &sa,
-        "token_url = \"http://127.0.0.1:1/token/\"\napi_base = \"https://fcm.example.org/\"\n",
+        "token_url = \"http://127.0.0.1:1/token/\"\napi_base = \"https://localhost/\"\n",
     )
     .expect("valid");
     let fcm = c.fcm.expect("fcm");
     assert_eq!(fcm.token_url, "http://127.0.0.1:1/token");
-    assert_eq!(fcm.api_base, "https://fcm.example.org");
+    assert_eq!(fcm.api_base, "https://localhost");
     for (extra, key) in [
         ("token_url = \"http://10.1.1.1/token\"\n", "fcm.token_url"),
         ("token_url = \"https://u:p@h/token\"\n", "fcm.token_url"),
         ("api_base = \"https://h/?q\"\n", "fcm.api_base"),
         ("api_base = \"http://example.org\"\n", "fcm.api_base"),
+        // test-only keys: a loopback host only, so the access token cannot go elsewhere
+        ("api_base = \"https://fcm.example.org/\"\n", "fcm.api_base"),
+        (
+            "token_url = \"https://oauth2.example.org/token\"\n",
+            "fcm.token_url",
+        ),
     ] {
         let e = with_fcm(&dir, &sa, extra).expect_err(extra);
         assert!(e.starts_with(key), "{e}");
