@@ -90,6 +90,24 @@ if (releaseSigningEnv.isNotEmpty() && releaseSigningMissing.isNotEmpty()) {
     )
 }
 
+// The Firebase project of push notifications (docs/mobile.md, Push notifications): four values
+// as Gradle properties or environment variables of these names, empty by default. With all four
+// the app sets Firebase up itself when notifications are on; with any missing it never touches
+// Firebase. None of them is in the repository.
+val fcmValueNames = listOf(
+    "RUSTKET_FCM_APP_ID",
+    "RUSTKET_FCM_API_KEY",
+    "RUSTKET_FCM_PROJECT_ID",
+    "RUSTKET_FCM_SENDER_ID",
+)
+val fcmValues: Map<String, String> = fcmValueNames.associateWith { name ->
+    val value = (providers.gradleProperty(name).orNull ?: providers.environmentVariable(name).orNull).orEmpty().trim()
+    // Firebase's ids and keys: letters, digits, ':', '-', '_' and '.'; anything else (a quote
+    // that would end the BuildConfig string) fails the build.
+    if (!Regex("^[A-Za-z0-9:._-]*$").matches(value)) throw GradleException("$name is not a Firebase value")
+    value
+}
+
 val rustlsVerifierVersion: String = providers
     .fileContents(repoRoot.file("Cargo.lock")).asText
     .map { cargoLockVersion(it, "rustls-platform-verifier-android") }
@@ -113,6 +131,7 @@ android {
         versionName = appVersion.name
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "GIT_REVISION", "\"$gitRevision\"")
+        fcmValues.forEach { (name, value) -> buildConfigField("String", name, "\"$value\"") }
         // The manifest entry io.github.sokolcloud.rustket.revision. "git:" keeps it text: aapt2
         // stores a value that reads as a number as one (an id 000…0123 becomes 123, 000…1e10
         // a float).
@@ -449,6 +468,9 @@ dependencies {
     implementation(libs.androidx.annotation)
     implementation(libs.androidx.browser)
     implementation(libs.kotlinx.coroutines.android)
+    // Push notifications (docs/mobile.md, Push notifications): no google-services plugin; the
+    // app initialises Firebase itself and only when the build was given a project.
+    implementation(libs.firebase.messaging)
     // The AAR carries libjnidispatch.so for Android ABIs; unit tests use the plain jar with
     // the host's libjnidispatch.
     implementation(libs.jna) { artifact { type = "aar" } }

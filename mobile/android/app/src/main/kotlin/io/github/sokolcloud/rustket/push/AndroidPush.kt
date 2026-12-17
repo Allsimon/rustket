@@ -1,0 +1,167 @@
+package io.github.sokolcloud.rustket.push
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.os.Build
+import android.os.LocaleList
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.Person
+import androidx.core.content.ContextCompat
+import androidx.core.content.edit
+import io.github.sokolcloud.rustket.MainActivity
+import io.github.sokolcloud.rustket.R
+import io.github.sokolcloud.rustket.app.LanguageRules
+import io.github.sokolcloud.rustket.app.NotificationShelf
+import io.github.sokolcloud.rustket.app.PushChannel
+import io.github.sokolcloud.rustket.app.PushMessaging
+import io.github.sokolcloud.rustket.app.PushPlatform
+import io.github.sokolcloud.rustket.app.PushPrefs
+import io.github.sokolcloud.rustket.app.PushRules
+import io.github.sokolcloud.rustket.app.PushShown
+import io.github.sokolcloud.rustket.app.PushTap
+import io.github.sokolcloud.rustket.app.PushText
+import io.github.sokolcloud.rustket.app.text
+import io.github.sokolcloud.rustket.ffi.AppLanguage
+import io.github.sokolcloud.rustket.l10n.textResolver
+import java.util.Locale
+
+/**
+ * Android's side of push: whether notifications are allowed, the permission's state, the
+ * notifications themselves (one per room, tag `<account>|<room>`, id 0; a further message adds
+ * a line to the messaging style read back from the active notification) and Firebase's token
+ * calls. Texts are the app's language ([language]); a push's own title and text are shown as
+ * plain text.
+ */
+class AndroidPush(
+    context: Context,
+    private val language: () -> AppLanguage,
+) : PushPlatform {
+    private val context: Context = context.applicationContext
+    private val manager: NotificationManager = this.context.getSystemService(NotificationManager::class.java)
+    private val messaging by lazy { FirebasePush(this.context) }
+
+    override val configured: Boolean = FirebasePush.config.configured
+
+    override fun allowed(): Boolean = NotificationManagerCompat.from(context).areNotificationsEnabled()
+
+    override fun mayAsk(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+
+    override fun messaging(): PushMessaging = messaging
+
+    override val shelf: NotificationShelf = object : NotificationShelf {
+        override fun activeTags(): List<String> = manager.activeNotifications.filter { it.id == 0 }.mapNotNull { it.tag }
+
+        override fun cancel(tag: String) = manager.cancel(tag, 0)
+    }
+
+    override val prefs: PushPrefs = object : PushPrefs {
+        private val store = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+        override fun permissionAsked(): Boolean = store.getBoolean(KEY_ASKED, false)
+
+        override fun markPermissionAsked() = store.edit { putBoolean(KEY_ASKED, true) }
+    }
+
+    override fun show(shown: PushShown) {
+        if (!allowed()) return
+        val local = localized()
+        val texts = textResolver(local)
+        fun resolve(t: PushText): String = when (t) {
+            is PushText.Plain -> t.text
+            is PushText.Localized -> texts.resolve(t.text)
+        }
+        ensureChannel(shown.channel, texts.resolve(text(shown.channel.nameKey)))
+        val title = shown.title?.let(::resolve)
+        val line = resolve(shown.line)
+        val now = System.currentTimeMillis()
+        val appName = local.getString(R.string.app_name)
+        val user = Person.Builder().setName(shown.accountName ?: appName).build()
+        val sender = Person.Builder().setName(title ?: appName).build()
+        // The lines the room's notification shows already, then this one.
+        val previous = manager.activeNotifications
+            .firstOrNull { it.id == 0 && it.tag == shown.tag }
+            ?.notification
+            ?.let { NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(it) }
+            ?.messages
+            .orEmpty()
+            .map { (it.text?.toString() ?: "") to it.timestamp }
+        val style = NotificationCompat.MessagingStyle(user)
+        for ((text, at) in PushRules.lines(previous, line to now)) style.addMessage(text, at, sender)
+        val hidden = texts.resolve(text("desktop.hidden_body"))
+        val public = NotificationCompat.Builder(context, shown.channel.id)
+            .setSmallIcon(R.drawable.ic_stat_notify)
+            .setContentTitle(appName)
+            .setContentText(hidden)
+            .build()
+        val notification = NotificationCompat.Builder(context, shown.channel.id)
+            .setSmallIcon(R.drawable.ic_stat_notify)
+            .setContentTitle(title)
+            .setContentText(line)
+            .setStyle(style)
+            .setWhen(now)
+            .setCategory(if (shown.channel == PushChannel.MESSAGES) NotificationCompat.CATEGORY_MESSAGE else null)
+            .setAutoCancel(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(public)
+            .setContentIntent(tapIntent(shown))
+            .build()
+        notify(shown.tag, notification)
+    }
+
+    private fun notify(tag: String, notification: Notification) {
+        // Checked at the call: a permission withdrawn meanwhile makes the system drop it.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        manager.notify(tag, 0, notification)
+    }
+
+    /** Opens `MainActivity` with the app's action and the room's ids; immutable. */
+    private fun tapIntent(shown: PushShown): PendingIntent {
+        val intent = Intent(context, MainActivity::class.java).setAction(PushTap.ACTION)
+        shown.target?.let { t ->
+            intent.putExtra(PushTap.EXTRA_ACCOUNT, t.accountId)
+            t.roomId?.let { intent.putExtra(PushTap.EXTRA_ROOM, it) }
+            t.threadId?.let { intent.putExtra(PushTap.EXTRA_THREAD, it) }
+        }
+        return PendingIntent.getActivity(
+            context,
+            shown.tag.hashCode(),
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+    }
+
+    /** Created when first needed; again only renames it (the system keeps the person's choices). */
+    private fun ensureChannel(channel: PushChannel, name: String) {
+        val importance = when (channel) {
+            PushChannel.MESSAGES -> NotificationManager.IMPORTANCE_HIGH
+            PushChannel.OTHER -> NotificationManager.IMPORTANCE_DEFAULT
+        }
+        manager.createNotificationChannel(NotificationChannel(channel.id, name, importance))
+    }
+
+    /** The app's context in the app's language (the activity's, without an activity). */
+    private fun localized(): Context {
+        val tag = LanguageRules.tag(language()) ?: return context
+        val config = Configuration(context.resources.configuration)
+        config.setLocales(LocaleList(Locale.forLanguageTag(tag)))
+        return context.createConfigurationContext(config)
+    }
+
+    private companion object {
+        const val PREFS = "push"
+        const val KEY_ASKED = "permission_asked"
+    }
+}

@@ -15,12 +15,14 @@ import io.github.sokolcloud.rustket.app.ForegroundTracker
 import io.github.sokolcloud.rustket.app.NetworkReporter
 import io.github.sokolcloud.rustket.app.PictureErrors
 import io.github.sokolcloud.rustket.app.PictureLoader
+import io.github.sokolcloud.rustket.app.PushCalls
 import io.github.sokolcloud.rustket.ffi.AppSettings
 import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.HostDirs
 import io.github.sokolcloud.rustket.ffi.LogLevel
 import io.github.sokolcloud.rustket.ffi.Rustket
 import io.github.sokolcloud.rustket.ffi.setLogSink
+import io.github.sokolcloud.rustket.push.AndroidPush
 import io.github.sokolcloud.rustket.ui.Picture
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
@@ -91,6 +93,9 @@ class RustketApp : Application() {
             // The copies of files being sent; the file provider serves the camera's from here too.
             outgoingDir = File(File(cacheDir, CACHE_DIR), OUTGOING_DIR),
             extensionOf = { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) },
+            // Notifications in the app's language; the gateway routes by the package name.
+            push = AndroidPush(this) { core.appSettings.value.language },
+            pushCalls = PushCalls.of(rustket, packageName),
         )
         core.launch()
         trackForeground()
@@ -106,15 +111,18 @@ class RustketApp : Application() {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && ::pictures.isInitialized) pictures.trimTo(0)
     }
 
-    /** `suspend()` when the last activity stops, `resume()` when one starts again (not on rotation). */
+    /**
+     * `suspend()` when the last activity stops, `resume()` when one starts (also the first: the
+     * core starts suspended, since the process may have been started for a push), not on rotation.
+     */
     private fun trackForeground() {
         val tracker = ForegroundTracker(
             // No background playback: the sound stops with the app's screens.
             onBackground = {
                 core.audio?.stop()
-                core.lifecycle.background()
+                core.toBackground()
             },
-            onForeground = core.lifecycle::foreground,
+            onForeground = core::toForeground,
         )
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityStarted(activity: Activity) = tracker.activityStarted()

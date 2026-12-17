@@ -547,3 +547,8 @@ account.tfa_resend
 account.tfa_invalid
 account.tfa_rate_limited
 account.tfa_rate_limited_soon
+
+# Push notifications (mobile.push.* for the rest): the section heading, a hidden or encrypted text.
+settings.notifications
+desktop.hidden_body
+desktop.encrypted_body

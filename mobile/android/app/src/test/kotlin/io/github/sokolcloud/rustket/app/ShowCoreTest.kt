@@ -88,6 +88,8 @@ class ShowCoreTest {
         val r = Rustket.withMemorySecrets(HostLibrary.tempDirs()).also { rustkets += it }
         core = AppCore(r, debug = false, clock = { System.nanoTime() / 1_000_000 }, log = {}, searchPauseMs = 20, startCalls = calls)
         core.launch()
+        // As an activity's start: the core starts suspended (a process may be started for a push).
+        core.toForeground()
         core.lifecycle.state.await("started") { it == StartState.Started }
         core.probe(s.url).use { core.addServer(it) }
         val entry = core.accounts.value.single()

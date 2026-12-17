@@ -1,13 +1,17 @@
 package io.github.sokolcloud.rustket
 
+import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
+import android.os.Build
 import android.os.Bundle
 import android.os.LocaleList
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.browser.customtabs.CustomTabsIntent
@@ -33,10 +37,12 @@ import androidx.compose.ui.unit.dp
 import androidx.core.graphics.drawable.toDrawable
 import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.BuildLine
 import io.github.sokolcloud.rustket.app.Chosen
 import io.github.sokolcloud.rustket.app.DraftRules
@@ -49,6 +55,7 @@ import io.github.sokolcloud.rustket.app.OpenRoom
 import io.github.sokolcloud.rustket.app.OpenPanels
 import io.github.sokolcloud.rustket.app.OpenSearch
 import io.github.sokolcloud.rustket.app.PanelKind
+import io.github.sokolcloud.rustket.app.PushTap
 import io.github.sokolcloud.rustket.app.SavedLayer
 import io.github.sokolcloud.rustket.app.OpenThread
 import io.github.sokolcloud.rustket.app.OpenThreadList
@@ -127,6 +134,7 @@ class MainActivity : ComponentActivity() {
             nav.thread?.let { t -> core.restoreThread(t, state.getString(KEY_THREAD_DRAFT), readQuotes(state, THREAD), readEdit(state, THREAD)) }
         }
         takeLink(intent, restored = savedInstanceState != null)
+        takePush(intent, restored = savedInstanceState != null)
         lifecycleScope.launch {
             // Another language: the activity is made again in it (the navigation is the core's).
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -153,6 +161,7 @@ class MainActivity : ComponentActivity() {
             val settings by core.appSettings.collectAsStateWithLifecycle()
             val dark = ThemeRules.dark(settings.theme, isSystemInDarkTheme())
             LaunchedEffect(dark) { applyLook(dark) }
+            NotificationPermission(core)
             RustketTheme(darkTheme = dark) {
                 ProvideClock(settings.clock) {
                     CompositionLocalProvider(LocalPictures provides app.pictures) {
@@ -370,9 +379,34 @@ class MainActivity : ComponentActivity() {
         )
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Back from the system's notification settings: whether notifications are allowed now.
+        core.refreshPush()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         takeLink(intent, restored = false)
+        takePush(intent, restored = false)
+    }
+
+    /**
+     * A notification's tap: its extras go to the core, which checks them ([PushTap]) and only
+     * navigates; the activity's intent then no longer carries them (a recreation does not open
+     * the room again).
+     */
+    private fun takePush(intent: Intent, restored: Boolean) {
+        if (intent.action != PushTap.ACTION) return
+        if (!restored) {
+            core.openPush(
+                intent.action,
+                intent.getStringExtra(PushTap.EXTRA_ACCOUNT),
+                intent.getStringExtra(PushTap.EXTRA_ROOM),
+                intent.getStringExtra(PushTap.EXTRA_THREAD),
+            )
+        }
+        setIntent(Intent(this, MainActivity::class.java))
     }
 
     /**
@@ -400,6 +434,24 @@ class MainActivity : ComponentActivity() {
             CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(this, url.toUri())
         } catch (_: ActivityNotFoundException) {
             core.post(text("mobile.login.no_browser"))
+        }
+    }
+}
+
+/**
+ * The system's notification permission dialog (Android 13 and later), when the core asks for it
+ * (the switch turned on, a first sign-in) while the activity is started; the answer is read
+ * again by the core.
+ */
+@Composable
+private fun NotificationPermission(core: AppCore) {
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { core.refreshPush() }
+    val owner = LocalLifecycleOwner.current
+    LaunchedEffect(owner) {
+        owner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            core.permissionAsks.collect {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
         }
     }
 }

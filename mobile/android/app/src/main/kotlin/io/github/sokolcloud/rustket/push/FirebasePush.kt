@@ -1,0 +1,73 @@
+package io.github.sokolcloud.rustket.push
+
+import android.content.Context
+import com.google.android.gms.tasks.Task
+import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseOptions
+import com.google.firebase.messaging.FirebaseMessaging
+import io.github.sokolcloud.rustket.BuildConfig
+import io.github.sokolcloud.rustket.app.PushConfig
+import io.github.sokolcloud.rustket.app.PushMessaging
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.suspendCancellableCoroutine
+
+/**
+ * Firebase Messaging's token calls, and Firebase's set-up: the one place that names
+ * `FirebaseMessaging`. Firebase is set up by the app itself ([ensureApp]) from the build's four
+ * values, only when they are all there and only when it is first needed (the token asked while
+ * notifications are on, or a message delivered for a token asked before): the manifest removes
+ * Firebase's start-up provider and turns its automatic token off.
+ */
+class FirebasePush(private val context: Context) : PushMessaging {
+    override suspend fun token(): String {
+        check(ensureApp(context)) { "no Firebase project in this build" }
+        return FirebaseMessaging.getInstance().token.await()
+    }
+
+    override suspend fun deleteToken() {
+        check(ensureApp(context)) { "no Firebase project in this build" }
+        FirebaseMessaging.getInstance().deleteToken().await()
+    }
+
+    companion object {
+        /** The build's Firebase project (empty values: none). */
+        val config = PushConfig(
+            appId = BuildConfig.RUSTKET_FCM_APP_ID,
+            apiKey = BuildConfig.RUSTKET_FCM_API_KEY,
+            projectId = BuildConfig.RUSTKET_FCM_PROJECT_ID,
+            senderId = BuildConfig.RUSTKET_FCM_SENDER_ID,
+        )
+
+        private val lock = Any()
+
+        /** Sets up Firebase's default app once, when the build has a project; whether it is set up. */
+        fun ensureApp(context: Context): Boolean {
+            if (!config.configured) return false
+            synchronized(lock) {
+                if (FirebaseApp.getApps(context).none { it.name == FirebaseApp.DEFAULT_APP_NAME }) {
+                    val options = FirebaseOptions.Builder()
+                        .setApplicationId(config.appId)
+                        .setApiKey(config.apiKey)
+                        .setProjectId(config.projectId)
+                        .setGcmSenderId(config.senderId)
+                        .build()
+                    FirebaseApp.initializeApp(context.applicationContext, options)
+                }
+            }
+            return true
+        }
+    }
+}
+
+/** A Play services task's result, without a coroutines adapter library. */
+private suspend fun <T> Task<T>.await(): T = suspendCancellableCoroutine { cont ->
+    addOnCompleteListener { task ->
+        val error = task.exception
+        when {
+            error != null -> cont.resumeWithException(error)
+            task.isCanceled -> cont.cancel()
+            else -> cont.resume(task.result)
+        }
+    }
+}

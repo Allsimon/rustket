@@ -132,6 +132,8 @@
     <string name="deeplink_duplicate_token">More than one sign-in link arrived for this login. Start the browser sign-in again.</string>
     <string name="deeplink_other_origin_body">The link points to %1$s, but this workspace is configured as %2$s. The link was ignored.</string>
     <string name="deeplink_other_origin_title">Link to a different address</string>
+    <string name="desktop_encrypted_body">Encrypted message</string>
+    <string name="desktop_hidden_body">New message</string>
     <string name="directory_channels">Channels</string>
     <string name="directory_empty">Nothing found</string>
     <string name="directory_joined">joined</string>
@@ -396,6 +398,18 @@
     <string name="mobile_profile_unsaved">Your profile has unsaved changes. Discard them?</string>
     <string name="mobile_profile_username_elsewhere">Change your username in the web or desktop app.</string>
     <string name="mobile_profile_wrong_password">Wrong password.</string>
+    <string name="mobile_push_blocked">Notifications of this app are blocked in the system settings.</string>
+    <string name="mobile_push_channel_messages">Messages</string>
+    <string name="mobile_push_channel_other">Other</string>
+    <string name="mobile_push_not_in_build">This build of the app cannot receive notifications.</string>
+    <string name="mobile_push_official_gateway">This server sends notifications only to Rocket.Chat\'s own apps.</string>
+    <string name="mobile_push_open_system">Open system settings</string>
+    <string name="mobile_push_state_failed">The server did not accept this device; the app tries again later</string>
+    <string name="mobile_push_state_no_token">Not receiving notifications</string>
+    <string name="mobile_push_state_registered">Receives notifications</string>
+    <string name="mobile_push_state_server_off">This server does not send notifications</string>
+    <string name="mobile_push_state_waiting">Waiting for the connection to the server</string>
+    <string name="mobile_push_switch">Show notifications of new messages</string>
     <string name="mobile_refusal_app_command">This command cannot be run in this app yet.</string>
     <string name="mobile_refusal_command_not_sent">Commands cannot be sent as a message.</string>
     <string name="mobile_refusal_encrypted">Not available for encrypted messages.</string>
@@ -931,6 +945,7 @@
     <string name="settings_names_real">Full names</string>
     <string name="settings_names_server">Workspace default</string>
     <string name="settings_names_usernames">Usernames</string>
+    <string name="settings_notifications">Notifications</string>
     <string name="settings_sort_alpha">A–Z</string>
     <string name="settings_sort_newest">Newest activity</string>
     <string name="settings_sort_oldest">Oldest activity</string>

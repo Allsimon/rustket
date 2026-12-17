@@ -132,6 +132,8 @@
     <string name="deeplink_duplicate_token">ได้รับลิงก์ลงชื่อเข้าใช้มากกว่าหนึ่งลิงก์สำหรับการเข้าสู่ระบบนี้ โปรดเริ่มลงชื่อเข้าใช้ผ่านเบราว์เซอร์อีกครั้ง</string>
     <string name="deeplink_other_origin_body">ลิงก์ชี้ไปที่ %1$s แต่เวิร์กสเปซนี้ตั้งค่าเป็น %2$s จึงไม่สนใจลิงก์นี้</string>
     <string name="deeplink_other_origin_title">ลิงก์ไปยังที่อยู่อื่น</string>
+    <string name="desktop_encrypted_body">ข้อความที่เข้ารหัส</string>
+    <string name="desktop_hidden_body">ข้อความใหม่</string>
     <string name="directory_channels">ช่อง</string>
     <string name="directory_empty">ไม่พบผลลัพธ์</string>
     <string name="directory_joined">เข้าร่วมแล้ว</string>
@@ -391,6 +393,18 @@
     <string name="mobile_profile_unsaved">โปรไฟล์ของคุณมีการเปลี่ยนแปลงที่ยังไม่บันทึก ละทิ้งหรือไม่</string>
     <string name="mobile_profile_username_elsewhere">เปลี่ยนชื่อผู้ใช้ของคุณได้ในเว็บหรือแอปเดสก์ท็อป</string>
     <string name="mobile_profile_wrong_password">รหัสผ่านไม่ถูกต้อง</string>
+    <string name="mobile_push_blocked">การแจ้งเตือนของแอปนี้ถูกบล็อกในการตั้งค่าระบบ</string>
+    <string name="mobile_push_channel_messages">ข้อความ</string>
+    <string name="mobile_push_channel_other">อื่นๆ</string>
+    <string name="mobile_push_not_in_build">แอปรุ่นบิลด์นี้ไม่สามารถรับการแจ้งเตือนได้</string>
+    <string name="mobile_push_official_gateway">เซิร์ฟเวอร์นี้ส่งการแจ้งเตือนไปยังแอปของ Rocket.Chat เท่านั้น</string>
+    <string name="mobile_push_open_system">เปิดการตั้งค่าระบบ</string>
+    <string name="mobile_push_state_failed">เซิร์ฟเวอร์ไม่ยอมรับอุปกรณ์นี้ แอปจะลองอีกครั้งในภายหลัง</string>
+    <string name="mobile_push_state_no_token">ไม่ได้รับการแจ้งเตือน</string>
+    <string name="mobile_push_state_registered">รับการแจ้งเตือน</string>
+    <string name="mobile_push_state_server_off">เซิร์ฟเวอร์นี้ไม่ส่งการแจ้งเตือน</string>
+    <string name="mobile_push_state_waiting">กำลังรอการเชื่อมต่อกับเซิร์ฟเวอร์</string>
+    <string name="mobile_push_switch">แสดงการแจ้งเตือนข้อความใหม่</string>
     <string name="mobile_refusal_app_command">ยังเรียกใช้คำสั่งนี้ในแอปนี้ไม่ได้</string>
     <string name="mobile_refusal_command_not_sent">ไม่สามารถส่งคำสั่งเป็นข้อความได้</string>
     <string name="mobile_refusal_encrypted">ใช้ไม่ได้กับข้อความที่เข้ารหัส</string>
@@ -911,6 +925,7 @@
     <string name="settings_names_real">ชื่อเต็ม</string>
     <string name="settings_names_server">ตามค่าเริ่มต้นของเวิร์กสเปซ</string>
     <string name="settings_names_usernames">ชื่อผู้ใช้</string>
+    <string name="settings_notifications">การแจ้งเตือน</string>
     <string name="settings_sort_alpha">ก–ฮ</string>
     <string name="settings_sort_newest">กิจกรรมล่าสุด</string>
     <string name="settings_sort_oldest">กิจกรรมเก่าสุด</string>

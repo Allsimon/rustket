@@ -25,17 +25,20 @@ class AppLifecycleTest {
         // The old activity stops for the configuration change, the new one starts.
         tracker.activityStopped(changingConfigurations = true)
         tracker.activityStarted()
-        assertEquals(emptyList<String>(), events)
+        assertEquals(listOf("fg"), events)
         // Home: background once; back: foreground once.
         tracker.activityStopped(changingConfigurations = false)
         tracker.activityStarted()
-        assertEquals(listOf("bg", "fg"), events)
+        assertEquals(listOf("fg", "bg", "fg"), events)
     }
 
+    /** The core starts suspended (the process may have been started for a push): the first activity resumes it. */
     @Test
-    fun theFirstStartIsNotAReturn() {
+    fun theFirstStartBringsTheAppToTheForeground() {
         tracker.activityStarted()
-        assertEquals(emptyList<String>(), events)
+        assertEquals(listOf("fg"), events)
+        tracker.activityStarted()
+        assertEquals(listOf("fg"), events)
     }
 
     @Test
@@ -48,7 +51,7 @@ class AppLifecycleTest {
         tracker.activityStarted()
         tracker.activityStopped(false)
         tracker.activityStopped(false) // a stray stop changes nothing
-        assertEquals(listOf("bg", "fg", "bg"), events)
+        assertEquals(listOf("fg", "bg", "fg", "bg"), events)
     }
 
     @Test
@@ -56,9 +59,9 @@ class AppLifecycleTest {
         tracker.activityStarted()
         tracker.activityStarted() // a second activity on top
         tracker.activityStopped(false)
-        assertEquals(emptyList<String>(), events)
+        assertEquals(listOf("fg"), events)
         tracker.activityStopped(false)
-        assertEquals(listOf("bg"), events)
+        assertEquals(listOf("fg", "bg"), events)
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)

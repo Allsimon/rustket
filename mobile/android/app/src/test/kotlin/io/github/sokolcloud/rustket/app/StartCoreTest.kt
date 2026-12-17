@@ -101,6 +101,8 @@ class StartCoreTest {
         val r = Rustket.withMemorySecrets(HostLibrary.tempDirs()).also { rustkets += it }
         core = core(r)
         core.launch()
+        // As an activity's start: the core starts suspended (a process may be started for a push).
+        core.toForeground()
         core.lifecycle.state.await("started") { it == StartState.Started }
         core.probe(s.url).use { core.addServer(it) }
         val entry = core.accounts.value.single()
@@ -238,6 +240,8 @@ class StartCoreTest {
         val id = try {
             val c1 = core(first)
             c1.launch()
+            // As an activity's start: the core starts suspended (a process may be started for a push).
+            c1.toForeground()
             c1.lifecycle.state.await("started") { it == StartState.Started }
             c1.probe(s.url).use { c1.addServer(it) }
             // The process ends in the background: the suspension writes the config, which a
@@ -252,6 +256,8 @@ class StartCoreTest {
         val r = Rustket.withMemorySecrets(dirs).also { rustkets += it }
         core = core(r)
         core.launch()
+        // As an activity's start: the core starts suspended (a process may be started for a push).
+        core.toForeground()
         val fields = FormFields("abc", "a topic", listOf(Chosen("ann", "Ann")), readOnly = true, broadcast = false)
         core.restoreNav(SavedNav(id, null, null, create = OpenNew(id, NewKind.CHANNEL), form = fields))
         core.lifecycle.state.await("started") { it == StartState.Started }

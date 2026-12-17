@@ -108,6 +108,8 @@ class CredentialCoreTest {
     private suspend fun started(core: AppCore = core()): Pair<AppCore, AccountEntry> {
         val s = RestStub().also { stubs += it }
         core.launch()
+        // As an activity's start: the core starts suspended (a process may be started for a push).
+        core.toForeground()
         core.lifecycle.state.await("started") { it == StartState.Started }
         core.probe(s.url).use { core.addServer(it) }
         val entry = core.accounts.value.single()
@@ -281,6 +283,8 @@ class CredentialCoreTest {
         stub.route("POST", "/api/v1/logout", RestStub.Reply.json(200, """{"status":"success","data":{}}"""))
         val core = core()
         core.launch()
+        // As an activity's start: the core starts suspended (a process may be started for a push).
+        core.toForeground()
         core.lifecycle.state.await("started") { it == StartState.Started }
         core.probe(stub.url).use { core.addServer(it) }
         val entry = core.accounts.value.single()
@@ -301,6 +305,8 @@ class CredentialCoreTest {
     private suspend fun twoAccounts(): Triple<AppCore, AccountEntry, AccountEntry> {
         val core = core()
         core.launch()
+        // As an activity's start: the core starts suspended (a process may be started for a push).
+        core.toForeground()
         core.lifecycle.state.await("started") { it == StartState.Started }
         repeat(2) {
             val s = RestStub().also { stubs += it }

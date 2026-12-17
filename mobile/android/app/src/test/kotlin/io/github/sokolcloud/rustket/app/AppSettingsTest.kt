@@ -23,7 +23,7 @@ import org.junit.Test
 /** The app's theme, language and clock: the rules, and the model that shows and writes them. */
 class AppSettingsTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val defaults = AppSettings(ThemeMode.SYSTEM, AppLanguage.SYSTEM, ClockMode.DEVICE)
+    private val defaults = AppSettings(ThemeMode.SYSTEM, AppLanguage.SYSTEM, ClockMode.DEVICE, true)
     private val written = CopyOnWriteArrayList<AppSettings>()
 
     @After
@@ -149,7 +149,7 @@ class AppSettingsTest {
         m.setTheme(ThemeMode.LIGHT)
         m.setClock(ClockMode.H12)
         m.setLanguage(AppLanguage.SPANISH)
-        val last = AppSettings(ThemeMode.LIGHT, AppLanguage.SPANISH, ClockMode.H12)
+        val last = AppSettings(ThemeMode.LIGHT, AppLanguage.SPANISH, ClockMode.H12, true)
         assertEquals(last, m.settings.value)
         release.countDown()
         waitUntil("the last change written") { written.size >= 2 }

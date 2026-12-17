@@ -13,7 +13,15 @@
 # (<licenses>, <organization> or <developers>; Implementation-Vendor), or as the row's note says.
 # Notice files are in this directory, "-" for none; a note is printed under the row.
 androidx | AndroidX (Jetpack) libraries | Apache-2.0 | The Android Open Source Project | - | -
+com.google.android.datatransport | Google Android Data Transport | Apache-2.0 | Google LLC | - | The POMs name the license and no holder; Google LLC publishes the modules with the Firebase Android SDK.
+com.google.android.gms | Google Play services (base, basement, cloud messaging, stats, tasks) | LicenseRef-Android-SDK-License | Google LLC | - | Not open source: the POMs name the Android Software Development Kit License (https://developer.android.com/studio/terms.html); the app ships the modules unmodified, as Google distributes them.
+com.google.errorprone | Error Prone annotations | Apache-2.0 | Google LLC (the parent POM's organization) | - | -
+com.google.firebase | Firebase Android SDK | Apache-2.0 | Google LLC | - | The POMs name the license and no holder; Google LLC publishes the Firebase Android SDK.
+com.google.firebase:firebase-iid-interop | Firebase IID interop | LicenseRef-Android-SDK-License | Google LLC | - | Not open source: the POM names the Android Software Development Kit License (https://developer.android.com/studio/terms.html); shipped unmodified.
+com.google.firebase:firebase-measurement-connector | Firebase measurement connector | LicenseRef-Android-SDK-License | Google LLC | - | Not open source: the POM names the Android Software Development Kit License (https://developer.android.com/studio/terms.html); shipped unmodified.
 com.google.guava | Guava: ListenableFuture | Apache-2.0 | Google | - | -
+com.squareup.okio | Okio | Apache-2.0 | Square, Inc. (the POM's developer) | - | -
+javax.inject | javax.inject (JSR-330) | Apache-2.0 | The JSR-330 Expert Group | - | The POM names the license and no holder; the holder is the one the API's source files name.
 net.java.dev.jna | Java Native Access (JNA) | Apache-2.0 | JNA Development Team (Timothy Wall, Matthias Bläsing) | jna-LICENSE.txt libffi.txt | JNA is licensed under Apache-2.0 OR LGPL-2.1-or-later; the app uses it under Apache-2.0. Its libjnidispatch.so contains libffi (MIT).
 org.jetbrains:annotations | JetBrains Java Annotations | Apache-2.0 | JetBrains | - | -
 org.jetbrains.kotlin | Kotlin standard library | Apache-2.0 | JetBrains | - | -

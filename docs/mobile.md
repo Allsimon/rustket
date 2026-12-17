@@ -130,7 +130,9 @@ has succeeded, network calls return `NotInitialized`.
 
 1. Android: `NativeBridge.initTls(applicationContext)`; then `set_log_sink`.
    A debug build then calls `set_allow_cleartext(true)` (the dev server is
-   plain HTTP), before `start`.
+   plain HTTP), before `start`. Android also calls `begin_suspended()` before
+   `start`, since its process may be started for a push with no activity
+   (Lifecycle, below).
 2. A constructor, then `start()`. It loads `<config_dir>/config.toml` (the
    desktop's `AppConfig` format; a missing file gives the defaults, an
    unparsable one is moved aside), opens the secret store, starts one
@@ -139,7 +141,8 @@ has succeeded, network calls return `NotInitialized`.
    could not delete them. Calling it again is harmless. Before it,
    `add_server`, `remove_server`, `handle_url` and `suspend` fail with
    `NotInitialized`, `accounts()` is empty, `account(id)` fails with
-   `UnknownServer`, and `resume`, `network_changed`,
+   `UnknownServer`, and `resume` (but for undoing `begin_suspended`),
+   `network_changed`,
    `set_room_list_prefs`, `set_mark_read_on_open` and `set_app_settings` do
    nothing. `app_settings()` already answers (App settings, below).
 3. A saved account (a server entry with a user whose token is not marked
@@ -163,9 +166,9 @@ and saves atomically (temp file and rename); `suspend` flushes it.
 #### App settings
 
 `Rustket.app_settings()` and `set_app_settings(settings)`: the app's own
-theme, language and clock, in the `ui` table of the app's config file (the
-desktop's format; the phone has its own file).
-`AppSettings { theme, language, clock }`:
+theme, language, clock and notifications, in the `ui` table of the app's
+config file (the desktop's format; the phone has its own file).
+`AppSettings { theme, language, clock, notifications }`:
 
 - `ThemeMode { System, Light, Dark }`: `ui.theme` (the desktop's light/dark
   setting).
@@ -179,6 +182,10 @@ desktop's format; the phone has its own file).
   desktop ignores it); otherwise `H24` or `H12` from `ui.clock_24h`, the
   desktop's own 24-hour setting. Choosing `Device` leaves `clock_24h` as it
   is.
+- `notifications`: whether the app shows notifications of new messages
+  (push), `ui.desktop_notifications`, the desktop's own switch (true by
+  default). The host acts on it (Push notifications, below); the core does
+  not.
 
 `set_app_settings` writes only the settings that differ from what
 `app_settings()` reads, so a stored language the phone does not offer stays
@@ -193,7 +200,7 @@ values itself. Ignored before `start`.
 already has the right theme and language: while the config is not loaded it
 reads `<config_dir>/config.toml` once with the core's parser (at most 4 MiB;
 a missing, longer, unreadable or broken file gives the defaults, never an
-error) and keeps the three values until `start` has loaded the config, which
+error) and keeps the four values until `start` has loaded the config, which
 answers from then on. That read is a small synchronous file read on the
 calling thread, made once per `Rustket`: calling it on the main thread at
 application start is fine. It creates no file and no directory, moves no
@@ -5448,8 +5455,9 @@ release:
 ### What is built (the client side in Rust)
 
 The facade registers the device's push token with every signed-in account's
-server and reads an incoming push for display. No Android, iOS or Firebase
-code yet: the host hands in the token and the push's data map.
+server and reads an incoming push for display: the host hands in the token
+and the push's data map. The Android app's side is below (Android); no iOS
+code yet.
 
 - **`Rustket.set_push_token(kind, value, app_name)`**: `kind` is `Fcm` or
   `Apns`; `app_name` is the name the push gateway routes by (the APNs topic,
@@ -5585,18 +5593,50 @@ live against the dev server):
   title or text: the server sends it when its id-only setting is on, and a
   gateway sends it when a full push is too large for the platform.
 
+### Android
+
+The app's side (`mobile/android/README.md`, Push notifications, has the
+pieces and the emulator's debug hook):
+
+- **What a build needs**: the four values of a Firebase project,
+  `RUSTKET_FCM_APP_ID`, `RUSTKET_FCM_API_KEY`, `RUSTKET_FCM_PROJECT_ID`
+  and `RUSTKET_FCM_SENDER_ID`, as Gradle properties or environment
+  variables (empty by default; none in the repository, no
+  `google-services` plugin or file). Without all four the app never
+  touches Firebase and says the build cannot receive notifications. The
+  release workflow does not pass them yet.
+- **What goes to Google, and when**: nothing until notifications are on
+  (the switch `AppSettings.notifications`, on by default, and the
+  system's permission) in a build with a project: Firebase's start-up
+  provider is removed and its automatic token is off. Then a Firebase
+  installation id and the device token (asked at the start and at each
+  return to the foreground). The messages' titles and texts pass through
+  Firebase on their way from the gateway, unless the server sends ids only
+  (`message-id-only`). Switching notifications off (or the system blocking
+  them) clears the token (`clear_push_token`) and deletes it at Firebase
+  (`deleteToken`); the app also drops incoming pushes while its switch is
+  off.
+- **A process started for a push opens no session**: `begin_suspended()`
+  before `start`; the first activity's start resumes.
+- **Showing**: a data message goes to `push_note`; a room's message is not
+  shown while the app is in the foreground; one notification per room
+  (tag `<account id>|<room id>`) with its last 8 lines; title and text as
+  plain text; hidden on a secured lock screen; channels "Messages" and
+  "Other". A tap opens the room by the room list's normal path (its extras
+  are checked: the app's action, ids of at most 255 bytes, an account of
+  the app); a room the list lacks is not asked of the server.
+- **Settings**: a "Notifications" section with the switch, the build's and
+  the system's state and each signed-in account's `push` state in words.
+
 ### Not built
 
 - Fetching an id-only push's text (`push.get?id=`).
 - Decrypting an encrypted room's push (the room key from
   `subscriptions.getOne`, the user's private key from the secret store).
 - Reply and mark-read actions from a notification.
-- The light start of the facade for a cold-started push service (the
-  Android FCM service, the iOS notification service extension): today the
-  host starts the `Rustket` and calls `start` before `push_note` can find an
-  account.
-- The Android and iOS code: Firebase, the notification channels, showing
-  and grouping, opening the room on a tap.
+- Per-account switches; avatars in notifications.
+- The iOS code: APNs, the notification service extension, showing and
+  opening the room on a tap.
 
 ## Localisation
 
@@ -5728,6 +5768,7 @@ actor drives them as the desktop app does.
 | The app goes to the background (iOS `applicationDidEnterBackground`, inside a background task; Android process-lifecycle `onStop`) | `Rustket.suspend()`, after `Room.set_visible(false)` for rooms on screen |
 | The app returns to the foreground | `Rustket.resume()`, `Rustket.secrets_status()`, then `Room.set_visible(true)` for the room on screen |
 | The platform's reachability callback | `Rustket.network_changed(online)` |
+| A process that may start without a screen (Android: always, since the system starts it to deliver a push), before `start` | `Rustket.begin_suspended()`; the first activity's start is then a return to the foreground (`resume()`) |
 
 A visible room means one on screen with the app in the foreground. A host
 that hides its rooms on the way out must show the one on screen again after
@@ -5767,6 +5808,14 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
   sends and read marks still apply. A search of all rooms that is not over
   stops (`Stopped { NotConnected }`) and starts no request, the provider's
   lookup included, until the resume.
+- **Begin suspended.** `begin_suspended()` before `start` sets the app's
+  flag as `suspend` does, so every account that `start` sets up starts
+  suspended: a saved account reads its token and says `Suspended`, and no
+  account has or starts a session (one would show the user online on the
+  server, which then sends no push) until `resume`. `push_note` works
+  meanwhile. `resume` clears the flag also before `start` (an activity that
+  starts while the core is still starting), and once `start` has loaded the
+  config `begin_suspended` is ignored (`suspend` then).
 - **Resume.** Returns at once. Each signed-in account starts a new session
   (a closed DDP client cannot reconnect) once its old session has closed,
   never two at once. When it is ready, the account catches up with a delta

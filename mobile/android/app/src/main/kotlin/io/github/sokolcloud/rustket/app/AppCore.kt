@@ -48,6 +48,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapNotNull
@@ -259,6 +260,14 @@ class AppCore(
     private val credentialCalls: (Account) -> CredentialCalls = CredentialCalls::of,
     /** The device's time zone now (read at each use: it may change while the app runs). */
     private val zone: () -> ZoneId = ZoneId::systemDefault,
+    /** Android's notifications and Firebase (decisions of docs/mobile.md, Push notifications); none in tests. */
+    private val push: PushPlatform = PushPlatform.NONE,
+    /** The facade's push calls (tests answer them). */
+    private val pushCalls: PushCalls = PushCalls.of(rustket, ""),
+    /** The facade's lifecycle calls (tests record them). */
+    private val lifeCalls: LifeCalls = LifeCalls.of(rustket),
+    /** How long a push waits for the core's start before it is dropped. */
+    private val pushStartWaitMs: Long = PUSH_START_WAIT_MS,
 ) {
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, e ->
@@ -352,7 +361,11 @@ class AppCore(
     val lifecycle = LifecycleDriver(
         core = object : CoreLifecycle {
             override suspend fun start() {
-                rustket.start()
+                // No session before an activity starts: a process started for a push stays
+                // suspended (a session would show the user online, and the server would then
+                // send no pushes); the first activity's start resumes it.
+                lifeCalls.beginSuspended()
+                lifeCalls.start()
                 refreshAccounts()
                 sweepOutgoing()
                 prefsFlow.value = rustket.roomListPrefs()
@@ -360,15 +373,15 @@ class AppCore(
             }
 
             override suspend fun suspendAll() {
-                rustket.suspend()
+                lifeCalls.suspend()
             }
 
             override fun resumeAll() {
-                rustket.resume()
+                lifeCalls.resume()
             }
 
             override suspend fun secretsStatus() {
-                rustket.secretsStatus()
+                lifeCalls.secretsStatus()
             }
         },
         scope = scope,
@@ -392,6 +405,25 @@ class AppCore(
 
     /** The app's settings as shown: a change of the user shows here at once ([setAppSettings]). */
     val appSettings: StateFlow<AppSettings> = appSettingsModel.settings
+
+    // Push notifications (docs/mobile.md, Push notifications).
+
+    private val foregroundFlow = MutableStateFlow(false)
+
+    /** Whether one of the app's activities is started (the app is in the foreground). */
+    val foreground: StateFlow<Boolean> = foregroundFlow.asStateFlow()
+
+    private val pushAllowedFlow = MutableStateFlow(push.allowed())
+    private val permissionAskChannel = Channel<Unit>(Channel.CONFLATED)
+    private val pushTokens = PushTokens(scope, push.configured, push::allowed, push::messaging, pushCalls, log)
+    private val pushCancels = PushCancels(push.shelf)
+    private val pushCount = AtomicLong()
+
+    /** Whether this build can receive notifications (it was given a Firebase project). */
+    val pushConfigured: Boolean get() = push.configured
+
+    /** Asks for the notification permission: the activity takes each while it is started. */
+    val permissionAsks: Flow<Unit> = permissionAskChannel.receiveAsFlow()
 
     val accounts: StateFlow<List<AccountEntry>> = accountsFlow.asStateFlow()
     val nav: StateFlow<NavState> = navFlow.asStateFlow()
@@ -475,6 +507,22 @@ class AppCore(
 
     fun launch() {
         lifecycle.launch()
+        scope.launch {
+            lifecycle.state.first { it == StartState.Started }
+            pushTokens.started()
+        }
+        scope.launch {
+            appSettings.map { it.notifications }.distinctUntilChanged().collect { on ->
+                pushTokens.switch(on)
+                if (!on) pushCancels.all()
+            }
+        }
+        scope.launch {
+            // The room on screen while the app is in the foreground: its notification goes.
+            navFlow.map { it.room }.combine(foregroundFlow) { room, fg -> room?.takeIf { fg } }.distinctUntilChanged().collect { room ->
+                room?.let { pushCancels.room(it.serverId, it.rid) }
+            }
+        }
         scope.launch { roomRequestFlow.collectLatest { it?.let { request -> resolve(request) } } }
         scope.launch {
             // The room first: a room opened from a target takes its handle from the target's
@@ -556,6 +604,105 @@ class AppCore(
 
     /** From the connectivity callback (not the main thread); the core returns at once. */
     fun networkChanged(online: Boolean) = rustket.networkChanged(online)
+
+    /** An activity started after none was: the app is in the foreground (also the process's first). */
+    fun toForeground() {
+        foregroundFlow.value = true
+        lifecycle.foreground()
+        pushAllowedFlow.value = push.allowed()
+        pushTokens.check()
+    }
+
+    /** The last activity stopped (not for a rotation): the app is in the background. */
+    fun toBackground() {
+        foregroundFlow.value = false
+        lifecycle.background()
+    }
+
+    /** Reads again whether the system allows notifications (an activity resumed, the permission was answered). */
+    fun refreshPush() {
+        val allowed = push.allowed()
+        if (pushAllowedFlow.getAndUpdate { allowed } != allowed) pushTokens.check()
+    }
+
+    /** Firebase renewed the device token (`onNewToken`); it is never logged or kept here. */
+    fun pushTokenRenewed(token: String) = pushTokens.newToken(token)
+
+    /**
+     * A push arrived (the messaging service, or the debug receiver): read by the facade, shown
+     * by the rules of [PushRules]. Waits for the core's start at most [pushStartWaitMs] (5 s), then
+     * drops it. Logs a counter and the note's kind, nothing of the push.
+     */
+    suspend fun pushArrived(data: Map<String, String>) {
+        val n = pushCount.incrementAndGet()
+        val started = withTimeoutOrNull(pushStartWaitMs) { lifecycle.state.first { it == StartState.Started } } != null
+        if (!started) {
+            log("push $n dropped: the core has not started")
+            return
+        }
+        val note = try {
+            pushCalls.note(data)
+        } catch (e: FfiException) {
+            log("push $n: ${e.javaClass.simpleName}")
+            null
+        }
+        val shown = PushRules.decide(note, foregroundFlow.value, appSettings.value.notifications) { id -> entry(id)?.let(::label) }
+        if (shown == null) {
+            log("push $n not shown (${note?.kind})")
+            return
+        }
+        log("push $n shown (${note?.kind})")
+        push.show(shown)
+    }
+
+    /**
+     * A notification's tap (or any intent with its action): the extras are checked
+     * ([PushTap.target]) once the accounts are known, then the account's room is opened by the
+     * list's normal path, or the account's room list shown.
+     */
+    fun openPush(action: String?, account: String?, room: String?, thread: String?) {
+        if (action != PushTap.ACTION) return
+        scope.launch {
+            lifecycle.state.first { it == StartState.Started }
+            val target = PushTap.target(action, account, room, thread, accountsFlow.value.map { it.serverId }) ?: return@launch
+            val entry = entry(target.accountId) ?: return@launch
+            closeSearch(entry)
+            val rid = target.roomId
+            if (rid == null) {
+                roomRequestFlow.value = null
+                updateNav { ScreenRules.accountList(it, target.accountId) }
+            } else {
+                roomRequestFlow.value = RoomRequest(target.accountId, rid, null, target.threadId, listOnly = true)
+            }
+        }
+    }
+
+    /** The settings' switch; turning it on asks for the permission where the system needs one. */
+    fun setNotifications(on: Boolean) {
+        appSettingsModel.update { it.copy(notifications = on) }
+        if (PermissionRules.askOnSwitchOn(on, push.configured && push.mayAsk())) askPermission()
+    }
+
+    private fun askPermission() {
+        push.prefs.markPermissionAsked()
+        permissionAskChannel.trySend(Unit)
+    }
+
+    /** The settings' "Notifications" section, from the switch, the system and each signed-in account's state. */
+    val pushSection: Flow<PushSection> = combine(
+        appSettings,
+        pushAllowedFlow,
+        accountsFlow.flatMapLatest { list ->
+            if (list.isEmpty()) {
+                flowOf(emptyList())
+            } else {
+                combine(list.map { e -> e.timedFlow.map { t -> e to t.snapshot } }) { it.toList() }
+            }
+        },
+    ) { settings, allowed, states ->
+        val signedIn = states.filter { (_, s) -> s.phase == AccountPhase.SignedIn || s.phase == AccountPhase.Suspended }
+        PushSettingsRules.section(push.configured, settings.notifications, allowed, signedIn.map { (e, s) -> PushAccount(e.serverId, label(e), s.push) })
+    }
 
     /** Whether [open] is still the browser login its account waits for. */
     fun stillOpens(open: BrowserOpen): Boolean {
@@ -1992,6 +2139,11 @@ class AppCore(
             // Not in the list: the facade asks the server (a room not joined opens as a preview).
             // The link's values are never shown: "Opening…" has no title.
             RoomRequestDecision.NotFound -> {
+                if (request.listOnly) {
+                    updateNav { ScreenRules.accountList(it, request.serverId) }
+                    post(text("mobile.link.room_not_found"))
+                    return
+                }
                 val target = RoomRequestRules.target(request)
                 if (target == null) post(text("mobile.link.room_not_found")) else openLinkTarget(request.serverId, target, request.messageId)
             }
@@ -2222,6 +2374,7 @@ class AppCore(
 
     private fun closeEntry(entry: AccountEntry) {
         entry.jobs.forEach { it.cancel() }
+        pushCancels.account(entry.serverId)
         entry.status.close()
         entry.credentials.close()
         entry.profile.close()
@@ -2275,6 +2428,7 @@ class AppCore(
             // Signed in (again), or back online: avatars that failed meanwhile are asked again.
             val online = signedIn && snapshot.connection is Connection.Online
             if (signedIn && !wasSignedIn || online && !wasOnline) avatarEvents.retry(entry.serverId)
+            if (signedIn && !wasSignedIn) askAfterSignIn()
             wasOnline = online
             wasSignedIn = signedIn
             // Each user who signs in here gets their own folded sections back.
@@ -2295,6 +2449,7 @@ class AppCore(
      * sign-in ([draftsOf]; a sign-out of the user's own drops them, [logout]).
      */
     private fun signedOut(entry: AccountEntry) {
+        pushCancels.account(entry.serverId)
         closeSearch(entry)
         entry.openRowFlow.value = null
         updateNav {
@@ -2454,8 +2609,16 @@ class AppCore(
         }
     }
 
+    /** Once after a sign-in while notifications are on, if the app never asked for the permission. */
+    private fun askAfterSignIn() {
+        if (PermissionRules.askAfterSignIn(appSettings.value.notifications, push.configured && push.mayAsk(), push.prefs.permissionAsked())) askPermission()
+    }
+
     companion object {
         /** A search is sent this long after the last keystroke. */
         const val SEARCH_PAUSE_MS = 300L
+
+        /** How long a push waits for the core's start before it is dropped. */
+        const val PUSH_START_WAIT_MS = 5_000L
     }
 }

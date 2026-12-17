@@ -544,6 +544,9 @@ object ScreenRules {
      * a `rocketchat://` link: what was over the list is replaced, a search over it (also the same
      * room's) closes, so that the room shows.
      */
+    /** [nav] with [serverId]'s room list on screen (a notification's tap whose room is not opened). */
+    fun accountList(nav: NavState, serverId: String): NavState = requested(nav, OpenRoom(serverId, ""), null).copy(room = null)
+
     fun requested(nav: NavState, room: OpenRoom, tmid: String?): NavState = nav.copy(
         selected = room.serverId,
         room = room,

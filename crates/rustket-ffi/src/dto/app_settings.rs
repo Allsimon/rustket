@@ -1,5 +1,6 @@
-//! The app's own settings (theme, language, clock), stored in the shared
-//! config's `ui` table next to the desktop's (`Rustket.app_settings`).
+//! The app's own settings (theme, language, clock, notifications), stored in
+//! the shared config's `ui` table next to the desktop's
+//! (`Rustket.app_settings`).
 
 use rustket_core::config::{Language, Theme, UiPrefs};
 
@@ -10,6 +11,9 @@ pub struct AppSettings {
     pub theme: ThemeMode,
     pub language: AppLanguage,
     pub clock: ClockMode,
+    /// Whether the app shows notifications of new messages (push): the
+    /// desktop's `ui.desktop_notifications`, on by default.
+    pub notifications: bool,
 }
 
 impl Default for AppSettings {
@@ -58,6 +62,7 @@ impl From<&UiPrefs> for AppSettings {
             theme: ui.theme.into(),
             language: AppLanguage::from(&ui.language),
             clock: ClockMode::of(ui),
+            notifications: ui.desktop_notifications,
         }
     }
 }
@@ -85,6 +90,9 @@ impl AppSettings {
                     ui.clock_24h = self.clock == ClockMode::H24;
                 }
             }
+        }
+        if now.notifications != self.notifications {
+            ui.desktop_notifications = self.notifications;
         }
         now != *self
     }
@@ -190,5 +198,22 @@ mod tests {
         assert_eq!(ui.theme, Theme::Dark);
         assert_eq!(ui.language.as_str(), "de");
         assert!(ui.clock_follows_device && !ui.clock_24h);
+        assert!(ui.desktop_notifications);
+    }
+
+    #[test]
+    fn notifications_are_the_desktop_notifications_setting() {
+        let mut ui = UiPrefs::default();
+        let mut s = AppSettings::from(&ui);
+        assert!(s.notifications, "on by default");
+        s.notifications = false;
+        assert!(s.apply(&mut ui));
+        assert!(!ui.desktop_notifications);
+        let theme = ui.theme;
+        assert_eq!(AppSettings::from(&ui), s);
+        s.notifications = true;
+        assert!(s.apply(&mut ui));
+        assert!(ui.desktop_notifications);
+        assert_eq!(ui.theme, theme);
     }
 }

@@ -106,6 +106,8 @@ class DetailsCoreTest {
             startCalls = calls,
         )
         core.launch()
+        // As an activity's start: the core starts suspended (a process may be started for a push).
+        core.toForeground()
         core.lifecycle.state.await("started") { it == StartState.Started }
         core.probe(s.url).use { core.addServer(it) }
         val entry = core.accounts.value.single()
@@ -387,6 +389,8 @@ class DetailsCoreTest {
             // A process death while a message of the list was shown in the room.
             fresh.restoreNav(SavedNav("x", room, null, panels = OpenPanels("x", "A", listOf(PanelKind.DETAILS, kind), front = false)))
             fresh.launch()
+            // As an activity's start: the core starts suspended (a process may be started for a push).
+            fresh.toForeground()
             @Suppress("UNCHECKED_CAST")
             val list = fresh.panels.await("$kind made") { it[PanelKey(room, kind)] != null }[PanelKey(room, kind)] as Pager<Any>
             // Behind the room: nothing asked (a fixed wait bounds the window).

@@ -145,8 +145,14 @@ directory, i.e. `sdk.dir` or `ANDROID_HOME` and `ndkVersion`, unless it is alrea
 - The screens' logic without the library (`app/`): `NavigationTest` (every phase to its screen,
   back, the confirmation's delay), `TextsTest` (every error, connection, sync and login state to a
   generated sentence), `LinkRouterTest` (every `LinkOutcome`, a link handled once),
-  `AppLifecycleTest` (rotation is no move to the background, the order of the lifecycle calls,
-  network reports), `AppCoreTest` (the app's core object over the REST stub: a login call's error, a
+  `AppLifecycleTest` (rotation is no move to the background, the process's first start is a move
+  to the foreground, the order of the lifecycle calls, network reports), the push classes
+  (`PushTokensTest`: the token's conditions and transitions; `PushRulesTest`: the notification
+  rules over a table of notes; `PushTapTest`: the tap's extras with hostile values;
+  `PushSettingsTest`: the settings' lines, the permission's rules, the cancels; `PushCoreTest`:
+  `AppCore` over a real `Rustket`, a start that resumes nothing until an activity starts, a push
+  waiting for the start, the wiring of the token, the tap, the cancels and the section; none of
+  them lets a marker token or text reach the log), `AppCoreTest` (the app's core object over the REST stub: a login call's error, a
   sign-out's error, a refused link ending the pending browser login, a queued browser URL of an
   ended login, the reading rule, the server's version), `RoomListTest` (each field of a row to what
   is drawn, folded sections, a list and its filter, the first load, the strip and its saved line,
@@ -1101,6 +1107,86 @@ process, as a message's in flight is, and never runs again by itself. Not there 
 groups, canned responses, an emoji picker, the commands of apps (and their dialogs), the messages
 a command shows only to the user, and a loading mark before the server's first answer when nothing
 held on the device matched (the list then appears only with that answer).
+
+## Push notifications
+
+The client side of push over Firebase Cloud Messaging (FCM); the facade's part and the server's
+route are in `docs/mobile.md`, Push notifications. Rustket's gateway sends **data-only**
+messages; the app makes every notification itself.
+
+**What a build needs.** Four values of a Firebase project, as Gradle properties
+(`-PRUSTKET_FCM_APP_ID=…`) or environment variables of the same names, empty by default:
+`RUSTKET_FCM_APP_ID` (the Android app's id, `1:<sender>:android:<hex>`), `RUSTKET_FCM_API_KEY`,
+`RUSTKET_FCM_PROJECT_ID` and `RUSTKET_FCM_SENDER_ID` (the project number). They go into
+`BuildConfig` (letters, digits, `:`, `.`, `_` and `-` only; anything else fails the build) and
+never into the repository: no `google-services` plugin, no `google-services.json`. With all
+four the app sets Firebase up itself (`FirebaseOptions`, the default app; `push/FirebasePush.kt`)
+when notifications are wanted; with any missing it never touches Firebase, the switch is
+disabled and the settings say that this build cannot receive notifications. The merged manifest
+removes Firebase's start-up provider (`FirebaseInitProvider`) and turns messaging's automatic
+token off (`firebase_messaging_auto_init_enabled` false), so nothing talks to Google before the
+person has notifications on.
+
+**What goes to Google, and when.** Only once notifications are on (the switch, on by default,
+and the system's permission) in a build with a project: Firebase creates an installation id and
+the device token (`getToken`), at the start and at each return to the foreground. The
+messages' titles and texts pass through Firebase on their way from the gateway unless the server
+is set to send ids only (`message-id-only`; the notification then says "New message"). Switching notifications off clears the token in the core (`clearPushToken`) and
+deletes it at Firebase (`deleteToken`); so does a system that no longer allows notifications.
+
+**The pieces** (logic in `app/Push.kt` with JVM tests, Android in `push/`):
+
+- `PushTokens`: the token is asked for when the core has started, the build is configured, the
+  switch is on and the system allows notifications (`areNotificationsEnabled`: the
+  `POST_NOTIFICATIONS` permission from Android 13, the app's notifications not blocked before);
+  at the start, at each return to the foreground and with Firebase's `onNewToken`; it goes to
+  `setPushToken(FCM, token, <package name>)`. It is never logged, stored or kept in a state.
+- The permission (Android 13 and later) is asked when the person turns the switch on, and once
+  after a sign-in while the switch is on and it was never asked (the one value the app keeps for
+  push: `permission_asked` in the shared preferences `push`). Refused, the settings say that
+  notifications are blocked and offer the system's notification settings of the app.
+- `PushService` (`FirebaseMessagingService`, not exported) hands a message's data to
+  `AppCore.pushArrived`: it waits for the core's start (at most 5 s, else the push is dropped),
+  reads it with `pushNote` and shows it by `PushRules`: nothing for a room message while the app
+  is in the foreground; one notification per room (tag `<account id>|<room id>`, id 0) whose
+  messaging style keeps the last 8 lines, read back from the active notification; title and text
+  as plain text; an id-only push shows the account's name and "New message", an encrypted one
+  without text "Encrypted message"; on a secured lock screen only "New message" (private
+  visibility with a public version); channels "Messages" (high) and "Other" (default, for a
+  plain note such as the server's test push), made when first needed. The log gets a counter
+  and the note's kind, never a title, text, name, id or token.
+- A tap opens `MainActivity` with the action `io.github.sokolcloud.rustket.action.OPEN_PUSH` and
+  the account, room and thread ids as extras (an immutable pending intent). `MainActivity` is
+  exported, so `PushTap` checks the extras whoever sent them (each at most 255 bytes, no control
+  characters, the account one of the app's, a thread only with its room); the room is opened by
+  the list's normal path (`RoomRequest`, `listOnly`): a room the list lacks is not asked of the
+  server, the account's room list shows with "This room is not in your list".
+- The room on screen while the app is in the foreground cancels its notification; an account's
+  sign-out or removal cancels the account's; switching notifications off cancels all.
+- A process started for a push opens no session: the core starts suspended
+  (`Rustket.begin_suspended` before `start`) and the first activity's start resumes it
+  (`ForegroundTracker` counts the process's first start as a move to the foreground).
+- Settings, "Notifications": the switch (`AppSettings.notifications`, the config's
+  `ui.desktop_notifications`), a line when the build cannot receive notifications, a line and a
+  button when the system blocks them, and each signed-in account's `push` state in words, with a
+  note when `officialGateway` is true (the server sends only to Rocket.Chat's own apps).
+
+**Trying it on the emulator** (no Google services there): debug builds have
+`push/PushFeedReceiver` (in `src/debug`, guarded by `android.permission.DUMP`, which only the
+shell holds; it is not in the release build), which hands its string extras to the same path as
+a delivered message. With the app signed in to the dev server and sent to the background:
+
+```sh
+adb shell "am broadcast -n io.github.sokolcloud.rustket/.push.PushFeedReceiver \
+  --es ejson '{\"host\":\"http://10.0.2.2:3000\",\"rid\":\"<room id>\",\"type\":\"c\",\"messageId\":\"m1\",\"sender\":{\"_id\":\"u2\",\"username\":\"bob\",\"name\":\"Bob\"}}' \
+  --es title general --es message 'Bob: hello'"
+```
+
+A plain note (`--es title Test --es message Hello`, no `ejson`) is shown also in the
+foreground. The `host` must be the server address of a signed-in account as the app stores it.
+
+**Not built:** fetching an id-only push's text, decrypting an encrypted room's push, reply and
+mark-read actions, per-account switches, avatars in notifications.
 
 ## App structure
 

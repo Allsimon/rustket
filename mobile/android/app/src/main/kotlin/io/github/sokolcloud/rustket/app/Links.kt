@@ -50,9 +50,17 @@ object LinkGate {
  * thread over it, a notice's action; [messageId]: the message a `rocketchat://room` link names,
  * shown once the room is open).
  */
-data class RoomRequest(val serverId: String, val rid: String?, val path: String?, val tmid: String? = null, val messageId: String? = null) {
+data class RoomRequest(
+    val serverId: String,
+    val rid: String?,
+    val path: String?,
+    val tmid: String? = null,
+    val messageId: String? = null,
+    /** A notification's tap: a room the list lacks is not asked of the server; the account's list shows instead. */
+    val listOnly: Boolean = false,
+) {
     // A link's values are never written out.
-    override fun toString(): String = "RoomRequest($serverId, rid=${rid != null}, path=${path != null}, tmid=${tmid != null}, message=${messageId != null})"
+    override fun toString(): String = "RoomRequest($serverId, rid=${rid != null}, path=${path != null}, tmid=${tmid != null}, message=${messageId != null}, listOnly=$listOnly)"
 }
 
 /** What the app does with one `LinkOutcome` (or the error `handle_url` threw). */

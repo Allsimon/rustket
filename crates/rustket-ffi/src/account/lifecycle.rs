@@ -704,12 +704,16 @@ impl Rustket {
     /// unread is marked read (with `mark_read_on_open` off, once its first
     /// unread message was reported, `Room.message_shown`). Without a
     /// `suspend` before it, every live session reconnects now (a socket
-    /// that died in the background may still look connected). Does nothing before `start`.
+    /// that died in the background may still look connected). Before
+    /// `start` it only undoes `begin_suspended`.
     pub fn resume(&self) {
+        // Cleared first, also before `start`: an account that `start` sets up
+        // after this reads it as cleared, one set up before is in the list
+        // (the flag is read under the `accounts` lock that the list takes).
+        self.shared.net.suspended.store(false, Ordering::SeqCst);
         if !self.shared.config.is_loaded() {
             return;
         }
-        self.shared.net.suspended.store(false, Ordering::SeqCst);
         for a in self.shared.account_handles() {
             a.shared.send_life(LifeCmd::Resume);
         }
@@ -728,6 +732,20 @@ impl Rustket {
     /// suspension drops what was waiting; nothing before `start`.
     pub fn network_changed(&self, online: bool) {
         self.network_changed_at(online, Instant::now());
+    }
+
+    /// For a process started without a screen (Android starts the app's
+    /// process to deliver a push): call it before `start`. Every account
+    /// then starts as after `suspend` (a signed-in one says `Suspended`):
+    /// none has or starts a session, which would show the user online and
+    /// stop the server's pushes, until `resume`. `push_note` works
+    /// meanwhile. Ignored once `start` has loaded the config (use `suspend`
+    /// then).
+    pub fn begin_suspended(&self) {
+        if self.shared.config.is_loaded() {
+            return;
+        }
+        self.shared.net.suspended.store(true, Ordering::SeqCst);
     }
 }
 
