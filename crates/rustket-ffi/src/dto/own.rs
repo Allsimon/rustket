@@ -3,7 +3,7 @@
 //! `set_status_text`, `keep_status`), the own profile
 //! (`Account.profile`, `check_profile`, `save_profile`), and the change of
 //! the own e-mail address and password (`Account.password_policy`,
-//! `check_password`, `change_credentials`).
+//! `check_password`, `change_password`, `change_email`).
 //!
 //! Built from the core's rules (`rustket_core::own_status`). Every string is
 //! bounded where its record is built: a custom status's name as a label of
@@ -333,28 +333,6 @@ pub enum FieldError {
     Locked,
 }
 
-/// A change of the own e-mail address, password or both
-/// (`Account.change_credentials`). `None`: unchanged. No `Debug` derive: the
-/// one written here prints which fields are set, never a value.
-#[derive(Default, uniffi::Record)]
-pub struct CredentialChange {
-    /// The new address (trimmed before it is checked and sent).
-    #[uniffi(default)]
-    pub email: Option<String>,
-    /// The new password, as typed (not trimmed).
-    #[uniffi(default)]
-    pub new_password: Option<String>,
-}
-
-impl fmt::Debug for CredentialChange {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CredentialChange")
-            .field("email_set", &self.email.is_some())
-            .field("new_password_set", &self.new_password.is_some())
-            .finish()
-    }
-}
-
 /// The server's password policy as a form shows it
 /// (`Account.password_policy`): the rules a new password must meet, none
 /// when the policy is off.
@@ -414,7 +392,7 @@ impl From<&rustket_core::profile::PasswordPolicy> for PasswordPolicy {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PasswordCheck {
     /// A policy is kept for this sign-in (`password_policy` read it): only
-    /// then are the rules checked here and by `change_credentials`.
+    /// then are the rules checked here and by `change_password`.
     pub policy_known: bool,
     /// The rules of the kept policy the password does not meet.
     pub unmet: Vec<PasswordRule>,
@@ -422,7 +400,7 @@ pub struct PasswordCheck {
     pub mismatch: bool,
     /// The password is empty.
     pub empty: bool,
-    /// The password is longer than `change_credentials` sends (1024 bytes
+    /// The password is longer than `change_password` sends (1024 bytes
     /// of UTF-8).
     pub too_long: bool,
 }

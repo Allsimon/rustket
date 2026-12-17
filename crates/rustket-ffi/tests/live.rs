@@ -3823,12 +3823,13 @@ fn live_avatar_set_and_reset() {
 /// of the request that changed it) while a second login of the user made
 /// before the change is signed out; the new password logs in and the old
 /// does not. Then an e-mail change: the profile shows the new address, not
-/// verified. The server takes one change a minute per user where its rate
-/// limiter is on (off on the dev server): a rate-limited change waits and
-/// is sent once more by the test, as a host would.
+/// verified. Two calls, one field each (`change_password`, then
+/// `change_email`). The server takes one change a minute where its rate
+/// limiter is on (off on the dev server): a rate-limited change waits as
+/// the server says and is sent once more by the test, as a host would.
 #[test]
 fn live_password_change_keeps_this_session() {
-    use rustket_ffi::{CredentialChange, CredentialFactor, FieldState};
+    use rustket_ffi::{CredentialFactor, FieldState};
 
     let Some(server) = server() else { return };
     let tag = rocketchat::ids::random_id_len(6);
@@ -3858,29 +3859,25 @@ fn live_password_change_keeps_this_session() {
     let checked = account.check_password(new.clone(), new.clone());
     assert!(checked.policy_known && checked.unmet.is_empty() && !checked.mismatch);
 
-    let change = |email: Option<&str>, password: Option<&str>, proof: &str| {
-        let a = account.clone();
-        let (email, password, proof) = (
-            email.map(str::to_owned),
-            password.map(str::to_owned),
-            proof.to_owned(),
-        );
-        own_write("change_credentials", move || {
-            let (a, c, p) = (
-                a.clone(),
-                CredentialChange {
-                    email: email.clone(),
-                    new_password: password.clone(),
-                },
-                Some(proof.clone()),
-            );
-            async move { a.change_credentials(c, p).await }
+    let factor = profile.credentials.factor;
+    let change_password = |password: &str, proof: &str| {
+        let (a, password, proof) = (account.clone(), password.to_owned(), proof.to_owned());
+        own_write("change_password", move || {
+            let (a, n, p) = (a.clone(), password.clone(), Some(proof.clone()));
+            async move { a.change_password(n, factor, p).await }
+        })
+    };
+    let change_email = |address: &str, proof: &str| {
+        let (a, address, proof) = (account.clone(), address.to_owned(), proof.to_owned());
+        own_write("change_email", move || {
+            let (a, e, p) = (a.clone(), address.clone(), Some(proof.clone()));
+            async move { a.change_email(e, factor, p).await }
         })
     };
 
     // A wrong current password changes nothing.
     assert_eq!(
-        change(None, Some(&new), "Wrong-current-pw#1").map(|_| ()),
+        change_password(&new, "Wrong-current-pw#1").map(|_| ()),
         Err(FfiError::TwoFactorInvalid)
     );
     let (c, r) = rest_login(&old).expect("the old password still logs in");
@@ -3888,7 +3885,7 @@ fn live_password_change_keeps_this_session() {
     drop(c);
 
     // The change.
-    change(None, Some(&new), &old).unwrap();
+    change_password(&new, &old).unwrap();
     let sid = account.server_id();
     let token = device.token(&sid, &user.id).expect("this session's token");
     let this_session = me_status(&server, &user.id, &token);
@@ -3911,7 +3908,7 @@ fn live_password_change_keeps_this_session() {
 
     // An e-mail change, with the new password as the proof.
     let address = format!("{}-new@example.com", user.username);
-    let p = change(Some(&address), None, &new).unwrap();
+    let p = change_email(&address, &new).unwrap();
     let email = p.email.expect("an address");
     assert_eq!(
         (email.address.as_str(), email.verified),

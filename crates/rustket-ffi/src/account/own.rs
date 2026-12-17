@@ -3,7 +3,7 @@
 //! and `keep_status`, by the desktop's rules (`rustket_core::own_status`,
 //! the status menu of `crates/rustket/src/workspace/status_menu.rs`); and
 //! the queue the profile's writes share (`profile`: `save_profile`,
-//! `set_avatar`, `reset_avatar`; `credentials`: `change_credentials`).
+//! `set_avatar`, `reset_avatar`; `credentials`: `change_password`, `change_email`).
 //!
 //! The writes are actor commands that run to their end whatever the caller
 //! does, through one queue per account: one write is on the server at a
@@ -59,6 +59,8 @@ pub(crate) enum OwnCmd {
     Policy { reply: Reply<PolicyRecord> },
     /// `Account.request_profile_code` (`credentials`).
     RequestCode { reply: Reply<()> },
+    /// `Account.set_own_read_bound_for_tests` (`credentials`).
+    TestMeBound(std::time::Duration),
     /// A write, queued.
     Write(OwnWrite),
 }
@@ -79,7 +81,7 @@ pub(crate) enum OwnWrite {
     Avatar { file: FileToSend, reply: Reply<()> },
     /// `Account.reset_avatar` (`profile`).
     ResetAvatar { reply: Reply<()> },
-    /// `Account.change_credentials` (`credentials`).
+    /// `Account.change_password`, `change_email` (`credentials`).
     Credentials(Box<credentials::Pending>),
 }
 
@@ -139,7 +141,7 @@ pub(crate) enum Outcome {
     Profile(Box<rocketchat::Result<User>>),
     /// The file's checks and read, then the upload; or the reset.
     Avatar(Result<(), FfiError>),
-    Credentials(Box<rocketchat::Result<User>>),
+    Credentials(Box<credentials::Ended>),
 }
 
 /// The account's own writes: the one on the server and the ones waiting.
@@ -158,6 +160,9 @@ pub(super) struct OwnState {
     pub(super) policy_reading: Option<u64>,
     /// The callers waiting for that read.
     pub(super) policy_waiters: Vec<Reply<PolicyRecord>>,
+    /// Set by the facade's tests: the bound of a credential change's read
+    /// of the own user (`credentials::ME_READ_BOUND` otherwise).
+    pub(super) me_read_bound: Option<std::time::Duration>,
 }
 
 struct Running {
@@ -175,9 +180,10 @@ pub(super) enum Job {
         reply: Reply<OwnProfile>,
     },
     /// A change of the e-mail address or password: its request holds the
-    /// secrets, this nothing but the reply.
+    /// secrets, this the reply and the method of the factor sent.
     Credentials {
         reply: Reply<OwnProfile>,
+        sent: Option<rocketchat::TwoFactorMethod>,
     },
     /// `task`: the read and the upload, stopped when the write is dropped.
     Avatar {
@@ -199,7 +205,9 @@ impl Job {
     fn fail(self, actor: &mut Actor, e: FfiError) {
         match self {
             Self::Status { reply, .. } | Self::Avatar { reply, .. } => answer(actor, reply, Err(e)),
-            Self::Profile { reply } | Self::Credentials { reply } => answer(actor, reply, Err(e)),
+            Self::Profile { reply } | Self::Credentials { reply, .. } => {
+                answer(actor, reply, Err(e))
+            }
         }
     }
 }
@@ -270,6 +278,7 @@ pub(super) fn handle(actor: &mut Actor, cmd: OwnCmd) {
         OwnCmd::Profile { reply } => profile::read(actor, reply),
         OwnCmd::Policy { reply } => credentials::policy(actor, reply),
         OwnCmd::RequestCode { reply } => credentials::request_code(actor, reply),
+        OwnCmd::TestMeBound(bound) => actor.own.me_read_bound = Some(bound),
         OwnCmd::Write(write) => {
             if !actor.is_signed_in() {
                 return write.fail(actor, FfiError::NotSignedIn);
@@ -541,8 +550,8 @@ pub(super) fn done(actor: &mut Actor, done: OwnDone) {
         (Job::Avatar { reply, .. }, Outcome::Avatar(result)) => {
             profile::avatar_done(actor, result, reply)
         }
-        (Job::Credentials { reply }, Outcome::Credentials(result)) => {
-            credentials::done(actor, *result, reply)
+        (Job::Credentials { reply, sent }, Outcome::Credentials(ended)) => {
+            credentials::done(actor, *ended, sent, reply)
         }
         (job, _) => job.fail(
             actor,

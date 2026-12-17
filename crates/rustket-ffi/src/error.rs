@@ -237,17 +237,21 @@ pub enum Refusal {
     /// `error-user-not-moderator`, …): nothing changed. Read the card again.
     /// Sentence: "Nothing changed: the member's roles are already so."
     NoChange,
-    /// `Account.change_credentials`: the server refused the new password:
-    /// it is the current one (`error-password-same-as-current`), one used
+    /// `Account.change_password`: the server refused the new password: it
+    /// is the current one (`error-password-same-as-current`), one used
     /// before (`error-password-in-history`) or does not meet the server's
-    /// policy (`error-password-policy-not-met`). Sentence: "This password
-    /// cannot be used. Choose another one."
+    /// policy (`error-password-policy-not-met`; the kept policy is dropped,
+    /// read it again). Sentence: "This password cannot be used. Choose
+    /// another one."
     PasswordRejected,
-    /// `Account.change_credentials`: the server asks for a second factor
-    /// although the change carried the one `OwnProfile.credentials.factor`
-    /// named (the user's factors changed meanwhile, on another device).
-    /// Nothing was changed: read `Account.profile()` again for the factor
-    /// and ask the user for it. Sentence: "Confirm the change again."
+    /// `Account.change_password`, `change_email`: the change needs another
+    /// second factor than the one the host passed (checked before sending),
+    /// or the server asked for another one than the one sent (its
+    /// wrong-code answer names another method, or it challenged a change
+    /// sent without one): the user's factors or the server's settings
+    /// changed meanwhile. Nothing was changed: read `Account.profile()`
+    /// again (the facade read the own record again first) and ask for the
+    /// factor it names. Sentence: "Confirm the change again."
     SecondFactorRequired,
     /// Another refusal of the server, without a kind of its own.
     Other,
@@ -700,19 +704,39 @@ impl FfiError {
         }
     }
 
-    /// The error of a change of the own e-mail address or password
-    /// (`users.updateOwnBasicInfo` with its second factor): as
-    /// [`Self::of_action`], except that a challenge of the server, which
-    /// the change answered already, is `Refused { SecondFactorRequired }`.
-    /// A wrong factor stays `TwoFactorInvalid`, too many wrong codes
-    /// `Unauthorized { TwoFactorAttemptsExceeded }`.
-    pub(crate) fn of_credentials(e: &rocketchat::Error) -> Self {
+    /// Whether the server answered a change of the own e-mail address or
+    /// password that carried the factor of method `sent` by asking for
+    /// another one: a challenge, or a wrong-code answer that names another
+    /// method than the one sent (the server checks a code against the
+    /// user's first active method when the one named is not active).
+    pub(crate) fn factor_moved(
+        e: &rocketchat::Error,
+        sent: Option<&rocketchat::TwoFactorMethod>,
+    ) -> bool {
         match e {
-            rocketchat::Error::TwoFactorRequired(_) => Self::Refused {
-                refusal: Refusal::SecondFactorRequired,
-            },
-            _ => Self::of_action(e),
+            rocketchat::Error::TwoFactorRequired(_) => true,
+            rocketchat::Error::TwoFactorInvalid(c) => sent != Some(&c.method),
+            _ => false,
         }
+    }
+
+    /// The error of a change of the own e-mail address or password
+    /// (`users.updateOwnBasicInfo` with the second factor of method
+    /// `sent`): as [`Self::of_action`], except that the server asking for
+    /// another factor ([`Self::factor_moved`]) is `Refused
+    /// { SecondFactorRequired }`. A wrong code for the method sent stays
+    /// `TwoFactorInvalid`, too many wrong codes `Unauthorized
+    /// { TwoFactorAttemptsExceeded }`.
+    pub(crate) fn of_credentials(
+        e: &rocketchat::Error,
+        sent: Option<&rocketchat::TwoFactorMethod>,
+    ) -> Self {
+        if Self::factor_moved(e, sent) {
+            return Self::Refused {
+                refusal: Refusal::SecondFactorRequired,
+            };
+        }
+        Self::of_action(e)
     }
 }
 
