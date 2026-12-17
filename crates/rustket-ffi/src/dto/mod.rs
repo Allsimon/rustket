@@ -8,6 +8,7 @@
 
 pub mod account;
 pub mod actions;
+pub mod app_settings;
 pub mod attachment;
 pub mod details;
 pub mod find;

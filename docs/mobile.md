@@ -140,7 +140,8 @@ has succeeded, network calls return `NotInitialized`.
    `add_server`, `remove_server`, `handle_url` and `suspend` fail with
    `NotInitialized`, `accounts()` is empty, `account(id)` fails with
    `UnknownServer`, and `resume`, `network_changed`,
-   `set_room_list_prefs` and `set_mark_read_on_open` do nothing.
+   `set_room_list_prefs`, `set_mark_read_on_open` and `set_app_settings` do
+   nothing. `app_settings()` already answers (App settings, below).
 3. A saved account (a server entry with a user whose token is not marked
    for deletion) starts `Restoring` and reads its token on a blocking
    thread. It becomes `SignedIn` (the session starts), `SignedOut` (no
@@ -158,6 +159,44 @@ has succeeded, network calls return `NotInitialized`.
 
 Config edits go to one writer thread (`rustket-config`) that coalesces them
 and saves atomically (temp file and rename); `suspend` flushes it.
+
+#### App settings
+
+`Rustket.app_settings()` and `set_app_settings(settings)`: the app's own
+theme, language and clock, in the config's `ui` table that the desktop shares.
+`AppSettings { theme, language, clock }`:
+
+- `ThemeMode { System, Light, Dark }`: `ui.theme` (the desktop's light/dark
+  setting).
+- `AppLanguage { System, English, Russian, Spanish, Thai, Chinese }`:
+  `ui.language` with the desktop's codes `system`, `en`, `ru`, `es`, `th`,
+  `zh`. Any other stored value (an external locale of the desktop, `de`)
+  reads as `System`.
+- `ClockMode { Device, H24, H12 }`: `Device` (the default) follows the
+  device's 12/24-hour switch, while `ui.clock_follows_device` is true (the
+  default, written to the file only when false, read only by the facade: the
+  desktop ignores it); otherwise `H24` or `H12` from `ui.clock_24h`, the
+  desktop's own 24-hour setting. Choosing `Device` leaves `clock_24h` as it
+  is.
+
+`set_app_settings` writes only the settings that differ from what
+`app_settings()` reads, so a stored language the phone does not offer stays
+until the user picks another one, and a call that changes nothing writes
+nothing. (An unknown `ui.theme` value is another matter: the core reads it as
+`system` and writes `system` back at any save of the config, the desktop's
+too.) It goes through the config writer like every config edit (`suspend`
+flushes it), changes no snapshot and wakes no account; the host applies the
+values itself. Ignored before `start`.
+
+`app_settings()` may be called before `start`, so that the first frame
+already has the right theme and language: while the config is not loaded it
+reads `<config_dir>/config.toml` once with the core's parser (at most 4 MiB;
+a missing, longer, unreadable or broken file gives the defaults, never an
+error) and keeps the three values until `start` has loaded the config, which
+answers from then on. That read is a small synchronous file read on the
+calling thread, made once per `Rustket`: calling it on the main thread at
+application start is fine. It creates no file and no directory, moves no
+broken file aside (`start` does that) and logs nothing of the file.
 
 #### Adding and removing a server
 

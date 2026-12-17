@@ -28,6 +28,7 @@
 mod account;
 #[cfg(target_os = "android")]
 mod android;
+mod app_settings;
 mod cleartext;
 mod config;
 pub mod dto;
@@ -58,6 +59,7 @@ pub use account::download::{DownloadedFile, TransferListener};
 pub use account::{Account, AccountObserver};
 pub use dto::account::*;
 pub use dto::actions::{MessageAction, ReactionUsers, Reactor, WhoReacted};
+pub use dto::app_settings::{AppLanguage, AppSettings, ClockMode, ThemeMode};
 pub use dto::attachment::{Attachment, AttachmentContent, FileMedia};
 pub use dto::details::{
     FileKind, FileRow, FileShape, FilesPage, FilesQuery, MemberRow, MembersPage, MembersQuery,
@@ -182,6 +184,7 @@ pub struct Rustket {
     dirs: HostDirs,
     listener: ListenerSlot,
     shared: Arc<AppShared>,
+    early_settings: app_settings::EarlySettings,
 }
 
 /// State shared by `Rustket`, its accounts and their tasks. Locks guard only
@@ -277,6 +280,7 @@ impl Rustket {
             dirs,
             listener: Arc::default(),
             shared,
+            early_settings: Default::default(),
         }))
     }
 }
