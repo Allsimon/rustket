@@ -988,7 +988,14 @@ async fn a_late_open_is_never_installed_and_keeps_the_directory_busy() {
     ));
     assert!(!c.is_opening(), "the late open is not current");
     let (dir, r) = purge.run().await;
-    r.unwrap();
+    // `late` holds the database open: Windows refuses to delete its files
+    // (a sharing violation, after `destroy`'s retries), other systems delete
+    // them. Either way the late open's own deletion below removes the
+    // directory.
+    match r {
+        Err(e) if cfg!(windows) => assert!(crate::cache::db::held_open(&e), "{e}"),
+        r => r.unwrap(),
+    }
     fx.purged.deleted(&dir);
     assert!(matches!(
         c.pass(&fx.base, &fx.sid, Some(UID), None, &fx.purged),
@@ -1243,7 +1250,12 @@ async fn install_after_open_is_current_decides_as_opened() {
         let r = fx.open(&mut c).await;
         let o = finish(split, &mut c, &mut ws, None, r, &fx.dir, &mut fx.purged);
         out.push(format!("{} open={}", kind(&o), c.is_open()));
-        // Stale: purged while opening (its deletion is handed back).
+        // Stale: purged while opening (its deletion is handed back). In a
+        // directory of its own: the first case's cache is still open above
+        // (shadowed, not dropped) and the third's thread may still be
+        // closing its database, and Windows refuses to delete a file
+        // another handle holds open.
+        let mut fx = Fx::new();
         let mut c = AccountCache::default();
         let r = fx.open(&mut c).await;
         let job = std::mem::take(&mut c).into_purge(fx.dir.clone(), &mut fx.purged);

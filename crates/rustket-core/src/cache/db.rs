@@ -1358,11 +1358,152 @@ pub fn dir_size(dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// Deletes a server's cache directory (logout, server removal).
+/// Deletes a server's cache directory (logout, server removal); one that
+/// does not exist is deleted. Blocks: call it on a blocking thread or on the
+/// cache's own thread. Windows refuses to delete a file another handle holds
+/// open (SQLite's files are held that way), and a holder may be about to let
+/// go (a cache thread closing its database after its handle was dropped, a
+/// scanner looking at a new file): there the deletion is tried again while
+/// it fails with a sharing violation or access denied, for about 2 seconds
+/// ([`REMOVE_TRIES`] tries [`REMOVE_PAUSE`] apart), then it gives up with
+/// the last error. A database still open stays undeleted. Other systems
+/// delete open files: one try.
 pub fn destroy(dir: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        r => r,
+    remove_retrying(|| std::fs::remove_dir_all(dir), REMOVE_TRIES, REMOVE_PAUSE)
+}
+
+/// Tries of [`destroy`].
+#[cfg(windows)]
+const REMOVE_TRIES: u32 = 20;
+#[cfg(not(windows))]
+const REMOVE_TRIES: u32 = 1;
+/// The pause between two tries of [`destroy`].
+const REMOVE_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Whether a failed deletion is worth another try: Windows' sharing
+/// violation (`ERROR_SHARING_VIOLATION`, 32: another handle holds the file)
+/// or access denied (`ERROR_ACCESS_DENIED`, 5, also for a file whose
+/// deletion is pending). The codes are Windows'; elsewhere [`destroy`] tries
+/// once.
+pub(super) fn held_open(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(32 | 5))
+}
+
+/// Runs `remove` until it succeeds or finds nothing (`NotFound` is `Ok`), at
+/// most `tries` times (at least once), `pause` apart, while it fails with an
+/// error [`held_open`] retries; otherwise returns the error it got last.
+fn remove_retrying(
+    mut remove: impl FnMut() -> std::io::Result<()>,
+    tries: u32,
+    pause: std::time::Duration,
+) -> std::io::Result<()> {
+    let mut left = tries.max(1);
+    loop {
+        match remove() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                left -= 1;
+                if left == 0 || !held_open(&e) {
+                    return Err(e);
+                }
+                std::thread::sleep(pause);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod destroy_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::cell::RefCell;
+    use std::io::{Error, ErrorKind, Result};
+    use std::time::Duration;
+
+    use super::{held_open, remove_retrying};
+
+    const SHARING: i32 = 32;
+    const DENIED: i32 = 5;
+
+    /// Runs [`remove_retrying`] with `tries` over the answers `seq` (each
+    /// call takes the next); returns the result and the number of calls.
+    fn run(tries: u32, seq: Vec<Result<()>>) -> (Result<()>, usize) {
+        let seq = RefCell::new(seq.into_iter());
+        let calls = RefCell::new(0);
+        let r = remove_retrying(
+            || {
+                *calls.borrow_mut() += 1;
+                seq.borrow_mut().next().unwrap()
+            },
+            tries,
+            Duration::ZERO,
+        );
+        (r, calls.into_inner())
+    }
+
+    fn os(code: i32) -> Result<()> {
+        Err(Error::from_raw_os_error(code))
+    }
+
+    #[test]
+    fn succeeds_at_once() {
+        let (r, calls) = run(20, vec![Ok(())]);
+        assert!(r.is_ok());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn succeeds_after_two_sharing_violations() {
+        let (r, calls) = run(20, vec![os(SHARING), os(SHARING), Ok(())]);
+        assert!(r.is_ok());
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn gives_up_after_the_bound_with_the_last_error() {
+        let (r, calls) = run(3, vec![os(SHARING), os(SHARING), os(DENIED)]);
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(DENIED));
+        assert_eq!(calls, 3);
+        // One try: no retry.
+        let (r, calls) = run(1, vec![os(SHARING)]);
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(SHARING));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn another_error_is_not_retried() {
+        let (r, calls) = run(20, vec![Err(Error::other("disk")), Ok(())]);
+        assert_eq!(r.unwrap_err().to_string(), "disk");
+        assert_eq!(calls, 1);
+        let (r, calls) = run(20, vec![os(SHARING), Err(Error::other("disk")), Ok(())]);
+        assert_eq!(r.unwrap_err().to_string(), "disk");
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn not_found_is_ok() {
+        let (r, calls) = run(20, vec![Err(ErrorKind::NotFound.into())]);
+        assert!(r.is_ok());
+        assert_eq!(calls, 1);
+        // Gone meanwhile.
+        let (r, calls) = run(20, vec![os(SHARING), Err(ErrorKind::NotFound.into())]);
+        assert!(r.is_ok());
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn retried_errors() {
+        assert!(held_open(&Error::from_raw_os_error(SHARING)));
+        assert!(held_open(&Error::from_raw_os_error(DENIED)));
+        assert!(!held_open(&Error::other("x")));
+        assert!(!held_open(&ErrorKind::PermissionDenied.into()));
+    }
+
+    #[test]
+    fn a_missing_directory_is_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(super::destroy(&tmp.path().join("none")).is_ok());
     }
 }
 

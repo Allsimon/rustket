@@ -1229,12 +1229,30 @@ async fn no_open(e: &mut Env, what: &str) {
     assert!(outputs(task).await.is_empty(), "{what}");
 }
 
-/// The one deletion `task` reports (`Msg::Deleted`).
+/// The one deletion `task` reports (`Msg::Deleted`), successful.
 async fn deletion(task: Task<Message>) -> Message {
     let mut out = outputs(task).await;
     assert_eq!(out.len(), 1);
     let m = out.remove(0);
     assert!(matches!(m, Message::Cache(Msg::Deleted(_, Ok(())))));
+    m
+}
+
+/// The one deletion `task` reports (`Msg::Deleted`) while the test holds the
+/// directory's database open (an open in flight): Windows refuses to delete
+/// a file another handle holds (a sharing violation or access denied, after
+/// `destroy`'s retries), other systems delete it.
+async fn deletion_while_open(task: Task<Message>) -> Message {
+    let mut out = outputs(task).await;
+    assert_eq!(out.len(), 1);
+    let m = out.remove(0);
+    match &m {
+        Message::Cache(Msg::Deleted(_, Ok(()))) => {}
+        Message::Cache(Msg::Deleted(_, Err(e)))
+            if cfg!(windows) && (e.contains("(os error 32)") || e.contains("(os error 5)")) => {}
+        Message::Cache(Msg::Deleted(_, r)) => panic!("the deletion: {r:?}"),
+        _ => panic!("not a deletion"),
+    }
     m
 }
 
@@ -1268,7 +1286,8 @@ async fn signing_in_again_during_an_open_keeps_the_installed_cache() {
     let first = CacheHandle::open(e.dir.clone(), UID.into(), None).await;
     let purged = purge(&mut e.app, &sid);
     no_open(&mut e, "busy: the purge's deletion runs").await;
-    let _ = e.app.update(deletion(purged).await);
+    // `first` holds the database open (see `deletion_while_open`).
+    let _ = e.app.update(deletion_while_open(purged).await);
     no_open(&mut e, "busy: the late open is awaited").await;
 
     let destroy = e.opened(UID, first.map_err(|x| x.to_string()));
@@ -1380,7 +1399,8 @@ async fn a_late_open_of_a_removed_server_is_deleted() {
     let late = CacheHandle::open(e.dir.clone(), UID.into(), None).await;
     let purged = purge(&mut e.app, &sid);
     e.app.servers.remove(&sid);
-    let first = deletion(purged).await;
+    // `late` holds the database open (see `deletion_while_open`).
+    let first = deletion_while_open(purged).await;
     let task = update(
         &mut e.app,
         Msg::Opened(

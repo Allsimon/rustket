@@ -5340,9 +5340,13 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
   none, so nothing is saved there yet. Not measured: the cost of a write per
   batch on a phone, how long applying a large saved state keeps the
   account's actor busy, and how a full disk behaves beyond the unit test of
-  the pause. Not verified: that Windows deletes the directory right after
-  the cache's thread closed the database (an antivirus may hold the file;
-  the facade tests run there on CI), and that two cache threads on one
+  the pause. Windows refuses to delete a file another handle holds open:
+  `rustket_core::cache::destroy` tries again there for about 2 seconds
+  while the deletion fails with a sharing violation or access denied (a
+  cache thread still closing its database, a scanner), then reports the
+  error; a database still open is not deleted. Not verified: that 2 seconds
+  cover every such holder (Windows runs only on CI, the facade tests
+  there), and that two cache threads on one
   database after an actor's panic (the old one finishing its queue while the
   restarted actor opens) only wait for each other (SQLite's locking and its
   5-second busy timeout). Known gap in the core's rule

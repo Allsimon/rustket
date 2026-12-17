@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustket_core::ServerId;
-use rustket_core::cache::{CacheDb, CachedState, FILE_NAME, server_dir};
+use rustket_core::cache::{
+    CacheDb, CachedState, FILE_NAME, SCHEMA_VERSION, TimelineKey, server_dir,
+};
 use rustket_ffi::{
     Account, AccountPhase, AccountSnapshot, HostDirs, PresenceStatus, RoomListSnapshot, Rustket,
     SignedOutReason,
@@ -42,25 +44,139 @@ fn wait_saved(dirs: &HostDirs, sid: &str, cond: impl Fn(&CachedState) -> bool) {
     wait_saved_db(dirs, sid, UID, |db| db.load_state().is_ok_and(|s| cond(&s)));
 }
 
-/// Waits (at most [`WAIT`]) until the saved data of `sid`, opened as user
-/// `uid` (the cache of another user is emptied by the open: always the
-/// signed-in user's), satisfies `cond`; opened anew for each look, as
-/// [`wait_saved`].
-fn wait_saved_db(dirs: &HostDirs, sid: &str, uid: &str, cond: impl Fn(&mut CacheDb) -> bool) {
+/// A read-only connection to the saved data in `dir`, once it is a complete
+/// cache of user `uid`: the schema at the core's version and the user's
+/// marker, the last thing the core's open writes (`CacheDb::try_open`).
+/// Never creates, migrates or writes. `Err` says what the look saw (never
+/// the marker's value).
+fn complete_cache(dir: &Path, uid: &str) -> Result<rusqlite::Connection, String> {
+    use rusqlite::{OpenFlags, OptionalExtension};
+
+    let path = dir.join(FILE_NAME);
+    if !path.exists() {
+        return Err("no file".to_owned());
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("read-only open failed: {e}"))?;
+    conn.busy_timeout(Duration::from_millis(100))
+        .map_err(|e| format!("busy timeout not set: {e}"))?;
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| format!("schema version not read: {e}"))?;
+    if version != SCHEMA_VERSION {
+        return Err(format!("schema version {version}, not {SCHEMA_VERSION}"));
+    }
+    let marker: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'user_id'", [], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(|e| format!("user marker not read: {e}"))?;
+    match marker {
+        None => Err("schema complete, no user marker".to_owned()),
+        Some(m) if m != uid => Err("the user marker of another user".to_owned()),
+        Some(_) => Ok(conn),
+    }
+}
+
+/// Waits (at most [`WAIT`]) until a look at the saved data of `sid` (its
+/// directory given to `look`) answers `Ok`; on a timeout says what the last
+/// look saw.
+fn wait_look(dirs: &HostDirs, sid: &str, look: impl Fn(&Path) -> Result<(), String>) {
     let dir = saved_dir(dirs, sid);
     let deadline = Instant::now() + WAIT;
     loop {
-        if dir.join(FILE_NAME).exists()
-            && let Ok((mut db, _)) = CacheDb::open(&dir, uid)
-            && cond(&mut db)
-        {
-            return;
-        }
+        let seen = match look(&dir) {
+            Ok(()) => return,
+            Err(seen) => seen,
+        };
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for saved data"
+            "timed out waiting for saved data; the last look: {seen}"
         );
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Waits (at most [`WAIT`]) until the saved data of `sid`, a complete cache
+/// of user `uid` ([`complete_cache`], checked first on a read-only
+/// connection that is closed before the open), opened with the core's
+/// `CacheDb::open` satisfies `cond`. That open then creates, migrates and
+/// writes nothing, so it never races the facade's own open; `cond` reads
+/// only (`&CacheDb`). Opened anew for each look, as [`wait_saved`].
+fn wait_saved_db(dirs: &HostDirs, sid: &str, uid: &str, cond: impl Fn(&CacheDb) -> bool) {
+    wait_look(dirs, sid, |dir| {
+        drop(complete_cache(dir, uid)?);
+        let (db, _) = CacheDb::open(dir, uid).map_err(|e| format!("open failed: {e}"))?;
+        if cond(&db) {
+            Ok(())
+        } else {
+            Err("opened, condition not met".to_owned())
+        }
+    });
+}
+
+/// Whether the saved rows of `key` in `dir`, a complete cache of [`UID`],
+/// hold message `id`. Read on the read-only connection of
+/// [`complete_cache`]: the core's `load_timeline` stamps the timeline's use
+/// (a write), so this look reads the rows itself.
+fn saved_row(dir: &Path, key: &TimelineKey, id: &str) -> Result<(), String> {
+    let conn = complete_cache(dir, UID)?;
+    // The core's `TimelineKey::db_key`.
+    let tl = match &key.tmid {
+        Some(tmid) => format!("{}/{tmid}", key.rid),
+        None => key.rid.clone(),
+    };
+    let found: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE tl = ?1 AND id = ?2)",
+            [tl.as_str(), id],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("saved rows not read: {e}"))?;
+    if found {
+        Ok(())
+    } else {
+        Err("read, the row not saved".to_owned())
+    }
+}
+
+/// Waits (at most [`WAIT`]) until the saved rows of `key` hold message `id`
+/// ([`saved_row`]).
+fn wait_saved_rows(dirs: &HostDirs, sid: &str, key: &TimelineKey, id: &str) {
+    wait_look(dirs, sid, |dir| saved_row(dir, key, id));
+}
+
+/// Waits (at most [`WAIT`]) until `file` is gone; on a timeout says which
+/// files `dir` still holds and the log lines about the offline data of
+/// `sid` (the sink of `logs` installed before they were logged).
+fn wait_gone(logs: &Logs, sid: &str, dir: &Path, file: &Path, what: &str) {
+    let deadline = Instant::now() + WAIT;
+    while file.exists() {
+        if Instant::now() >= deadline {
+            let files: Vec<String> = std::fs::read_dir(dir)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let server = format!("server={sid}");
+            let lines: Vec<String> = logs
+                .flushed_since_start()
+                .into_iter()
+                .filter(|l| {
+                    l.contains("offline") && (l.contains(&server) || !l.contains("server="))
+                })
+                .collect();
+            panic!(
+                "timed out waiting for {what}; files left: {files:?}; offline data log lines: {lines:#?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -298,6 +414,7 @@ fn another_user_never_sees_the_last_users_saved_data() {
     if proxied() {
         return;
     }
+    let logs = logs();
     let mock = MockRc::start();
     let store = Arc::new(HostStore::default());
     let (dirs, sid, _shown) = first_run(&mock, "offline-other", &store);
@@ -318,7 +435,13 @@ fn another_user_never_sees_the_last_users_saved_data() {
     block_on_foreign(async move { a.reload_login_options().await }).unwrap();
     sign_in(&account, &rec);
     assert_eq!(account.state().me.unwrap().user_id, OTHER_UID);
-    wait_until("the last user's saved data deleted", || !aside.exists());
+    wait_gone(
+        &logs,
+        &sid,
+        &dir,
+        &aside,
+        "the last user's saved data deleted",
+    );
     wait_saved_db(&dirs, &sid, OTHER_UID, |db| {
         db.load_state().is_ok_and(|s| {
             s.me.as_ref().is_some_and(|m| m.id == OTHER_UID) && s.subscriptions.len() == 6
@@ -375,13 +498,8 @@ fn saved_messages_never_reach_the_log() {
     obs.wait_timeline("the live message", |t| {
         t.rows.iter().any(|r| r.id == "m-saved")
     });
-    let key = rustket_core::cache::TimelineKey::room(MAIN);
-    wait_saved_db(&dirs, &sid, UID, |db| {
-        db.load_timeline(&key)
-            .ok()
-            .flatten()
-            .is_some_and(|t| t.messages.iter().any(|m| m.id == "m-saved"))
-    });
+    let key = TimelineKey::room(MAIN);
+    wait_saved_rows(&dirs, &sid, &key, "m-saved");
     drop((room, obs, rk, account));
 
     // The next start shows the saved data, then loads; then a sign-out.
@@ -464,23 +582,16 @@ fn suspend_writes_what_is_shown() {
     });
     let r = rk.clone();
     assert_eq!(block_on_foreign(async move { r.suspend().await }), Ok(()));
-    let key = rustket_core::cache::TimelineKey::room(MAIN);
-    let has_it = |db: &mut CacheDb| {
-        db.load_timeline(&key)
-            .ok()
-            .flatten()
-            .is_some_and(|t| t.messages.iter().any(|m| m.id == "m-shown"))
-    };
+    let key = TimelineKey::room(MAIN);
     let given_up = log_count(
         &logs,
         &sid,
         "the offline data may not be saved before the app is suspended",
     ) > 0;
     if given_up {
-        wait_saved_db(&dirs, &sid, UID, has_it);
-    } else {
-        let (mut db, _) = CacheDb::open(&saved_dir(&dirs, &sid), UID).unwrap();
-        assert!(has_it(&mut db), "not on disk when suspend returned");
+        wait_saved_rows(&dirs, &sid, &key, "m-shown");
+    } else if let Err(seen) = saved_row(&saved_dir(&dirs, &sid), &key, "m-shown") {
+        panic!("not on disk when suspend returned: {seen}");
     }
     let state = account.state();
     assert_eq!(state.phase, AccountPhase::Suspended, "{state:?}");
@@ -583,16 +694,6 @@ fn row_ids(t: &rustket_ffi::TimelineSnapshot) -> Vec<String> {
     t.rows.iter().map(|r| r.id.clone()).collect()
 }
 
-/// Waits (at most [`WAIT`]) until the saved rows of `key` hold message `id`.
-fn wait_saved_rows(dirs: &HostDirs, sid: &str, key: &rustket_core::cache::TimelineKey, id: &str) {
-    wait_saved_db(dirs, sid, UID, |db| {
-        db.load_timeline(key)
-            .ok()
-            .flatten()
-            .is_some_and(|t| t.messages.iter().any(|m| m.id == id))
-    });
-}
-
 /// The actor took every command sent through `room` before (its answer comes
 /// after them and after their batch).
 fn barrier(room: &Arc<rustket_ffi::room::Room>) {
@@ -675,7 +776,7 @@ fn a_saved_room_opens_with_its_saved_rows() {
     let live = obs.wait_timeline("the first page", first_page);
     assert!(!live.saved_rows);
     let ids = row_ids(&live);
-    let key = rustket_core::cache::TimelineKey::room(MAIN);
+    let key = TimelineKey::room(MAIN);
     wait_saved_rows(&dirs, &sid, &key, &mid(MAIN, 119));
     drop((room, obs, rk, account));
 
@@ -739,7 +840,7 @@ fn saved_room_while_down(name: &str, rule_a: bool, visible: bool) -> DownRoom {
     let obs = RoomRec::new();
     let room = open(&account, MAIN, &obs).unwrap();
     obs.wait_timeline("the first page", first_page);
-    let key = rustket_core::cache::TimelineKey::room(MAIN);
+    let key = TimelineKey::room(MAIN);
     wait_saved_rows(&dirs, &sid, &key, &mid(MAIN, 119));
     drop((room, obs));
 
@@ -925,7 +1026,7 @@ fn saved_thread_rows_are_never_read() {
     let obs = RoomRec::new();
     let th = open_thread(&account, THREADS, "p1", &obs).unwrap();
     obs.wait_timeline("the thread's first page", loaded);
-    let key = rustket_core::cache::TimelineKey::thread(THREADS, "p1");
+    let key = TimelineKey::thread(THREADS, "p1");
     wait_saved_rows(&dirs, &sid, &key, "p1-r2");
     drop((th, obs));
 
