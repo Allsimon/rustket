@@ -60,6 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sokolcloud.rustket.R
 import io.github.sokolcloud.rustket.app.AccountEntry
+import io.github.sokolcloud.rustket.app.StatusRules
 import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.OpenRoom
 import io.github.sokolcloud.rustket.app.RoomPhase
@@ -163,7 +164,7 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
                         actions = {
                             IconAction(AppIcons.Search, str(R.string.sidebar_search)) { core.openSearch(entry.serverId) }
                             IconAction(AppIcons.Tune, str(R.string.mobile_rooms_view_title)) { prefsOpen = true }
-                            AccountAction(core, entry.serverId, timed?.snapshot?.me)
+                            AccountAction(core, entry, timed?.snapshot?.me)
                         },
                     )
                     screen is Screen.Room && roomState != null -> TopAppBar(
@@ -337,12 +338,14 @@ private fun roomState(core: AppCore, entry: AccountEntry, rid: String): RoomScre
  * account and the presence; the generic icon while the state has no own user.
  */
 @Composable
-private fun AccountAction(core: AppCore, serverId: String, me: Me?) {
+private fun AccountAction(core: AppCore, entry: AccountEntry, me: Me?) {
+    val serverId = entry.serverId
+    val chosen = chosenPresence(entry)
     if (me == null) {
         IconAction(AppIcons.Account, str(R.string.account_title)) { core.openAccountScreen(serverId) }
         return
     }
-    val label = tr(text("mobile.account.open", "status" to RowRules.presenceText(me.status)))
+    val label = tr(text("mobile.account.open", "status" to StatusRules.ownPresenceText(me.status, chosen)))
     IconButton(
         onClick = { core.openAccountScreen(serverId) },
         modifier = Modifier.semantics(mergeDescendants = true) { contentDescription = label },

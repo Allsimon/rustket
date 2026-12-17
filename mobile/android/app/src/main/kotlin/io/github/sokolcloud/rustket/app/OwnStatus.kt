@@ -134,6 +134,14 @@ object StatusRules {
     fun pickerStartTime(nowMs: Long, zone: ZoneId): LocalTime =
         Instant.ofEpochMilli(nowMs).atZone(zone).toLocalTime().plusHours(1).withMinute(0).withSecond(0).withNano(0)
 
+    /**
+     * The own presence as the header and the room list's top bar say it: "Invisible" when the
+     * user chose it ([chosen], from the status options the sheet last read) and others see them
+     * offline ([shown], `Me.status`); otherwise what others see.
+     */
+    fun ownPresenceText(shown: PresenceStatus, chosen: PresenceStatus?): LocalizedText =
+        if (shown == PresenceStatus.OFFLINE && chosen == PresenceStatus.OFFLINE) text("status_menu.invisible") else RowRules.presenceText(shown)
+
     /** [date] at [time] in [zone] as Unix ms; null unless it lies after [nowMs]. */
     fun customAt(date: LocalDate, time: LocalTime, zone: ZoneId, nowMs: Long): Long? =
         ZonedDateTime.of(date, time, zone).toInstant().toEpochMilli().takeIf { it > nowMs }

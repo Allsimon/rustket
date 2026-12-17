@@ -203,18 +203,26 @@ private fun FieldPart(model: ProfileModel, state: ProfileState, profile: OwnProf
             // The field's own value (its cursor), seeded from the model, which keeps the text across
             // a rotation and follows a stored value that changed while the field is untouched.
             var value by remember(input) { mutableStateOf(TextFieldValue(shown, TextRange(shown.length))) }
-            LaunchedEffect(shown) { if (value.text != shown) value = TextFieldValue(shown, TextRange(shown.length)) }
+            // The model's text as it is when this runs, never the value of an older composition: a
+            // keystroke made since is in both already and stays.
+            LaunchedEffect(shown) {
+                val now = ProfileRules.shown(model.state.value.form, model.state.value.profile ?: profile, input)
+                if (value.text != now) value = TextFieldValue(now, TextRange(now.length))
+            }
             val error = ProfileRules.error(state.check, input)?.let { tr(ProfileRules.errorKey(it)) }
             OutlinedTextField(
                 value = value,
                 onValueChange = {
                     val fitted = ProfileRules.fit(value.text, it.text, max)
                     value = if (fitted == it.text) it else TextFieldValue(fitted, TextRange(fitted.length))
-                    if (fitted != shown) {
+                    // Each edit reaches the model as it is made, compared with what the model holds now
+                    // (not an older composition's value). The field shows what the model holds: a
+                    // keystroke it refused (a write started, sending stopped) does not stay on screen.
+                    val held = { ProfileRules.shown(model.state.value.form, model.state.value.profile ?: profile, input) }
+                    if (fitted != held()) {
                         model.type(input, fitted)
-                        // The field shows what the model holds: a keystroke it refused (a write
-                        // started, sending stopped) does not stay on screen.
-                        if (ProfileRules.shown(model.state.value.form, profile, input) != fitted) value = TextFieldValue(shown, TextRange(shown.length))
+                        val now = held()
+                        if (now != fitted) value = TextFieldValue(now, TextRange(now.length))
                     }
                 },
                 enabled = enabled,

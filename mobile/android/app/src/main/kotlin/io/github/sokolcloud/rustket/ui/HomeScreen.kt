@@ -71,7 +71,7 @@ fun AccountScreen(
         val me = snapshot.me
         if (me != null) {
             // Who is signed in, with the own status; a tap opens the status sheet.
-            OwnHeader(core, entry.serverId, me)
+            OwnHeader(core, entry, me)
             SetStatusRow(core, entry.serverId)
         } else {
             HomeText.who(me, info)?.let {

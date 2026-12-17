@@ -577,4 +577,16 @@ class ProfileModelTest {
         m.stateChanged()
         m.state.await("line gone") { it.said == null }
     }
+
+    @Test
+    fun aBurstOfKeystrokesReachesTheModelWholeAndInOrder() = runBlocking<Unit> {
+        val m = model()
+        opened(m)
+        val text = "A walker B8yu " + "x".repeat(100)
+        for (i in 1..text.length) {
+            m.type(ProfileInput.BIO, text.substring(0, i))
+            assertEquals(i, m.state.value.form.bio?.length)
+        }
+        assertEquals(text, m.state.value.form.bio)
+    }
 }

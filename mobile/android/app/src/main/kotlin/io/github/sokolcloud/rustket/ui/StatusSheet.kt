@@ -93,12 +93,21 @@ fun OwnAvatar(serverId: String, me: Me, size: androidx.compose.ui.unit.Dp, clock
     Avatar(serverId, me.avatarUrl, me.name ?: me.username.orEmpty(), KindIcon.DIRECT, size, clock, presence = me.status)
 }
 
+/** The presence the user chose, from the options the status model last read (no read of its own); null when not known. */
+@Composable
+fun chosenPresence(entry: AccountEntry): PresenceStatus? {
+    val state by entry.status.state.collectAsStateWithLifecycle()
+    return state.options?.chosen
+}
+
 /**
  * The account screen's header: avatar with presence, name, `@username`, the presence and the
  * status text, "Clears …" while the status has an expiry ahead; a tap opens the status sheet.
  */
 @Composable
-fun OwnHeader(core: AppCore, serverId: String, me: Me) {
+fun OwnHeader(core: AppCore, entry: AccountEntry, me: Me) {
+    val serverId = entry.serverId
+    val chosen = chosenPresence(entry)
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val label = str(R.string.mobile_account_set_status)
     Row(
@@ -116,7 +125,7 @@ fun OwnHeader(core: AppCore, serverId: String, me: Me) {
             me.username?.let {
                 Text("@$it", style = MaterialTheme.typography.bodyMedium, color = quiet, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            val status = listOfNotNull(tr(RowRules.presenceText(me.status)), me.statusText).joinToString(" · ")
+            val status = listOfNotNull(tr(StatusRules.ownPresenceText(me.status, chosen)), me.statusText).joinToString(" · ")
             Text(status, style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
             ClearsLine(me, core.wallClock)
         }
@@ -242,16 +251,25 @@ private fun TextPart(model: OwnStatusModel, state: OwnStatusState, options: Stat
         val shown = state.typed ?: current.orEmpty()
         // The field's own value (its cursor), seeded from the model, which keeps the text across a rotation.
         var field by remember { mutableStateOf(TextFieldValue(shown, TextRange(shown.length))) }
-        LaunchedEffect(shown) { if (field.text != shown) field = TextFieldValue(shown, TextRange(shown.length)) }
+        // The model's own changes (a write's answer, another text): the field takes the model's text
+        // as it is when this runs, never the value of an older composition (a keystroke made since
+        // is in both already and stays).
+        LaunchedEffect(shown) {
+            val now = model.state.value.typed ?: current.orEmpty()
+            if (field.text != now) field = TextFieldValue(now, TextRange(now.length))
+        }
         val canSubmit = enabled && state.typed != null && StatusRules.canSubmit(shown, current, false, max)
         OutlinedTextField(
             value = field,
             onValueChange = {
                 val fitted = StatusRules.fitText(field.text, it.text, max)
                 field = if (fitted == it.text) it else TextFieldValue(fitted, TextRange(fitted.length))
-                // The field shows what the model holds: a keystroke it refused (a write started)
-                // does not stay on screen.
-                if (!model.type(fitted)) field = TextFieldValue(shown, TextRange(shown.length))
+                // Each edit reaches the model as it is made. The field shows what the model holds
+                // now: a keystroke it refused (a write started) does not stay on screen.
+                if (!model.type(fitted)) {
+                    val now = model.state.value.typed ?: current.orEmpty()
+                    field = TextFieldValue(now, TextRange(now.length))
+                }
             },
             enabled = editable,
             placeholder = { Text(str(R.string.status_menu_text_placeholder)) },

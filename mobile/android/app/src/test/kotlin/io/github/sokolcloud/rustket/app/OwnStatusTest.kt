@@ -456,4 +456,40 @@ class OwnStatusTest {
         m.stateChanged()
         m.state.await("line gone") { it.said == null && it.unsure == null }
     }
+
+    @Test
+    fun theOwnPresenceSaysInvisibleOnlyWhenChosenAndShownOffline() {
+        val off = PresenceStatus.OFFLINE
+        assertEquals("status_menu.invisible", StatusRules.ownPresenceText(off, off).key)
+        // Not known (the sheet not read yet), or another choice: what others see, as before.
+        assertEquals("room_panel.status_offline", StatusRules.ownPresenceText(off, null).key)
+        assertEquals("room_panel.status_offline", StatusRules.ownPresenceText(off, PresenceStatus.ONLINE).key)
+        assertEquals("status_menu.away", StatusRules.ownPresenceText(PresenceStatus.AWAY, off).key)
+        for (p in PresenceStatus.entries.filter { it != off }) {
+            assertEquals(RowRules.presenceText(p), StatusRules.ownPresenceText(p, p))
+        }
+    }
+
+    @Test
+    fun theChosenPresenceStaysKnownAfterTheSheetCloses() = runBlocking<Unit> {
+        options = { statusOptions(chosen = PresenceStatus.OFFLINE) }
+        val m = model()
+        opened(m)
+        m.close()
+        assertEquals(PresenceStatus.OFFLINE, m.state.value.options?.chosen)
+        // Closed: no read of its own.
+        assertEquals(1, reads.get())
+    }
+
+    @Test
+    fun aBurstOfKeystrokesReachesTheModelWholeAndInOrder() = runBlocking<Unit> {
+        val m = model()
+        opened(m)
+        val text = "on a walkB8yu-" + "x".repeat(100)
+        for (i in 1..text.length) {
+            assertTrue(m.type(text.substring(0, i)))
+            assertEquals(i, m.state.value.typed?.length)
+        }
+        assertEquals(text, m.state.value.typed)
+    }
 }

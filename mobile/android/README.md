@@ -308,7 +308,9 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   `can_send` false, the cut text cleared but
   not edited, a text set closing the sheet with the expiry kept, "Keep this status", a preset's
   offset and a past time refused before any call, a call going on when the sheet closes and
-  its failure said, a recent text, the own avatar dropped by its `AvatarChanged`),
+  its failure said, a recent text, the own avatar dropped by its `AvatarChanged`, a burst of
+  keystrokes taken whole and in order, "Invisible" in the own header only when chosen and
+  shown offline, the chosen presence kept after the sheet closes),
   `AppSettingsTest` (the theme mode against a dark and a light system, each language's tag and
   none for "System", the device's clock followed and the others ignoring it; the model: a change
   shown at once and written once, in order, nothing written for a change to what is shown, a
@@ -326,7 +328,7 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   the limit refused before any call, the copy deleted after each answer, `avatar.change`,
   `NotSignedIn` and `NotConnected`, writes waiting for the connection with the edits kept, an
   unknown answer's line cleared by a later read, "Discard them?" and a failure after leaving
-  posted),
+  posted, a burst of keystrokes taken whole and in order),
   `ProfileCoreTest` and `StatusCoreTest` (`AppCore`'s own wiring of the profile screen and the
   status sheet over a real `Rustket` with fake facade calls: the avatar's copies under
   `outgoing/avatar-*` and their sweep, the reads on a state change, the models closed with their
