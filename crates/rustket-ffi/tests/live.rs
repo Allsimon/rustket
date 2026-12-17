@@ -3970,6 +3970,21 @@ fn live_push_token_registration() {
 
     let logs = support::account::logs();
     let device = Device::new(&server, "live-push");
+    let set_token = |v: String| {
+        let rk = device.rk.clone();
+        call("set_push_token", async move {
+            rk.set_push_token(PushTokenKind::Fcm, v, APP.to_owned())
+                .await
+        })
+        .unwrap();
+    };
+    let clear_token = || {
+        let rk = device.rk.clone();
+        call(
+            "clear_push_token",
+            async move { rk.clear_push_token().await },
+        );
+    };
     let (account, rec) = device.add();
     assert_eq!(
         login(&account, &name, &password),
@@ -3979,10 +3994,7 @@ fn live_push_token_registration() {
     let push = || account.state().push;
 
     // The facade registers; the hint comes from push.info.
-    device
-        .rk
-        .set_push_token(PushTokenKind::Fcm, value.clone(), APP.to_owned())
-        .unwrap();
+    set_token(value.clone());
     poll_until("registered", || push().status == PushStatus::Registered);
     poll_until("the gateway hint", || push().official_gateway.is_some());
     let other = rest_login();
@@ -3995,7 +4007,7 @@ fn live_push_token_registration() {
     assert_eq!(push().official_gateway, info.default_push_gateway);
 
     // A clear removes it: another login of the user then finds none.
-    device.rk.clear_push_token();
+    clear_token();
     poll_until("no token", || push().status == PushStatus::NoToken);
     let sid = account.server_id();
     support::account::wait_log(&logs, &sid, "push token removed");
@@ -4003,10 +4015,7 @@ fn live_push_token_registration() {
 
     // Registered again by the facade; the second login takes the record
     // over: the same record, now its login's.
-    device
-        .rk
-        .set_push_token(PushTokenKind::Fcm, value.clone(), APP.to_owned())
-        .unwrap();
+    set_token(value.clone());
     poll_until("registered again", || {
         push().status == PushStatus::Registered
     });
@@ -4036,7 +4045,7 @@ fn live_push_token_registration() {
         "the record outlived the logout"
     );
 
-    device.rk.clear_push_token();
+    clear_token();
     let _ = block("logout", other.logout());
     assert_eq!(logout(&account), Ok(()));
     assert!(user.delete(), "the test user is still there");

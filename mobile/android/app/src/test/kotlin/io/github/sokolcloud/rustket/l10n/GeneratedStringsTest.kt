@@ -8,6 +8,8 @@ import io.github.sokolcloud.rustket.ffi.AccountPhase
 import io.github.sokolcloud.rustket.ffi.AccountSnapshot
 import io.github.sokolcloud.rustket.ffi.Connection
 import io.github.sokolcloud.rustket.ffi.LocalizedText
+import io.github.sokolcloud.rustket.ffi.PushState
+import io.github.sokolcloud.rustket.ffi.PushStatus
 import io.github.sokolcloud.rustket.ffi.SavedData
 import io.github.sokolcloud.rustket.ffi.SyncStatus
 import io.github.sokolcloud.rustket.ffi.TextArg
@@ -227,6 +229,7 @@ class GeneratedStringsTest {
             SyncStatus.Idle, null, null,
             Abilities(false, false, false, false, false),
             SavedData(1L),
+            PushState(PushStatus.NO_TOKEN, null),
         )
         val offline = ListRules.strip(account(Connection.Offline), 0, SavedLine("14:05"))
         assertEquals(listOf("Нет соединения", "Показаны данные от 14:05"), offline.map { ru.resolve(it.text) })

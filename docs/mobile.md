@@ -5456,20 +5456,28 @@ code yet: the host hands in the token and the push's data map.
   the bundle id, on iOS). Kept in memory only: give it again at every start
   and whenever the platform renews it. An empty or over-long value (more
   than 4096 bytes) or app name (more than 256) is `InvalidArgument` and
-  changes nothing. **`Rustket.clear_push_token()`** forgets it. Both return
-  at once; neither waits for a server. The token is treated as the auth
-  token is: never in a snapshot, an error text, a `Debug` output or a log
-  line.
+  changes nothing. **`Rustket.clear_push_token()`** forgets it. Both are
+  async: they store the token (or clear it) and tell every account's actor
+  before they first wait, then return once every account has published the
+  state that shows the call (`Waiting`, `Registered` unchanged for the same
+  token, `ServerOff`, `NoToken`), so `state()` matches a returned call.
+  Neither waits for a server; a cancelled call stops only its wait. The
+  token is treated as the auth token is: never in a snapshot, an error
+  text, a `Debug` output or a log line.
 - **`AccountSnapshot.push: PushState { status, official_gateway }`**:
   `status` is `NoToken` (no token given, or cleared), `ServerOff` (the
   server's public setting `Push_enable` is off: nothing is registered),
   `Waiting` (a token, but no session yet, or a registration under way or
   due), `Registered` or `Failed` (the last attempt failed; the next one as
-  below). `official_gateway` is `Some(true)` when the server sends through
-  Rocket.Chat's own gateway, which delivers only to Rocket.Chat's own apps:
-  the host can tell the user that this server's pushes will not reach this
-  app; `None` while not known. `set_push_token`'s effect shows there once
-  the account's actor took it (wait for the state, not for the call).
+  below). `official_gateway` is a hint from `push.info`: `Some(true)` when
+  the server's gateway setting is Rocket.Chat's own gateway address, which
+  delivers only to Rocket.Chat's own apps, so the host can tell the user
+  that this server's pushes may not reach this app; `None` while not known.
+  It compares only the setting's text with the default address, so it can
+  be wrong: `Some(true)` on a server in native mode that left the default
+  address in the setting (no gateway is used), `Some(false)` for a
+  multi-line setting whose first line is the official gateway (only the
+  first line is used) or for the default address written another way.
 - **The rules of a registration** (`POST push.token`, per account, in its
   actor): at every session start (the first sync of a session that
   completes, when the server's settings are known), with a token and
@@ -5479,11 +5487,23 @@ code yet: the host hands in the token and the push's data map.
   otherwise at the next session start; one request in flight per account,
   and a token that changed meanwhile is registered after it; an answer of an
   earlier login changes nothing. A failure is tried once more 60 seconds
-  later while the session lives, then at the next session start; a 401 or
-  403 is not retried in the session. A cleared token is removed from the
-  server once, best effort, by an account with a session (`DELETE
-  push.token`); without one nothing is sent. A sign-out sends nothing (the
-  server removes the login's record) and the next login registers again.
+  later while the session lives (also for the token this login had already
+  registered), then at the next session start; a 401 or 403 is not retried
+  in the session; the failure of a request sent in an earlier session
+  changes nothing. A cleared token is removed from the server once, best
+  effort, by an account with a session (`DELETE push.token`); without one
+  nothing is sent. A registration that succeeds for a token cleared or
+  replaced while it was in flight is removed again the same way. So a
+  clear does not always reach the server (a clear while suspended, or
+  before a resumed session's first sync, or an answer that failed although
+  the server took the token): when the person switches notifications off,
+  the host also deletes the device token at the platform (Firebase's
+  `deleteToken`, iOS's `unregisterForRemoteNotifications`), so the
+  gateway's next send to it fails for good and the server drops the
+  record, and the host drops incoming pushes while its own switch is off.
+  A sign-out sends nothing (the server removes the login's record when the
+  revoke reaches it) and the next login registers again. Once the
+  `Rustket` is gone an actor still running sends nothing.
   Nothing is sent while the app is suspended; the resume's session start
   registers (within the hour only when the token or the login changed).
   After a registration, once per session, `push.info` gives
@@ -5492,10 +5512,12 @@ code yet: the host hands in the token and the push's data map.
   session started; works while suspended and before the accounts are
   restored (after `start`: it reads the configured servers as `accounts()`
   does). It is the one place that decides which account a push is for: the
-  account whose server address equals the push's `host` (normalised as an
-  added server's address is); with a `userId` key the account's user must
-  be that one; without it the only account on that server (two accounts on
-  one server: `None`). `None` too for data over 8 KiB, an `ejson` that is
+  signed-in account whose server address equals the push's `host`
+  (normalised as an added server's address is; a signed-out account gets
+  no push, also when its revoke did not reach the server); with a
+  `userId` key that is not empty the account's user must be that one (an
+  empty one counts as absent); without it the only signed-in account on
+  that server (two: `None`). `None` too for data over 8 KiB, an `ejson` that is
   not a JSON object or whose `host` is no server address (one with
   credentials in it included), a server no account has, and a map without
   `ejson` that has neither a title nor a text. Every string is bounded where
@@ -5513,6 +5535,14 @@ code yet: the host hands in the token and the push's data map.
     fetched yet).
   - `Plain` (a push without `ejson`, such as the server's test push): show
     `title` and `text`; there is no account.
+
+  A `PushNote` is untrusted input even after the match: whoever holds the
+  device token (any server this device registered with, the gateway) can
+  send one that names this account, with a title, text, names and ids of
+  its choice. The host shows its title and text as plain text, builds no
+  address or file path from its ids without encoding them, and opens a room
+  only by the account's normal path (`open_room` with the id), which asks
+  the account's own server.
 
 ### Facts that still constrain the design
 

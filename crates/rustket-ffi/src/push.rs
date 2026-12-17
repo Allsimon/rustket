@@ -11,6 +11,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use tokio::sync::oneshot;
+
 use rocketchat::ServerUrl;
 use serde_json::Value;
 
@@ -84,11 +86,25 @@ fn check_arg(value: &str, max: usize, what: &str) -> Result<(), FfiError> {
 }
 
 impl Rustket {
-    /// Every account's actor reads the app's token again.
-    fn tell_accounts(&self) {
+    /// Every account's actor reads the app's token again; the receivers
+    /// answer once each has published the state that shows it (an actor that
+    /// is gone drops its sender).
+    fn tell_accounts(&self) -> Vec<oneshot::Receiver<()>> {
+        let mut waits = Vec::new();
         for a in self.shared.account_handles() {
-            let _ = a.send(Cmd::Push(PushCmd::TokenChanged));
+            let (tx, rx) = oneshot::channel();
+            if a.send(Cmd::Push(PushCmd::TokenChanged(Some(tx)))).is_ok() {
+                waits.push(rx);
+            }
         }
+        waits
+    }
+}
+
+/// Waits for the actors' answers; a cancelled caller stops only the wait.
+async fn published(waits: Vec<oneshot::Receiver<()>>) {
+    for rx in waits {
+        let _ = rx.await;
     }
 }
 
@@ -102,9 +118,11 @@ impl Rustket {
     /// at its next session start; again at every session start (at most once
     /// an hour for the same token and login). `InvalidArgument`, changing
     /// nothing, for an empty value or app name, a value longer than 4096
-    /// bytes or an app name longer than 256. Returns at once: it waits for
-    /// no server.
-    pub fn set_push_token(
+    /// bytes or an app name longer than 256. The token is stored and the
+    /// accounts are told before the call first waits; it returns once every
+    /// account's state shows the token (`Waiting`, `Registered`, `ServerOff`),
+    /// never waiting for a server. A cancelled call stops only that wait.
+    pub async fn set_push_token(
         &self,
         kind: PushTokenKind,
         value: String,
@@ -117,25 +135,24 @@ impl Rustket {
             value,
             app_name,
         };
-        if self.shared.push.token().is_some_and(|t| t.same(&token)) {
-            return Ok(());
+        if !self.shared.push.token().is_some_and(|t| t.same(&token)) {
+            self.shared.push.replace(Some(Arc::new(token)));
         }
-        self.shared.push.replace(Some(Arc::new(token)));
-        self.tell_accounts();
+        published(self.tell_accounts()).await;
         Ok(())
     }
 
     /// Forgets the device's push token (the user turned pushes off, or the
     /// platform withdrew the token): each account with a session removes it
     /// from its server, once and best effort (the server forgets it anyway
-    /// when the login ends); every account's `push.status` becomes `NoToken`.
-    /// Returns at once.
-    pub fn clear_push_token(&self) {
-        if self.shared.push.token().is_none() {
-            return;
+    /// when the login ends; a host that must be sure also deletes the token
+    /// at the platform); every account's `push.status` becomes `NoToken`. As
+    /// `set_push_token`, it returns once every account's state shows it.
+    pub async fn clear_push_token(&self) {
+        if self.shared.push.token().is_some() {
+            self.shared.push.replace(None);
         }
-        self.shared.push.replace(None);
-        self.tell_accounts();
+        published(self.tell_accounts()).await;
     }
 
     /// Reads the data of an incoming push (the platform's data map, every
@@ -145,9 +162,12 @@ impl Rustket {
     /// configured servers as `accounts()` does). `None` when the data is not
     /// a push of ours to show: more than 8 KiB in all; an `ejson` that is
     /// not a JSON object or whose `host` is no server address; a `host` that
-    /// no account here has, or that two accounts share when the push names
-    /// no user (`userId`); a `userId` that the account's user is not; a map
-    /// without `ejson` that has neither a title nor a text.
+    /// no signed-in account here has (a signed-out account gets none), or
+    /// that two share when the push names no user (`userId`; an empty one
+    /// counts as absent); a `userId` that the account's user is not; a map
+    /// without `ejson` that has neither a title nor a text. The note is
+    /// untrusted input even when it names an account: whoever holds the
+    /// device token can send one.
     pub fn push_note(&self, data: HashMap<String, String>) -> Option<PushNote> {
         let servers = |url: &str| {
             self.shared
@@ -208,12 +228,19 @@ pub(crate) fn read_note(
     let field = |key: &str| e.get(key).and_then(Value::as_str);
     let host = field("host").filter(|h| h.len() <= MAX_URL_LEN)?;
     let url = ServerUrl::parse(host).ok()?;
-    let user = match top("userId") {
+    // An empty `userId` counts as absent.
+    let user = match top("userId").filter(|u| !u.is_empty()) {
         Some(u) => Some(id(u)?),
         None => None,
     };
     let found = servers(url.as_str());
-    let mine = |uid: &Option<String>| user.is_none_or(|u| uid.as_deref() == Some(u));
+    // Only a signed-in account (its config entry has a user); with a
+    // `userId`, that user.
+    let mine = |uid: &Option<String>| {
+        uid.as_deref()
+            .filter(|have| !have.is_empty())
+            .is_some_and(|have| user.is_none_or(|u| have == u))
+    };
     let mut matching = found.into_iter().filter(|(_, uid)| mine(uid));
     let account_id = match (matching.next(), matching.next()) {
         (Some((sid, _)), None) => sid,
@@ -562,6 +589,18 @@ mod tests {
         assert_eq!(note_on(&d, &[("s1", Some("u1"))]), None, "another user");
         assert_eq!(note_on(&d, &[("s1", None)]), None, "no user signed in");
         assert_eq!(note_on(&d, &[]), None);
+        // Without `userId` only a signed-in account matches: the signed-out
+        // one beside it neither takes the push nor makes it ambiguous.
+        let d = full();
+        assert_eq!(note_on(&d, &[("s1", None)]), None, "a signed-out account");
+        assert_eq!(note_on(&d, &[("s1", Some(""))]), None, "an empty user id");
+        let one = [("s1", None), ("s2", Some("u2"))];
+        assert_eq!(note_on(&d, &one).unwrap().account_id.as_deref(), Some("s2"));
+        // An empty `userId` counts as absent.
+        let mut e = full();
+        e.push(("userId", String::new()));
+        assert_eq!(note_on(&e, &one).unwrap().account_id.as_deref(), Some("s2"));
+        assert_eq!(note_on(&e, &two), None, "an empty user id names nobody");
     }
 
     #[test]

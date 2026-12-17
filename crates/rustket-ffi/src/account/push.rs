@@ -14,10 +14,12 @@
 //!   earlier login (another epoch) changes nothing;
 //! - a failure: one more attempt [`RETRY_DELAY`] later while the session
 //!   lives, then at the next session start; a 401 or 403 is not retried in
-//!   the session;
+//!   the session; a failure of a request sent in an earlier session changes
+//!   nothing;
 //! - a cleared token: a registered one is removed from the server once, best
 //!   effort, with a session (none without: the server forgets it with the
-//!   login);
+//!   login); a registration that succeeds for a token cleared or replaced
+//!   while it was in flight is removed again the same way;
 //! - a sign-out sends nothing (the server removes the login's record); the
 //!   registered mark goes with the login ([`workspace_replaced`]);
 //! - after a registration, once per session, `push.info` for the gateway
@@ -30,6 +32,8 @@
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use tokio::sync::oneshot;
 
 use rocketchat::RestClient;
 use rocketchat::rest::{PushInfo, PushTokenRemoved};
@@ -51,8 +55,9 @@ const PUSH_ENABLE: &str = "Push_enable";
 
 /// A command of this area.
 pub(crate) enum PushCmd {
-    /// The app's token was set or cleared: read it again.
-    TokenChanged,
+    /// The app's token was set or cleared: read it again; the reply goes
+    /// once the state that shows it is published.
+    TokenChanged(Option<oneshot::Sender<()>>),
     /// The facade's tests: moves this account's push clock forward.
     TestAdvanceClock(Duration),
     /// The facade's tests: the delay of the retry.
@@ -110,6 +115,9 @@ pub(super) struct PushAcct {
     due: bool,
     /// The request in flight.
     busy: Option<Busy>,
+    /// A token registered after it was cleared or replaced: removed from the
+    /// server with this session, or not at all.
+    stale: Option<Arc<DeviceToken>>,
     /// Numbers the requests and the retry timers.
     next: u64,
     /// The session generation whose start was handled.
@@ -141,6 +149,7 @@ impl PushAcct {
             registered: None,
             due: false,
             busy: None,
+            stale: None,
             next: 0,
             session: None,
             retried: false,
@@ -170,14 +179,23 @@ impl PushAcct {
 
 pub(super) fn handle(actor: &mut Actor, cmd: PushCmd) {
     match cmd {
-        PushCmd::TokenChanged => token_changed(actor),
+        PushCmd::TokenChanged(reply) => {
+            token_changed(actor);
+            actor.publish_state();
+            if let Some(reply) = reply {
+                let _ = reply.send(());
+            }
+        }
         PushCmd::TestAdvanceClock(by) => actor.push.clock += by,
         PushCmd::TestRetryDelay(d) => actor.push.retry_delay = Some(d),
     }
 }
 
 fn token_changed(actor: &mut Actor) {
-    let token = actor.with_app(|app| app.push.token()).flatten();
+    // Once the `Rustket` is gone nothing is read (and nothing removed).
+    let Some(token) = actor.with_app(|app| app.push.token()) else {
+        return;
+    };
     let same = match (&token, &actor.push.token) {
         (Some(a), Some(b)) => a.same(b),
         (None, None) => true,
@@ -231,6 +249,8 @@ pub(super) fn workspace_replaced(actor: &mut Actor) {
 /// The client to send with now: signed in, a session whose start was
 /// handled (a sync of it completed), not suspended, the server allowed.
 fn sendable(actor: &Actor) -> Option<RestClient> {
+    // The suspension check stays although a suspension also ends the
+    // session: the rule "nothing while suspended" does not rest on it.
     if !view::is_loaded(actor)
         || lifecycle::is_suspended(actor)
         || actor.push.session != Some(actor.session.generation)
@@ -251,12 +271,17 @@ fn drive(actor: &mut Actor) {
         return;
     }
     let Some(rest) = sendable(actor) else {
+        // No session: the server forgets the token with the login.
+        actor.push.stale = None;
         if actor.push.token.is_none() {
-            // No session: the server forgets the token with the login.
             actor.push.registered = None;
         }
         return;
     };
+    if let Some(stale) = actor.push.stale.take() {
+        remove(actor, rest, &stale);
+        return;
+    }
     match actor.push.token.clone() {
         None => {
             if let Some(mark) = actor.push.registered.take() {
@@ -392,6 +417,8 @@ pub(super) fn done(actor: &mut Actor, done: PushDone) {
             generation,
             seq,
         } => {
+            // The generation check stays although a suspension aborts the
+            // timers: a timer must not lift a later session's hold.
             let p = &mut actor.push;
             if epoch != actor.epoch
                 || generation != actor.session.generation
@@ -416,11 +443,14 @@ fn registered(
     match result {
         Ok(()) => {
             tracing::debug!(server = %actor.sid, "push token registered");
-            let at = actor.push.now();
-            // Kept also for a token replaced meanwhile: a cleared one is
-            // then removed (`drive`).
-            actor.push.registered = Some(Mark { token, at });
-            if still {
+            if !still {
+                // Cleared or replaced meanwhile: taken off the server again
+                // (`drive`).
+                actor.push.registered = None;
+                actor.push.stale = Some(token);
+            } else {
+                let at = actor.push.now();
+                actor.push.registered = Some(Mark { token, at });
                 actor.push.failed = false;
                 if generation == actor.session.generation
                     && let Some(rest) = sendable(actor)
@@ -441,15 +471,22 @@ fn registered(
 }
 
 /// A registration of the current token sent in session `generation` failed.
+/// One of an earlier session changes nothing: the current session's start
+/// decides.
 fn failed(actor: &mut Actor, generation: u64, refused: bool) {
+    if generation != actor.session.generation {
+        return;
+    }
     let p = &mut actor.push;
     p.failed = true;
     p.held = true;
+    // The retry registers again also the token this login registered.
+    p.due = true;
     if refused {
         p.refused = true;
         return;
     }
-    if p.retried || generation != actor.session.generation {
+    if p.retried {
         return;
     }
     p.retried = true;

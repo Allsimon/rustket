@@ -18,7 +18,7 @@ use rustket_ffi::{
 use serde_json::{Value, json};
 use support::account::*;
 use support::mock_rc::{Gate, MockRc, Reply, UID};
-use support::{block_on_foreign, proxied};
+use support::{block_on_foreign, dirs, proxied};
 
 const TOKEN_PATH: &str = "/api/v1/push.token";
 const INFO_PATH: &str = "/api/v1/push.info";
@@ -64,6 +64,22 @@ fn push_routes(mock: &MockRc) -> Answers {
     answers
 }
 
+/// `set_push_token` as a host calls it (awaited on a foreign executor).
+fn set_token(
+    rk: &Arc<Rustket>,
+    kind: PushTokenKind,
+    value: String,
+    app: String,
+) -> Result<(), FfiError> {
+    let rk = rk.clone();
+    block_on_foreign(async move { rk.set_push_token(kind, value, app).await })
+}
+
+fn clear_token(rk: &Arc<Rustket>) {
+    let rk = rk.clone();
+    block_on_foreign(async move { rk.clear_push_token().await });
+}
+
 struct Setup {
     mock: MockRc,
     rk: Arc<Rustket>,
@@ -99,9 +115,17 @@ fn setup(name: &str, signed_in: bool, prepare: impl FnOnce(&MockRc)) -> Option<S
 
 impl Setup {
     fn set(&self, value: &str) {
-        self.rk
-            .set_push_token(PushTokenKind::Fcm, value.to_owned(), APP.to_owned())
-            .unwrap();
+        set_token(
+            &self.rk,
+            PushTokenKind::Fcm,
+            value.to_owned(),
+            APP.to_owned(),
+        )
+        .unwrap();
+    }
+
+    fn clear(&self) {
+        clear_token(&self.rk);
     }
 
     fn status(&self) -> PushStatus {
@@ -240,8 +264,10 @@ fn a_session_start_registers_again_after_an_hour() {
 }
 
 /// A token that changes while a registration is in flight is registered
-/// after it, once; the state ends `Registered` for the new token. Seen red
-/// with `drive` not called after a registration's answer.
+/// after it, once; the state ends `Registered` for the new token, and the
+/// replaced one, which the answer put on the server, is removed. Seen red
+/// with `drive` not called after a registration's answer, and (the removal)
+/// with the stale token left out of `drive`.
 #[test]
 fn a_token_changed_in_flight_is_registered_after_it() {
     let gate = Gate::new();
@@ -258,6 +284,48 @@ fn a_token_changed_in_flight_is_registered_after_it() {
     s.wait_posts(2);
     s.wait_status(PushStatus::Registered);
     quiet();
+    assert_eq!(s.posted(), ["tok-a", "tok-b"]);
+    assert_eq!(s.deleted(), [json!({"token": "tok-a"})]);
+}
+
+/// A token cleared while its registration is in flight, which then
+/// succeeds, is removed from the server. Seen red with the stale token left
+/// out of `drive`.
+#[test]
+fn a_token_cleared_in_flight_is_removed_after_its_registration() {
+    let gate = Gate::new();
+    let Some(s) = setup("push-clear-in-flight", true, |_| {}) else {
+        return;
+    };
+    s.answer_next(registered_reply("tok-a").held(&gate));
+    s.set("tok-a");
+    s.wait_posts(1);
+    s.clear();
+    assert_eq!(s.status(), PushStatus::NoToken);
+    gate.open();
+    wait_until("the removal", || !s.deleted().is_empty());
+    quiet();
+    assert_eq!(s.deleted(), [json!({"token": "tok-a"})]);
+    assert_eq!(s.posted(), ["tok-a"]);
+    assert_eq!(s.status(), PushStatus::NoToken);
+}
+
+/// A replaced token's failed registration does not hold the new one, which
+/// is registered after it. Seen red with the failure counted for whichever
+/// token is current.
+#[test]
+fn a_failure_of_a_replaced_token_does_not_hold_the_new_one() {
+    let gate = Gate::new();
+    let Some(s) = setup("push-replaced-failure", true, |_| {}) else {
+        return;
+    };
+    s.answer_next(server_error(json!({"success": false, "error": "boom"})).held(&gate));
+    s.set("tok-a");
+    s.wait_posts(1);
+    s.set("tok-b");
+    gate.open();
+    s.wait_posts(2);
+    s.wait_status(PushStatus::Registered);
     assert_eq!(s.posted(), ["tok-a", "tok-b"]);
 }
 
@@ -418,7 +486,7 @@ fn a_clear_removes_the_token_with_a_session_only() {
     };
     s.set("tok-a");
     s.wait_status(PushStatus::Registered);
-    s.rk.clear_push_token();
+    s.clear();
     s.wait_status(PushStatus::NoToken);
     wait_until("the removal", || s.deleted().len() == 1);
     assert_eq!(s.deleted()[0], json!({"token": "tok-a"}));
@@ -426,7 +494,7 @@ fn a_clear_removes_the_token_with_a_session_only() {
     s.set("tok-b");
     s.wait_status(PushStatus::Registered);
     s.suspend();
-    s.rk.clear_push_token();
+    s.clear();
     s.wait_status(PushStatus::NoToken);
     s.resume();
     quiet();
@@ -441,7 +509,7 @@ fn bad_arguments_change_nothing() {
     let Some(s) = setup("push-args", true, |_| {}) else {
         return;
     };
-    let set = |value: String, app: String| s.rk.set_push_token(PushTokenKind::Apns, value, app);
+    let set = |value: String, app: String| set_token(&s.rk, PushTokenKind::Apns, value, app);
     for (value, app) in [
         (String::new(), APP.to_owned()),
         ("t".to_owned(), String::new()),
@@ -485,11 +553,21 @@ fn the_token_never_reaches_a_log_a_state_or_an_error() {
     let other = format!("{MARKER}-2");
     s.set(&other);
     s.wait_status(PushStatus::Registered);
-    s.rk.clear_push_token();
+    s.clear();
     wait_until("the removal", || !s.deleted().is_empty());
     let errors: Vec<String> = [
-        s.rk.set_push_token(PushTokenKind::Fcm, MARKER.repeat(1000), APP.to_owned()),
-        s.rk.set_push_token(PushTokenKind::Fcm, MARKER.to_owned(), MARKER.repeat(100)),
+        set_token(
+            &s.rk,
+            PushTokenKind::Fcm,
+            MARKER.repeat(1000),
+            APP.to_owned(),
+        ),
+        set_token(
+            &s.rk,
+            PushTokenKind::Fcm,
+            MARKER.to_owned(),
+            MARKER.repeat(100),
+        ),
     ]
     .into_iter()
     .map(|r| {
@@ -518,8 +596,10 @@ fn the_token_never_reaches_a_log_a_state_or_an_error() {
 
 /// `push_note` through the `Rustket`: a message for the configured account
 /// (found by the server address and its user), while suspended and right
-/// after a restart, before the account is restored. Seen red with the
-/// config's servers not matched.
+/// after a restart, before the account is restored; nobody's for another
+/// server or another scheme. Seen red with the config's servers not
+/// matched, and with the address filter of `push_note` accepting every
+/// server.
 #[test]
 fn a_push_names_the_configured_account() {
     let Some(s) = setup("push-note", true, |_| {}) else {
@@ -550,6 +630,19 @@ fn a_push_names_the_configured_account() {
     assert_eq!(note.text.as_deref(), Some("hello"));
     assert_eq!(note.group, -42);
     assert!(s.rk.push_note(data(Some("SomeoneElse12345"))).is_none());
+    // Another server, and the same host over another scheme: nobody's.
+    let other = |host: String| {
+        HashMap::from([(
+            "ejson".to_owned(),
+            json!({"host": host, "rid": "r1", "messageId": "m1"}).to_string(),
+        )])
+    };
+    assert!(
+        s.rk.push_note(other("https://chat.example.com".to_owned()))
+            .is_none()
+    );
+    let https = s.mock.url().replacen("http://", "https://", 1);
+    assert!(s.rk.push_note(other(https)).is_none());
     s.suspend();
     assert_eq!(
         s.rk.push_note(data(None)).unwrap().account_id.as_deref(),
@@ -565,4 +658,191 @@ fn a_push_names_the_configured_account() {
         rk.push_note(data(Some(UID))).unwrap().account_id.as_deref(),
         Some(sid.as_str())
     );
+}
+
+/// The retry after a failed registration of the token this login already
+/// registered (a session start after the hour) registers it again. Seen red
+/// with `due` not set by `failed`.
+#[test]
+fn a_failed_repeat_registration_is_retried() {
+    let Some(s) = setup("push-repeat-retry", true, |_| {}) else {
+        return;
+    };
+    s.account
+        .set_push_retry_delay_for_tests(Duration::from_millis(50));
+    s.set("tok-a");
+    s.wait_status(PushStatus::Registered);
+    s.account
+        .advance_push_clock_for_tests(Duration::from_secs(3600));
+    s.answer_next(server_error(json!({"success": false, "error": "boom"})));
+    s.suspend();
+    s.resume();
+    s.wait_posts(3);
+    s.wait_status(PushStatus::Registered);
+    assert_eq!(s.posted(), ["tok-a", "tok-a", "tok-a"]);
+}
+
+/// A registration's failure that arrives after the session it was sent in
+/// ended changes nothing: the new session's start registers, and the state
+/// ends `Registered`. Seen red with the generation check of `failed` after
+/// the marks.
+#[test]
+fn a_failure_of_an_earlier_session_changes_nothing() {
+    let gate = Gate::new();
+    let Some(s) = setup("push-old-failure", true, |_| {}) else {
+        return;
+    };
+    s.answer_next(server_error(json!({"success": false, "error": "boom"})).held(&gate));
+    s.set("tok-a");
+    s.wait_posts(1);
+    s.suspend();
+    s.resume();
+    gate.open();
+    s.wait_posts(2);
+    s.wait_status(PushStatus::Registered);
+    assert_eq!(s.posted(), ["tok-a", "tok-a"]);
+}
+
+/// A 401 or 403 holds the token for its session only: the next session
+/// start registers again. Seen red with `refused` kept at a session start.
+#[test]
+fn a_refusal_holds_only_its_session() {
+    let Some(s) = setup("push-refused-next", true, |_| {}) else {
+        return;
+    };
+    s.answer_next(Reply::json(
+        403,
+        json!({"success": false, "error": "forbidden"}),
+    ));
+    s.set("tok-a");
+    s.wait_status(PushStatus::Failed);
+    s.suspend();
+    s.resume();
+    s.wait_posts(2);
+    s.wait_status(PushStatus::Registered);
+}
+
+/// The gateway hint goes with the login: after a sign-out it is unknown.
+/// Seen red with the hint kept by `workspace_replaced`.
+#[test]
+fn the_gateway_hint_goes_with_the_login() {
+    let Some(s) = setup("push-hint-login", true, |_| {}) else {
+        return;
+    };
+    s.set("tok-a");
+    wait_until("the gateway hint", || {
+        s.account.state().push.official_gateway == Some(true)
+    });
+    s.logout();
+    wait_until("the hint forgotten", || {
+        s.account.state().push.official_gateway.is_none()
+    });
+}
+
+/// A token set before the account exists is registered by its new actor.
+/// Seen red with the actor starting without the app's token.
+#[test]
+fn a_new_account_registers_the_token_set_before_it() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    let _answers = push_routes(&mock);
+    let rk = start(&dirs("push-new-account"));
+    set_token(&rk, PushTokenKind::Fcm, "tok-a".to_owned(), APP.to_owned()).unwrap();
+    let account = rk.add_server(probe(&rk, mock.url()).unwrap()).unwrap();
+    let rec = Recorder::new();
+    account.set_observer(Some(rec.clone()));
+    sign_in(&account, &rec);
+    wait_until("registered", || {
+        account.state().push.status == PushStatus::Registered
+    });
+    assert_eq!(mock.requests_to("POST", TOKEN_PATH).len(), 1);
+}
+
+/// With cleartext switched off during a session to a server that is not
+/// this device, nothing is registered over `http://` (the session itself
+/// runs on). Seen red with the cleartext check left out of `sendable`.
+#[cfg(unix)]
+#[test]
+fn no_registration_over_cleartext_the_host_switched_off() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    let _answers = push_routes(&mock);
+    let rk = start(&dirs("push-cleartext"));
+    rk.set_allow_cleartext(true);
+    let elsewhere = format!("http://0.0.0.0:{}", mock.port());
+    let account = rk.add_server(probe(&rk, elsewhere).unwrap()).unwrap();
+    let rec = Recorder::new();
+    account.set_observer(Some(rec.clone()));
+    sign_in(&account, &rec);
+    rk.set_allow_cleartext(false);
+    set_token(&rk, PushTokenKind::Fcm, "tok-a".to_owned(), APP.to_owned()).unwrap();
+    quiet();
+    assert!(mock.requests_to("POST", TOKEN_PATH).is_empty());
+    assert_eq!(account.state().push.status, PushStatus::Waiting);
+}
+
+/// Once `set_push_token` or `clear_push_token` returns, `state()` shows it.
+/// Seen red with the calls not waiting for the actors' replies (the reply
+/// sent before the handler's own publish stayed green: the batch publishes
+/// right after it).
+#[test]
+fn the_state_shows_a_returned_token_call() {
+    let Some(s) = setup("push-state-call", true, |_| {}) else {
+        return;
+    };
+    for value in ["tok-a", "tok-b"] {
+        s.answer_next(Reply::hang());
+        s.set(value);
+        for _ in 0..40 {
+            assert_eq!(s.status(), PushStatus::Waiting);
+        }
+        s.clear();
+        for _ in 0..40 {
+            assert_eq!(s.status(), PushStatus::NoToken);
+        }
+    }
+}
+
+/// Dropping the `Rustket` right after a token call sends nothing to remove
+/// the token. Seen red with a gone app read as "no token".
+#[test]
+fn a_dropped_app_removes_no_token() {
+    let Some(s) = setup("push-dropped", true, |_| {}) else {
+        return;
+    };
+    s.set("tok-a");
+    s.wait_status(PushStatus::Registered);
+    let Setup {
+        mock, rk, account, ..
+    } = s;
+    {
+        let call = rk.set_push_token(PushTokenKind::Fcm, "tok-b".to_owned(), APP.to_owned());
+        let mut call = std::pin::pin!(call);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        // The first poll stores the token and tells the account.
+        let _ = std::future::Future::poll(call.as_mut(), &mut cx);
+    }
+    drop(rk);
+    quiet();
+    assert!(mock.requests_to("DELETE", TOKEN_PATH).is_empty());
+    drop(account);
+}
+
+/// A signed-out account gets no push: its config entry has no user.
+#[test]
+fn a_signed_out_account_gets_no_push() {
+    let Some(s) = setup("push-note-signed-out", true, |_| {}) else {
+        return;
+    };
+    let data = HashMap::from([(
+        "ejson".to_owned(),
+        json!({"host": s.mock.url(), "rid": "r1", "messageId": "m1"}).to_string(),
+    )]);
+    assert!(s.rk.push_note(data.clone()).is_some());
+    s.logout();
+    assert!(s.rk.push_note(data).is_none());
 }
