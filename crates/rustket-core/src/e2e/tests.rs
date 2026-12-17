@@ -375,6 +375,61 @@ async fn fetch_failure_never_generates_keys() {
     assert!(!api.called("set_user_keys"));
 }
 
+/// The failure kind is set with the `Error` state and goes when the state
+/// leaves it; it carries no text.
+#[tokio::test]
+async fn failure_kind_follows_the_error_state() {
+    let api = MockApi::default();
+    api.st().fail_fetch = true;
+    let m = manager(&api, &Arc::new(MemoryStore::new()));
+    assert_eq!(m.failure_kind(), None);
+    assert!(m.start().await.is_err());
+    assert!(matches!(m.account_state(), AccountE2eState::Error(_)));
+    assert_eq!(m.failure_kind(), Some(E2eFailureKind::Network));
+    api.st().fail_fetch = false;
+    m.start().await.unwrap();
+    assert_eq!(m.account_state(), AccountE2eState::SavePassword);
+    assert_eq!(m.failure_kind(), None);
+
+    // A secret store that cannot be read.
+    struct Unreadable;
+    impl SecretStore for Unreadable {
+        fn get(&self, _: &str) -> crate::secrets::Result<Option<String>> {
+            Err(SecretError::Timeout)
+        }
+        fn set(&self, _: &str, _: &str) -> crate::secrets::Result<()> {
+            Err(SecretError::Timeout)
+        }
+        fn delete(&self, _: &str) -> crate::secrets::Result<()> {
+            Err(SecretError::Timeout)
+        }
+    }
+    let m = E2eManager::new(
+        MockApi::default(),
+        Arc::new(Unreadable),
+        &ServerId("srv".into()),
+        ME,
+        enabled(),
+        config(),
+    );
+    assert!(m.start().await.is_err());
+    assert_eq!(m.failure_kind(), Some(E2eFailureKind::Storage));
+    m.stop();
+    assert_eq!(m.failure_kind(), None);
+
+    let kind = |e: E2eManagerError| e.failure_kind();
+    assert_eq!(kind(err("error-x").into()), E2eFailureKind::Server);
+    assert_eq!(kind(Error::Timeout("t").into()), E2eFailureKind::Network);
+    assert_eq!(
+        kind(rocketchat::e2e::E2eError::Decrypt.into()),
+        E2eFailureKind::KeysUnusable
+    );
+    assert_eq!(
+        kind(E2eManagerError::Task("t".into())),
+        E2eFailureKind::Internal
+    );
+}
+
 #[tokio::test]
 async fn disabled_setting_keeps_manager_off() {
     let api = MockApi::default();

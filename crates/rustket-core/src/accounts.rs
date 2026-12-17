@@ -8,7 +8,7 @@ use rocketchat::Credentials;
 
 use crate::ServerId;
 use crate::config::AppConfig;
-use crate::e2e::private_key_secret;
+use crate::e2e::{pending_passphrase_secret, private_key_secret};
 use crate::secrets::{SecretStore, secret_key};
 
 /// Failed deletes after which a purge stops (a blocked keyring makes every
@@ -19,6 +19,14 @@ pub const MAX_PURGE_FAILURES: usize = 3;
 /// the E2E private key.
 pub fn account_secret_keys(sid: &ServerId, user_id: &str) -> [String; 2] {
     [secret_key(sid, user_id), private_key_secret(sid, user_id)]
+}
+
+/// The stored generated E2E passphrase of `user_id` on `sid` that the user
+/// has not saved yet. Not one of [`account_secret_keys`]: an explicit
+/// sign-out deletes it with the E2E secrets, a sign-out the user did not
+/// choose keeps it (it is the only copy).
+pub fn account_e2e_pending_key(sid: &ServerId, user_id: &str) -> String {
+    pending_passphrase_secret(sid, user_id)
 }
 
 /// Outcome of [`purge_secrets`].
@@ -153,6 +161,20 @@ mod tests {
             self.deletes.fetch_add(1, Ordering::SeqCst);
             Err(SecretError::Keyring("locked".into()))
         }
+    }
+
+    /// The pending passphrase's name is the one the manager writes, and the
+    /// sign-out's keys stay the token and the private key.
+    #[test]
+    fn pending_passphrase_key_is_the_managers() {
+        let sid = ServerId("srv".into());
+        assert_eq!(
+            account_e2e_pending_key(&sid, "u1"),
+            "rustket-e2e:srv:u1:pending_passphrase"
+        );
+        let keys = account_secret_keys(&sid, "u1");
+        assert!(!keys.contains(&account_e2e_pending_key(&sid, "u1")));
+        assert_eq!(keys[1], "rustket-e2e:srv:u1:private_key");
     }
 
     #[test]

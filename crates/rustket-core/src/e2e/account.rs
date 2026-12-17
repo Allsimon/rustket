@@ -37,7 +37,7 @@ impl<A: E2eApi> E2eManager<A> {
             && !matches!(e, E2eManagerError::Cancelled)
             && self.alive(t)
         {
-            self.set_account_state(AccountE2eState::Error(e.to_string()));
+            self.set_account_failed(e);
         }
         r
     }

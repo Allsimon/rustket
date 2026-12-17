@@ -205,6 +205,52 @@ pub enum E2eManagerError {
 
 pub type Result<T, E = E2eManagerError> = std::result::Result<T, E>;
 
+/// What left the account in [`AccountE2eState::Error`], without its text
+/// (the state's text may carry a server's words):
+/// [`E2eManager::failure_kind`](super::E2eManager::failure_kind).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum E2eFailureKind {
+    /// The server could not be reached (connection, TLS, timeout).
+    Network,
+    /// The server answered with an error or an answer that cannot be used.
+    Server,
+    /// The secret store could not be read or written.
+    Storage,
+    /// The keys could not be used (a key or a key backup that does not
+    /// parse or decrypt).
+    KeysUnusable,
+    /// Anything else (a background task failed, an unexpected state).
+    Internal,
+}
+
+impl E2eManagerError {
+    /// The kind of this error, without its text.
+    pub fn failure_kind(&self) -> E2eFailureKind {
+        use rocketchat::Error as Rest;
+        match self {
+            Self::Rest(
+                Rest::Http(_)
+                | Rest::Timeout(_)
+                | Rest::Tls(_)
+                | Rest::Certificate { .. }
+                | Rest::Io(_)
+                | Rest::Redirect { .. },
+            ) => E2eFailureKind::Network,
+            Self::Rest(_) => E2eFailureKind::Server,
+            Self::Secret(_) => E2eFailureKind::Storage,
+            Self::Crypto(_) | Self::WrongPassword => E2eFailureKind::KeysUnusable,
+            Self::Disabled
+            | Self::NotReady
+            | Self::RoomNotReady
+            | Self::RoomNotEncrypted
+            | Self::Cancelled
+            | Self::NoRoomKeyId
+            | Self::TooLarge
+            | Self::Task(_) => E2eFailureKind::Internal,
+        }
+    }
+}
+
 /// A decrypted message payload.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecryptedContent {
