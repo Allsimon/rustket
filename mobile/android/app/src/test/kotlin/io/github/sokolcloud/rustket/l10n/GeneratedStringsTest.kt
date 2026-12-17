@@ -1,7 +1,15 @@
 package io.github.sokolcloud.rustket.l10n
 
 import io.github.sokolcloud.rustket.R
+import io.github.sokolcloud.rustket.app.ListRules
+import io.github.sokolcloud.rustket.app.SavedLine
+import io.github.sokolcloud.rustket.ffi.Abilities
+import io.github.sokolcloud.rustket.ffi.AccountPhase
+import io.github.sokolcloud.rustket.ffi.AccountSnapshot
+import io.github.sokolcloud.rustket.ffi.Connection
 import io.github.sokolcloud.rustket.ffi.LocalizedText
+import io.github.sokolcloud.rustket.ffi.SavedData
+import io.github.sokolcloud.rustket.ffi.SyncStatus
 import io.github.sokolcloud.rustket.ffi.TextArg
 import io.github.sokolcloud.rustket.ffi.TextValue
 import org.junit.Assert.assertEquals
@@ -208,6 +216,22 @@ class GeneratedStringsTest {
         for (n in listOf(0L, 1, 2, 5, 11, 21, 22, 25, 101, 111)) {
             assertEquals("$n", "alice и ещё $n", ru.resolve(others(n)))
         }
+    }
+
+    /** The offline cache's strip (docs/mobile.md, "Offline cache") reads in Russian. */
+    @Test
+    fun theSavedLineReadsInRussian() {
+        val ru = TextResolver(FileSource("values-ru", Locale.forLanguageTag("ru"), ::ru))
+        fun account(connection: Connection) = AccountSnapshot(
+            1u, "s1", AccountPhase.SignedIn, connection,
+            SyncStatus.Idle, null, null,
+            Abilities(false, false, false, false, false),
+            SavedData(1L),
+        )
+        val offline = ListRules.strip(account(Connection.Offline), 0, SavedLine("14:05"))
+        assertEquals(listOf("Нет соединения", "Показаны данные от 14:05"), offline.map { ru.resolve(it.text) })
+        val connecting = ListRules.strip(account(Connection.Connecting), 0, SavedLine(null))
+        assertEquals(listOf("Показаны сохранённые данные, идёт подключение…"), connecting.map { ru.resolve(it.text) })
     }
 
     /** Each file names its own language, which the app's resolver formats and selects plurals in. */

@@ -40,6 +40,8 @@
     <string name="app_weekday_5">วันเสาร์</string>
     <string name="app_weekday_6">วันอาทิตย์</string>
     <string name="app_yesterday">เมื่อวาน</string>
+    <string name="cache_updating">กำลังแสดงข้อมูลที่บันทึกไว้ระหว่างเชื่อมต่อ…</string>
+    <string name="cache_updating_from">กำลังแสดงข้อมูลที่บันทึกไว้เมื่อ %1$s ระหว่างเชื่อมต่อ…</string>
     <string name="connection_connecting">กำลังเชื่อมต่อ…</string>
     <string name="connection_failed">เชื่อมต่อไม่ได้: %1$s</string>
     <string name="connection_offline">ออฟไลน์</string>
@@ -149,6 +151,8 @@
     <string name="mobile_audio_playing">กำลังเล่น</string>
     <string name="mobile_audio_position">ตำแหน่งการเล่น</string>
     <string name="mobile_audio_time">%2$s จาก %1$s</string>
+    <string name="mobile_cache_saved">กำลังแสดงข้อมูลที่บันทึกไว้</string>
+    <string name="mobile_cache_saved_from">กำลังแสดงข้อมูลที่บันทึกไว้เมื่อ %1$s</string>
     <string name="mobile_card_local_time">เวลาท้องถิ่น %1$s</string>
     <string name="mobile_card_message">ส่งข้อความ</string>
     <string name="mobile_card_unknown_user">ไม่มีผู้ใช้นี้หรือถูกปิดใช้งานแล้ว</string>

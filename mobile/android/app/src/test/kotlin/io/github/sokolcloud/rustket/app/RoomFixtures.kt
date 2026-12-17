@@ -119,7 +119,8 @@ fun timeline(
     loaded: Boolean = !loading,
     thread: ThreadInfo? = null,
     unreadThreads: List<String> = emptyList(),
-) = TimelineSnapshot("R", epoch, 1u, header(send, unreadThreads), rows.toList(), more, loading, loaded, error, divider, null, reading, firstUnread, thread)
+    saved: Boolean = false,
+) = TimelineSnapshot("R", epoch, 1u, header(send, unreadThreads), rows.toList(), more, loading, loaded, error, divider, null, reading, firstUnread, thread, saved)
 
 /** A room's actions: favourite, hide and leave offered, the administration's actions not unless asked. */
 fun roomActions(

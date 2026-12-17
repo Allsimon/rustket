@@ -452,3 +452,8 @@ admin.discard
 # (the server's i18n keys of Rocket.Chat's commands, `Suggestion.hint_key`/`subtitle_key`).
 room_composer.ac.*
 room_composer.cmd.*
+
+# The offline cache's strip (docs/mobile.md, Offline cache). Not cache.offline*:
+# they promise sending once connected, which the phone does not do.
+cache.updating
+cache.updating_from

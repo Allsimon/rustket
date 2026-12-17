@@ -32,7 +32,7 @@ generated at build time and never committed (`crates/rustket-ffi/uniffi.toml`).
 | M1 | Core changes for mobile | Done. Secrets, directories and the User-Agent; the session runner, the session-event dispatcher, the sync driver, the server probe and deep-link rules, the browser-login helpers and the system message texts live in `rustket-core`. |
 | M2 | Facade: server, login, rooms, messages | Done: adding and removing servers, password and two-factor login, browser login and `rocketchat://` links, restoring saved accounts, the room list, open rooms (history, live messages, sending, reading, assets), sign-out, suspend, resume and network changes (below), tested against mock servers and live against the dev server. Android uses the server, login, lifecycle and link parts, the room list and open rooms (M3); the iOS app calls none of it yet. Android has the Flow adapters for the screens (`AccountFlows`, `RoomFlows`). |
 | M3 | Minimal UI | Android: the app's shell, adding a server, signing in (password, two-factor, browser login through a Custom Tab, account confirmation), the room list (sections, folding, search, avatars, how the list is shown, the connection strip), an account screen with sign-out and removing a server, and the room: its messages (rich text, system messages, attachments: pictures, files, quotes, cards, link previews; reactions with custom emoji, thread reply counts, delivery), replies with a quote, paging, reading under rule B with the unread bar, and the composer; message actions (the long-press menu: reply in thread, quote, reactions with the quick row and the picker, who reacted, copy text, copy link, edit, follow and unfollow the thread, delete); threads (a thread opened from its summary, from "Replied in a thread" at that reply, from the menu and from the thread list; its replies, paging and composer with "Also send to channel"; the bell; read by the facade's rule; the room's Threads button with its unread indicator and the thread list with its pills, search, follow bells and paging); pictures and files (`Account.download`: a picture full screen with zoom, a file opened, saved or shared through the app's provider, a sound played in its card, a video on its own screen; photos, the camera's pictures and files sent from the composer's attach button through a "Send files" sheet, with the uploads strip above the composer) ([README](../mobile/android/README.md), App structure, Threads, Pictures and files). iOS: diagnostic screens only. |
-| M4 | Offline cache | In progress. The facade saves each signed-in account's state, room list and recent messages on the device, shows the state and the room list at a cold start before the server answers (`AccountSnapshot.saved_data`), shows a room's or a thread's saved messages until its first page arrives (`TimelineSnapshot.saved_rows`), writes what is shown at a suspension, and deletes the saved data at every sign-out, at another user's sign-in and at the removal of the server (Offline cache, below). Not yet: the Android screens. Suspend, resume and network changes are part of M2. |
+| M4 | Offline cache | Done for Android. The facade saves each signed-in account's state, room list and recent messages on the device, shows the state and the room list at a cold start before the server answers (`AccountSnapshot.saved_data`), shows a room's or a thread's saved messages until its first page arrives (`TimelineSnapshot.saved_rows`), writes what is shown at a suspension, and deletes the saved data at every sign-out, at another user's sign-in and at the removal of the server (Offline cache, below). The Android app shows the saved room list and the saved messages with a strip that says so, and nothing is marked read from them (`mobile/android/README.md`, Saved data). Not built: sending later what was written offline, saved pictures, the thread list's data, search in saved messages, encryption of the saved data, a connection line on a room that shows live rows (Open items). iOS has no screens yet. Suspend, resume and network changes are part of M2. |
 | M5 | Push notifications | Designed (below), not implemented. |
 
 ### The facade today
@@ -5350,6 +5350,18 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
   room timelines only, so a thread timeline that the failed write carried
   is saved again only at that thread's next change (a kill before it shows
   the thread's older saved rows, or none).
+- Offline cache, not built: a message written while the server cannot be
+  reached is not sent later by itself (the desktop's saved outbox has no
+  counterpart here: the failed row offers retry and is gone when the process
+  ends); pictures and avatars are not saved (a saved room shows letter
+  avatars and a picture's "did not load" tile); the thread list and the room
+  list's thread data are not saved; search does not read saved messages; the
+  saved data is not encrypted (Offline cache); there is no control to delete
+  the saved data other than signing out. In the Android app the room screen
+  has no connection line while it shows live rows: a lost connection shows
+  on the room list and when a send fails. Checked on an emulator only (a
+  cold start in airplane mode, saved rooms, the return of the network,
+  sign-out); not on a phone.
 
 - People slice: the iOS app uses none of it yet. `UserCard.member` is made
   from the viewer's permissions and the person's roles and does not look

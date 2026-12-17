@@ -2,6 +2,7 @@ package io.github.sokolcloud.rustket.app
 
 import io.github.sokolcloud.rustket.ffi.AccountInfo
 import io.github.sokolcloud.rustket.ffi.AccountPhase
+import io.github.sokolcloud.rustket.ffi.AccountSnapshot
 import io.github.sokolcloud.rustket.ffi.AuthRejection
 import io.github.sokolcloud.rustket.ffi.BrowserCompletion
 import io.github.sokolcloud.rustket.ffi.Connection
@@ -19,6 +20,8 @@ import io.github.sokolcloud.rustket.ffi.TextArg
 import io.github.sokolcloud.rustket.ffi.TextValue
 import io.github.sokolcloud.rustket.ffi.TwoFactorMethod
 import io.github.sokolcloud.rustket.ffi.TwoFactorPrompt
+import java.time.LocalDate
+import java.time.ZoneId
 
 /** A key of the generated strings with its arguments: text, a count or a nested text. */
 fun text(key: String, vararg args: Pair<String, Any>): LocalizedText = LocalizedText(
@@ -274,6 +277,40 @@ object StatusText {
         val seconds = Countdown.secondsLeft(retryInMs ?: return null, elapsedMs)
         return if (seconds > 0) text("mobile.connection.next_attempt", "count" to seconds) else null
     }
+}
+
+/**
+ * The strip's saved line: data saved on this device is on screen (docs/mobile.md, "Offline
+ * cache"). [time] is when it was saved, as shown; null when the facade does not say.
+ */
+data class SavedLine(val time: String?)
+
+object SavedText {
+    /**
+     * The saved line of an account shown as [snapshot], on a screen whose timeline shows saved
+     * rows ([savedRows]; false where there is none): the account's saved data, with [label] (its
+     * time, as shown), or a room's saved rows while the account is not online, without a time
+     * (the account is live: the room's rows are not the account's saved data). Null otherwise.
+     */
+    fun line(snapshot: AccountSnapshot, savedRows: Boolean, label: String?): SavedLine? = when {
+        snapshot.savedData != null -> SavedLine(label)
+        savedRows && (snapshot.phase is AccountPhase.Suspended || snapshot.connection !is Connection.Online) -> SavedLine(null)
+        else -> null
+    }
+
+    /** When saved data was written ([atMs]): the time alone today in [zone], with its date on another day. */
+    fun label(atMs: Long, today: LocalDate, zone: ZoneId, time: (Long) -> String, stamp: (Long) -> String): String =
+        if (DayRules.today(atMs, zone) == today) time(atMs) else stamp(atMs)
+
+    /** Saved data shown while the account connects (or makes its first load): replaces the connection's line. */
+    fun updating(line: SavedLine): StatusLine = StatusLine(
+        line.time?.let { text("cache.updating_from", "time" to it) } ?: text("cache.updating"),
+    )
+
+    /** Saved data shown while the account cannot connect: under the connection's line. */
+    fun saved(line: SavedLine): StatusLine = StatusLine(
+        line.time?.let { text("mobile.cache.saved_from", "time" to it) } ?: text("mobile.cache.saved"),
+    )
 }
 
 object LoginText {

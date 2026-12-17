@@ -284,6 +284,25 @@ class ThreadsTest {
     }
 
     @Test
+    fun savedRepliesReplacedByThePageAreReportedAgain() = runBlocking<Unit> {
+        val s = threadSession()
+        s.phase.await("open") { it == RoomPhase.Open }
+        s.screen(true)
+        val before = s.viewing.value
+        handle.publish(timeline(message("r1", 2), more = true, loading = true, thread = info(), saved = true))
+        s.view.await("saved replies") { it.snapshot?.savedRows == true }
+        val rows = listOf(OnScreen("P", false), OnScreen("r1", false))
+        s.layout(rows, 1u)
+        assertEquals(listOf(1, 1), listOf(shown("P"), shown("r1")))
+        handle.publish(timeline(message("r1", 2), thread = info()))
+        s.viewing.await("laid out again") { it == before + 1 }
+        s.layout(rows, 1u)
+        assertEquals(listOf(2, 2), listOf(shown("P"), shown("r1")))
+        assertTrue(handle.calls.none { it.startsWith("read:") })
+        s.close()
+    }
+
+    @Test
     fun theRowsOnScreenAreReportedAgainAfterAReconnect() = runBlocking<Unit> {
         val online = kotlinx.coroutines.flow.MutableSharedFlow<AccountLink>(extraBufferCapacity = 8)
         val s = threadSession(online = online)

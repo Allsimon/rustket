@@ -114,6 +114,7 @@ import io.github.sokolcloud.rustket.app.ScrollTarget
 import io.github.sokolcloud.rustket.app.SendText
 import io.github.sokolcloud.rustket.app.SuggestRules
 import io.github.sokolcloud.rustket.app.TimelineItem
+import io.github.sokolcloud.rustket.app.TimelineRules
 import io.github.sokolcloud.rustket.app.TimelineView
 import io.github.sokolcloud.rustket.app.TopState
 import io.github.sokolcloud.rustket.app.UnreadBar
@@ -251,6 +252,8 @@ private fun Room(
             .consumeWindowInsets(padding)
             .imePadding(),
     ) {
+        // Only while saved data is on screen (docs/mobile.md, "Offline cache").
+        ConnectionStrip(core, entry, timed, savedRows = snapshot?.savedRows == true, onlySaved = true)
         view.bar(row, visible)?.let { bar ->
             UnreadBarLine(bar, onJump = session::jumpToFirstUnread, onMarkRead = session::markRead)
         }
@@ -266,8 +269,9 @@ private fun Room(
                         textAlign = TextAlign.Center,
                     )
                 }
-                // The first page still loading (also when a live message came meanwhile).
-                snapshot == null || snapshot.loadingBefore && !snapshot.firstPageLoaded ->
+                // The first page still loading (also when a live message came meanwhile), unless
+                // saved rows stand in for it.
+                snapshot == null || TimelineRules.loadingFirst(snapshot) ->
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Progress(str(R.string.room_timeline_loading))
                     }

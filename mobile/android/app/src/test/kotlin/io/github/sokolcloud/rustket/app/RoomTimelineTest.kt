@@ -5,10 +5,12 @@ import io.github.sokolcloud.rustket.ffi.Delivery
 import io.github.sokolcloud.rustket.ffi.EmojiRef
 import io.github.sokolcloud.rustket.ffi.ErrorInfo
 import io.github.sokolcloud.rustket.ffi.ErrorKind
+import io.github.sokolcloud.rustket.ffi.FollowState
 import io.github.sokolcloud.rustket.ffi.MentionKind
 import io.github.sokolcloud.rustket.ffi.MentionRef
 import io.github.sokolcloud.rustket.ffi.MessageBody
 import io.github.sokolcloud.rustket.ffi.RichText
+import io.github.sokolcloud.rustket.ffi.ThreadInfo
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -219,6 +221,31 @@ class RoomTimelineTest {
         assertEquals(TopState.More, TimelineView.top(timeline(more = true)))
         assertEquals(TopState.Start, TimelineView.top(timeline()))
         assertEquals("top", TimelineView.of(timeline(), moscow).items.single().key)
+    }
+
+    @Test
+    fun savedRowsStandInForTheFirstPagesSpinner() {
+        val error = ErrorInfo(ErrorKind.Network, null)
+        // The first page loading: a spinner, also with a live message meanwhile.
+        assertTrue(TimelineRules.loadingFirst(timeline(more = true, loading = true)))
+        assertTrue(TimelineRules.loadingFirst(timeline(message("live", 1), more = true, loading = true)))
+        // Saved rows while it loads: the rows, the top line says it loads.
+        val saved = timeline(message("a", 1), message("b", 2), more = true, loading = true, saved = true)
+        assertFalse(TimelineRules.loadingFirst(saved))
+        assertEquals(TopState.Loading, TimelineView.top(saved))
+        assertEquals(2, TimelineView.of(saved, moscow).messages)
+        // Offline the page fails: the saved rows stay, the top line offers retry.
+        val failed = timeline(message("a", 1), more = true, error = error, loaded = false, saved = true)
+        assertFalse(TimelineRules.loadingFirst(failed))
+        assertEquals(TopState.Failed(error), TimelineView.top(failed))
+        // A thread's saved replies: the same rule.
+        val info = ThreadInfo("P", message("P", 1), null, text("room_panel.thread"), 2u, FollowState.FOLLOWING, null)
+        val thread = timeline(message("r1", 2), more = true, loading = true, thread = info, saved = true)
+        assertFalse(TimelineRules.loadingFirst(thread))
+        assertTrue(TimelineRules.loadingFirst(thread.copy(savedRows = false, rows = emptyList())))
+        // Loaded, or an older page loading under the rows: no spinner either.
+        assertFalse(TimelineRules.loadingFirst(timeline(message("a", 1), more = true)))
+        assertFalse(TimelineRules.loadingFirst(timeline(message("a", 1), more = true, loading = true, loaded = true)))
     }
 
     @Test

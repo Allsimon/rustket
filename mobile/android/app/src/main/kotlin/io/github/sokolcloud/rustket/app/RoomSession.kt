@@ -369,7 +369,8 @@ object ReconnectRules {
  * Each time it becomes visible [viewing] grows and the screen lays out again: only rows laid
  * out then are reported. Reports go only through a visible handle ([ShownReporter]); an
  * app-made jump ([beginJump], [endJump]) starts a new viewing, and after a reconnect the rows
- * on screen are reported again. A thread's session reports as a room's (the parent included):
+ * on screen are reported again, as they are once the first page replaced saved rows (the facade
+ * ignores reports while `saved_rows` is set). A thread's session reports as a room's (the parent included):
  * the facade marks the thread read by itself once its newest reply was reported; the app never
  * calls `mark_read` on a thread. [screen], [layout],
  * [layoutGone], [pageIfNeeded] and the jump calls come from the main thread; the facade's
@@ -477,6 +478,8 @@ class RoomSession(
     private var focusComposer = focus == ThreadFocus.Composer
     /** A reconnect was seen: the rows on screen are reported again after the next snapshot. */
     private var reconnected = false
+    /** The view on screen shows saved rows (`saved_rows`) of the timeline [epoch]. */
+    private var savedRows = false
 
     init {
         if (focusRow != null) reporter.pause()
@@ -614,7 +617,7 @@ class RoomSession(
         }
         scope.launch {
             flows.timeline.filterNotNull().conflate().collect { snapshot ->
-                val divider = synchronized(lock) {
+                val (divider, replaced) = synchronized(lock) {
                     val same = epoch == snapshot.epoch
                     if (epoch != null && !same) {
                         // A new timeline: nothing reported for the old one counts, nothing is
@@ -623,10 +626,15 @@ class RoomSession(
                         onScreen = emptySet()
                     }
                     epoch = snapshot.epoch
+                    // The first page replaced the saved rows: the facade ignored what was
+                    // reported of them, so the rows on screen are reported again. A new
+                    // timeline forgets by itself.
+                    val replaced = same && savedRows && !snapshot.savedRows
+                    savedRows = snapshot.savedRows
                     drawnDivider = DividerRules.drawn(snapshot, drawnDivider, same)
                     // Judged on the view on screen, before the new one replaces it.
                     noteReading(snapshot.reading, barShown = viewFlow.value.bar(null, applied) != null)
-                    drawnDivider
+                    drawnDivider to replaced
                 }
                 val built = TimelineView.of(snapshot, zone(), divider = divider, model = model(snapshot))
                 // The bar's inputs as they are now, for the new view: what is on screen and
@@ -634,7 +642,7 @@ class RoomSession(
                 synchronized(lock) {
                     viewFlow.value = withBar(built, waitedLong)
                     if (thread != null) alsoSend.observe(snapshot.thread?.alsoSendDefault)
-                    if (reconnected) {
+                    if (reconnected || replaced) {
                         reconnected = false
                         reportAgain()
                     }

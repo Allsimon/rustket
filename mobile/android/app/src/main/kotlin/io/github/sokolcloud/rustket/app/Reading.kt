@@ -156,7 +156,8 @@ object UnreadBarRules {
         firstShown: Boolean = false,
         waitedLong: Boolean = false,
     ): UnreadBar? {
-        if (!visible || snapshot == null || snapshot.loadingBefore && !snapshot.firstPageLoaded) return null
+        // Saved rows (docs/mobile.md, "Offline cache"): nothing is read from them, no bar.
+        if (!visible || snapshot == null || snapshot.loadingBefore && !snapshot.firstPageLoaded || snapshot.savedRows) return null
         if (!shows(snapshot.reading, firstBelow, firstShown, waitedLong)) return null
         val counted = row != null &&
             (row.kind == RoomKind.Direct || row.kind == RoomKind.GroupDirect || row.kind == RoomKind.Omnichannel)
