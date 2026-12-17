@@ -73,6 +73,8 @@ pub const MAX_DATA_BYTES: usize = 3072;
 pub const MAX_SHORT_HOST: usize = 2048;
 pub const MAX_SHORT_MESSAGE_ID: usize = 128;
 pub const MAX_SHORT_TITLE: usize = 256;
+/// `options.userId` longer than this is not passed on as the `userId` data key.
+pub const MAX_USER_ID: usize = 128;
 
 /// Largest service-account file and path-secret file read at start.
 pub const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;

@@ -276,6 +276,8 @@ pub struct FcmOptions<'a> {
     pub not_id: Option<String>,
     pub image: Option<String>,
     pub style: Option<String>,
+    /// The id of the user the push is for.
+    pub user_id: Option<String>,
     /// `payload` when it is an object.
     pub payload: Option<&'a RawValue>,
 }
@@ -294,6 +296,8 @@ struct RawOptions<'a> {
     not_id: LenientInt,
     #[serde(default)]
     gcm: LenientGcm,
+    #[serde(default, rename = "userId")]
+    user_id: LenientStr,
     #[serde(default, borrow)]
     payload: Option<&'a RawValue>,
 }
@@ -317,6 +321,7 @@ pub fn parse_fcm_options(body: &[u8]) -> Option<FcmOptions<'_>> {
         not_id: o.not_id.0,
         image: o.gcm.image,
         style: o.gcm.style,
+        user_id: o.user_id.0,
         payload,
     })
 }

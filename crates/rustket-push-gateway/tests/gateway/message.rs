@@ -27,6 +27,7 @@ fn expected(options: &Map<String, Value>) -> Map<String, Value> {
         ("title", "title"),
         ("message", "text"),
         ("soundname", "sound"),
+        ("userId", "userId"),
     ] {
         if let Some(Value::String(s)) = options.get(from) {
             d.insert(key.into(), json!(s));
@@ -112,6 +113,7 @@ async fn dm_fixture_data_in_full() {
             "senderName": "alice", "type": "d", "name": null, "messageType": null, "tmid": null},
         "title": "alice",
         "message": "pushcap 4820a39b: a direct message from alice",
+        "userId": "ZBxY7mDCGCPyHFwzp",
         "image": "http://localhost:3000/images/logo/android-chrome-192x192.png",
         "style": "inbox",
         "msgcnt": "1",
@@ -133,6 +135,7 @@ async fn id_only_content_sends_the_short_form() {
     let (_, sent) = google.sends().pop().expect("sent");
     let want = json!({
         "ejson": short_ejson("http://localhost:3000/", "LBC63m6jYu3Lmev4t"),
+        "userId": "ZBxY7mDCGCPyHFwzp",
         "image": "http://localhost:3000/images/logo/android-chrome-192x192.png",
         "style": "inbox",
         "msgcnt": "1",

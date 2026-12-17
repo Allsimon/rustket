@@ -12,6 +12,7 @@ use crate::config::Content;
 use crate::decision::{FailKind, SendOutcome};
 use crate::limits::{
     MAX_DATA_BYTES, MAX_GOOGLE_BODY, MAX_SHORT_HOST, MAX_SHORT_MESSAGE_ID, MAX_SHORT_TITLE,
+    MAX_USER_ID,
 };
 use crate::net::{budget, read_capped};
 use crate::oauth::{AccessTokens, TokenFailure};
@@ -77,9 +78,15 @@ impl Budget {
     }
 }
 
-/// The optional keys after `title` and `message`, in table order.
-fn tail_entries<'o>(o: &'o FcmOptions<'_>) -> [(&'static str, Option<&'o str>); 5] {
+/// The optional keys after `title` and `message`, in table order. `userId` comes
+/// first: the app needs it to tell which account a push is for, so in the short form
+/// it is the last key to go.
+fn tail_entries<'o>(o: &'o FcmOptions<'_>) -> [(&'static str, Option<&'o str>); 6] {
     [
+        (
+            "userId",
+            o.user_id.as_deref().filter(|u| u.len() <= MAX_USER_ID),
+        ),
         ("image", o.image.as_deref()),
         ("style", o.style.as_deref()),
         ("msgcnt", o.badge.as_deref()),
@@ -404,6 +411,42 @@ mod tests {
         );
         let o = opts(json!({"badge": 1.5}));
         assert_eq!(data(o.clone(), Content::Full), Ok(vec![]));
+    }
+
+    #[test]
+    fn the_user_id_is_passed_on_first_of_the_optional_keys() {
+        let o = opts(json!({"userId": "u1", "badge": 2, "notId": 7, "title": "t"}));
+        assert_eq!(
+            data(o, Content::Full),
+            Ok(vec![
+                ("title", "t".to_string()),
+                ("userId", "u1".to_string()),
+                ("msgcnt", "2".to_string()),
+                ("notId", "7".to_string())
+            ])
+        );
+        // not a string, empty, or over the limit: left out, never cut
+        for bad in [json!(5), json!(""), json!(null), json!(["u"])] {
+            assert_eq!(
+                data(opts(json!({"userId": bad})), Content::Full),
+                Ok(vec![])
+            );
+        }
+        let at = "u".repeat(MAX_USER_ID);
+        assert_eq!(
+            data(opts(json!({"userId": at})), Content::Full),
+            Ok(vec![("userId", at.clone())])
+        );
+        let past = "u".repeat(MAX_USER_ID + 1);
+        assert_eq!(
+            data(opts(json!({"userId": past})), Content::Full),
+            Ok(vec![])
+        );
+        // the short form keeps it
+        let o = opts(json!({"userId": "u1", "payload": {"host": "h/", "messageId": "m1"}}));
+        let d = data(o, Content::IdOnly).expect("fits");
+        assert_eq!(d[0].0, "ejson");
+        assert_eq!(d[1], ("userId", "u1".to_string()));
     }
 
     #[test]

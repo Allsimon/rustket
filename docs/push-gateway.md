@@ -185,6 +185,7 @@ found ours meanwhile gets 503 instead.
 | `ejson` | `options.payload` as compact JSON | `payload` is an object |
 | `title` | `options.title` | a non-empty string |
 | `message` | `options.text` | a non-empty string |
+| `userId` | `options.userId` (the user the push is for) | a non-empty string of at most 128 bytes |
 | `image` | `options.gcm.image` | a non-empty string |
 | `style` | `options.gcm.style` | a non-empty string |
 | `msgcnt` | `options.badge` in decimal | an integer other than 0 |
@@ -198,7 +199,8 @@ is parsed once, into these fields and the raw text of `payload`.
 and values pass 3072, or with `content = "id-only"`, the gateway sends
 `ejson = {"host": …, "messageId": …, "notificationType": "message-id-only"}`
 (`host` at most 2048 bytes and `messageId` at most 128, else left out), no
-`title`, no `message`, and the other keys while they fit; the app then fetches
+`title`, no `message`, and the other keys while they fit (`userId` first: the app
+needs it to tell which of its accounts the push is for); the app then fetches
 the text from its server (`push.get`). A test push (no `payload`) in the short
 form carries only its `title`, cut to 256 bytes. If even `ejson` alone passed the
 limit the answer would be 422. Lengths are tested before anything is copied.
