@@ -26,7 +26,7 @@ use serde_json::Value;
 
 use super::{
     DECRYPTED, DECRYPTED_PLAINTEXT, KEY_ERROR, LOCKED, NO_KEY, UNSUPPORTED, WAITING,
-    has_marker_prefix, marker, marker_and_tag, merge_payload_marks, stored_by,
+    has_marker_prefix, marker_and_tag, merge_payload_marks, stored_by,
 };
 use crate::Workspace;
 use crate::e2e::{DecryptFailure, DecryptResult, E2eManager};
@@ -79,9 +79,12 @@ static NEXT_TAG: AtomicU64 = AtomicU64::new(1);
 /// from their envelope). The epoch is bumped by [`Self::keys_changed`]:
 /// messages that are not done are processed again in the next pass.
 ///
-/// Markers it writes carry this process's nonce and the instance's tag, so
-/// a marker the server stored, and one another instance wrote, is never
-/// believed by [`Self::is_decrypted`].
+/// Markers it writes carry this process's nonce and the instance's tag. An
+/// instance believes a marker only if it carries the nonce and its own tag
+/// (or no tag: [`super::set_marker`]), whatever its record says: a marker
+/// the server stored, and one another instance wrote, is never believed by
+/// [`Self::is_decrypted`], and a message carrying another instance's marker
+/// is processed from its envelope as if it came from the server.
 #[derive(Debug)]
 pub struct Shown {
     seen: Mutex<HashMap<(String, String), Versions>>,
@@ -120,8 +123,9 @@ pub type MarkAttachment<'a> = dyn Fn(&mut MessageAttachment, &ServerUrl, &str, &
 pub trait Quotes {
     /// A quoted message by id (decrypted when it is encrypted), if known.
     fn get(&self, mid: &str) -> Option<Message>;
-    /// A quoted message that is not known locally (fetched by the caller).
-    fn want(&self, _mid: &str) {}
+    /// A quoted message `mid` that is not known locally (fetched by the
+    /// caller), quoted by a message of room `rid`.
+    fn want(&self, _mid: &str, _rid: &str) {}
 }
 
 /// Inputs of [`Shown::process`].
@@ -180,10 +184,37 @@ pub fn find_local(ws: &Workspace, mid: &str) -> Option<Message> {
     None
 }
 
-/// Quotes from a map, recording the ids it does not have.
+/// A quoted message a pass found nowhere: the caller fetches it by `id`
+/// (`chat.getMessage`), puts it into the quote cache it passes in and calls
+/// [`Shown::keys_changed`]; the messages that quote it are in `rooms` (each
+/// once), so a caller of [`Shown::process_rooms`] knows which rooms to pass
+/// again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WantedQuote {
+    pub id: String,
+    pub rooms: Vec<String>,
+}
+
+/// Quotes from a map, recording the ids it does not have (in order) and the
+/// rooms that quote each.
 struct MapQuotes<'a> {
     map: &'a HashMap<String, Message>,
     wants: std::cell::RefCell<Vec<String>>,
+    rooms: std::cell::RefCell<HashMap<String, Vec<String>>>,
+}
+
+impl MapQuotes<'_> {
+    fn into_wanted(self) -> Vec<WantedQuote> {
+        let mut rooms = self.rooms.into_inner();
+        self.wants
+            .into_inner()
+            .into_iter()
+            .map(|id| WantedQuote {
+                rooms: rooms.remove(&id).unwrap_or_default(),
+                id,
+            })
+            .collect()
+    }
 }
 
 impl Quotes for MapQuotes<'_> {
@@ -191,10 +222,15 @@ impl Quotes for MapQuotes<'_> {
         self.map.get(mid).cloned()
     }
 
-    fn want(&self, mid: &str) {
+    fn want(&self, mid: &str, rid: &str) {
         let mut w = self.wants.borrow_mut();
         if !w.iter().any(|x| x == mid) {
             w.push(mid.to_owned());
+        }
+        let mut rooms = self.rooms.borrow_mut();
+        let r = rooms.entry(mid.to_owned()).or_default();
+        if !r.iter().any(|x| x == rid) {
+            r.push(rid.to_owned());
         }
     }
 }
@@ -330,27 +366,38 @@ impl Shown {
         self.epoch.load(Ordering::SeqCst)
     }
 
-    /// The marker of `m` if this instance wrote it for this version: it
-    /// carries this process's nonce, and the record has this version. When
-    /// the record has no version of the message at all (it started over, or
-    /// never saw it), the marker is believed if it carries this instance's
-    /// tag or no tag (written by [`super::set_marker`]), never another
-    /// instance's.
-    pub fn verified_marker(&self, m: &Message) -> Option<&'static str> {
+    /// The marker of `m` if this instance wrote it: it carries this
+    /// process's nonce and this instance's tag, or no tag (written by
+    /// [`super::set_marker`]); another instance's is never believed.
+    fn own_marker(&self, m: &Message) -> Option<&'static str> {
         let (marker, tag) = marker_and_tag(m)?;
+        tag.is_none_or(|t| t == self.tag).then_some(marker)
+    }
+
+    /// Whether `m` carries a marker another instance of this process wrote.
+    fn foreign_marker(&self, m: &Message) -> bool {
+        marker_and_tag(m).is_some_and(|(_, tag)| tag.is_some_and(|t| t != self.tag))
+    }
+
+    /// The marker of `m` if this instance wrote it for this version
+    /// ([`Self::own_marker`]) and the record has this version; when the
+    /// record has no version of the message at all (it started over, or
+    /// never saw it), the own marker alone.
+    pub fn verified_marker(&self, m: &Message) -> Option<&'static str> {
+        let marker = self.own_marker(m)?;
         let updated = updated_ms(m);
         let mut table = self.seen_lock();
         let Some(versions) = table.get_mut(&(m.rid.clone(), m.id.clone())) else {
-            return tag.is_none_or(|t| t == self.tag).then_some(marker);
+            return Some(marker);
         };
         let s = versions.iter_mut().find(|s| s.updated == updated)?;
         s.used = self.next_use();
         Some(marker)
     }
 
-    /// The record of this version of `m` whose marker `m` carries.
+    /// The record of this version of `m` whose own marker `m` carries.
     fn prior_record(&self, m: &Message, updated: Option<i64>) -> Option<Seen> {
-        let marker = marker(m)?;
+        let marker = self.own_marker(m)?;
         let mut table = self.seen_lock();
         let s = table
             .get_mut(&(m.rid.clone(), m.id.clone()))?
@@ -458,9 +505,14 @@ impl Shown {
     fn process_e2e(&self, m: &mut Message, env: &Env<'_>, with_quotes: bool) -> bool {
         let epoch = self.epoch.load(Ordering::SeqCst);
         let updated = updated_ms(m);
+        if self.foreign_marker(m) {
+            // Another instance's copy: its text and markers are not ours;
+            // processed from the envelope as a server message.
+            *m = raw_view(m);
+        }
         let prior = self.prior_record(m, updated).or_else(|| {
-            // Processed in this process, but the record is gone.
-            marker(m).map(|marker| Seen {
+            // Processed by this instance, but the record is gone.
+            self.own_marker(m).map(|marker| Seen {
                 updated,
                 marker,
                 plain: marker == DECRYPTED_PLAINTEXT,
@@ -638,7 +690,7 @@ impl Shown {
                 continue;
             }
             let Some(mut q) = env.quotes.get(&id) else {
-                env.quotes.want(&id);
+                env.quotes.want(&id, &m.rid);
                 all = false;
                 continue;
             };
@@ -680,13 +732,22 @@ impl Shown {
         cache: &HashMap<String, Message>,
         hooks: Hooks<'_>,
     ) -> (bool, Vec<String>) {
-        self.pass(ws, server, cache, hooks, Visit::All)
+        let (changed, wants) = self.pass(ws, server, cache, hooks, Visit::All);
+        (changed, wants.into_iter().map(|w| w.id).collect())
     }
 
     /// [`Self::process_workspace`] for the rooms `rooms` only: their
     /// timelines, threads, feeds, Later messages, thread index and last
     /// messages. For a caller that knows which rooms changed (and those
-    /// whose keys changed).
+    /// whose keys changed). The wanted quotes come with the rooms that
+    /// quote them ([`WantedQuote`]).
+    ///
+    /// [`Self::keys_changed`] and [`Self::forget_files`] act on the whole
+    /// instance, but this form processes only the rooms passed: after an
+    /// account state change, new keys of a room, a fetched quote or
+    /// `forget_files`, the caller passes the rooms concerned (or calls
+    /// [`Self::process_workspace`]), else their messages wait for their
+    /// next change.
     pub fn process_rooms(
         &self,
         ws: &mut Workspace,
@@ -694,7 +755,7 @@ impl Shown {
         cache: &HashMap<String, Message>,
         hooks: Hooks<'_>,
         rooms: &[String],
-    ) -> (bool, Vec<String>) {
+    ) -> (bool, Vec<WantedQuote>) {
         self.pass(ws, server, cache, hooks, Visit::Rooms(rooms))
     }
 
@@ -705,11 +766,12 @@ impl Shown {
         cache: &HashMap<String, Message>,
         hooks: Hooks<'_>,
         visit: Visit<'_>,
-    ) -> (bool, Vec<String>) {
+    ) -> (bool, Vec<WantedQuote>) {
         let run = |ws: &mut Workspace, map: &HashMap<String, Message>| {
             let quotes = MapQuotes {
                 map,
                 wants: Default::default(),
+                rooms: Default::default(),
             };
             let env = Env {
                 mgr: ws.e2e().cloned(),
@@ -733,7 +795,7 @@ impl Shown {
                 }
             }
             drop(env);
-            (changed, quotes.wants.into_inner())
+            (changed, quotes.into_wanted())
         };
         let (mut changed, wants) = run(ws, cache);
         if wants.is_empty() {
@@ -741,7 +803,7 @@ impl Shown {
         }
         let found: HashMap<String, Message> = wants
             .iter()
-            .filter_map(|id| find_local(ws, id).map(|m| (id.clone(), m)))
+            .filter_map(|w| find_local(ws, &w.id).map(|m| (w.id.clone(), m)))
             .collect();
         if found.is_empty() {
             return (changed, wants);

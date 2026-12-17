@@ -79,8 +79,9 @@ pub fn body_state(ws: &Workspace, rid: &str) -> Option<BodyState> {
 }
 
 /// Whether a generated passphrase is still waiting to be saved, before a
-/// sign-out deletes the E2E secrets.
-#[derive(Debug, PartialEq, Eq)]
+/// sign-out deletes the E2E secrets. Its `Debug` names the variant only
+/// (`Waiting` holds the passphrase).
+#[derive(PartialEq, Eq)]
 pub enum PendingPassphrase<T, E> {
     /// One waits (`T`, the passphrase): warn first and show it.
     Waiting(T),
@@ -92,6 +93,17 @@ pub enum PendingPassphrase<T, E> {
     /// The manager holds none; the stored entry decides (read it, then ask
     /// again with its result).
     ReadStore,
+}
+
+impl<T, E> std::fmt::Debug for PendingPassphrase<T, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Waiting(_) => "Waiting",
+            Self::None => "None",
+            Self::Unreadable(_) => "Unreadable",
+            Self::ReadStore => "ReadStore",
+        })
+    }
 }
 
 /// Whether a generated passphrase is still waiting to be saved: the one
@@ -206,7 +218,7 @@ mod tests {
             "success": true});
         let server = stub_server(body.to_string()).await;
         let tls = rocketchat::TlsConfig::new().build().unwrap();
-        let rest = rocketchat::RestClient::new(server, &tls).unwrap();
+        let rest = rocketchat::RestClient::new(server.clone(), &tls).unwrap();
         // No cached key and a key backup on the server: the passphrase is asked.
         let mgr = super::super::E2eManager::new(
             rest,
@@ -274,6 +286,55 @@ mod tests {
         let mut none = ws(true, true, false);
         none.set_e2e(None);
         assert_eq!(body_state(&none, "r"), None);
+
+        // A ready account (cached key matching the server's) in a room whose
+        // key has not arrived: waiting for keys.
+        use crate::secrets::SecretStore;
+        let store = std::sync::Arc::new(crate::secrets::MemoryStore::new());
+        let sid = crate::ServerId("s-status".into());
+        store
+            .set(
+                &super::super::private_key_secret(&sid, "me"),
+                kc["private_key"].as_str().unwrap(),
+            )
+            .unwrap();
+        let ready = super::super::E2eManager::new(
+            rocketchat::RestClient::new(server, &tls).unwrap(),
+            store,
+            &sid,
+            "me",
+            super::super::E2eSettings {
+                enabled: true,
+                ..Default::default()
+            },
+            super::super::E2eConfig {
+                auto_distribution: false,
+                ..Default::default()
+            },
+        );
+        ready.start().await.unwrap();
+        assert_eq!(ready.account_state(), AccountE2eState::Ready);
+        ready
+            .update_room(&Room {
+                id: "r".into(),
+                t: RoomType::Private,
+                encrypted: Some(true),
+                e2e_key_id: Some("kid-elsewhere".into()),
+                ..Default::default()
+            })
+            .await;
+        ready
+            .update_subscription(&Subscription {
+                id: "sub-r".into(),
+                rid: "r".into(),
+                t: RoomType::Private,
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(ready.room_state("r"), RoomE2eState::WaitingKeys);
+        let mut waiting = ws(true, true, false);
+        waiting.set_e2e(Some(ready.clone()));
+        assert_eq!(body_state(&waiting, "r"), Some(BodyState::WaitingKeys));
     }
 
     #[test]
@@ -286,5 +347,19 @@ mod tests {
         assert_eq!(d(None, Some(Ok(Some("stored")))), P::Waiting("stored"));
         assert_eq!(d(None, Some(Ok(None))), P::None);
         assert_eq!(d(None, Some(Err("e"))), P::Unreadable("e"));
+    }
+
+    /// The passphrase never reaches a `Debug` output.
+    #[test]
+    fn pending_passphrase_debug_names_the_variant_only() {
+        let secret = rocketchat::e2e::Zeroizing::new("correct horse battery".to_owned());
+        let p = pending_passphrase::<_, String>(Some(secret), None);
+        let out = format!("{p:?} {p:#?}");
+        assert_eq!(format!("{p:?}"), "Waiting");
+        for word in ["correct", "horse", "battery"] {
+            assert!(!out.contains(word), "{out}");
+        }
+        let e = pending_passphrase::<String, _>(None, Some(Err("store said secret".to_owned())));
+        assert_eq!(format!("{e:?}"), "Unreadable");
     }
 }

@@ -16,7 +16,8 @@ use rust_i18n::t;
 use rustket_core::Workspace;
 use rustket_core::e2e::shown::{Hooks, Shown};
 
-pub use rustket_core::e2e::shown::{Env, Quotes, State, raw_view};
+use rustket_core::e2e::shown::Env;
+pub use rustket_core::e2e::shown::{Quotes, State, raw_view};
 
 use super::files;
 
@@ -309,5 +310,81 @@ pub(crate) mod tests {
         process(&mut p, &env);
         assert_eq!(p.msg, "secret");
         assert_eq!(state(&p), Some(State::Decrypted { plaintext: true }));
+    }
+
+    /// The desktop's two hooks reach the core on each of its paths: the
+    /// workspace pass and a list register an encrypted payload's files and
+    /// word a pinned message that is not decrypted as before.
+    #[tokio::test]
+    async fn the_desktop_hooks_reach_every_pass() {
+        use rocketchat::models::{Room, RoomType};
+        let (mgr, key, server) = manager_with_key("r-hooks").await;
+        let file_key = rocketchat::e2e::FileKey::generate();
+        let payload = serde_json::json!({
+            "msg": "a file",
+            "attachments": [{
+                "title": "a.png",
+                "image_url": "/file-upload/f-hooks/hash",
+                "encryption": file_key.to_attachment(),
+            }],
+        });
+        let content = key.encrypt_json(&payload).unwrap().to_json();
+        let mut upload = msg(
+            "hooks-up",
+            serde_json::json!({"t": "e2e", "content": content}),
+        );
+        upload.rid = "r-hooks".into();
+        let mut pinned = msg(
+            "hooks-pin",
+            serde_json::json!({"t": "message_pinned_e2e", "msg": "",
+                "attachments": [{"text": "not decryptable", "message_link": "x"}]}),
+        );
+        pinned.rid = "r-hooks-pin".into();
+        let room = |rid: &str, last: Message| Room {
+            id: rid.into(),
+            t: RoomType::Private,
+            encrypted: Some(true),
+            last_message: Some(Box::new(last)),
+            ..Default::default()
+        };
+        let mut ws = Workspace::new();
+        ws.set_e2e(Some(mgr));
+        ws.apply_room(
+            rustket_core::Change::Inserted,
+            room("r-hooks", upload.clone()),
+        );
+        ws.apply_room(
+            rustket_core::Change::Inserted,
+            room("r-hooks-pin", pinned.clone()),
+        );
+        process_workspace(&mut ws, &server, &HashMap::new());
+        let last = |rid: &str| {
+            ws.room(rid)
+                .and_then(|e| e.room.as_ref())
+                .and_then(|r| r.last_message.as_deref())
+                .cloned()
+                .unwrap()
+        };
+        let placeholder = t!("e2e.encrypted_message").into_owned();
+        let image = |m: &Message| {
+            m.attachments.as_ref().unwrap()[0]
+                .image_url
+                .clone()
+                .unwrap()
+        };
+        let text = |m: &Message| m.attachments.as_ref().unwrap()[0].text.clone();
+        let up = last("r-hooks");
+        assert!(is_decrypted(&up));
+        assert!(files::is_marked(&image(&up)), "{}", image(&up));
+        assert_eq!(text(&last("r-hooks-pin")), Some(placeholder.clone()));
+        // A panel list: the same hooks.
+        let mut up2 = upload.clone();
+        up2.id = "hooks-up2".into();
+        let mut pin2 = pinned.clone();
+        pin2.id = "hooks-pin2".into();
+        let mut list = [up2, pin2];
+        process_list(&ws, &server, &mut list);
+        assert!(files::is_marked(&image(&list[0])));
+        assert_eq!(text(&list[1]), Some(placeholder));
     }
 }

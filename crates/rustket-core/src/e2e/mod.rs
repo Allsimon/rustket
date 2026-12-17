@@ -256,11 +256,12 @@ impl<A: E2eApi> E2eManager<A> {
         read(&self.inner.settings).clone()
     }
 
-    /// The kind of the failure that left the account in
-    /// [`AccountE2eState::Error`], without its text; `None` in every other
-    /// state.
-    pub fn failure_kind(&self) -> Option<E2eFailureKind> {
-        lock(&self.inner.account).failure
+    /// The account state with the kind of the failure that left it in
+    /// [`AccountE2eState::Error`] (without its text; `None` in every other
+    /// state), read together: written together, they never disagree.
+    pub fn account_state_with_failure(&self) -> (AccountE2eState, Option<E2eFailureKind>) {
+        let acc = lock(&self.inner.account);
+        (acc.state.clone(), acc.failure)
     }
 
     /// The generated passphrase the user still has to save (state `SavePassword`).
@@ -297,7 +298,7 @@ impl<A: E2eApi> E2eManager<A> {
     }
 
     /// The account failed with `e`: state `Error` with its text, and its
-    /// kind ([`Self::failure_kind`]).
+    /// kind ([`Self::account_state_with_failure`]).
     fn set_account_failed(&self, e: &E2eManagerError) {
         self.set_account_state_with(
             AccountE2eState::Error(e.to_string()),

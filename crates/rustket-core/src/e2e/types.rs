@@ -207,7 +207,7 @@ pub type Result<T, E = E2eManagerError> = std::result::Result<T, E>;
 
 /// What left the account in [`AccountE2eState::Error`], without its text
 /// (the state's text may carry a server's words):
-/// [`E2eManager::failure_kind`](super::E2eManager::failure_kind).
+/// [`E2eManager::account_state_with_failure`](super::E2eManager::account_state_with_failure).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum E2eFailureKind {
     /// The server could not be reached (connection, TLS, timeout).

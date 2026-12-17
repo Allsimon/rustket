@@ -376,20 +376,22 @@ async fn fetch_failure_never_generates_keys() {
 }
 
 /// The failure kind is set with the `Error` state and goes when the state
-/// leaves it; it carries no text.
+/// leaves it; it carries no text; both are read together.
 #[tokio::test]
 async fn failure_kind_follows_the_error_state() {
     let api = MockApi::default();
     api.st().fail_fetch = true;
     let m = manager(&api, &Arc::new(MemoryStore::new()));
-    assert_eq!(m.failure_kind(), None);
+    assert_eq!(m.account_state_with_failure().1, None);
     assert!(m.start().await.is_err());
-    assert!(matches!(m.account_state(), AccountE2eState::Error(_)));
-    assert_eq!(m.failure_kind(), Some(E2eFailureKind::Network));
+    assert!(matches!(
+        m.account_state_with_failure(),
+        (AccountE2eState::Error(_), Some(E2eFailureKind::Network))
+    ));
     api.st().fail_fetch = false;
     m.start().await.unwrap();
     assert_eq!(m.account_state(), AccountE2eState::SavePassword);
-    assert_eq!(m.failure_kind(), None);
+    assert_eq!(m.account_state_with_failure().1, None);
 
     // A secret store that cannot be read.
     struct Unreadable;
@@ -413,9 +415,12 @@ async fn failure_kind_follows_the_error_state() {
         config(),
     );
     assert!(m.start().await.is_err());
-    assert_eq!(m.failure_kind(), Some(E2eFailureKind::Storage));
+    assert_eq!(
+        m.account_state_with_failure().1,
+        Some(E2eFailureKind::Storage)
+    );
     m.stop();
-    assert_eq!(m.failure_kind(), None);
+    assert_eq!(m.account_state_with_failure().1, None);
 
     let kind = |e: E2eManagerError| e.failure_kind();
     assert_eq!(kind(err("error-x").into()), E2eFailureKind::Server);

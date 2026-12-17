@@ -149,6 +149,7 @@ async fn unresolved_quotes_are_wanted_and_retried() {
     let quotes = MapQuotes {
         map: &map,
         wants: Default::default(),
+        rooms: Default::default(),
     };
     let env = Env::new(&ws, &server, &quotes);
     shown.process(&mut m, &env);
@@ -161,6 +162,7 @@ async fn unresolved_quotes_are_wanted_and_retried() {
     let quotes = MapQuotes {
         map: &map,
         wants: Default::default(),
+        rooms: Default::default(),
     };
     let env = Env::new(&ws, &server, &quotes);
     shown.keys_changed();
@@ -371,7 +373,7 @@ fn permalinks() {
 
 /// What one account's instance decrypted is not "decrypted" for another
 /// account's: neither while the other has no record of the message nor
-/// after it saw the message itself.
+/// after it recorded that version itself (the tag is checked either way).
 #[tokio::test]
 async fn another_instance_does_not_verify_a_recorded_message() {
     let (a, b) = (Shown::new(), Shown::new());
@@ -412,6 +414,53 @@ async fn another_instance_does_not_verify_a_recorded_message() {
     assert!(other.msg.is_empty());
     assert!(!c.is_decrypted(&other));
     assert!(a.is_decrypted(&m), "A still verifies its own copy");
+    // Now that B and C recorded this version themselves, A's copy is still
+    // not theirs.
+    assert!(!b.is_decrypted(&m) && !c.is_decrypted(&m));
+}
+
+/// The review's case: an instance without keys recorded a message as
+/// locked; another instance's decrypted copy of the same version is not
+/// decrypted for it, and processing that copy gives its own locked copy.
+#[tokio::test]
+async fn a_locked_instance_does_not_verify_another_instances_copy() {
+    let (a, c) = (Shown::new(), Shown::new());
+    let (mgr, key, server) = manager_with_key("r-lock").await;
+    let mut ws = Workspace::new();
+    ws.set_e2e(Some(mgr));
+    let with_keys = Env::new(&ws, &server, &NoQuotes);
+    let no_keys = Env {
+        mgr: None,
+        server: &server,
+        site_url: String::new(),
+        quotes: &NoQuotes,
+        hooks: Hooks::default(),
+    };
+    let content = key
+        .encrypt_json(&serde_json::json!({"msg": "secret text"}))
+        .unwrap()
+        .to_json();
+    let server_copy = || {
+        let mut m = msg("lock1", serde_json::json!({"t": "e2e", "content": content}));
+        m.rid = "r-lock".into();
+        m
+    };
+    let mut locked = server_copy();
+    assert!(c.process(&mut locked, &no_keys));
+    assert_eq!(c.state(&locked), Some(State::Locked));
+    let mut decrypted = server_copy();
+    assert!(a.process(&mut decrypted, &with_keys));
+    assert_eq!(decrypted.msg, "secret text");
+    assert!(!c.is_decrypted(&decrypted));
+    assert!(c.undecrypted(&decrypted));
+    assert_eq!(c.state(&decrypted), Some(State::Raw));
+    assert!(!c.pinned_undecrypted(&decrypted), "not a pinned message");
+    // C processes A's copy: from the envelope, without A's text.
+    let mut theirs = decrypted.clone();
+    assert!(c.process(&mut theirs, &no_keys));
+    assert!(theirs.msg.is_empty());
+    assert_eq!(c.state(&theirs), Some(State::Locked));
+    assert!(a.is_decrypted(&decrypted));
 }
 
 /// A recorded version does not verify a later version that carries the
@@ -635,5 +684,188 @@ async fn the_attachment_hook_marks_payload_attachments() {
             ("r-hook".to_owned(), "h1".to_owned(), 0),
             ("r-hook".to_owned(), "h1".to_owned(), 1)
         ]
+    );
+}
+
+// ----- the record's bounds and the pass's retry ----------------------------
+
+fn seen(updated: i64, marker: &'static str) -> Seen {
+    Seen {
+        updated: Some(updated),
+        marker,
+        plain: false,
+        epoch: 0,
+        done: true,
+        used: 0,
+    }
+}
+
+/// The record starts over once it holds 50,000 messages.
+#[test]
+fn the_record_starts_over_at_its_bound() {
+    let shown = Shown::new();
+    let mut m = msg("b0", serde_json::json!({"t": "e2e"}));
+    for i in 0..MAX_SEEN {
+        m.id = format!("b{i}");
+        shown.record(&m, seen(1_000, DECRYPTED));
+    }
+    assert_eq!(shown.seen_lock().len(), MAX_SEEN);
+    m.id = "one-more".into();
+    shown.record(&m, seen(1_000, DECRYPTED));
+    assert_eq!(shown.seen_lock().len(), 1);
+}
+
+/// Past 16 versions of one message the least recently used one goes; one
+/// looked up just before stays.
+#[test]
+fn the_least_recently_used_version_is_forgotten() {
+    let shown = Shown::new();
+    let mut m = msg("lru", serde_json::json!({"t": "e2e"}));
+    for v in 0..MAX_VERSIONS as i64 {
+        m.updated_at = rocketchat::RcDate::from_millis(v);
+        shown.record(&m, seen(v, DECRYPTED));
+    }
+    // Version 0 is looked up (shown), so version 1 is the least recently used.
+    let base = m.clone();
+    let verified = |shown: &Shown, v: i64| {
+        let mut c = base.clone();
+        c.updated_at = rocketchat::RcDate::from_millis(v);
+        shown.set_marker(&mut c, DECRYPTED);
+        shown.is_decrypted(&c)
+    };
+    assert!(verified(&shown, 0));
+    m.updated_at = rocketchat::RcDate::from_millis(100);
+    shown.record(&m, seen(100, DECRYPTED));
+    assert!(verified(&shown, 0), "used last: kept");
+    assert!(verified(&shown, 100), "the new version");
+    assert!(!verified(&shown, 1), "the least recently used: gone");
+    for v in 2..MAX_VERSIONS as i64 {
+        assert!(verified(&shown, v), "{v}");
+    }
+}
+
+/// A copy of the same version that could not be decrypted (another
+/// panel, no keys) does not replace the record of the decrypted copy: the
+/// decrypted copy is still done and not processed again.
+#[tokio::test]
+async fn a_failed_copy_keeps_the_decrypted_record() {
+    let shown = Shown::new();
+    let (mgr, key, server) = manager_with_key("r-keep").await;
+    let mut ws = Workspace::new();
+    ws.set_e2e(Some(mgr));
+    let env = Env::new(&ws, &server, &NoQuotes);
+    let no_keys = Env {
+        mgr: None,
+        server: &server,
+        site_url: String::new(),
+        quotes: &NoQuotes,
+        hooks: Hooks::default(),
+    };
+    let content = key
+        .encrypt_json(&serde_json::json!({"msg": "secret text"}))
+        .unwrap()
+        .to_json();
+    let copy = || {
+        let mut m = msg("keep1", serde_json::json!({"t": "e2e", "content": content}));
+        m.rid = "r-keep".into();
+        m
+    };
+    let mut decrypted = copy();
+    assert!(shown.process(&mut decrypted, &env));
+    let mut failed = copy();
+    assert!(shown.process(&mut failed, &no_keys));
+    assert_eq!(shown.state(&failed), Some(State::Locked));
+    assert!(
+        !shown.process(&mut decrypted, &env),
+        "still done: not decrypted again"
+    );
+    assert_eq!(
+        shown.state(&decrypted),
+        Some(State::Decrypted { plaintext: false })
+    );
+}
+
+/// A quote that is not in the cache but in an open timeline is found by
+/// the pass's second run, in the same call.
+#[tokio::test]
+async fn the_pass_retries_with_quotes_from_open_timelines() {
+    let shown = Shown::new();
+    let (mgr, key, server) = manager_with_key("r-qr").await;
+    let mut ws = Workspace::new();
+    ws.set_e2e(Some(mgr));
+    ws.open_room("r-qr");
+    let mut quoted = msg("qr-quoted", serde_json::json!({"msg": "the quoted text"}));
+    quoted.rid = "r-qr".into();
+    quoted.ts = rocketchat::RcDate::from_millis(500);
+    ws.apply_message(quoted);
+    let content = key
+        .encrypt_json(
+            &serde_json::json!({"msg": "[ ](http://127.0.0.1:9/group/g?msg=qr-quoted) see"}),
+        )
+        .unwrap()
+        .to_json();
+    let mut m = msg(
+        "qr-quoting",
+        serde_json::json!({"t": "e2e", "content": content}),
+    );
+    m.rid = "r-qr".into();
+    m.ts = rocketchat::RcDate::from_millis(600);
+    ws.apply_message(m);
+    let (changed, wants) =
+        shown.process_workspace(&mut ws, &server, &HashMap::new(), Hooks::default());
+    assert!(changed);
+    assert!(wants.is_empty(), "{wants:?}");
+    let m = find_local(&ws, "qr-quoting").unwrap();
+    assert!(shown.is_decrypted(&m));
+    assert!(
+        m.attachments
+            .iter()
+            .flatten()
+            .any(|a| a.text.as_deref() == Some("the quoted text"))
+    );
+}
+
+/// The rooms form names the rooms that want a quote.
+#[tokio::test]
+async fn wanted_quotes_come_with_their_rooms() {
+    use rocketchat::models::{Room, RoomType};
+    let shown = Shown::new();
+    let (mgr, key, server) = manager_with_key("r-w1").await;
+    let key2 = add_room_key(&mgr, "r-w2").await;
+    let mut ws = Workspace::new();
+    ws.set_e2e(Some(mgr));
+    let quoting = |rid: &str, k: &rocketchat::e2e::RoomKey| {
+        let content = k
+            .encrypt_json(&serde_json::json!({"msg": "[ ](http://127.0.0.1:9/group/g?msg=far) hi"}))
+            .unwrap()
+            .to_json();
+        let mut m = msg(
+            &format!("q-{rid}"),
+            serde_json::json!({"t": "e2e", "content": content}),
+        );
+        m.rid = rid.into();
+        Room {
+            id: rid.into(),
+            t: RoomType::Private,
+            encrypted: Some(true),
+            last_message: Some(Box::new(m)),
+            ..Default::default()
+        }
+    };
+    ws.apply_room(crate::Change::Inserted, quoting("r-w1", &key));
+    ws.apply_room(crate::Change::Inserted, quoting("r-w2", &key2));
+    let (_, wants) = shown.process_rooms(
+        &mut ws,
+        &server,
+        &HashMap::new(),
+        Hooks::default(),
+        &["r-w1".into(), "r-w2".into()],
+    );
+    assert_eq!(
+        wants,
+        [WantedQuote {
+            id: "far".into(),
+            rooms: vec!["r-w1".into(), "r-w2".into()],
+        }]
     );
 }

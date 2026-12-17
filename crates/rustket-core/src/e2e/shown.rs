@@ -27,8 +27,8 @@ use std::sync::OnceLock;
 mod pass;
 
 pub use pass::{
-    Env, Hooks, MarkAttachment, Quotes, Shown, State, WorkspaceQuotes, find_local, quoted_ids,
-    raw_view,
+    Env, Hooks, MarkAttachment, Quotes, Shown, State, WantedQuote, WorkspaceQuotes, find_local,
+    quoted_ids, raw_view,
 };
 
 use rocketchat::bound::{Marks, MessageMarks};
@@ -223,6 +223,7 @@ mod tests {
             format!("{PREFIX}{n}.:ok"),
             format!("{PREFIX}{n}.4x:ok"),
             format!("{PREFIX}{n}.-1:ok"),
+            format!("{PREFIX}{n}.+1:ok"),
             format!("{PREFIX}{n}.99999999999999999999999:ok"),
             format!("{PREFIX}{n}.1:okay"),
             format!("{PREFIX}{n}1:ok"),
