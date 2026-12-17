@@ -536,6 +536,11 @@ pub struct UiPrefs {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub use_real_names: Option<bool>,
     pub clock_24h: bool,
+    /// The phone's clock follows the device's 12/24-hour switch; `false`
+    /// uses [`Self::clock_24h`]. Read only by the mobile facade; written
+    /// only when `false`, so the desktop's file gets no such line.
+    #[serde(skip_serializing_if = "is_true")]
+    pub clock_follows_device: bool,
     /// Show message text in desktop notifications.
     pub notification_preview: bool,
     pub desktop_notifications: bool,
@@ -658,6 +663,7 @@ impl Default for UiPrefs {
             indicator_scheme: IndicatorScheme::RocketChat,
             use_real_names: None,
             clock_24h: true,
+            clock_follows_device: true,
             notification_preview: true,
             desktop_notifications: true,
             sound: true,
@@ -778,6 +784,10 @@ fn is_zero(v: &u32) -> bool {
     *v == 0
 }
 
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 /// Keys of each table this version understands (the rest is preserved).
 const APP_KEYS: &[&str] = &[
     "version",
@@ -806,6 +816,7 @@ const UI_KEYS: &[&str] = &[
     "indicator_scheme",
     "use_real_names",
     "clock_24h",
+    "clock_follows_device",
     "notification_preview",
     "desktop_notifications",
     "sound",
@@ -1602,6 +1613,7 @@ mod tests {
         c.mark_secret_deletion("rustket:s:u");
         c.ui.use_real_names = Some(true);
         c.ui.theme_name = Some("forest".into());
+        c.ui.clock_follows_device = false;
         c.accepted_terms = 1;
         crate::sidebar_layout::apply(
             &mut c.ui,
@@ -2374,5 +2386,35 @@ mod tests {
         assert_eq!(back.accepted_terms, 0);
         assert!(back.ui.hidden_words.phrases.is_empty());
         assert!(!back.ui.clock_24h);
+    }
+
+    #[test]
+    fn clock_follows_device_defaults_on_and_is_not_written_when_on() {
+        assert!(UiPrefs::default().clock_follows_device);
+        let c = AppConfig::parse("[ui]\nclock_24h = false\n").unwrap();
+        assert!(c.ui.clock_follows_device);
+        let text = toml::to_string(&AppConfig::default()).unwrap();
+        assert!(!text.contains("clock_follows_device"), "{text}");
+        let mut c = AppConfig::default();
+        c.ui.clock_follows_device = false;
+        let text = toml::to_string(&c).unwrap();
+        assert!(text.contains("clock_follows_device = false"), "{text}");
+        let back = AppConfig::parse(&text).unwrap();
+        assert!(!back.ui.clock_follows_device);
+        // A wrong type keeps the default without losing the rest.
+        let back = AppConfig::parse("[ui]\nclock_follows_device = 3\nclock_24h = false\n").unwrap();
+        assert!(back.ui.clock_follows_device);
+        assert!(!back.ui.clock_24h);
+    }
+
+    #[test]
+    fn a_saved_default_config_has_no_clock_follows_device_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = AppConfig::default();
+        c.ui.clock_24h = false;
+        c.save(dir.path()).unwrap();
+        let text = fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap();
+        assert!(text.contains("clock_24h = false"), "{text}");
+        assert!(!text.contains("clock_follows_device"), "{text}");
     }
 }
