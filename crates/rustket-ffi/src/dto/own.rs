@@ -1,6 +1,7 @@
 //! The user's own status as the phone reads and sets it
 //! (`Account.status_options`, `set_status`, `set_custom_status`,
-//! `set_status_text`, `keep_status`).
+//! `set_status_text`, `keep_status`), and the own profile
+//! (`Account.profile`, `check_profile`, `save_profile`).
 //!
 //! Built from the core's rules (`rustket_core::own_status`). Every string is
 //! bounded where its record is built: a custom status's name as a label of
@@ -144,6 +145,191 @@ impl From<PresenceStatus> for UserStatus {
     }
 }
 
+/// The user's own profile (`Account.profile`): what it holds and what the
+/// server lets the user change. Every string is bounded where the record is
+/// built; its `Debug` prints lengths and states, never a value.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OwnProfile {
+    /// A write can be sent now (as `StatusOptions.can_send`).
+    pub can_send: bool,
+    /// The full name: a label of at most 300 characters, no limit of its own.
+    pub name: ProfileField,
+    /// At most 120 characters.
+    pub nickname: ProfileField,
+    /// Keeps its line breaks; at most 260 characters.
+    pub bio: ProfileField,
+    /// Shown, not changed here; `None` without one or when it is longer
+    /// than 255 bytes (never cut).
+    pub username: Option<String>,
+    /// The first address; `None` without one or when it is longer than 255
+    /// bytes (never cut). Shown, not changed here.
+    pub email: Option<OwnEmail>,
+    pub avatar: AvatarRights,
+    /// Whether the e-mail address and the password may change on this server
+    /// (not by this version: a later one).
+    pub credentials: CredentialRights,
+}
+
+impl fmt::Debug for OwnProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnProfile")
+            .field("can_send", &self.can_send)
+            .field("name", &self.name)
+            .field("nickname", &self.nickname)
+            .field("bio", &self.bio)
+            .field("username_len", &self.username.as_ref().map(String::len))
+            .field("email", &self.email)
+            .field("avatar", &self.avatar)
+            .field("credentials", &self.credentials)
+            .finish()
+    }
+}
+
+/// A field of the own profile.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ProfileField {
+    /// The value as shown (one line for the name and the nickname; the bio
+    /// keeps its line breaks). Passed back unchanged in `ProfileEdits` it
+    /// counts as untouched.
+    pub value: String,
+    pub state: FieldState,
+    /// The longest value the facade sends, in characters (Unicode scalar
+    /// values, the core's count); `None`: no limit of its own.
+    pub max_chars: Option<u32>,
+}
+
+impl fmt::Debug for ProfileField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProfileField")
+            .field("value_chars", &self.value.chars().count())
+            .field("state", &self.state)
+            .field("max_chars", &self.max_chars)
+            .finish()
+    }
+}
+
+/// Whether a field of the own profile can be changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FieldState {
+    Editable,
+    /// The server does not let users change it (its settings).
+    Locked,
+    /// The stored value is longer than this version keeps or sends: shown
+    /// cut, never sent back, and it cannot be replaced from here.
+    Cut,
+}
+
+/// The own e-mail address.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OwnEmail {
+    pub address: String,
+    pub verified: bool,
+}
+
+impl fmt::Debug for OwnEmail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnEmail")
+            .field("address_len", &self.address.len())
+            .field("verified", &self.verified)
+            .finish()
+    }
+}
+
+/// Whether the own avatar may change, and how large a picture may be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct AvatarRights {
+    /// `Accounts_AllowUserAvatarChange`: `set_avatar` and `reset_avatar`.
+    pub change: bool,
+    /// The largest file `set_avatar` takes, in bytes: the server's
+    /// `FileUpload_MaxFileSize`, at most 100 MiB (the facade reads the file
+    /// into memory).
+    pub max_bytes: u64,
+}
+
+/// Whether the e-mail address and the password may change, and the second
+/// factor such a change would need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct CredentialRights {
+    /// `Locked` when the server does not let users change it.
+    pub email: FieldState,
+    /// `Locked` also when the user has no password on this server (signed
+    /// in only through another service).
+    pub password: FieldState,
+    pub factor: CredentialFactor,
+}
+
+/// The second factor a change of the e-mail address or the password needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum CredentialFactor {
+    /// None: two-factor authentication is off on the server.
+    None,
+    /// The current password.
+    Password,
+    /// A code of the user's authenticator app.
+    Totp,
+    /// A code the server mails.
+    Email,
+}
+
+impl From<rustket_core::profile::Factor> for CredentialFactor {
+    fn from(f: rustket_core::profile::Factor) -> Self {
+        use rustket_core::profile::Factor;
+        match f {
+            Factor::None => Self::None,
+            Factor::Password => Self::Password,
+            Factor::Totp => Self::Totp,
+            Factor::Email => Self::Email,
+        }
+    }
+}
+
+/// Edits of the own profile (`Account.check_profile`, `save_profile`).
+/// `None`, or the value `OwnProfile` shows passed back unchanged: untouched.
+/// A value is trimmed before it is compared and sent.
+#[derive(Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct ProfileEdits {
+    #[uniffi(default)]
+    pub name: Option<String>,
+    #[uniffi(default)]
+    pub nickname: Option<String>,
+    #[uniffi(default)]
+    pub bio: Option<String>,
+}
+
+impl fmt::Debug for ProfileEdits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let len = |s: &Option<String>| s.as_ref().map(String::len);
+        f.debug_struct("ProfileEdits")
+            .field("name_len", &len(&self.name))
+            .field("nickname_len", &len(&self.nickname))
+            .field("bio_len", &len(&self.bio))
+            .finish()
+    }
+}
+
+/// The checks of `ProfileEdits` (`Account.check_profile`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ProfileCheck {
+    pub name: Option<FieldError>,
+    pub nickname: Option<FieldError>,
+    pub bio: Option<FieldError>,
+    /// `save_profile` would send something (when no field has an error).
+    pub changes: bool,
+}
+
+/// Why a field of `ProfileEdits` cannot be saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FieldError {
+    /// The name is empty.
+    Required,
+    /// The name contains `<`, `>`, `\` or `/`.
+    NameChars,
+    /// Longer than `max` characters.
+    TooLong { max: u32 },
+    /// The field changed, but it is `Locked` or `Cut`.
+    Locked,
+}
+
 /// The custom statuses of `ws` as `StatusOptions.custom` lists them: by
 /// name, then id; one with an id longer than 255 bytes, an empty name or a
 /// status this version does not know is left out; at most [`MAX_CUSTOM`].
@@ -268,5 +454,45 @@ mod tests {
         };
         let shown = format!("{o:?}");
         assert!(!shown.contains("secret"), "{shown}");
+    }
+
+    /// No value of the own profile or of its edits reaches a `Debug`
+    /// output: lengths and states only.
+    #[test]
+    fn profile_debug_shows_no_values() {
+        let field = |v: &str| ProfileField {
+            value: v.into(),
+            state: FieldState::Editable,
+            max_chars: Some(120),
+        };
+        let p = OwnProfile {
+            can_send: true,
+            name: field("secret-name"),
+            nickname: field("secret-nick"),
+            bio: field("secret-bio"),
+            username: Some("secret-user".into()),
+            email: Some(OwnEmail {
+                address: "secret@mail.example".into(),
+                verified: true,
+            }),
+            avatar: AvatarRights {
+                change: true,
+                max_bytes: 10,
+            },
+            credentials: CredentialRights {
+                email: FieldState::Locked,
+                password: FieldState::Editable,
+                factor: CredentialFactor::Password,
+            },
+        };
+        let edits = ProfileEdits {
+            name: Some("secret-a".into()),
+            nickname: Some("secret-b".into()),
+            bio: None,
+        };
+        for shown in [format!("{p:?}"), format!("{p:#?}"), format!("{edits:?}")] {
+            assert!(!shown.contains("secret"), "{shown}");
+        }
+        assert!(format!("{p:?}").contains("Locked"));
     }
 }

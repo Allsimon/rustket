@@ -3672,3 +3672,143 @@ fn live_own_status_round_trip() {
     before.restored = true;
     assert_eq!(logout(&account), Ok(()));
 }
+
+/// One own write through the facade; rate-limited (the server takes one
+/// profile save a minute), it waits as the server says, as a host would, and
+/// is sent once more.
+fn own_write<T, F, Fut>(what: &str, write: F) -> Result<T, FfiError>
+where
+    T: Send + 'static,
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T, FfiError>> + Send + 'static,
+{
+    match call(what, write()) {
+        Err(FfiError::RateLimited { retry_after_ms }) => {
+            std::thread::sleep(rate_limit_wait(retry_after_ms.map(Duration::from_millis)));
+            call(what, write())
+        }
+        other => other,
+    }
+}
+
+/// Proves the own profile against the real server: `profile()` shows
+/// alice's record, a unique nickname is saved (the answer and the server
+/// hold it), then the nickname she had is saved back through the facade
+/// (over REST by the guard when the test fails). Two
+/// `users.updateOwnBasicInfo` calls, and the server takes one a minute from
+/// a user: the second, and the first of a run right after another, wait as
+/// the server says (at most 61 s) and are sent once more. The dev server's
+/// rate limiter is off (`API_Enable_Rate_Limiter`), so there they pass at
+/// once.
+#[test]
+fn live_profile_save_and_restore() {
+    use rustket_ffi::{FieldState, ProfileEdits};
+
+    let nickname = |n: &str| ProfileEdits {
+        nickname: Some(n.to_owned()),
+        ..ProfileEdits::default()
+    };
+    let Some(server) = server() else { return };
+    let mut before = NicknameRestore::read(&server, "alice");
+    let device = Device::new(&server, "live-own-profile");
+    let (account, _rec) = device.signed_in("alice");
+    let a = account.clone();
+    let profile = call("profile", async move { a.profile().await }).unwrap();
+    assert!(profile.can_send);
+    assert_eq!(profile.username.as_deref(), Some("alice"));
+    assert!(profile.email.is_some());
+    if profile.nickname.state != FieldState::Editable {
+        eprintln!("skipped: alice's nickname cannot be changed from here");
+        before.restored = true;
+        return;
+    }
+    // What it shows, passed back, is no change.
+    let shown = account
+        .check_profile(nickname(&profile.nickname.value))
+        .unwrap();
+    assert!(!shown.changes);
+
+    let nick = unique("nick");
+    let a = account.clone();
+    let saved = own_write("save_profile", || {
+        let (a, e) = (a.clone(), nickname(&nick));
+        async move { a.save_profile(e).await }
+    })
+    .unwrap();
+    assert_eq!(saved.nickname.value, nick);
+    let rest = Rest::login(&server, "alice");
+    let held = block("me", rest.0.me()).unwrap();
+    assert_eq!(held.nickname.as_deref(), Some(nick.as_str()));
+    assert!(!account.check_profile(nickname(&nick)).unwrap().changes);
+
+    // Back as it was, through the facade.
+    let a = account.clone();
+    let back = own_write("save_profile", || {
+        let (a, e) = (a.clone(), nickname(&before.nickname));
+        async move { a.save_profile(e).await }
+    })
+    .unwrap();
+    assert_eq!(back.nickname.value, profile.nickname.value);
+    let held = block("me", rest.0.me()).unwrap();
+    assert_eq!(
+        held.nickname.unwrap_or_default().trim(),
+        before.nickname.trim()
+    );
+    before.restored = true;
+    assert_eq!(logout(&account), Ok(()));
+}
+
+/// Proves the own avatar against the real server: a small PNG through
+/// `set_avatar` (the facade raises `AvatarChanged` for alice, the server
+/// then has a custom avatar), then the default through `reset_avatar` (the
+/// guard resets it over REST when the test fails). Skipped, with a printed
+/// line, when alice has a custom avatar already: it could not be put back.
+#[test]
+fn live_avatar_set_and_reset() {
+    let Some(server) = server() else { return };
+    let Some(mut guard) = AvatarRestore::read(&server, "alice") else {
+        return;
+    };
+    let device = Device::new(&server, "live-own-avatar");
+    let (account, rec) = device.signed_in("alice");
+    let a = account.clone();
+    let profile = call("profile", async move { a.profile().await }).unwrap();
+    assert!(profile.avatar.change);
+    assert!(profile.avatar.max_bytes >= PNG.len() as u64);
+    let path = std::env::temp_dir().join(format!("{}.png", unique("avatar")));
+    std::fs::write(&path, PNG).unwrap();
+    let file = rustket_ffi::FileToSend {
+        path: path.to_string_lossy().into_owned(),
+        name: "avatar.png".into(),
+        mime: Some("image/png".into()),
+    };
+    let a = account.clone();
+    let set = own_write("set_avatar", || {
+        let (a, f) = (a.clone(), file.clone());
+        async move { a.set_avatar(f).await }
+    });
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(set, Ok(()));
+    wait_seen(&rec, "AvatarChanged for alice", |s| {
+        s.notices
+            .iter()
+            .find(|n| {
+                matches!(n, AccountNotice::AvatarChanged { username, .. }
+                    if username.as_deref() == Some("alice"))
+            })
+            .cloned()
+    });
+    let rest = Rest::login(&server, "alice");
+    let etag = || block("me", rest.0.me()).unwrap().avatar_etag;
+    poll_until("a custom avatar", || etag().is_some());
+
+    let a = account.clone();
+    let reset = own_write("reset_avatar", || {
+        let a = a.clone();
+        async move { a.reset_avatar().await }
+    });
+    assert_eq!(reset, Ok(()));
+    poll_until("the default avatar", || etag().is_none());
+    guard.restored = true;
+    assert_eq!(logout(&account), Ok(()));
+}

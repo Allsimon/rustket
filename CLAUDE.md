@@ -132,7 +132,7 @@ need moves from `crates/rustket` into `rustket-core` in separate desktop-first c
   never the other way round. Lock order: `secret_writes`, then the app's `accounts`, then an
   account's actor link, then the config and the snapshot slots (a message search's room lists,
   `SearchShared::rooms`, before its snapshot slot); `removing`, `purge`, `links`,
-  the network debounce, the value mutexes of `AccountShared` (`filter`, `server_version`) and
+  the network debounce, the value mutexes of `AccountShared` (`filter`, `server_version`, `profile`) and
   `offline.purged` (the offline cache's busy directories, held only for the map's own short
   operations; a saved state is applied without it) are leaves. The offline cache's directories
   are opened and deleted only through `account::cache` and `OfflineShared`. Besides it, each

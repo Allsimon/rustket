@@ -679,6 +679,118 @@ impl Drop for StatusRestore {
     }
 }
 
+/// The nickname of a dev user as it was before a test, set back over REST
+/// when dropped unless the test restored it (`restored`), also when the test
+/// failed. Never panics.
+pub struct NicknameRestore {
+    pub server: String,
+    pub user: String,
+    pub nickname: String,
+    pub restored: bool,
+}
+
+impl NicknameRestore {
+    /// Reads `user`'s nickname over REST (a token of its own, signed out
+    /// after).
+    pub fn read(server: &str, user: &str) -> Self {
+        let rest = Rest::login(server, user);
+        let me = block("me", rest.0.me()).unwrap_or_else(|e| panic!("me: {e}"));
+        Self {
+            server: server.to_owned(),
+            user: user.to_owned(),
+            nickname: me.nickname.unwrap_or_default(),
+            restored: false,
+        }
+    }
+}
+
+impl Drop for NicknameRestore {
+    fn drop(&mut self) {
+        if self.restored {
+            return;
+        }
+        let attempt = || {
+            Rest::try_login(&self.server, &self.user).and_then(|rest| {
+                let (c, nick) = (rest.0.clone(), self.nickname.clone());
+                quietly(async move {
+                    c.update_own_basic_info(serde_json::json!({ "nickname": nick }), None)
+                        .await
+                        .map(drop)
+                })
+            })
+        };
+        let mut done = attempt();
+        // `users.updateOwnBasicInfo` takes one call a minute: wait as the
+        // server says (at most 61 s) and try once more.
+        if let Some(Err(rocketchat::Error::RateLimited { retry_after, .. })) = &done {
+            std::thread::sleep(rate_limit_wait(*retry_after));
+            done = attempt();
+        }
+        if !matches!(done, Some(Ok(()))) {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "could not restore the nickname of {}",
+                self.user
+            );
+        }
+    }
+}
+
+/// A dev user's default avatar, put back over REST when dropped unless the
+/// test did (`restored`), also when the test failed. Never panics.
+pub struct AvatarRestore {
+    pub server: String,
+    pub user: String,
+    pub restored: bool,
+}
+
+impl AvatarRestore {
+    /// `None`, with a printed line, when `user` has a custom avatar now (its
+    /// `avatarETag`): a test could not put it back.
+    pub fn read(server: &str, user: &str) -> Option<Self> {
+        let rest = Rest::login(server, user);
+        let me = block("me", rest.0.me()).unwrap_or_else(|e| panic!("me: {e}"));
+        if me.avatar_etag.is_some() {
+            eprintln!("skipped: {user} has a custom avatar, which this test could not put back");
+            return None;
+        }
+        Some(Self {
+            server: server.to_owned(),
+            user: user.to_owned(),
+            restored: false,
+        })
+    }
+}
+
+impl Drop for AvatarRestore {
+    fn drop(&mut self) {
+        if self.restored {
+            return;
+        }
+        let attempt = || {
+            Rest::try_login(&self.server, &self.user).and_then(|rest| {
+                let c = rest.0.clone();
+                let uid = c.user_id()?;
+                quietly(async move { c.users_reset_avatar(&uid).await })
+            })
+        };
+        let mut done = attempt();
+        if let Some(Err(rocketchat::Error::RateLimited { retry_after, .. })) = &done {
+            std::thread::sleep(rate_limit_wait(*retry_after));
+            done = attempt();
+        }
+        if !matches!(done, Some(Ok(()))) {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "could not restore the avatar of {}",
+                self.user
+            );
+        }
+    }
+}
+
 /// How long to wait after a rate-limited answer: what the server said, a
 /// minute when it said nothing, never more than 61 s.
 pub fn rate_limit_wait(retry_after: Option<Duration>) -> Duration {

@@ -336,6 +336,7 @@ impl Actor {
         cache::pass(self);
         let changes = self.ws.take_changes();
         rooms::after_changes(self, &changes);
+        super::profile::after_changes(self, &changes);
         self.publish_state();
         view::publish(self);
         search::after_batch(self, &changes);

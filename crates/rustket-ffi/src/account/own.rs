@@ -1,7 +1,9 @@
 //! The user's own status: what can be chosen (`Account.status_options`) and
 //! the writes `Account.set_status`, `set_custom_status`, `set_status_text`
 //! and `keep_status`, by the desktop's rules (`rustket_core::own_status`,
-//! the status menu of `crates/rustket/src/workspace/status_menu.rs`).
+//! the status menu of `crates/rustket/src/workspace/status_menu.rs`); and
+//! the queue the profile's writes share (`profile`: `save_profile`,
+//! `set_avatar`, `reset_avatar`).
 //!
 //! The writes are actor commands that run to their end whatever the caller
 //! does, through one queue per account: one write is on the server at a
@@ -30,24 +32,59 @@ use rocketchat::{RcDate, RestClient};
 use rustket_core::Workspace;
 use rustket_core::own_status::{self, NoServerExpiry};
 
+use rocketchat::models::User;
+use tokio::sync::mpsc;
+
 use super::actor::{Actor, Cmd, Done, Reply};
 use super::rooms::answer;
-use super::{Account, lifecycle, view};
+use super::{Account, lifecycle, profile, view};
 use crate::FfiError;
 use crate::dto::account::PresenceStatus;
-use crate::dto::own::{self as dto, StatusClear, StatusOptions};
+use crate::dto::own::{self as dto, OwnProfile, ProfileEdits, StatusClear, StatusOptions};
 use crate::dto::text::{MAX_LABEL, label};
+use crate::dto::upload::FileToSend;
 use crate::error::{ErrorInfo, Refusal};
 
 /// A command of this area.
 pub(crate) enum OwnCmd {
     /// `Account.status_options`.
     Options { reply: Reply<StatusOptions> },
-    /// A write of the own status.
+    /// `Account.profile`.
+    Profile { reply: Reply<OwnProfile> },
+    /// A write, queued.
+    Write(OwnWrite),
+}
+
+/// A write of the own status, profile or avatar, as the host asked it, with
+/// its reply. No `Debug`: it carries the user's texts and file.
+pub(crate) enum OwnWrite {
     Status {
         write: StatusWrite,
         reply: Reply<()>,
     },
+    /// `Account.save_profile` (`profile`).
+    Profile {
+        edits: ProfileEdits,
+        reply: Reply<OwnProfile>,
+    },
+    /// `Account.set_avatar` (`profile`).
+    Avatar { file: FileToSend, reply: Reply<()> },
+    /// `Account.reset_avatar` (`profile`).
+    ResetAvatar { reply: Reply<()> },
+}
+
+impl OwnWrite {
+    /// Answers the write `e` without sending it.
+    fn fail(self, actor: &mut Actor, e: FfiError) {
+        match self {
+            Self::Status { reply, .. }
+            | Self::Avatar { reply, .. }
+            | Self::ResetAvatar { reply } => {
+                answer(actor, reply, Err(e));
+            }
+            Self::Profile { reply, .. } => answer(actor, reply, Err(e)),
+        }
+    }
 }
 
 /// A write of the own status, as the host asked it.
@@ -70,27 +107,82 @@ pub(crate) enum OwnDone {
     Ended {
         epoch: u64,
         seq: u64,
-        result: rocketchat::Result<()>,
+        outcome: Outcome,
     },
+}
+
+/// What a write's request ended with, by kind of write.
+pub(crate) enum Outcome {
+    Status(rocketchat::Result<()>),
+    Profile(Box<rocketchat::Result<User>>),
+    /// The file's checks and read, then the upload; or the reset.
+    Avatar(Result<(), FfiError>),
 }
 
 /// The account's own writes: the one on the server and the ones waiting.
 #[derive(Default)]
 pub(super) struct OwnState {
     running: Option<Running>,
-    queued: VecDeque<(StatusWrite, Reply<()>)>,
+    queued: VecDeque<OwnWrite>,
     /// Numbers the writes.
     next: u64,
+    /// The epoch the profile's base (`AccountShared::profile_base`) was last
+    /// built in (`profile::after_changes`).
+    pub(super) base_epoch: Option<u64>,
 }
 
 struct Running {
     seq: u64,
-    sent: Sent,
-    reply: Reply<()>,
+    job: Job,
 }
 
-/// What a write sends, and what it applies once the server took it.
-struct Sent {
+/// What the running write applies and whom it answers.
+pub(super) enum Job {
+    Status { sent: Sent, reply: Reply<()> },
+    Profile { reply: Reply<OwnProfile> },
+    Avatar { reply: Reply<()> },
+}
+
+impl Job {
+    fn fail(self, actor: &mut Actor, e: FfiError) {
+        match self {
+            Self::Status { reply, .. } | Self::Avatar { reply } => answer(actor, reply, Err(e)),
+            Self::Profile { reply } => answer(actor, reply, Err(e)),
+        }
+    }
+}
+
+/// What a started write's task needs to post its end.
+pub(super) struct Ticket {
+    epoch: u64,
+    seq: u64,
+    tx: mpsc::UnboundedSender<Done>,
+}
+
+impl Ticket {
+    pub(super) fn send(self, outcome: Outcome) {
+        let _ = self.tx.send(Done::Own(OwnDone::Ended {
+            epoch: self.epoch,
+            seq: self.seq,
+            outcome,
+        }));
+    }
+}
+
+/// Makes `job` the running write; its task posts its end with the ticket.
+pub(super) fn begin(actor: &mut Actor, job: Job) -> Ticket {
+    actor.own.next += 1;
+    let seq = actor.own.next;
+    actor.own.running = Some(Running { seq, job });
+    Ticket {
+        epoch: actor.epoch,
+        seq,
+        tx: actor.done_tx.clone(),
+    }
+}
+
+/// What a status write sends, and what it applies once the server took it.
+pub(super) struct Sent {
     /// `status` of `users.setStatus`; `None`: the server keeps the chosen
     /// status (a text alone).
     status: Option<UserStatus>,
@@ -111,11 +203,12 @@ pub(super) fn handle(actor: &mut Actor, cmd: OwnCmd) {
             let r = options(actor);
             answer(actor, reply, r);
         }
-        OwnCmd::Status { write, reply } => {
+        OwnCmd::Profile { reply } => profile::read(actor, reply),
+        OwnCmd::Write(write) => {
             if !actor.is_signed_in() {
-                return answer(actor, reply, Err(FfiError::NotSignedIn));
+                return write.fail(actor, FfiError::NotSignedIn);
             }
-            actor.own.queued.push_back((write, reply));
+            actor.own.queued.push_back(write);
             next(actor);
         }
     }
@@ -150,7 +243,7 @@ fn options(actor: &Actor) -> Result<StatusOptions, FfiError> {
 }
 
 /// The client a write is sent with now, or why none is.
-fn sendable(actor: &Actor) -> Result<RestClient, FfiError> {
+pub(super) fn sendable(actor: &Actor) -> Result<RestClient, FfiError> {
     if !actor.is_signed_in() {
         return Err(FfiError::NotSignedIn);
     }
@@ -165,13 +258,18 @@ fn sendable(actor: &Actor) -> Result<RestClient, FfiError> {
 /// answer is answered at once.
 fn next(actor: &mut Actor) {
     while actor.own.running.is_none() {
-        let Some((write, reply)) = actor.own.queued.pop_front() else {
+        let Some(write) = actor.own.queued.pop_front() else {
             return;
         };
-        match step(actor, write) {
-            Ok(Some((rest, sent))) => start(actor, rest, sent, reply),
-            Ok(None) => answer(actor, reply, Ok(())),
-            Err(e) => answer(actor, reply, Err(e)),
+        match write {
+            OwnWrite::Status { write, reply } => match step(actor, write) {
+                Ok(Some((rest, sent))) => start(actor, rest, sent, reply),
+                Ok(None) => answer(actor, reply, Ok(())),
+                Err(e) => answer(actor, reply, Err(e)),
+            },
+            OwnWrite::Profile { edits, reply } => profile::save(actor, edits, reply),
+            OwnWrite::Avatar { file, reply } => profile::set_avatar(actor, file, reply),
+            OwnWrite::ResetAvatar { reply } => profile::reset_avatar(actor, reply),
         }
     }
 }
@@ -327,11 +425,8 @@ fn expiry(
 /// Sends `sent` in a task of its own; its end comes back as
 /// [`OwnDone::Ended`].
 fn start(actor: &mut Actor, rest: RestClient, sent: Sent, reply: Reply<()>) {
-    actor.own.next += 1;
-    let seq = actor.own.next;
     let (status, text, expires) = (sent.status, sent.text.clone(), sent.expires);
-    actor.own.running = Some(Running { seq, sent, reply });
-    let (tx, epoch) = (actor.done_tx.clone(), actor.epoch);
+    let ticket = begin(actor, Job::Status { sent, reply });
     tokio::spawn(async move {
         let result = match status {
             Some(st) => rest.users_set_status(st, text.as_deref(), expires).await,
@@ -340,18 +435,40 @@ fn start(actor: &mut Actor, rest: RestClient, sent: Sent, reply: Reply<()>) {
                     .await
             }
         };
-        let _ = tx.send(Done::Own(OwnDone::Ended { epoch, seq, result }));
+        ticket.send(Outcome::Status(result));
     });
 }
 
 pub(super) fn done(actor: &mut Actor, done: OwnDone) {
-    let OwnDone::Ended { epoch, seq, result } = done;
+    let OwnDone::Ended {
+        epoch,
+        seq,
+        outcome,
+    } = done;
     if epoch != actor.epoch || actor.own.running.as_ref().map(|r| r.seq) != Some(seq) {
         return;
     }
-    let Some(Running { sent, reply, .. }) = actor.own.running.take() else {
+    let Some(Running { job, .. }) = actor.own.running.take() else {
         return;
     };
+    match (job, outcome) {
+        (Job::Status { sent, reply }, Outcome::Status(result)) => {
+            status_done(actor, sent, result, reply)
+        }
+        (Job::Profile { reply }, Outcome::Profile(result)) => profile::saved(actor, *result, reply),
+        (Job::Avatar { reply }, Outcome::Avatar(result)) => {
+            profile::avatar_done(actor, result, reply)
+        }
+        (job, _) => job.fail(
+            actor,
+            FfiError::internal("an own write ended with another's result"),
+        ),
+    }
+    next(actor);
+}
+
+/// The end of a status write.
+fn status_done(actor: &mut Actor, sent: Sent, result: rocketchat::Result<()>, reply: Reply<()>) {
     match result {
         Ok(()) => {
             apply(&mut actor.ws, &sent);
@@ -374,7 +491,6 @@ pub(super) fn done(actor: &mut Actor, done: OwnDone) {
             answer(actor, reply, Err(e));
         }
     }
-    next(actor);
 }
 
 /// What the server took, applied before the stream confirms it (the
@@ -397,14 +513,11 @@ fn apply(ws: &mut Workspace, sent: &Sent) {
 /// The workspace is about to be replaced: the running and the waiting
 /// writes answer `NotSignedIn`; the running one's end is dropped.
 pub(super) fn workspace_replaced(actor: &mut Actor) {
-    let running = actor.own.running.take();
-    let queued = std::mem::take(&mut actor.own.queued);
-    for reply in running
-        .map(|r| r.reply)
-        .into_iter()
-        .chain(queued.into_iter().map(|(_, r)| r))
-    {
-        answer(actor, reply, Err(FfiError::NotSignedIn));
+    if let Some(running) = actor.own.running.take() {
+        running.job.fail(actor, FfiError::NotSignedIn);
+    }
+    for write in std::mem::take(&mut actor.own.queued) {
+        write.fail(actor, FfiError::NotSignedIn);
     }
 }
 
@@ -480,7 +593,7 @@ impl Account {
 
 impl Account {
     async fn write(&self, write: StatusWrite) -> Result<(), FfiError> {
-        self.ask(|reply| Cmd::Own(OwnCmd::Status { write, reply }))
+        self.ask(|reply| Cmd::Own(OwnCmd::Write(OwnWrite::Status { write, reply })))
             .await
     }
 }
