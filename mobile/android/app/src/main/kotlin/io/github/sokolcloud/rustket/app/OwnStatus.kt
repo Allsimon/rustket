@@ -439,5 +439,5 @@ data class OwnStatusState(
 object StatusSheetRules {
     /** Whether the account screen of [serverId] is on screen in [nav]: the status sheet lives over it and closes with it. */
     fun onScreen(nav: NavState, serverId: String): Boolean =
-        nav.accountScreen == serverId && nav.notices != serverId && nav.addServer == null && !nav.diagnostics
+        nav.accountScreen == serverId && nav.notices != serverId && nav.appSettings != serverId && nav.addServer == null && !nav.diagnostics
 }

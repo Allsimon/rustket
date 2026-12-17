@@ -182,6 +182,15 @@ android {
         }
     }
 
+    bundle {
+        language {
+            // Every language in every install: the app's own language setting (the core's
+            // ui.language) may pick one the device does not use, whose strings Play would
+            // otherwise leave out.
+            enableSplit = false
+        }
+    }
+
     packaging {
         jniLibs {
             // Store .so files uncompressed and page-aligned so they load straight from the APK

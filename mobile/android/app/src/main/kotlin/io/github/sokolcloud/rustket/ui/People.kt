@@ -1,6 +1,5 @@
 package io.github.sokolcloud.rustket.ui
 
-import android.text.format.DateFormat
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -48,7 +47,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -196,8 +194,7 @@ private fun LocalTime(offsetMin: Int) {
             delay(CardRules.untilNextMinute(now))
         }
     }
-    val context = LocalContext.current
-    val time = CardRules.localTime(now, offsetMin, DateFormat.is24HourFormat(context), LocalConfiguration.current.locales[0]) ?: return
+    val time = CardRules.localTime(now, offsetMin, LocalIs24.current, LocalConfiguration.current.locales[0]) ?: return
     Text(tr(text("mobile.card.local_time", "time" to time)), style = MaterialTheme.typography.bodyMedium)
 }
 

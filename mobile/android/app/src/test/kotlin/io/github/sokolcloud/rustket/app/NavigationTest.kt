@@ -251,6 +251,47 @@ class NavigationTest {
     }
 
     @Test
+    fun theAppSettingsShowOverTheAccountScreenAndBackReturnsToIt() {
+        val settings = NavState(selected = "a", accountScreen = "a", appSettings = "a")
+        assertEquals(Screen.AppSettings("a"), decide(AccountPhase.SignedIn, settings))
+        assertEquals(Screen.AppSettings("a"), decide(AccountPhase.Suspended, settings))
+        // Back: the account screen, then the list.
+        val afterSettings = ScreenRules.back(settings, Screen.AppSettings("a"))
+        assertEquals(NavState(selected = "a", accountScreen = "a"), afterSettings)
+        assertEquals(Screen.Account("a"), decide(AccountPhase.SignedIn, afterSettings!!))
+        assertEquals(NavState(selected = "a"), ScreenRules.back(settings, Screen.Account("a")))
+        // The notices go over them; back returns to them.
+        val notices = settings.copy(notices = "a")
+        assertEquals(Screen.Notices("a"), decide(AccountPhase.SignedIn, notices))
+        assertEquals(settings, ScreenRules.back(notices, Screen.Notices("a")))
+        // Only over their own account screen: it gone (or another's) takes them along.
+        assertEquals(NavState(selected = "a"), ScreenRules.normal(settings.copy(accountScreen = null)))
+        assertEquals(NavState(selected = "a", accountScreen = "a"), ScreenRules.normal(settings.copy(appSettings = "b")))
+        assertEquals(Screen.Home("a"), decide(AccountPhase.SignedIn, NavState(selected = "a", appSettings = "a")))
+        // Signed out: the login screen.
+        assertEquals(Screen.Login("a"), decide(AccountPhase.SignedOut(null), settings))
+        // The status sheet belongs to the account screen itself, not to the settings over it.
+        assertTrue(StatusSheetRules.onScreen(NavState(selected = "a", accountScreen = "a"), "a"))
+        assertFalse(StatusSheetRules.onScreen(settings, "a"))
+    }
+
+    @Test
+    fun theAppSettingsSurviveAProcessDeath() {
+        val settings = NavState(selected = "a", accountScreen = "a", appSettings = "a", notices = "a")
+        val saved = SavedNav.of(settings)
+        assertEquals("a", saved.appSettings)
+        // The notices are not saved: the settings show again.
+        val restored = saved.applyTo(NavState())
+        assertEquals(NavState(selected = "a", accountScreen = "a", appSettings = "a"), restored)
+        assertEquals(Screen.AppSettings("a"), decide(AccountPhase.SignedIn, restored))
+        // Only over the restored account screen of the restored workspace.
+        assertEquals(NavState(selected = "a"), SavedNav("a", null, null, appSettings = "a").applyTo(NavState()))
+        assertEquals(NavState(selected = "b"), SavedNav("b", null, "a", appSettings = "a").applyTo(NavState()))
+        // Without them, nothing of them is saved.
+        assertNull(SavedNav.of(NavState(selected = "a", accountScreen = "a")).appSettings)
+    }
+
+    @Test
     fun theSavedNavigationRestoresTheRoomOfItsWorkspaceOnly() {
         val nav = NavState(selected = "a", room = OpenRoom("a", "R1"), diagnostics = true, addServer = AddServerRequest(4, null))
         val saved = SavedNav.of(nav)

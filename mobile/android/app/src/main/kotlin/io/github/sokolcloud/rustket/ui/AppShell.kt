@@ -99,6 +99,8 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
         // The account screen keeps its place while the notices or the diagnostics are in front
         // (and across rotation); opened again, it starts at the top.
         val accountScroll = rememberSaveable(nav.accountScreen, saver = ScrollState.Saver) { ScrollState(0) }
+        // The same of the app's settings (the notices and the diagnostics go over them; a new language remakes the activity).
+        val settingsScroll = rememberSaveable(nav.appSettings, saver = ScrollState.Saver) { ScrollState(0) }
 
         if (screen == Screen.Diagnostics) {
             diagnostics()
@@ -214,6 +216,17 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
                         navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
                         title = switcher,
                     )
+                    screen is Screen.AppSettings -> TopAppBar(
+                        navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
+                        title = {
+                            Text(
+                                str(R.string.settings_title),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.semantics { heading() },
+                            )
+                        },
+                    )
                     screen is Screen.Notices -> TopAppBar(
                         navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
                         title = {
@@ -242,7 +255,7 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
             // The room is covered by a dialog of the app (it is not visible then).
             val warningShown = core.warning.collectAsStateWithLifecycle().value != null
             val covered = timed?.snapshot?.login?.confirmation != null || warningShown || removing != null
-            Body(core, screen, entry, timed, roomState, covered, accountScroll, padding, onRemove = { removing = it })
+            Body(core, screen, entry, timed, roomState, covered, accountScroll, settingsScroll, padding, onRemove = { removing = it })
         }
         val prefs by core.prefs.collectAsStateWithLifecycle()
         val shownPrefs = prefs
@@ -387,6 +400,7 @@ private fun Body(
     roomState: RoomScreenState?,
     covered: Boolean,
     accountScroll: ScrollState,
+    settingsScroll: ScrollState,
     padding: PaddingValues,
     onRemove: (String) -> Unit,
 ) {
@@ -407,13 +421,14 @@ private fun Body(
         is Screen.Search -> screen.serverId
         is Screen.Panel -> screen.serverId
         is Screen.Account -> screen.serverId
+        is Screen.AppSettings -> screen.serverId
         is Screen.Notices -> screen.serverId
         is Screen.Viewer -> screen.media.serverId
         is Screen.Video -> screen.media.serverId
         is Screen.Failed -> screen.serverId
         Screen.Starting, is Screen.StartFailed, is Screen.AddServer, Screen.Diagnostics -> null
     }
-    key(account) { Screens(core, screen, entry, timed, roomState, covered, accountScroll, padding, onRemove) }
+    key(account) { Screens(core, screen, entry, timed, roomState, covered, accountScroll, settingsScroll, padding, onRemove) }
 }
 
 @Composable
@@ -425,6 +440,7 @@ private fun Screens(
     roomState: RoomScreenState?,
     covered: Boolean,
     accountScroll: ScrollState,
+    settingsScroll: ScrollState,
     padding: PaddingValues,
     onRemove: (String) -> Unit,
 ) {
@@ -467,6 +483,7 @@ private fun Screens(
         is Screen.Account -> if (entry != null && timed != null) {
             AccountScreen(core, entry, timed, onRemove = { onRemove(entry.serverId) }, scroll = accountScroll, padding = padding)
         }
+        is Screen.AppSettings -> AppSettingsScreen(core, screen.serverId, settingsScroll, padding)
         is Screen.Notices -> NoticesScreen(padding)
         is Screen.Viewer -> key(screen.media) { ViewerScreen(core, screen, padding) }
         is Screen.Video -> key(screen.media) { VideoScreen(core, screen, padding) }

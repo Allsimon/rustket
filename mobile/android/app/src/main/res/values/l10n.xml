@@ -3,6 +3,9 @@
 <!-- Language: en. -->
 <resources>
     <string name="l10n_language">en</string>
+    <string name="account_opt_clock_12">12-hour</string>
+    <string name="account_opt_clock_24">24-hour</string>
+    <string name="account_pref_clock">Time format</string>
     <string name="account_revert">Discard changes</string>
     <string name="account_title">My account</string>
     <string name="add_server_cancel">Cancel</string>
@@ -146,6 +149,14 @@
     <string name="mobile_admin_not_connected">Not connected to the server: nothing was changed.</string>
     <string name="mobile_app_start_failed">The app could not start: %1$s</string>
     <string name="mobile_app_starting">Starting…</string>
+    <string name="mobile_app_settings_clock_device">As on this device</string>
+    <string name="mobile_app_settings_language_en">English</string>
+    <string name="mobile_app_settings_language_es">Español</string>
+    <string name="mobile_app_settings_language_ru">Русский</string>
+    <string name="mobile_app_settings_language_th">ไทย</string>
+    <string name="mobile_app_settings_language_zh">简体中文</string>
+    <string name="mobile_app_settings_reading">Reading</string>
+    <string name="mobile_app_settings_room_list">Room list</string>
     <string name="mobile_attach_button">Attach files</string>
     <string name="mobile_attach_camera">Camera</string>
     <string name="mobile_attach_files">Files</string>
@@ -822,7 +833,12 @@
     <string name="search_no_results_body">The server matches whole words. Try other words or fewer filters.</string>
     <string name="search_placeholder">Search messages in all rooms</string>
     <string name="search_progress">Searched %1$s of %2$s rooms</string>
+    <string name="settings_about">About</string>
+    <string name="settings_appearance">Appearance</string>
     <string name="settings_group_by_type">Group by type</string>
+    <string name="settings_language">Language</string>
+    <string name="settings_language_system">System</string>
+    <string name="settings_mode">Mode</string>
     <string name="settings_names">Show users as</string>
     <string name="settings_names_real">Full names</string>
     <string name="settings_names_server">Workspace default</string>
@@ -830,6 +846,10 @@
     <string name="settings_sort_alpha">A–Z</string>
     <string name="settings_sort_newest">Newest activity</string>
     <string name="settings_sort_oldest">Oldest activity</string>
+    <string name="settings_theme_dark">Dark</string>
+    <string name="settings_theme_light">Light</string>
+    <string name="settings_theme_system">System</string>
+    <string name="settings_title">Settings</string>
     <string name="settings_unread_on_top">Unread conversations in a separate group</string>
     <string name="sidebar_channels">Channels</string>
     <string name="sidebar_conversations">Conversations</string>

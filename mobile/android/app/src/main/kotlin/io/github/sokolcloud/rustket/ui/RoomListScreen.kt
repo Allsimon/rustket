@@ -1,6 +1,5 @@
 package io.github.sokolcloud.rustket.ui
 
-import android.text.format.DateFormat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -44,7 +43,6 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -224,12 +222,11 @@ private fun SearchRooms(core: AppCore, entry: AccountEntry, content: ListContent
 @Composable
 private fun rememberRoomTime(): Pair<RoomTime, Long> {
     val config = LocalConfiguration.current
-    val context = LocalContext.current
     // Wall-clock "now" for the times; ticks so that "today" turns into "Yesterday" at midnight.
     val now = rememberNow(System::currentTimeMillis, enabled = true, periodMs = 60_000)
-    // The 12/24-hour setting and the time zone are no configuration change: read again on each
-    // tick, so a change shows within a minute.
-    val is24 = remember(now) { DateFormat.is24HourFormat(context) }
+    // The app's clock (it follows the device's switch as it changes); the time zone is no
+    // configuration change: read again on each tick, so a change shows within a minute.
+    val is24 = LocalIs24.current
     val zone = remember(now) { ZoneId.systemDefault() }
     val roomTime = remember(config, is24, zone) {
         val locale = ConfigurationCompat.getLocales(config)[0] ?: java.util.Locale.getDefault()

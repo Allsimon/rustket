@@ -3,6 +3,9 @@
 <!-- Language: ru. -->
 <resources>
     <string name="l10n_language">ru</string>
+    <string name="account_opt_clock_12">12-часовой</string>
+    <string name="account_opt_clock_24">24-часовой</string>
+    <string name="account_pref_clock">Формат времени</string>
     <string name="account_revert">Отменить изменения</string>
     <string name="account_title">Мой аккаунт</string>
     <string name="add_server_cancel">Отмена</string>
@@ -146,6 +149,14 @@
     <string name="mobile_admin_not_connected">Нет соединения с сервером: ничего не изменено.</string>
     <string name="mobile_app_start_failed">Не удалось запустить приложение: %1$s</string>
     <string name="mobile_app_starting">Запуск…</string>
+    <string name="mobile_app_settings_clock_device">Как на этом устройстве</string>
+    <string name="mobile_app_settings_language_en">English</string>
+    <string name="mobile_app_settings_language_es">Español</string>
+    <string name="mobile_app_settings_language_ru">Русский</string>
+    <string name="mobile_app_settings_language_th">ไทย</string>
+    <string name="mobile_app_settings_language_zh">简体中文</string>
+    <string name="mobile_app_settings_reading">Чтение</string>
+    <string name="mobile_app_settings_room_list">Список комнат</string>
     <string name="mobile_attach_button">Прикрепить файлы</string>
     <string name="mobile_attach_camera">Камера</string>
     <string name="mobile_attach_files">Файлы</string>
@@ -862,7 +873,12 @@
     <string name="search_no_results_body">Сервер ищет целые слова. Попробуйте другие слова или меньше фильтров.</string>
     <string name="search_placeholder">Поиск сообщений во всех комнатах</string>
     <string name="search_progress">Проверено комнат: %1$s из %2$s</string>
+    <string name="settings_about">О программе</string>
+    <string name="settings_appearance">Внешний вид</string>
     <string name="settings_group_by_type">Группировать по типу</string>
+    <string name="settings_language">Язык</string>
+    <string name="settings_language_system">Системный</string>
+    <string name="settings_mode">Режим</string>
     <string name="settings_names">Показывать пользователей</string>
     <string name="settings_names_real">По именам</string>
     <string name="settings_names_server">Как на сервере</string>
@@ -870,6 +886,10 @@
     <string name="settings_sort_alpha">По алфавиту</string>
     <string name="settings_sort_newest">Сначала новые</string>
     <string name="settings_sort_oldest">Сначала старые</string>
+    <string name="settings_theme_dark">Тёмный</string>
+    <string name="settings_theme_light">Светлый</string>
+    <string name="settings_theme_system">Системный</string>
+    <string name="settings_title">Настройки</string>
     <string name="settings_unread_on_top">Непрочитанные беседы отдельной группой</string>
     <string name="sidebar_channels">Каналы</string>
     <string name="sidebar_conversations">Беседы</string>

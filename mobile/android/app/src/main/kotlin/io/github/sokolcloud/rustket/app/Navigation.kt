@@ -105,6 +105,11 @@ data class NavState(
      */
     val notices: String? = null,
     /**
+     * The app's settings, over the account screen of this server (only while that is open:
+     * [ScreenRules.normal]); the notices go over it. Saved: after a process death it shows again.
+     */
+    val appSettings: String? = null,
+    /**
      * A picture or video on its own screen, over the room or thread it was opened from (only
      * while that is on screen: [ScreenRules.normal]). Not saved: after a process death the room
      * (or thread) shows.
@@ -177,6 +182,8 @@ data class SavedNav(
     val searchAllText: String? = null,
     /** The user's edits in the settings form over [room] ([PanelKind.EDIT] on top of [panels]): the form's own field texts only. */
     val settings: SettingsEdits? = null,
+    /** The app's settings over [accountScreen] ([NavState.appSettings]). */
+    val appSettings: String? = null,
 ) {
     companion object {
         /**
@@ -228,6 +235,7 @@ data class SavedNav(
                 searchAllText?.takeIf { nav.searchAll != null },
                 // Only for the form on top of the room's screens, and only what differs.
                 settings?.takeIf { panels?.top == PanelKind.EDIT && !it.isEmpty },
+                appSettings = nav.appSettings?.takeIf { it == nav.accountScreen },
             )
         }
     }
@@ -243,6 +251,7 @@ data class SavedNav(
                 selected = selected,
                 room = room,
                 accountScreen = accountScreen?.takeIf { it == selected },
+                appSettings = appSettings?.takeIf { it == selected && it == accountScreen },
                 thread = thread,
                 threadList = threadList,
                 create = create?.takeIf { it.serverId == selected && it.kind != NewKind.DIRECT },
@@ -319,7 +328,10 @@ sealed interface Screen {
     /** Who is signed in where, sign-out, removing the workspace (signed in or suspended). */
     data class Account(val serverId: String) : Screen
 
-    /** The app's third-party notices, over the account screen. */
+    /** The app's settings (shared by every account), over the account screen. */
+    data class AppSettings(val serverId: String) : Screen
+
+    /** The app's third-party notices, over the account screen or the app's settings over it. */
     data class Notices(val serverId: String) : Screen
 
     /** A picture full screen, over its room or thread. */
@@ -336,7 +348,7 @@ sealed interface Screen {
 object ScreenRules {
     /**
      * [nav] with a thread and a thread list only over their own room (a room left or changed
-     * takes them along), the notices only over their account screen.
+     * takes them along), the notices and the app's settings only over their account screen.
      */
     fun normal(nav: NavState): NavState {
         var n = if (nav.thread == null || nav.thread.room == nav.room) nav else nav.copy(thread = null)
@@ -345,6 +357,7 @@ object ScreenRules {
         if (n.panels != null && (n.panels.room != n.room || n.panels.kinds.isEmpty())) n = n.copy(panels = null)
         if (n.media != null && !mediaOver(n, n.media)) n = n.copy(media = null)
         n = normalBelow(n)
+        if (n.appSettings != null && n.appSettings != n.accountScreen) n = n.copy(appSettings = null)
         return if (n.notices == null || n.notices == n.accountScreen) n else n.copy(notices = null)
     }
 
@@ -638,7 +651,11 @@ object ScreenRules {
             AccountPhase.WaitingForSecrets -> Screen.WaitingForSecrets(id)
             is AccountPhase.SignedOut -> Screen.Login(id)
             AccountPhase.SignedIn, AccountPhase.Suspended -> when {
-                nav.accountScreen == id -> if (nav.notices == id) Screen.Notices(id) else Screen.Account(id)
+                nav.accountScreen == id -> when (id) {
+                    nav.notices -> Screen.Notices(id)
+                    nav.appSettings -> Screen.AppSettings(id)
+                    else -> Screen.Account(id)
+                }
                 nav.room?.serverId == id && nav.media != null && mediaOver(nav, nav.media) -> when (nav.media.kind) {
                     MediaKind.PICTURE -> Screen.Viewer(nav.media)
                     MediaKind.VIDEO -> Screen.Video(nav.media)
@@ -686,7 +703,10 @@ object ScreenRules {
         // Back to the thread list or the search it was opened from, or to the room, as it was.
         is Screen.Thread -> nav.copy(thread = null)
         is Screen.ThreadList -> nav.copy(threadList = null, thread = null)
-        is Screen.Account -> nav.copy(accountScreen = null, notices = null)
+        is Screen.Account -> nav.copy(accountScreen = null, notices = null, appSettings = null)
+        // Back to the account screen.
+        is Screen.AppSettings -> nav.copy(appSettings = null, notices = null)
+        // Back to the app's settings when they are under the notices, else to the account screen.
         is Screen.Notices -> nav.copy(notices = null)
         is Screen.Viewer, is Screen.Video -> nav.copy(media = null)
         // The account's own screens and the start: back leaves the app, as from a home screen.

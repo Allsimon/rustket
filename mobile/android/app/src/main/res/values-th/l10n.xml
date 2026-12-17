@@ -3,6 +3,9 @@
 <!-- Language: th. -->
 <resources>
     <string name="l10n_language">th</string>
+    <string name="account_opt_clock_12">12 ชั่วโมง</string>
+    <string name="account_opt_clock_24">24 ชั่วโมง</string>
+    <string name="account_pref_clock">รูปแบบเวลา</string>
     <string name="account_revert">ละทิ้งการเปลี่ยนแปลง</string>
     <string name="account_title">บัญชีของฉัน</string>
     <string name="add_server_cancel">ยกเลิก</string>
@@ -146,6 +149,14 @@
     <string name="mobile_admin_not_connected">ไม่ได้เชื่อมต่อกับเซิร์ฟเวอร์ ไม่มีการเปลี่ยนแปลงใด ๆ</string>
     <string name="mobile_app_start_failed">ไม่สามารถเริ่มแอปได้: %1$s</string>
     <string name="mobile_app_starting">กำลังเริ่มต้น…</string>
+    <string name="mobile_app_settings_clock_device">ตามอุปกรณ์นี้</string>
+    <string name="mobile_app_settings_language_en">English</string>
+    <string name="mobile_app_settings_language_es">Español</string>
+    <string name="mobile_app_settings_language_ru">Русский</string>
+    <string name="mobile_app_settings_language_th">ไทย</string>
+    <string name="mobile_app_settings_language_zh">简体中文</string>
+    <string name="mobile_app_settings_reading">การอ่าน</string>
+    <string name="mobile_app_settings_room_list">รายการห้อง</string>
     <string name="mobile_attach_button">แนบไฟล์</string>
     <string name="mobile_attach_camera">กล้อง</string>
     <string name="mobile_attach_files">ไฟล์</string>
@@ -802,7 +813,12 @@
     <string name="search_no_results_body">เซิร์ฟเวอร์ค้นหาทั้งคำ ลองใช้คำอื่นหรือลดตัวกรอง</string>
     <string name="search_placeholder">ค้นหาข้อความในทุกห้อง</string>
     <string name="search_progress">ค้นหาแล้ว %1$s จาก %2$s ห้อง</string>
+    <string name="settings_about">เกี่ยวกับ</string>
+    <string name="settings_appearance">รูปลักษณ์</string>
     <string name="settings_group_by_type">จัดกลุ่มตามประเภท</string>
+    <string name="settings_language">ภาษา</string>
+    <string name="settings_language_system">ตามระบบ</string>
+    <string name="settings_mode">โหมด</string>
     <string name="settings_names">แสดงผู้ใช้เป็น</string>
     <string name="settings_names_real">ชื่อเต็ม</string>
     <string name="settings_names_server">ตามค่าเริ่มต้นของเวิร์กสเปซ</string>
@@ -810,6 +826,10 @@
     <string name="settings_sort_alpha">ก–ฮ</string>
     <string name="settings_sort_newest">กิจกรรมล่าสุด</string>
     <string name="settings_sort_oldest">กิจกรรมเก่าสุด</string>
+    <string name="settings_theme_dark">มืด</string>
+    <string name="settings_theme_light">สว่าง</string>
+    <string name="settings_theme_system">ตามระบบ</string>
+    <string name="settings_title">การตั้งค่า</string>
     <string name="settings_unread_on_top">แยกบทสนทนาที่ยังไม่ได้อ่านเป็นกลุ่ม</string>
     <string name="sidebar_channels">ช่อง</string>
     <string name="sidebar_conversations">บทสนทนา</string>

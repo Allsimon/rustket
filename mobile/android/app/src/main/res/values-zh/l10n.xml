@@ -3,6 +3,9 @@
 <!-- Language: zh. -->
 <resources>
     <string name="l10n_language">zh</string>
+    <string name="account_opt_clock_12">12 小时制</string>
+    <string name="account_opt_clock_24">24 小时制</string>
+    <string name="account_pref_clock">时间格式</string>
     <string name="account_revert">放弃更改</string>
     <string name="account_title">我的账户</string>
     <string name="add_server_cancel">取消</string>
@@ -146,6 +149,14 @@
     <string name="mobile_admin_not_connected">未连接到服务器：未做任何更改。</string>
     <string name="mobile_app_start_failed">应用无法启动：%1$s</string>
     <string name="mobile_app_starting">正在启动…</string>
+    <string name="mobile_app_settings_clock_device">跟随此设备</string>
+    <string name="mobile_app_settings_language_en">English</string>
+    <string name="mobile_app_settings_language_es">Español</string>
+    <string name="mobile_app_settings_language_ru">Русский</string>
+    <string name="mobile_app_settings_language_th">ไทย</string>
+    <string name="mobile_app_settings_language_zh">简体中文</string>
+    <string name="mobile_app_settings_reading">阅读</string>
+    <string name="mobile_app_settings_room_list">聊天室列表</string>
     <string name="mobile_attach_button">添加附件</string>
     <string name="mobile_attach_camera">相机</string>
     <string name="mobile_attach_files">文件</string>
@@ -802,7 +813,12 @@
     <string name="search_no_results_body">服务器按完整词匹配。请尝试其他词或减少筛选条件。</string>
     <string name="search_placeholder">在所有聊天室中搜索消息</string>
     <string name="search_progress">已搜索 %1$s/%2$s 个聊天室</string>
+    <string name="settings_about">关于</string>
+    <string name="settings_appearance">外观</string>
     <string name="settings_group_by_type">按类型分组</string>
+    <string name="settings_language">语言</string>
+    <string name="settings_language_system">跟随系统</string>
+    <string name="settings_mode">模式</string>
     <string name="settings_names">用户显示方式</string>
     <string name="settings_names_real">全名</string>
     <string name="settings_names_server">工作区默认</string>
@@ -810,6 +826,10 @@
     <string name="settings_sort_alpha">A–Z</string>
     <string name="settings_sort_newest">最近活动优先</string>
     <string name="settings_sort_oldest">最早活动优先</string>
+    <string name="settings_theme_dark">深色</string>
+    <string name="settings_theme_light">浅色</string>
+    <string name="settings_theme_system">跟随系统</string>
+    <string name="settings_title">设置</string>
     <string name="settings_unread_on_top">未读会话单独分组</string>
     <string name="sidebar_channels">频道</string>
     <string name="sidebar_conversations">会话</string>

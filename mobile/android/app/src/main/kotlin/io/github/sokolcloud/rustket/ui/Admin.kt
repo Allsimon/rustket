@@ -67,6 +67,7 @@ import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.CardLine
 import io.github.sokolcloud.rustket.app.Chosen
 import io.github.sokolcloud.rustket.app.ClipboardRules
+import io.github.sokolcloud.rustket.app.ClockRules
 import io.github.sokolcloud.rustket.app.InviteReport
 import io.github.sokolcloud.rustket.app.InviteRules
 import io.github.sokolcloud.rustket.app.InviteLinkRules
@@ -80,7 +81,6 @@ import io.github.sokolcloud.rustket.ffi.MemberAction
 import io.github.sokolcloud.rustket.ffi.RoomActions
 import io.github.sokolcloud.rustket.ffi.RoomKind
 import io.github.sokolcloud.rustket.ffi.UserCard
-import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.launch
 
@@ -330,7 +330,8 @@ private fun LinkBody(core: AppCore, link: ShownLink, copied: Boolean, onCopied: 
     val locale = LocalConfiguration.current.locales[0]
     // Not selectable: the link leaves the sheet only through Copy (marked sensitive) and Share.
     Text(link.url, style = MaterialTheme.typography.bodyLarge)
-    val format = remember(locale) { DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, locale) }
+    val is24 = LocalIs24.current
+    val format = remember(locale, is24) { android.icu.text.DateFormat.getInstanceForSkeleton("yMMMd" + ClockRules.hours(is24), locale) }
     Text(
         tr(InviteLinkRules.caption(link) { ms -> format.format(Date(ms)) }),
         style = MaterialTheme.typography.bodyMedium,

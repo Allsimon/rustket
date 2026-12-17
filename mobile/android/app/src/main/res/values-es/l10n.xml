@@ -3,6 +3,9 @@
 <!-- Language: es. -->
 <resources>
     <string name="l10n_language">es</string>
+    <string name="account_opt_clock_12">12 horas</string>
+    <string name="account_opt_clock_24">24 horas</string>
+    <string name="account_pref_clock">Formato de hora</string>
     <string name="account_revert">Descartar cambios</string>
     <string name="account_title">Mi cuenta</string>
     <string name="add_server_cancel">Cancelar</string>
@@ -146,6 +149,14 @@
     <string name="mobile_admin_not_connected">Sin conexión con el servidor: no se cambió nada.</string>
     <string name="mobile_app_start_failed">No se pudo iniciar la aplicación: %1$s</string>
     <string name="mobile_app_starting">Iniciando…</string>
+    <string name="mobile_app_settings_clock_device">Como en este dispositivo</string>
+    <string name="mobile_app_settings_language_en">English</string>
+    <string name="mobile_app_settings_language_es">Español</string>
+    <string name="mobile_app_settings_language_ru">Русский</string>
+    <string name="mobile_app_settings_language_th">ไทย</string>
+    <string name="mobile_app_settings_language_zh">简体中文</string>
+    <string name="mobile_app_settings_reading">Lectura</string>
+    <string name="mobile_app_settings_room_list">Lista de salas</string>
     <string name="mobile_attach_button">Adjuntar archivos</string>
     <string name="mobile_attach_camera">Cámara</string>
     <string name="mobile_attach_files">Archivos</string>
@@ -842,7 +853,12 @@
     <string name="search_no_results_body">El servidor busca palabras completas. Prueba otras palabras o menos filtros.</string>
     <string name="search_placeholder">Buscar mensajes en todas las salas</string>
     <string name="search_progress">Buscado en %1$s de %2$s salas</string>
+    <string name="settings_about">Acerca de</string>
+    <string name="settings_appearance">Apariencia</string>
     <string name="settings_group_by_type">Agrupar por tipo</string>
+    <string name="settings_language">Idioma</string>
+    <string name="settings_language_system">Sistema</string>
+    <string name="settings_mode">Modo</string>
     <string name="settings_names">Mostrar usuarios como</string>
     <string name="settings_names_real">Nombres completos</string>
     <string name="settings_names_server">Predeterminado del espacio de trabajo</string>
@@ -850,6 +866,10 @@
     <string name="settings_sort_alpha">A–Z</string>
     <string name="settings_sort_newest">Actividad más reciente</string>
     <string name="settings_sort_oldest">Actividad más antigua</string>
+    <string name="settings_theme_dark">Oscuro</string>
+    <string name="settings_theme_light">Claro</string>
+    <string name="settings_theme_system">Sistema</string>
+    <string name="settings_title">Configuración</string>
     <string name="settings_unread_on_top">Conversaciones no leídas en un grupo aparte</string>
     <string name="sidebar_channels">Canales</string>
     <string name="sidebar_conversations">Conversaciones</string>

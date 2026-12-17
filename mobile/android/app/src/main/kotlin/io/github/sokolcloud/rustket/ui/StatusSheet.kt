@@ -1,6 +1,5 @@
 package io.github.sokolcloud.rustket.ui
 
-import android.text.format.DateFormat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -51,7 +50,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.disabled
@@ -359,9 +357,8 @@ private fun DateTimePicker(clock: () -> Long, onPicked: (Long?) -> Unit, onDismi
             DatePicker(state = dates, title = { Text(str(R.string.mobile_status_pick_time), modifier = Modifier.padding(16.dp)) })
         }
     } else {
-        val context = LocalContext.current
         val start = remember { LocalTime.now(zone).plusHours(1).withMinute(0) }
-        val time = rememberTimePickerState(start.hour, start.minute, is24Hour = DateFormat.is24HourFormat(context))
+        val time = rememberTimePickerState(start.hour, start.minute, is24Hour = LocalIs24.current)
         AlertDialog(
             onDismissRequest = onDismiss,
             title = { Text(str(R.string.mobile_status_pick_time)) },

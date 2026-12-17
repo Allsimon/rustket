@@ -6,6 +6,9 @@ import io.github.sokolcloud.rustket.ffi.AccountInfo
 import io.github.sokolcloud.rustket.ffi.AccountNotice
 import io.github.sokolcloud.rustket.ffi.AccountPhase
 import io.github.sokolcloud.rustket.ffi.AccountSnapshot
+import io.github.sokolcloud.rustket.ffi.AppLanguage
+import io.github.sokolcloud.rustket.ffi.AppSettings
+import io.github.sokolcloud.rustket.ffi.ClockMode
 import io.github.sokolcloud.rustket.ffi.Connection
 import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.LocalizedText
@@ -17,6 +20,7 @@ import io.github.sokolcloud.rustket.ffi.Rustket
 import io.github.sokolcloud.rustket.ffi.SearchHit
 import io.github.sokolcloud.rustket.ffi.ServerCandidate
 import io.github.sokolcloud.rustket.ffi.SyncStatus
+import io.github.sokolcloud.rustket.ffi.ThemeMode
 import io.github.sokolcloud.rustket.ffi.TransferListener
 import io.github.sokolcloud.rustket.ffi.UserRef
 import java.util.concurrent.atomic.AtomicInteger
@@ -354,6 +358,20 @@ class AppCore(
         },
         log = log,
     )
+
+    /**
+     * The app's theme, language and clock, read synchronously here (before `start` answers: the
+     * first frame has them) and written through the core once it has started.
+     */
+    private val appSettingsModel = AppSettingsModel(
+        initial = rustket.appSettings(),
+        scope = scope,
+        started = { lifecycle.state.first { it == StartState.Started } },
+        write = rustket::setAppSettings,
+    )
+
+    /** The app's settings as shown: a change of the user shows here at once ([setAppSettings]). */
+    val appSettings: StateFlow<AppSettings> = appSettingsModel.settings
 
     val accounts: StateFlow<List<AccountEntry>> = accountsFlow.asStateFlow()
     val nav: StateFlow<NavState> = navFlow.asStateFlow()
@@ -1690,11 +1708,26 @@ class AppCore(
 
     fun openAccountScreen(serverId: String) {
         dropRoomRequest()
-        updateNav { it.copy(selected = serverId, accountScreen = serverId, notices = null) }
+        updateNav { it.copy(selected = serverId, accountScreen = serverId, notices = null, appSettings = null) }
     }
 
-    /** The third-party notices, over the account screen of [serverId] (open: [openAccountScreen]). */
+    /** The third-party notices, over the account screen of [serverId] (open: [openAccountScreen]) or the settings over it. */
     fun openNotices(serverId: String) = updateNav { it.copy(notices = serverId) }
+
+    /** The app's settings, over the account screen of [serverId] (open: [openAccountScreen]). */
+    fun openAppSettings(serverId: String) = updateNav { it.copy(appSettings = serverId, notices = null) }
+
+    /** Shows the app's theme mode at once and saves it (`set_app_settings`). */
+    fun setThemeMode(mode: ThemeMode) = appSettingsModel.setTheme(mode)
+
+    /** Shows the app's language and saves it; the activity is made again in it. */
+    fun setLanguage(language: AppLanguage) = appSettingsModel.setLanguage(language)
+
+    /** Shows the app's clock at once and saves it. */
+    fun setClock(mode: ClockMode) = appSettingsModel.setClock(mode)
+
+    /** Shows and saves the app's settings as a whole ([appSettings]). */
+    fun setAppSettings(settings: AppSettings) = appSettingsModel.update { settings }
 
     /**
      * Folds or unfolds a section of the list on screen: a search's list only for that search (a
@@ -2078,6 +2111,7 @@ class AppCore(
                 room = it.room?.takeIf { r -> r.serverId != entry.serverId },
                 below = it.below.filter { l -> l.room.serverId != entry.serverId },
                 notices = it.notices?.takeIf { id -> id != entry.serverId },
+                appSettings = it.appSettings?.takeIf { id -> id != entry.serverId },
                 opening = it.opening?.takeIf { o -> o.serverId != entry.serverId },
                 directory = it.directory?.takeIf { id -> id != entry.serverId },
                 searchAll = it.searchAll?.takeIf { id -> id != entry.serverId },

@@ -1,12 +1,17 @@
 package io.github.sokolcloud.rustket
 
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.Bundle
+import android.os.LocaleList
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,12 +22,15 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.core.graphics.drawable.toDrawable
 import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -33,6 +41,7 @@ import io.github.sokolcloud.rustket.app.BuildLine
 import io.github.sokolcloud.rustket.app.Chosen
 import io.github.sokolcloud.rustket.app.DraftRules
 import io.github.sokolcloud.rustket.app.FormFields
+import io.github.sokolcloud.rustket.app.LanguageRules
 import io.github.sokolcloud.rustket.app.LinkGate
 import io.github.sokolcloud.rustket.app.NewKind
 import io.github.sokolcloud.rustket.app.OpenNew
@@ -47,21 +56,60 @@ import io.github.sokolcloud.rustket.app.QuoteDraft
 import io.github.sokolcloud.rustket.app.SavedEdit
 import io.github.sokolcloud.rustket.app.SavedNav
 import io.github.sokolcloud.rustket.app.SettingsEdits
+import io.github.sokolcloud.rustket.app.ThemeRules
 import io.github.sokolcloud.rustket.app.ThreadQuery
 import io.github.sokolcloud.rustket.app.text
+import io.github.sokolcloud.rustket.ffi.AppLanguage
 import io.github.sokolcloud.rustket.ffi.ConnectionState
 import io.github.sokolcloud.rustket.ffi.ThreadFilter
 import io.github.sokolcloud.rustket.ui.AppShell
 import io.github.sokolcloud.rustket.ui.LocalPictures
+import io.github.sokolcloud.rustket.ui.ProvideClock
 import io.github.sokolcloud.rustket.ui.RustketTheme
+import io.github.sokolcloud.rustket.ui.rustketColors
+import java.util.Locale
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val app get() = application as RustketApp
     private val core get() = app.core
 
+    /** The language this activity's resources were made in ([attachBaseContext]). */
+    private var madeIn: AppLanguage = AppLanguage.SYSTEM
+    private var remaking = false
+
+    /**
+     * The app's language over the system's: the activity's resources (its strings, plurals, the
+     * text resolver's, `LocalConfiguration`'s locale for the date formats) are made in it. Read
+     * from the settings the core gave at application start; nothing is put over "System".
+     */
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(newBase)
+        madeIn = (newBase.applicationContext as? RustketApp)?.appSettingsOrNull()?.language ?: AppLanguage.SYSTEM
+        LanguageRules.tag(madeIn)?.let { tag ->
+            // Only the locale: everything else keeps following the system (orientation, night mode, font scale).
+            applyOverrideConfiguration(Configuration().apply { setLocales(LocaleList(Locale.forLanguageTag(tag))) })
+        }
+    }
+
+    private fun systemIsDark(): Boolean =
+        resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+
+    /**
+     * The system bars' icons and the window's background for the app's light or dark look: dark
+     * icons on a light app, light ones on a dark app, whatever the system's mode.
+     */
+    private fun applyLook(dark: Boolean) {
+        enableEdgeToEdge(
+            statusBarStyle = if (dark) SystemBarStyle.dark(TRANSPARENT) else SystemBarStyle.light(TRANSPARENT, TRANSPARENT),
+            navigationBarStyle = if (dark) SystemBarStyle.dark(DARK_SCRIM) else SystemBarStyle.light(LIGHT_SCRIM, DARK_SCRIM),
+        )
+        // What shows before the first frame and behind a recreation: the scheme's background.
+        window.setBackgroundDrawable(rustketColors(this, dark).background.toArgb().toDrawable())
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
-        enableEdgeToEdge()
+        applyLook(ThemeRules.dark(core.appSettings.value.theme, systemIsDark()))
         super.onCreate(savedInstanceState)
         // After the process was killed in the background: back to the screen the user left.
         savedInstanceState?.let { state ->
@@ -80,6 +128,17 @@ class MainActivity : ComponentActivity() {
         }
         takeLink(intent, restored = savedInstanceState != null)
         lifecycleScope.launch {
+            // Another language: the activity is made again in it (the navigation is the core's).
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                core.appSettings.collect { settings ->
+                    if (settings.language != madeIn && !remaking) {
+                        remaking = true
+                        recreate()
+                    }
+                }
+            }
+        }
+        lifecycleScope.launch {
             // Resumed, not only started: a launch while the app is on its way to the background
             // is blocked by Android and would use the URL up; it waits for the return instead.
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -91,16 +150,21 @@ class MainActivity : ComponentActivity() {
             }
         }
         setContent {
-            RustketTheme {
-                CompositionLocalProvider(LocalPictures provides app.pictures) {
-                    AppShell(core) {
-                    val model: DiagnosticsViewModel = viewModel()
-                    val state by model.state.collectAsStateWithLifecycle()
-                        DiagnosticsScreen(
-                            buildLine = BuildLine.text(BuildConfig.VERSION_NAME, BuildConfig.GIT_REVISION),
-                            state = state,
-                            onPing = model::ping,
-                        )
+            val settings by core.appSettings.collectAsStateWithLifecycle()
+            val dark = ThemeRules.dark(settings.theme, isSystemInDarkTheme())
+            LaunchedEffect(dark) { applyLook(dark) }
+            RustketTheme(darkTheme = dark) {
+                ProvideClock(settings.clock) {
+                    CompositionLocalProvider(LocalPictures provides app.pictures) {
+                        AppShell(core) {
+                            val model: DiagnosticsViewModel = viewModel()
+                            val state by model.state.collectAsStateWithLifecycle()
+                            DiagnosticsScreen(
+                                buildLine = BuildLine.text(BuildConfig.VERSION_NAME, BuildConfig.GIT_REVISION),
+                                state = state,
+                                onPing = model::ping,
+                            )
+                        }
                     }
                 }
             }
@@ -115,6 +179,7 @@ class MainActivity : ComponentActivity() {
         outState.putString(KEY_ROOM_SERVER, nav.room?.serverId)
         outState.putString(KEY_ROOM, nav.room?.rid)
         outState.putString(KEY_ACCOUNT, nav.accountScreen)
+        outState.putString(KEY_APP_SETTINGS, nav.appSettings)
         // The rooms under it (opened from inside one another), the oldest first: their ids.
         if (nav.room != null && nav.below.isNotEmpty()) outState.putStringArray(KEY_BELOW, nav.below.map { it.rid }.toTypedArray())
         // What was over each of them: the screens of its details by kind, its search and its text.
@@ -254,6 +319,7 @@ class MainActivity : ComponentActivity() {
             searchAll = state.getString(KEY_SEARCH_ALL),
             searchAllText = state.getString(KEY_SEARCH_ALL_TEXT),
             settings = readSettings(state),
+            appSettings = state.getString(KEY_APP_SETTINGS),
         )
     }
 
@@ -407,6 +473,12 @@ private const val KEY_SELECTED = "nav.selected"
 private const val KEY_ROOM_SERVER = "nav.room.server"
 private const val KEY_ROOM = "nav.room.rid"
 private const val KEY_ACCOUNT = "nav.account"
+private const val KEY_APP_SETTINGS = "nav.app_settings"
+
+// The system bars: transparent, with enableEdgeToEdge's own scrims behind a three-button bar.
+private const val TRANSPARENT = android.graphics.Color.TRANSPARENT
+private val LIGHT_SCRIM = android.graphics.Color.argb(0xe6, 0xFF, 0xFF, 0xFF)
+private val DARK_SCRIM = android.graphics.Color.argb(0x80, 0x1b, 0x1b, 0x1b)
 private const val KEY_BELOW = "nav.below"
 private const val KEY_SEARCH_FRONT = "nav.search.front"
 private const val KEY_SEARCH_TEXT = "nav.search.text"

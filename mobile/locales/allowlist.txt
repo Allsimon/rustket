@@ -479,3 +479,18 @@ quiet.keep_status
 later.preset_custom
 later.custom_past
 later.custom_set
+
+# The app's settings screen (theme, language, clock; the desktop's Settings and its account
+# preferences' time format, which say the same).
+settings.title
+settings.appearance
+settings.mode
+settings.theme_system
+settings.theme_light
+settings.theme_dark
+settings.language
+settings.language_system
+settings.about
+account.pref_clock
+account.opt_clock_12
+account.opt_clock_24

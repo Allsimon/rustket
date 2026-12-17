@@ -306,7 +306,14 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   read again after an answer and on a state change, `can_send` false, the cut text cleared but
   not edited, a text set closing the sheet with the expiry kept, "Keep this status", a preset's
   offset and a past time refused before any call, a call going on when the sheet closes and
-  its failure said, a recent text, the own avatar dropped by its `AvatarChanged`).
+  its failure said, a recent text, the own avatar dropped by its `AvatarChanged`),
+  `AppSettingsTest` (the theme mode against a dark and a light system, each language's tag and
+  none for "System", the device's clock followed and the others ignoring it; the model: a change
+  shown at once and written once, in order, nothing written for a change to what is shown, a
+  change before the core's start written once it has, a burst during a write writing the last),
+  `AppSettingsCoreTest` (`AppCore` over a real `Rustket`: the settings read before the start, a
+  change made before it in the core once it has and in the next process's first value, a change
+  after it).
 - `LiveFlowTest` walks the app's path through `AccountFlows` and `RoomFlows` against the dev
   server: alice signs in, a private room made over REST appears, a message is sent and one from
   bob arrives, older pages, read, `use {}`/`detach()`, `onClosed`, suspend and resume, sign-out,
@@ -326,7 +333,10 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   self-signed server on 127.0.0.1 run by the test (`assets/tls-test-server.p12`, which the
   platform verifier must reject: this proves the JNI path works offline; `TlsHandshakeLoopTest`
   repeats it many times and from several threads with the app's debug-level log sink), and
-  `serverInfo` against a live server only when one is given:
+  `serverInfo` against a live server only when one is given, and with the dev server
+  (`AppSettingsLiveTest`: alice signed in if she is not, the settings screen switched to Dark and
+  to Russian, the activity made again in Russian and dark, the room list's top bar in Russian,
+  everything put back):
 
   ```sh
   ./gradlew connectedDebugAndroidTest
@@ -1184,16 +1194,36 @@ held on the device matched (the list then appears only with that answer).
   draft mark) when typing pauses (half a second), when the room is hidden or left and at once when
   the field empties, and fills an empty field when the room opens. The account screen shows the
   user (the own avatar with its presence dot, name, `@username`, the status and its text,
-  "Clears …"; the room list's top bar shows the same avatar) and "Set a status", which opens the
+  "Clears …"; the room list's top bar shows the same avatar), "Settings" (below) and "Set a status", which opens the
   status sheet (`ui/StatusSheet`, `app/OwnStatus`: `StatusRules`, `OwnStatusModel`; docs/mobile.md,
   "Own status"): the presences and custom statuses the facade offers, the text with the recent
   ones, "Clear after" where the server clears statuses, "Keep this status" while there is an
   expiry; one write at a time, each a tap of the user, never repeated by the app, and an answer
   not known kept on screen as "may have been set" (the sheet stays open after a status pick and
   closes after a text was set; it lives in memory only, a process death brings it back closed);
-  then the server's version (`AccountInfo.server_version`) and the rule for marking rooms read
-  (`mark_read_on_open`, shared by every account and the desktop) and a link to the privacy policy
-  (opened through the safe path). The accent is the brand blue, a shade darker so that it reads as text (`#1366E8`; `#ADC6FF`
+  then the server's version (`AccountInfo.server_version`), the connection, sign-out and removing
+  the workspace. The app's settings (`ui/AppSettingsScreen`, `app/AppSettings`: `ThemeRules`,
+  `LanguageRules`, `ClockRules`, `AppSettingsModel`; docs/mobile.md, "App settings") are one
+  screen over the account screen (`NavState.appSettings`, saved over a process death; Back
+  returns to the account screen), shared by every account: Appearance (mode, language, time
+  format), the room list's choices (the view sheet's, one composable `RoomListChoices` in both
+  places), the rule for marking rooms read (`mark_read_on_open`, shared by every account and the
+  desktop), and About (the privacy policy, opened through the safe path, the third-party
+  notices, the diagnostics in debug builds, the build line). Theme, language and clock live only
+  in the core's config: `AppCore` reads `app_settings()` once at application start, before
+  `start` has answered, and keeps them in one flow; a change shows at once and is written with
+  `set_app_settings` once the core has started (a change made before is written then). The theme
+  follows `ThemeRules.dark` (mode against the system's), with the system bars' icons and the
+  window's background set to match (`MainActivity.applyLook`, again on a change). A language
+  other than "System" is put over the system's in `MainActivity.attachBaseContext` (the
+  activity's configuration, so strings, plurals, the text resolver and the date formats follow);
+  a change makes the activity again (`recreate`, the navigation is the core's); no
+  `AppCompatDelegate` locales and no per-app language page of the system (a second store), and
+  app bundles keep every language (`bundle.language.enableSplit = false`). The clock is one
+  `CompositionLocal`, `LocalIs24` (`ui/Theme.kt`, `ProvideClock`): `ClockRules.is24` of the
+  setting and the device's switch, which is watched while the app runs; every time on screen
+  takes it (the room's and the list's formats, the user card's local time, the login code's
+  expiry, the invite link's date, the status sheet's time picker). The accent is the brand blue, a shade darker so that it reads as text (`#1366E8`; `#ADC6FF`
   on `#002E69` in the dark scheme). A room archived while open stays
   on screen with its composer's line.
 - Saved data (`docs/mobile.md`, Offline cache): the facade shows the room list and a room's
