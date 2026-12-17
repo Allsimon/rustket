@@ -166,6 +166,10 @@ async fn jwt_header_claims_and_signature() {
 }
 
 fn tokens_for(google: &Google) -> (AccessTokens, std::path::PathBuf) {
+    tokens_bounded(google, Duration::from_secs(5))
+}
+
+fn tokens_bounded(google: &Google, bound: Duration) -> (AccessTokens, std::path::PathBuf) {
     let dir = temp_dir();
     let sa = dir.join("sa.json");
     std::fs::write(&sa, service_account_json(PROJECT)).expect("write sa");
@@ -182,7 +186,7 @@ fn tokens_for(google: &Google) -> (AccessTokens, std::path::PathBuf) {
         fcm.token_url.clone(),
         http,
         Arc::new(ManualClock::new(START)),
-        Duration::from_secs(5),
+        bound,
     );
     (tokens, dir)
 }
@@ -288,4 +292,17 @@ async fn token_answers_that_cannot_be_read_are_failures() {
         gw.clock.advance(10);
     }
     assert_eq!(google.state.sends.lock().expect("lock").len(), 0);
+}
+
+#[tokio::test]
+async fn a_refresh_ends_at_its_own_bound() {
+    let google = Google::start().await;
+    google.set_token_mode(TokenMode::Delay(Duration::from_secs(5), 3600));
+    let (tokens, dir) = tokens_bounded(&google, Duration::from_millis(300));
+    // the caller would wait 450 ms; the refresh gives up at 300 ms and says why
+    let r = tokens
+        .get(Instant::now() + Duration::from_millis(450), Duration::ZERO)
+        .await;
+    assert_eq!(r.err(), Some(TokenFailure::Timeout));
+    std::fs::remove_dir_all(dir).ok();
 }

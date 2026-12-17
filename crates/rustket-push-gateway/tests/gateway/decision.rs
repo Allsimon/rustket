@@ -403,3 +403,48 @@ async fn a_406_is_held_back_when_the_token_was_found_ours_meanwhile() {
     assert_eq!(gw.cache_get("race"), Some(Known::Ours));
     assert_eq!(gw.post("gcm", None, &gcm("calm")).await.0, 406);
 }
+
+#[tokio::test]
+async fn a_slow_google_does_not_hold_the_relay() {
+    let up = Upstream::start().await;
+    let google = Google::start().await;
+    // the binary's 15 s, 7 s and 7 s, shortened: 3 s, 1 s and 1 s
+    let gw = start_gateway(Setup {
+        upstream: up.fake.url(),
+        google: Some(google.fake.url()),
+        limits: Some(Limits {
+            request_deadline: Duration::from_secs(3),
+            classify_budget: Duration::from_secs(1),
+            relay_reserve: Duration::from_secs(1),
+            outbound_margin: Duration::from_millis(100),
+            ..Limits::default()
+        }),
+        ..Setup::default()
+    })
+    .await;
+    // Google would answer after 8 s: the request is relayed when the budget ends
+    google.set_probe("slow-google", Fcm::Delay(Duration::from_secs(8)));
+    let started = std::time::Instant::now();
+    assert_eq!(gw.post("gcm", None, &gcm("slow-google")).await.0, 200);
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(up.count_for("slow-google"), 1);
+    assert_eq!(google.probes_for("slow-google"), 1);
+    assert_eq!(gw.cache_get("slow-google"), None);
+    // an upstream 406 after such a probe is 503, as for any unsure relay
+    google.set_probe("slow-google-406", Fcm::Delay(Duration::from_secs(8)));
+    up.set("slow-google-406", 406);
+    assert_eq!(gw.post("gcm", None, &gcm("slow-google-406")).await.0, 503);
+    assert_eq!(gw.cache_get("slow-google-406"), None);
+    // a probe answered just after the budget is never applied later
+    google.set_probe("late-google", Fcm::Delay(Duration::from_millis(1500)));
+    let started = std::time::Instant::now();
+    assert_eq!(gw.post("gcm", None, &gcm("late-google")).await.0, 200);
+    // a window past the moment Google answers, in which nothing may be cached
+    tokio::time::sleep(Duration::from_millis(2500).saturating_sub(started.elapsed())).await;
+    assert_eq!(gw.cache_get("late-google"), None);
+    assert_eq!(google.sends_for("late-google"), 0);
+}

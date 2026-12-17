@@ -219,6 +219,20 @@ async fn peers_outside_allow_from_are_closed_unread() {
     })
     .await;
     assert_eq!(gw.post("apn", None, &fixture("dm.apn.json")).await.0, 200);
+    // the same written IPv4-mapped
+    for entry in ["::ffff:127.0.0.1", "::ffff:127.0.0.0/104"] {
+        let gw = start_gateway(Setup {
+            upstream: up.url(),
+            allow_from: Some(vec![entry.into()]),
+            ..Setup::default()
+        })
+        .await;
+        assert_eq!(
+            gw.post("apn", None, &fixture("dm.apn.json")).await.0,
+            200,
+            "{entry}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -19,6 +19,13 @@ pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 /// An outbound call gets what is left of the deadline less this margin.
 pub const OUTBOUND_MARGIN: Duration = Duration::from_millis(500);
+/// The classification of a token not in the cache (the wait for an access token and
+/// the probe) takes at most this long; then the token counts as unknown and the
+/// request is relayed as unsure.
+pub const CLASSIFY_BUDGET: Duration = Duration::from_secs(7);
+/// The classification also ends this long before the request's deadline, so that the
+/// relay that may follow it keeps at least this much.
+pub const RELAY_RESERVE: Duration = Duration::from_secs(7);
 /// Connect timeout of every outbound call.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Push requests in work at once; one more is answered 503 without reading its body.
@@ -75,6 +82,8 @@ pub const MAX_SECRET_FILE_BYTES: u64 = 4 * 1024;
 pub const CLASSIFICATION_REPORT_SECS: u64 = 3600;
 /// Refused connections and accept failures are logged at most this often.
 pub const REFUSAL_REPORT_SECS: u64 = 60;
+/// An upstream 401 or 5xx is logged at most this often per status.
+pub const UPSTREAM_STATUS_REPORT_SECS: u64 = 60;
 
 /// The durations and counts the service runs with.
 #[derive(Clone, Debug)]
@@ -83,6 +92,8 @@ pub struct Limits {
     pub body_read_timeout: Duration,
     pub request_deadline: Duration,
     pub outbound_margin: Duration,
+    pub classify_budget: Duration,
+    pub relay_reserve: Duration,
     pub connect_timeout: Duration,
     pub max_in_work: usize,
     pub max_probes: usize,
@@ -97,12 +108,22 @@ impl Default for Limits {
             body_read_timeout: BODY_READ_TIMEOUT,
             request_deadline: REQUEST_DEADLINE,
             outbound_margin: OUTBOUND_MARGIN,
+            classify_budget: CLASSIFY_BUDGET,
+            relay_reserve: RELAY_RESERVE,
             connect_timeout: CONNECT_TIMEOUT,
             max_in_work: MAX_IN_WORK,
             max_probes: MAX_PROBES_IN_FLIGHT,
             max_connections: MAX_CONNECTIONS,
             shutdown_grace: SHUTDOWN_GRACE,
         }
+    }
+}
+
+impl Limits {
+    /// How long one access-token refresh may run: the whole request deadline less the
+    /// margin, whoever started it (the one outbound call with its own bound).
+    pub fn refresh_bound(&self) -> Duration {
+        self.request_deadline.saturating_sub(self.outbound_margin)
     }
 }
 
@@ -135,6 +156,14 @@ mod tests {
         assert_eq!(MAX_DATA_BYTES, 3072);
         assert_eq!(MAX_KEY_FILE_BYTES, 65_536);
         assert_eq!(CLASSIFICATION_REPORT_SECS, 3600);
+        assert_eq!(UPSTREAM_STATUS_REPORT_SECS, 60);
+        assert_eq!(CLASSIFY_BUDGET, Duration::from_secs(7));
+        assert_eq!(RELAY_RESERVE, Duration::from_secs(7));
+        assert!(CLASSIFY_BUDGET + RELAY_RESERVE <= REQUEST_DEADLINE);
+        assert_eq!(
+            Limits::default().refresh_bound(),
+            Duration::from_millis(14_500)
+        );
         let d = Limits::default();
         assert_eq!(d.max_in_work, MAX_IN_WORK);
         assert_eq!(d.request_deadline, REQUEST_DEADLINE);

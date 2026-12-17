@@ -113,7 +113,9 @@ pub struct AllowNet {
 }
 
 impl AllowNet {
-    /// `<address>` or `<address>/<prefix>`, IPv4 or IPv6.
+    /// `<address>` or `<address>/<prefix>`, IPv4 or IPv6. An IPv4-mapped entry
+    /// (`::ffff:a.b.c.d`, with a prefix of 96 or more) is the IPv4 address or network,
+    /// since peers are compared in their IPv4 form; with a shorter prefix it is refused.
     pub fn parse(s: &str) -> Option<Self> {
         let (a, p) = match s.split_once('/') {
             Some((a, p)) => (a, Some(p)),
@@ -128,6 +130,14 @@ impl AllowNet {
             }
             Some(_) => return None,
         };
+        if let IpAddr::V6(v6) = addr
+            && let Some(v4) = v6.to_ipv4_mapped()
+        {
+            return Some(Self {
+                addr: IpAddr::V4(v4),
+                prefix: prefix.checked_sub(96)?,
+            });
+        }
         Some(Self { addr, prefix })
     }
 
@@ -699,6 +709,26 @@ mod tests {
         assert!(!net("::1").contains(ip("127.0.0.1")));
         assert!(net("::/0").contains(ip("2001:db8::1")));
         assert!(peer_allowed(None, ip("192.0.2.1")));
+        // an IPv4-mapped entry is the IPv4 address or network
+        assert_eq!(net("::ffff:127.0.0.2"), net("127.0.0.2"));
+        assert_eq!(net("::ffff:10.0.0.0/104"), net("10.0.0.0/8"));
+        assert_eq!(net("::ffff:0:0/96"), net("0.0.0.0/0"));
+        assert!(net("::ffff:127.0.0.2").contains(ip("127.0.0.2")));
+        assert!(net("::ffff:127.0.0.2").contains(ip("::ffff:127.0.0.2")));
+        assert!(!net("::ffff:127.0.0.2").contains(ip("127.0.0.3")));
+        assert!(net("::ffff:0:0/96").contains(ip("192.0.2.1")));
+        assert!(AllowNet::parse("::ffff:10.0.0.0/95").is_none());
+        // an IPv4 entry takes a peer that arrives IPv4-mapped
+        assert!(net("127.0.0.2").contains(ip("::ffff:127.0.0.2")));
+        assert!(!net("127.0.0.2").contains(ip("::ffff:127.0.0.3")));
+        // IPv6 boundaries: /128 and a /10 at both of its ends
+        assert!(net("::1").contains(ip("::1")));
+        assert!(!net("::1").contains(ip("::")));
+        assert!(!net("::1/128").contains(ip("::3")));
+        assert!(net("fe80::/10").contains(ip("fe80::")));
+        assert!(net("fe80::/10").contains(ip("febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(!net("fe80::/10").contains(ip("fec0::")));
+        assert!(!net("fe80::/10").contains(ip("fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
         assert!(!peer_allowed(Some(&[net("127.0.0.1")]), ip("192.0.2.1")));
     }
 

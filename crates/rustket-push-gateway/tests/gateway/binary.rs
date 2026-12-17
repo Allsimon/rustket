@@ -253,10 +253,20 @@ async fn probe_says_whether_a_token_is_ours() {
         assert_eq!(google.probes_for(token), 1, "{token}");
     }
     // nothing usable on standard input
-    for input in ["", "  \n", "two tokens\n"] {
-        let (status, out, _) = run_probe(cfg.clone(), input.to_string(), None).await;
+    let long = format!("PROBETOKEN-{}", "x".repeat(5000));
+    for input in [
+        "",
+        "  \n",
+        "PROBETOKEN-a PROBETOKEN-b\n",
+        "PROBETOKEN-a\nPROBETOKEN-b\n",
+        &long,
+    ] {
+        let (status, out, err) = run_probe(cfg.clone(), input.to_string(), None).await;
         assert_eq!(status, Some(2), "{input:?}");
         assert!(out.is_empty());
+        // a fixed line, nothing of the input
+        assert!(!err.trim().is_empty());
+        assert!(!err.contains("PROBETOKEN"), "{err}");
     }
     // no access token
     google.set_token_mode(TokenMode::Fail(500));

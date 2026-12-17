@@ -1,7 +1,8 @@
 //! One push request from start to answer: path, bounds, body, decision, sending.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -18,7 +19,9 @@ use crate::decision::{
 };
 use crate::fcm::{Firebase, build_data};
 use crate::http::{Body, BodyError, Head};
-use crate::limits::{CLASSIFICATION_REPORT_SECS, Limits, MAX_BODY_BYTES};
+use crate::limits::{
+    CLASSIFICATION_REPORT_SECS, Limits, MAX_BODY_BYTES, UPSTREAM_STATUS_REPORT_SECS,
+};
 use crate::net::{ClientBuildError, client};
 use crate::oauth::{AccessTokens, Signer};
 use crate::upstream::Upstream;
@@ -69,6 +72,9 @@ pub struct Gateway {
     in_work: Arc<Semaphore>,
     probes: Arc<Semaphore>,
     counts: Counts,
+    /// Per upstream status worth an operator's eye (401, 5xx): when it was last
+    /// logged (monotonic) and how many came since without a line.
+    upstream_reports: Mutex<HashMap<u16, (u64, u64)>>,
 }
 
 impl Gateway {
@@ -87,9 +93,7 @@ impl Gateway {
                     f.token_url.clone(),
                     google.clone(),
                     clock.clone(),
-                    limits
-                        .request_deadline
-                        .saturating_sub(limits.outbound_margin),
+                    limits.refresh_bound(),
                 ));
                 let fb = Firebase::new(
                     google,
@@ -115,6 +119,7 @@ impl Gateway {
                 not_ours: AtomicU64::new(0),
                 reported: AtomicU64::new(clock.mono()),
             },
+            upstream_reports: Mutex::new(HashMap::new()),
             config,
             limits,
             upstream,
@@ -295,10 +300,7 @@ impl Gateway {
             None => {
                 trace.route = "probe";
                 let verdict = match self.probes.clone().try_acquire_owned() {
-                    Ok(_slot) => probe_verdict(
-                        fb.probe(&token, deadline, self.limits.outbound_margin)
-                            .await,
-                    ),
+                    Ok(_slot) => self.classify(fb, &token, deadline).await,
                     Err(_) => ProbeVerdict::Unknown(FailKind::ProbeBudget),
                 };
                 match verdict {
@@ -344,6 +346,56 @@ impl Gateway {
                 }
             }
         }
+    }
+
+    /// The probe of a token not in the cache, within its share of the deadline. A probe
+    /// that runs out of it is dropped with this future (its HTTP call cancelled), so it
+    /// never writes a late classification.
+    async fn classify(&self, fb: &Firebase, token: &str, deadline: Instant) -> ProbeVerdict {
+        let reserve_start = deadline
+            .checked_sub(self.limits.relay_reserve)
+            .unwrap_or_else(Instant::now);
+        let until = (Instant::now() + self.limits.classify_budget).min(reserve_start);
+        let probe = fb.probe(token, until, self.limits.outbound_margin);
+        match tokio::time::timeout_at(until, probe).await {
+            Ok(outcome) => probe_verdict(outcome),
+            Err(_) => ProbeVerdict::Unknown(FailKind::Timeout),
+        }
+    }
+
+    /// A `warn` for an upstream 401 (the workspace's credential refused: every relayed
+    /// push fails) or 5xx, at most once a minute per status, with the number of the
+    /// same status since the last line. The status only: nothing of the request.
+    fn note_upstream_status(&self, status: u16) {
+        let what = match status {
+            401 => {
+                "upstream refused the workspace's credential (401): is the workspace registered with Rocket.Chat Cloud?"
+            }
+            500..=599 => "upstream answered a server error",
+            _ => return,
+        };
+        let now = self.clock.mono();
+        let skipped = {
+            let mut map = self
+                .upstream_reports
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match map.get_mut(&status) {
+                Some((last, skipped)) if now < last.saturating_add(UPSTREAM_STATUS_REPORT_SECS) => {
+                    *skipped += 1;
+                    return;
+                }
+                Some((last, skipped)) => {
+                    *last = now;
+                    std::mem::take(skipped)
+                }
+                None => {
+                    map.insert(status, (now, 0));
+                    0
+                }
+            }
+        };
+        tracing::warn!(status, skipped, "{what}");
     }
 
     fn count(&self, known: Known) {
@@ -400,7 +452,7 @@ impl Gateway {
             {
                 basis = RelayBasis::Unsure;
             }
-            UpstreamAnswer::Answered { .. } => {}
+            UpstreamAnswer::Answered { status, .. } => self.note_upstream_status(status),
         }
         relay_reply(answer, basis)
     }

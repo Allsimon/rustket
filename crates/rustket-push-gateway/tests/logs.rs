@@ -71,6 +71,15 @@ async fn no_secret_reaches_a_log_line() {
             .unwrap_or_default();
         if t.ends_with("-down") {
             Action::Close
+        } else if t.ends_with("-hang") {
+            Action::Delay(
+                std::time::Duration::from_secs(5),
+                Box::new(Action::status(200)),
+            )
+        } else if t.ends_with("-401") {
+            Action::body(401, format!("echo {t}").into_bytes())
+        } else if t.ends_with("-500") {
+            Action::body(500, format!("echo {t}").into_bytes())
         } else if t.ends_with("-406") {
             Action::body(406, format!("echo {t}").into_bytes())
         } else {
@@ -116,6 +125,12 @@ async fn no_secret_reaches_a_log_line() {
     // an hour later the next classification brings the counts line
     gw.clock.advance(3600);
     gw.post("gcm", Some(AUTH), &body(&tok("ours-later"), options("l")))
+        .await;
+    // within the hour: no new line; an hour later: the next one
+    gw.post("gcm", Some(AUTH), &body(&tok("ours-later2"), options("l")))
+        .await;
+    gw.clock.advance(3600);
+    gw.post("gcm", Some(AUTH), &body(&tok("ours-later3"), options("l")))
         .await;
     // probe unknown: relayed unsure
     google.set_probe(&tok("unsure-406"), Fcm::Code(503, "UNAVAILABLE"));
@@ -198,6 +213,42 @@ async fn no_secret_reaches_a_log_line() {
         .await;
     gw.post("apn", Some(AUTH), lone(&tok("lone-apn")).as_bytes())
         .await;
+    // upstream 401 and 5xx: one line per status and minute, with the count between
+    for t in ["a-401", "b-401", "a-500", "b-500", "c-500"] {
+        relay_only
+            .post("gcm", Some(AUTH), &body(&tok(t), options("st")))
+            .await;
+    }
+    relay_only.clock.advance(60);
+    relay_only
+        .post("gcm", Some(AUTH), &body(&tok("d-500"), options("st")))
+        .await;
+    // the deadline, and an upstream later than it
+    let quick = start_gateway(Setup {
+        upstream: up.url(),
+        limits: Some(rustket_push_gateway::Limits {
+            request_deadline: std::time::Duration::from_millis(800),
+            outbound_margin: std::time::Duration::from_millis(100),
+            ..rustket_push_gateway::Limits::default()
+        }),
+        ..Setup::default()
+    })
+    .await;
+    quick
+        .post("apn", Some(AUTH), &body(&tok("q-hang"), options("q")))
+        .await;
+    let slow_body = format!(
+        "POST {p} HTTP/1.1\r\nAuthorization: {AUTH}\r\nContent-Length: 200\r\n\r\n{{\"token\":\"{}\"",
+        tok("q-slow")
+    );
+    let mut s = tokio::net::TcpStream::connect(quick.addr)
+        .await
+        .expect("connect");
+    tokio::io::AsyncWriteExt::write_all(&mut s, slow_body.as_bytes())
+        .await
+        .expect("write");
+    assert_eq!(read_answer(&mut s).await.0, 503);
+    drop(quick);
     // a peer outside allow_from
     let fenced = start_gateway(Setup {
         upstream: up.url(),
@@ -226,14 +277,38 @@ async fn no_secret_reaches_a_log_line() {
             .iter()
             .any(|l| l.contains("access token refresh failed"))
     );
+    let counts: Vec<&&str> = lines
+        .iter()
+        .filter(|l| l.contains("tokens classified since start"))
+        .collect();
+    assert_eq!(counts.len(), 2, "one counts line per hour: {counts:?}");
+    assert!(
+        counts[0].contains(" INFO ") && counts[0].contains("ours=2 not_ours=1"),
+        "{counts:?}"
+    );
+    assert!(counts[1].contains("ours=4 not_ours=1"), "{counts:?}");
+    let refused: Vec<&&str> = lines
+        .iter()
+        .filter(|l| l.contains("refused the workspace's credential"))
+        .collect();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].contains(" WARN ") && refused[0].contains("status=401 skipped=0"));
+    let errors: Vec<&&str> = lines
+        .iter()
+        .filter(|l| l.contains("upstream answered a server error"))
+        .collect();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].contains("status=500 skipped=0"), "{errors:?}");
+    assert!(errors[1].contains("status=500 skipped=2"), "{errors:?}");
     assert!(
         lines
             .iter()
-            .any(|l| l.contains("tokens classified since start")
-                && l.contains(" INFO ")
-                && l.contains("ours=2")
-                && l.contains("not_ours=1")),
-        "the hourly counts line"
+            .any(|l| l.contains("upstream did not answer in time"))
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("request reached its deadline"))
     );
     assert!(
         lines.iter().any(
