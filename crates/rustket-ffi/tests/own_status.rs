@@ -6,7 +6,7 @@
 
 mod support;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -805,31 +805,32 @@ fn own_writes_run_in_order() {
     let Some(s) = setup("own-order", json!({}), |_| {}) else {
         return;
     };
-    let gate = Gate::new();
-    s.answer_next(ok().held(&gate));
-    let order = Arc::new(AtomicUsize::new(0));
-    let (a, o) = (s.account.clone(), order.clone());
-    let first = begun(async move {
-        let r = a.set_status(PresenceStatus::Away, StatusClear::Never).await;
-        (r, o.fetch_add(1, Ordering::SeqCst))
-    });
+    // Each answer has a gate of its own: the callers finish on threads of
+    // their own, so the order in which they wake says nothing.
+    let gates = [Gate::new(), Gate::new(), Gate::new()];
+    for gate in &gates {
+        s.answer_next(ok().held(gate));
+    }
+    let a = s.account.clone();
+    let first = begun(async move { a.set_status(PresenceStatus::Away, StatusClear::Never).await });
     s.mock.wait_request(|r| r.is("POST", SET_STATUS));
-    let (a, o) = (s.account.clone(), order.clone());
-    let second = begun(async move {
-        let r = a.set_status_text("Later".into(), StatusClear::Never).await;
-        (r, o.fetch_add(1, Ordering::SeqCst))
-    });
-    let (a, o) = (s.account.clone(), order.clone());
-    let third = begun(async move {
-        let r = a.set_status(PresenceStatus::Busy, StatusClear::Never).await;
-        (r, o.fetch_add(1, Ordering::SeqCst))
-    });
+    let a = s.account.clone();
+    let second = begun(async move { a.set_status_text("Later".into(), StatusClear::Never).await });
+    let a = s.account.clone();
+    let third = begun(async move { a.set_status(PresenceStatus::Busy, StatusClear::Never).await });
     std::thread::sleep(QUIET_WINDOW);
     assert_eq!(s.sent().len(), 1, "a second write went out early");
-    gate.open();
-    assert_eq!(join_within(first), (Ok(()), 0));
-    assert_eq!(join_within(second), (Ok(()), 1));
-    assert_eq!(join_within(third), (Ok(()), 2));
+    gates[0].open();
+    assert_eq!(join_within(first), Ok(()));
+    wait_until("the second write", || s.sent().len() == 2);
+    std::thread::sleep(QUIET_WINDOW);
+    assert_eq!(s.sent().len(), 2, "the third write went out early");
+    assert!(!second.is_finished(), "answered before the server did");
+    gates[1].open();
+    assert_eq!(join_within(second), Ok(()));
+    wait_until("the third write", || s.sent().len() == 3);
+    gates[2].open();
+    assert_eq!(join_within(third), Ok(()));
     assert_eq!(
         s.sent(),
         [
