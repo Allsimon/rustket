@@ -17,7 +17,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.TextFieldState
-import androidx.compose.foundation.text.input.maxLength
 import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
@@ -72,6 +71,7 @@ import io.github.sokolcloud.rustket.app.ProfileState
 import io.github.sokolcloud.rustket.app.RuleLine
 import io.github.sokolcloud.rustket.ffi.CredentialFactor
 import io.github.sokolcloud.rustket.ffi.FieldState
+import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.OwnProfile
 
 /**
@@ -97,6 +97,11 @@ fun CredentialSheet(core: AppCore, entry: AccountEntry) {
     // The profile screen's one write slot: a save or an avatar write under way holds the change back.
     val screen by entry.profile.state.collectAsStateWithLifecycle()
     val kind = s.kind ?: return
+    // "Retry" reads again what could not be read: the sheet's profile, the screen's, or both.
+    val retry = {
+        model.retryRead()
+        entry.profile.retryRead()
+    }
     ModalBottomSheet(
         onDismissRequest = { core.closeCredentials(entry.serverId) },
         sheetState = rememberSheetState(skipPartiallyExpanded = true),
@@ -119,8 +124,8 @@ fun CredentialSheet(core: AppCore, entry: AccountEntry) {
             )
             val profile = s.profile
             when {
-                profile != null -> SheetBody(model, s, kind, profile, screen, CredentialRules.canSubmit(s, entry.profile.takesATap(screen)))
-                s.readFailure != null -> ReadFailure(model, s)
+                profile != null -> SheetBody(model, s, kind, profile, screen, CredentialRules.canSubmit(s, entry.profile.takesATap(screen)), retry)
+                s.readFailure != null -> ReadFailure(s.readFailure!!, s.loading, retry)
                 else -> LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 16.dp))
             }
         }
@@ -129,13 +134,13 @@ fun CredentialSheet(core: AppCore, entry: AccountEntry) {
 
 /** The profile could not be read: why, and "Retry". */
 @Composable
-private fun ReadFailure(model: CredentialModel, s: CredentialState) {
-    ErrorLine(tr(s.readFailure ?: return))
-    TextButton(onClick = model::retryRead, enabled = !s.loading, modifier = Modifier.heightIn(min = 48.dp)) { Text(str(R.string.login_retry)) }
+private fun ReadFailure(why: LocalizedText, loading: Boolean, retry: () -> Unit) {
+    ErrorLine(tr(why))
+    TextButton(onClick = retry, enabled = !loading, modifier = Modifier.heightIn(min = 48.dp)) { Text(str(R.string.login_retry)) }
 }
 
 @Composable
-private fun SheetBody(model: CredentialModel, s: CredentialState, kind: CredentialKind, profile: OwnProfile, screen: ProfileState, canSubmit: Boolean) {
+private fun SheetBody(model: CredentialModel, s: CredentialState, kind: CredentialKind, profile: OwnProfile, screen: ProfileState, canSubmit: Boolean, retry: () -> Unit) {
     if (CredentialRules.rights(profile, kind) != FieldState.EDITABLE) {
         Quiet(tr(CredentialRules.lockedText(kind)))
         return
@@ -182,10 +187,9 @@ private fun SheetBody(model: CredentialModel, s: CredentialState, kind: Credenti
         Busy(str(if (kind == CredentialKind.PASSWORD) R.string.mobile_profile_changing_password else R.string.mobile_profile_changing_email))
     }
     // Why the button is off though the form may be complete: never off without a reason on screen.
-    if (s.readFailure != null) {
-        ReadFailure(model, s)
-    } else {
-        CredentialRules.heldBack(s, screen)?.let { Quiet(tr(it)) }
+    // A failed read (the sheet's or the screen's) with "Retry"; any other reason as a quiet line.
+    CredentialRules.heldBack(s, screen)?.let { why ->
+        if (CredentialRules.retries(s, screen)) ReadFailure(why, s.loading || screen.loading, retry) else Quiet(tr(why))
     }
     Button(onClick = submit, enabled = canSubmit, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
         Text(str(if (kind == CredentialKind.PASSWORD) R.string.mobile_profile_change_password else R.string.mobile_profile_change_email))
@@ -217,7 +221,8 @@ private fun Input(
     LaunchedEffect(state) {
         snapshotFlow { state.text.toString() }.collect { t ->
             val held = model.state.value.form.of(field)
-            if (t != held && !model.type(field, t)) state.setTextAndPlaceCursorAtEnd(held)
+            // The kind this field was drawn as: text typed into the field of another factor is refused.
+            if (t != held && !model.type(field, t, kind)) state.setTextAndPlaceCursorAtEnd(held)
         }
     }
     val error = CredentialRules.error(s, field)?.let { tr(it) }
@@ -228,8 +233,15 @@ private fun Input(
         contentType = hint
         if (error != null) error(error)
     }
-    // Typing stops at the bound (the model keeps to it as well).
-    val bound = CredentialRules.maxLength(kind)?.let { InputTransformation.maxLength(it) }
+    // The bound: what an edit puts in is cut where the field is full (the model cuts alike).
+    val bound = CredentialRules.maxLength(kind)?.let { max ->
+        InputTransformation {
+            if (length > max) {
+                val fitted = CredentialRules.fit(kind, originalText.toString(), asCharSequence().toString())
+                replace(0, length, fitted)
+            }
+        }
+    }
     val options = KeyboardOptions(
         capitalization = KeyboardCapitalization.None,
         autoCorrectEnabled = false,

@@ -299,6 +299,12 @@ class ProfileModel(
         if (stateFlow.value.open) read()
     }
 
+    /** "Retry" after the profile could not be read: reads it again. */
+    fun retryRead(): Unit = synchronized(lock) {
+        val s = stateFlow.value
+        if (s.open && s.readFailure != null && !s.loading) read()
+    }
+
     /** Whether a write or an edit takes a tap now: open, the profile allows sending, none runs, no question on screen. */
     fun takesATap(s: ProfileState = stateFlow.value): Boolean = s.open && s.busy == null && !s.asking && s.profile?.canSend == true
 

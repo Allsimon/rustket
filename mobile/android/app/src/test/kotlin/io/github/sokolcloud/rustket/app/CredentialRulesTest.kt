@@ -5,6 +5,7 @@ import io.github.sokolcloud.rustket.ffi.CredentialFactor
 import io.github.sokolcloud.rustket.ffi.CredentialRights
 import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.FieldState
+import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.OwnEmail
 import io.github.sokolcloud.rustket.ffi.OwnProfile
 import io.github.sokolcloud.rustket.ffi.PasswordCheck
@@ -323,7 +324,11 @@ class CredentialRulesTest {
         val path = "src/main/kotlin/io/github/sokolcloud/rustket/ui/CredentialSheet.kt"
         val file = listOf(java.io.File(path), java.io.File("app/$path")).firstOrNull { it.isFile } ?: error("$path not found")
         val source = file.readText()
-        for (saved in listOf("rememberTextFieldState", "SavedStateHandle", "Log.", "Clipboard", "SaveableStateHolder")) {
+        val banned = listOf(
+            "rememberTextFieldState", "SavedStateHandle", "Log.", "Clipboard", "SaveableStateHolder",
+            "SaveableStateRegistry", "registerProvider", "println(", "Timber",
+        )
+        for (saved in banned) {
             assertFalse("$saved in the credentials sheet", source.contains(saved))
         }
         // A saved value, or a saver, only under a name of this short list (none of them a secret).
@@ -342,7 +347,101 @@ class CredentialRulesTest {
         val code = source.replace(Regex("""/\*[\s\S]*?\*/"""), "").replace(Regex("""//[^\n]*"""), "")
         val called = Regex("""\b(remember\w*)\s*[({]""").findAll(code).map { it.groupValues[1] }.toSet()
         assertTrue("remember calls outside the allowed list: ${called - remembers}", (called - remembers).isEmpty())
+        // The functions of the main source set that save, themselves or through another of them
+        // (by simple name: a name shared with a function that saves counts as saving): the sheet
+        // calls none of them.
+        val (saving, target) = savingFunctions(java.io.File(file.path.substringBefore("io${java.io.File.separator}github")))
+        val calls = Regex("""\b(\w+)\s*[({]""").findAll(code).map { target(file, it.groupValues[1]) }.toSet()
+        assertTrue("the sheet calls functions that save: ${calls intersect saving}", (calls intersect saving).isEmpty())
         assertTrue(source.contains("securePolicy = SecureFlagPolicy.SecureOn"))
+    }
+
+    /**
+     * The composable functions under [root] that save state, themselves or through a call of
+     * another such function, as names: `file#name` for a private one (calls in its file go to
+     * it), the simple name otherwise (a public name shared by two functions counts as saving if
+     * one does). Saving state needs a composition, so only composables are followed. The code is
+     * formatted: a function's body is its line and the lines indented deeper.
+     */
+    private fun savingFunctions(root: java.io.File): Pair<Set<String>, (java.io.File, String) -> String> {
+        val primitives = listOf(
+            "rememberSaveable", "Saver", "rememberTextFieldState", "SaveableStateRegistry", "SavedStateHandle",
+            "registerProvider", "SaveableStateHolder",
+        )
+        val start = Regex("""^(\s*)((?:[\w@]+\s+)*)fun\s+(?:<[^>]*>\s*)?(?:[\w.]+\.)?(\w+)\s*\(""")
+        val call = Regex("""\b(\w+)\s*[({]""")
+        class Fn(val file: String, val name: String, val private: Boolean, val body: String)
+        val funs = ArrayList<Fn>()
+        root.walk().filter { it.isFile && it.extension == "kt" }.forEach { f ->
+            val lines = stripComments(f.readText()).lines()
+            for ((i, line) in lines.withIndex()) {
+                val m = start.find(line) ?: continue
+                var j = i - 1
+                while (j >= 0 && lines[j].trim().startsWith("@") && "@Composable" !in lines[j]) j--
+                if ("@Composable" !in line && (j < 0 || "@Composable" !in lines[j])) continue
+                val indent = m.groupValues[1].length
+                val body = StringBuilder(line.substring(m.range.last + 1))
+                for (next in lines.drop(i + 1)) {
+                    if (next.isNotBlank() && next.length - next.trimStart().length <= indent) break
+                    body.append('\n').append(next)
+                }
+                funs += Fn(f.path, m.groupValues[3], "private" in m.groupValues[2], body.toString())
+            }
+        }
+        val privates = funs.filter { it.private }.map { it.file to it.name }.toSet()
+        val target = { file: java.io.File, name: String -> if ((file.path to name) in privates) "${file.path}#$name" else name }
+        val saves = HashSet<String>()
+        val callers = HashMap<String, MutableSet<String>>()
+        for (fn in funs) {
+            val me = if (fn.private) "${fn.file}#${fn.name}" else fn.name
+            if (primitives.any { it in fn.body }) saves += me
+            for (c in call.findAll(fn.body)) callers.getOrPut(target(java.io.File(fn.file), c.groupValues[1])) { HashSet() } += me
+        }
+        val queue = ArrayDeque(saves)
+        while (queue.isNotEmpty()) {
+            for (caller in callers[queue.removeFirst()].orEmpty()) if (saves.add(caller)) queue += caller
+        }
+        return saves to target
+    }
+
+    private fun stripComments(text: String) = text.replace(Regex("""/\*[\s\S]*?\*/"""), "").replace(Regex("""//[^\n]*"""), "")
+
+    @Test
+    fun theProofsByteLimitIsExact() {
+        assertFalse(CredentialRules.proofTooLong(null))
+        assertFalse(CredentialRules.proofTooLong("a".repeat(1024)))
+        assertTrue(CredentialRules.proofTooLong("a".repeat(1025)))
+        // 512 two-byte characters are 1,024 bytes; one more byte is over.
+        assertFalse(CredentialRules.proofTooLong("\u00e9".repeat(512)))
+        assertTrue(CredentialRules.proofTooLong("\u00e9".repeat(512) + "a"))
+    }
+
+    @Test
+    fun theButtonsReasonLine() {
+        val shown = credProfile(CredentialFactor.TOTP)
+        val sheet = CredentialState(kind = CredentialKind.PASSWORD, profile = shown, factor = CredentialFactor.TOTP)
+        val screen = ProfileState(open = true, profile = shown)
+        assertNull(CredentialRules.heldBack(sheet, screen))
+        // The sheet's failed read.
+        val failed = LocalizedText("mobile.error.not_signed_in", emptyList())
+        assertEquals(failed, CredentialRules.heldBack(sheet.copy(readFailure = failed), screen))
+        assertTrue(CredentialRules.retries(sheet.copy(readFailure = failed), screen))
+        // The screen's profile gone: its failure (with "Retry"), not connected, or nothing while it reads.
+        assertEquals(failed, CredentialRules.heldBack(sheet, screen.copy(profile = null, readFailure = failed)))
+        assertTrue(CredentialRules.retries(sheet, screen.copy(profile = null, readFailure = failed)))
+        assertEquals("mobile.invite.not_connected", CredentialRules.heldBack(sheet, screen.copy(profile = null))?.key)
+        assertFalse(CredentialRules.retries(sheet, screen.copy(profile = null)))
+        assertNull(CredentialRules.heldBack(sheet, screen.copy(profile = null, loading = true)))
+        // Not able to send, the screen's or the sheet's copy.
+        val offline = shown.copy(canSend = false)
+        assertEquals("mobile.invite.not_connected", CredentialRules.heldBack(sheet, screen.copy(profile = offline))?.key)
+        assertEquals("mobile.invite.not_connected", CredentialRules.heldBack(sheet.copy(profile = offline), screen)?.key)
+        // The screen's other writes; the sheet's own change says itself.
+        assertEquals("mobile.profile.saving", CredentialRules.heldBack(sheet, screen.copy(busy = ProfileWrite.SAVE))?.key)
+        assertEquals("mobile.profile.avatar_saving", CredentialRules.heldBack(sheet, screen.copy(busy = ProfileWrite.AVATAR))?.key)
+        assertEquals("mobile.profile.avatar_saving", CredentialRules.heldBack(sheet, screen.copy(busy = ProfileWrite.RESET))?.key)
+        assertEquals("mobile.profile.changing_email", CredentialRules.heldBack(sheet, screen.copy(busy = ProfileWrite.EMAIL))?.key)
+        assertNull(CredentialRules.heldBack(sheet.copy(sending = true), screen.copy(busy = ProfileWrite.PASSWORD)))
     }
 
     @Test

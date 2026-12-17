@@ -500,17 +500,16 @@ class AppCore(
                 // Each model below is closed only if its screen is not on screen now: decided under the
                 // model's lock against the navigation as it is then (`closeUnless`), so that this pass,
                 // if it runs late for an older state, cannot close a model opened since.
-                // The status sheet belongs to its account screen.
-                for (e in accountsFlow.value) {
-                    if (!StatusSheetRules.onScreen(nav, e.serverId)) e.status.closeUnless { StatusSheetRules.onScreen(navFlow.value, e.serverId) }
-                }
-                // The profile's model lives while its screen is open (the screen opens it when drawn).
-                for (e in accountsFlow.value) {
-                    if (!ProfileRules.onScreen(nav, e.serverId)) {
-                        // Its sheet goes with it (what was typed there too); a change under way goes on.
-                        e.credentials.closeUnless { ProfileRules.onScreen(navFlow.value, e.serverId) }
-                        e.profile.closeUnless { ProfileRules.onScreen(navFlow.value, e.serverId) }
-                    }
+                // The decisions of one pass are taken one after another: when the navigation changed
+                // meanwhile, the pass runs again for the state now (a model kept for a state that has
+                // gone since would otherwise wait for the next change: StateFlow drops a value equal
+                // to the one this pass handles).
+                var pass = nav
+                while (true) {
+                    closeModels(pass)
+                    val now = navFlow.value
+                    if (now === pass) break
+                    pass = now
                 }
                 // So does the invite link's sheet (the link goes with it).
                 inviteLinkFlow.value?.let { l -> if (l.over != nav && navFlow.value != l.over) closeInviteLink(l) }
@@ -1743,6 +1742,25 @@ class AppCore(
 
     /** The own profile's screen, over the account screen of [serverId] (open: [openAccountScreen]). */
     fun openProfile(serverId: String) = updateNav { it.copy(profile = serverId, appSettings = null, notices = null) }
+
+    /**
+     * The navigation's collector, for [nav]: the status sheets, profile models and credential
+     * sheets whose screens are gone are closed, each decided against the navigation as it is then.
+     */
+    private fun closeModels(nav: NavState) {
+        // The status sheet belongs to its account screen.
+        for (e in accountsFlow.value) {
+            if (!StatusSheetRules.onScreen(nav, e.serverId)) e.status.closeUnless { StatusSheetRules.onScreen(navFlow.value, e.serverId) }
+        }
+        // The profile's model lives while its screen is open (the screen opens it when drawn).
+        for (e in accountsFlow.value) {
+            if (!ProfileRules.onScreen(nav, e.serverId)) {
+                // Its sheet goes with it (what was typed there too); a change under way goes on.
+                e.credentials.closeUnless { ProfileRules.onScreen(navFlow.value, e.serverId) }
+                e.profile.closeUnless { ProfileRules.onScreen(navFlow.value, e.serverId) }
+            }
+        }
+    }
 
     /** The profile screen of [serverId] is drawn: its model reads the profile (a no-op while it is open). */
     fun showProfile(serverId: String) {

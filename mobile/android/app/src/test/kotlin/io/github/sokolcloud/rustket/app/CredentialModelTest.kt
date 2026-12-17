@@ -157,8 +157,13 @@ class CredentialModelTest {
             change(SentChange("email", address, factor, proof), current.copy(email = OwnEmail(address, false)))
     }
 
+    @Volatile private var screenError: FfiException? = null
+
     private val profileCalls = object : ProfileCalls {
-        override suspend fun profile(): OwnProfile = current
+        override suspend fun profile(): OwnProfile {
+            screenError?.let { throw it }
+            return current
+        }
 
         override fun check(edits: ProfileEdits) = ProfileCheck(null, null, null, edits.name != null || edits.nickname != null || edits.bio != null)
 
@@ -818,5 +823,83 @@ class CredentialModelTest {
         val again = c.state.await("read") { !it.loading && it.readFailure == null && it.factor == CredentialFactor.TOTP }
         assertNull(CredentialRules.heldBack(again, p.state.value))
         holds("sent once") { sent.size == 1 }
+    }
+
+    @Test
+    fun aKeystrokeOfTheOldPromptNeverReachesTheNewOne() = runBlocking<Unit> {
+        current = credProfile(CredentialFactor.PASSWORD)
+        val (_, c) = models()
+        opened(c, CredentialKind.PASSWORD)
+        typePassword(c)
+        val old = "Current-pw"
+        assertTrue(c.type(CredentialField.PROOF, old, InputKind.CURRENT_PASSWORD))
+        changeAnswer = {
+            current = credProfile(CredentialFactor.TOTP)
+            throw FfiException.Refused(Refusal.SECOND_FACTOR_REQUIRED)
+        }
+        c.submit()
+        c.state.await("new prompt") { !it.loading && !it.sending && it.factor == CredentialFactor.TOTP }
+        // The old secure field, still drawn for a frame, delivers a keystroke: refused.
+        assertFalse(c.type(CredentialField.PROOF, old + "x", InputKind.CURRENT_PASSWORD))
+        assertEquals("", c.state.value.form.proof)
+        assertFalse(c.canSubmit())
+        // The new field takes its code.
+        assertTrue(c.type(CredentialField.PROOF, "123456", InputKind.APP_CODE))
+        assertTrue(c.canSubmit())
+    }
+
+    @Test
+    fun theBoundCutsWhatAnEditPutsInAndWhatIsSentIsWhatIsHeld() = runBlocking<Unit> {
+        current = credProfile(CredentialFactor.TOTP)
+        val (_, c) = models()
+        opened(c, CredentialKind.PASSWORD)
+        val max = CredentialRules.MAX_PASSWORD
+        // At the bound: taken whole; one past it: the extra unit is not taken (digits: the policy asks for one).
+        val full = "7".repeat(max)
+        assertTrue(c.type(CredentialField.NEW_PASSWORD, full))
+        assertEquals(max, c.state.value.form.newPassword.length)
+        c.type(CredentialField.NEW_PASSWORD, full + "b")
+        same("one past the bound", full, c.state.value.form.newPassword)
+        // A paste across the bound keeps what fits, and never half of a surrogate pair.
+        val start = "7".repeat(max - 3)
+        c.type(CredentialField.NEW_PASSWORD, start)
+        c.type(CredentialField.NEW_PASSWORD, start + "xy\uD83D\uDE00zz")
+        same("a paste across the bound", start + "xy", c.state.value.form.newPassword)
+        c.type(CredentialField.NEW_PASSWORD, start + "x\uD83D\uDE00zz")
+        same("a pair at the bound", start + "x\uD83D\uDE00", c.state.value.form.newPassword)
+        // A code: 64 units.
+        val code = "1".repeat(CredentialRules.MAX_CODE - 2)
+        c.type(CredentialField.PROOF, code)
+        c.type(CredentialField.PROOF, code + "23456")
+        same("a code across the bound", code + "23", c.state.value.form.proof)
+        // What is sent is what the model holds (the field shows the same cut).
+        val held = c.state.value.form
+        c.type(CredentialField.CONFIRM, held.newPassword)
+        c.submit()
+        waitUntil("sent") { sent.size == 1 }
+        same("new password", held.newPassword, sent.single().value)
+        same("code", held.proof, sent.single().proof)
+    }
+
+    @Test
+    fun theScreensFailedReadIsSaidWithRetryAndRetryReadsAgain() = runBlocking<Unit> {
+        current = credProfile(CredentialFactor.TOTP)
+        val (p, c) = models()
+        opened(c, CredentialKind.PASSWORD)
+        typePassword(c)
+        c.type(CredentialField.PROOF, "123456")
+        assertTrue(c.canSubmit())
+        // Signed out, or reconnecting: the screen reads again and fails.
+        screenError = FfiException.NotSignedIn()
+        p.stateChanged()
+        val screen = p.state.await("screen read failed") { it.profile == null && it.readFailure != null }
+        assertFalse(c.canSubmit())
+        assertEquals(screen.readFailure, CredentialRules.heldBack(c.state.value, screen))
+        assertTrue(CredentialRules.retries(c.state.value, screen))
+        screenError = null
+        p.retryRead()
+        val back = p.state.await("read again") { it.profile != null && !it.loading }
+        assertNull(CredentialRules.heldBack(c.state.value, back))
+        assertTrue(c.canSubmit())
     }
 }

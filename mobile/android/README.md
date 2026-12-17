@@ -326,21 +326,25 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   `ProfileCoreTest` and `StatusCoreTest` (`AppCore`'s own wiring of the profile screen and the
   status sheet over a real `Rustket` with fake facade calls: the avatar's copies under
   `outgoing/avatar-*` and their sweep, the reads on a state change, the models closed with their
-  screens), `CredentialRulesTest` (the password and e-mail sheet's rules: each factor's prompt,
+  screens and not by a late pass), `CredentialRulesTest` (the password and e-mail sheet's rules: each factor's prompt,
   the proof sent, the policy's rules marked by the facade's check and absent while it is not
   known, the check's errors at their fields, Submit exactly as decided, each outcome, the
   snackbars, a locked section, no secret in a `toString`, each field's kind (only passwords secure,
-  a code a plain field with a one-time-code hint), keyboard and bound, the sheet's source keeping
-  nothing in a saved state and being a secure window), `CredentialModelTest` (its model over a fake facade and
+  a code a plain field with a one-time-code hint), keyboard and bound, the proof's byte limit, the
+  button's reason line, the sheet's source keeping nothing in a saved state, also through a
+  composable of another file, and being a secure window), `CredentialModelTest` (its model over a fake facade and
   the real profile model: no code asked without a tap and one per tap, the check per change, one
   change per tap with the shown factor, one call at a time with the profile's writes, each
   outcome, another factor read again, the unknown answer sending nothing again, closing not
   stopping a change, a restored model empty, the new password sent as typed, a factor change
   emptying the proof, an earlier visit's read ignored, a failed re-read holding the change back,
-  the bounds, no secret in a state, a log line or a snackbar),
+  the bounds and their cut, a keystroke of the old prompt refused after a factor change, the
+  screen's failed read said with "Retry", no secret in a state, a log line or a snackbar),
   `CredentialCoreTest` (`AppCore`'s wiring: the sheet only over its profile screen and closed with
   it while a change goes on and is said, with its account too, a late pass of the navigation not
-  closing what the screen opened since, nothing of it in the saved navigation or a new core).
+  closing what the screen or the sheet opened since, a navigation change during a pass handled
+  again, a sign-out and an account switch closing it, nothing of it in the saved navigation or a
+  new core).
 - `LiveFlowTest` walks the app's path through `AccountFlows` and `RoomFlows` against the dev
   server: alice signs in, a private room made over REST appears, a message is sent and one from
   bob arrives, older pages, read, `use {}`/`detach()`, `onClosed`, suspend and resume, sign-out,

@@ -15,6 +15,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -105,5 +106,38 @@ class StatusCoreTest {
         val before = reads.get()
         bumpRevision(entry)
         noReadFor(300, before)
+    }
+
+    @Test
+    fun aLatePassOfTheNavigationDoesNotCloseTheSheetOpenedSince() = runBlocking<Unit> {
+        val (core, entry) = sheetOpen()
+        core.closeStatusSheet(entry.serverId)
+        entry.status.state.await("closed") { !it.open }
+        // The pass for a state without the account screen's sheet (the profile over it) is held
+        // before its decision; meanwhile the profile goes and the sheet is opened again.
+        val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val release = java.util.concurrent.CountDownLatch(1)
+        val once = java.util.concurrent.atomic.AtomicBoolean()
+        entry.status.deciding = {
+            if (once.compareAndSet(false, true)) {
+                entered.complete(Unit)
+                release.await(10, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        }
+        try {
+            core.openProfile(entry.serverId)
+            kotlinx.coroutines.withTimeout(10_000) { entered.await() }
+            core.back(Screen.Profile(entry.serverId))
+            core.openStatusSheet(entry.serverId)
+            assertTrue(entry.status.state.value.open)
+        } finally {
+            release.countDown()
+        }
+        val until = System.nanoTime() + 300_000_000
+        while (System.nanoTime() < until) {
+            assertTrue("the sheet opened since was closed by a late pass", entry.status.state.value.open)
+            Thread.sleep(10)
+        }
+        entry.status.deciding = null
     }
 }

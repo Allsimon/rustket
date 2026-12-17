@@ -262,9 +262,13 @@ class OwnStatusModel(
      * The navigation's collector: closes the sheet unless [shown] (read under the lock, against the
      * navigation as it is now), so that a late pass for an older state cannot close a sheet opened since.
      */
-    fun closeUnless(shown: () -> Boolean) = synchronized(lock) {
-        if (!shown()) close()
+    fun closeUnless(shown: () -> Boolean) {
+        deciding?.invoke()
+        synchronized(lock) { if (!shown()) close() }
     }
+
+    /** A test's seam: runs first in [closeUnless], before the lock (a test stalls the navigation's collector there). */
+    @Volatile internal var deciding: (() -> Unit)? = null
 
     /** The account's state changed: an open sheet reads its options again. */
     fun stateChanged() = synchronized(lock) {

@@ -155,6 +155,23 @@ object CredentialRules {
         InputKind.ADDRESS -> Keys.EMAIL
     }
 
+    /** Whether [heldBack] is a failed read that "Retry" can read again (the sheet's or the screen's). */
+    fun retries(s: CredentialState, screen: ProfileState): Boolean =
+        s.readFailure != null || screen.profile == null && screen.readFailure != null
+
+    /**
+     * [new] as an edit of [old] in a field of [kind], cut to its bound: what the edit put in is cut
+     * at the bound (a paste across it keeps what fits), never inside a surrogate pair. The field
+     * and the model cut alike, so what is sent is what the field shows.
+     */
+    fun fit(kind: InputKind, old: String, new: String): String {
+        val max = maxLength(kind) ?: return new
+        return ProfileRules.fit(old, new, max)
+    }
+
+    /** Whether a proof is over the facade's limit of 1,024 bytes of UTF-8. */
+    fun proofTooLong(proof: String?): Boolean = (proof?.toByteArray(Charsets.UTF_8)?.size ?: 0) > MAX_PASSWORD
+
     /** The most UTF-16 code units the field takes; null: no bound of the app's own (the facade judges the address). */
     fun maxLength(kind: InputKind): Int? = when (kind) {
         InputKind.NEW_PASSWORD, InputKind.CURRENT_PASSWORD -> MAX_PASSWORD
@@ -169,6 +186,8 @@ object CredentialRules {
      */
     fun heldBack(s: CredentialState, screen: ProfileState): LocalizedText? = when {
         s.readFailure != null -> s.readFailure
+        // The screen's own profile is gone (signed out, or reconnecting): its failure, or not connected.
+        screen.profile == null -> screen.readFailure ?: if (screen.loading) null else text("mobile.invite.not_connected")
         screen.profile?.canSend == false || s.profile?.canSend == false -> text("mobile.invite.not_connected")
         else -> when (screen.busy) {
             ProfileWrite.SAVE -> text("mobile.profile.saving")
@@ -449,12 +468,11 @@ class CredentialModel(
         if (kind == CredentialKind.PASSWORD) readPolicy(visit)
     }
 
-    /** A test's seam: runs first in every [close], under the lock (a test stalls the navigation's collector there). */
-    @Volatile internal var closing: (() -> Unit)? = null
+    /** A test's seam: runs first in [closeUnless], before the lock (a test stalls the navigation's collector there). */
+    @Volatile internal var deciding: (() -> Unit)? = null
 
     /** Closes the sheet: what was typed goes; a change under way goes on (its answer comes as a snackbar). */
     fun close(): Unit = synchronized(lock) {
-        closing?.invoke()
         val s = stateFlow.value
         if (s.kind == null) return
         readJob?.cancel()
@@ -466,8 +484,9 @@ class CredentialModel(
      * The navigation's collector: closes the sheet unless [shown] (read under the lock, against the
      * navigation as it is now), so that a late pass for an older state cannot close a sheet opened since.
      */
-    fun closeUnless(shown: () -> Boolean): Unit = synchronized(lock) {
-        if (!shown()) close()
+    fun closeUnless(shown: () -> Boolean): Unit {
+        deciding?.invoke()
+        synchronized(lock) { if (!shown()) close() }
     }
 
     /** "Retry" after the profile could not be read: reads it again. */
@@ -481,11 +500,14 @@ class CredentialModel(
      * The person changed [field] to [text]; false when the sheet does not take it now (closed, or
      * the change is being sent). Text past the field's bound ([CredentialRules.maxLength]) is not taken.
      */
-    fun type(field: CredentialField, text: String): Boolean = synchronized(lock) {
+    fun type(field: CredentialField, text: String, drawn: InputKind? = null): Boolean = synchronized(lock) {
         val s = stateFlow.value
+        val kind = CredentialRules.input(field, s.factor)
+        // Text the sheet took in a field drawn for another factor (a keystroke in the frame of a
+        // factor change) never goes into this one: the current password must not become a code.
+        if (drawn != null && drawn != kind) return false
         if (s.kind == null || s.sending) return false
-        val max = CredentialRules.maxLength(CredentialRules.input(field, s.factor))
-        val fitted = if (max == null) text else ProfileRules.fit(s.form.of(field), text, max)
+        val fitted = CredentialRules.fit(kind, s.form.of(field), text)
         val next = s.copy(
             form = s.form.with(field, fitted),
             typed = s.typed + field,
@@ -593,7 +615,7 @@ class CredentialModel(
                 }
                 return@synchronized CredentialRules.done(kind, value)
             }
-            val o = CredentialRules.outcome(kind, factor, error, proofTooLong = (proof?.toByteArray()?.size ?: 0) > CredentialRules.MAX_PASSWORD)
+            val o = CredentialRules.outcome(kind, factor, error, proofTooLong = CredentialRules.proofTooLong(proof))
             if (!here) return@synchronized CredentialRules.notice(kind, o)
             val form = if (o.clearProof) s.form.copy(proof = "") else s.form
             val next = s.copy(

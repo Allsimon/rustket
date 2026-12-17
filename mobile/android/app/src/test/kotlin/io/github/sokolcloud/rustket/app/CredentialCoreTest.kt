@@ -4,6 +4,7 @@ import io.github.sokolcloud.rustket.HostLibrary
 import io.github.sokolcloud.rustket.RestStub
 import io.github.sokolcloud.rustket.await
 import io.github.sokolcloud.rustket.ffi.Account
+import io.github.sokolcloud.rustket.ffi.AccountPhase
 import io.github.sokolcloud.rustket.ffi.CredentialFactor
 import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.FileToSend
@@ -177,27 +178,20 @@ class CredentialCoreTest {
     fun aLatePassOfTheNavigationDoesNotCloseWhatTheScreenOpenedSince() = runBlocking<Unit> {
         val (core, entry) = started()
         profileOpen(core, entry)
-        // The collector's pass for a state without the profile screen is held at its first close.
-        val entered = CompletableDeferred<Unit>()
-        val release = java.util.concurrent.CountDownLatch(1)
-        val once = java.util.concurrent.atomic.AtomicBoolean()
-        entry.credentials.closing = {
-            if (once.compareAndSet(false, true)) {
-                entered.complete(Unit)
-                release.await(10, java.util.concurrent.TimeUnit.SECONDS)
-            }
-        }
+        // The collector's pass for a state without the profile screen is held before its first decision.
+        val stall = Stall()
+        entry.credentials.deciding = stall.hook
         try {
             core.back(Screen.Profile(entry.serverId))
-            withTimeout(10_000) { entered.await() }
+            stall.reached()
             // Meanwhile the screen is back and drawn: its model is (still) open.
             core.openProfile(entry.serverId)
             core.showProfile(entry.serverId)
         } finally {
-            release.countDown()
+            stall.release()
         }
         holds("the model the screen opened was closed by a late pass") { entry.profile.state.value.open }
-        entry.credentials.closing = null
+        entry.credentials.deciding = null
         core.openCredentials(entry.serverId, CredentialKind.EMAIL)
         entry.credentials.state.await("open") { it.kind == CredentialKind.EMAIL && it.profile != null }
     }
@@ -213,6 +207,126 @@ class CredentialCoreTest {
         val s = entry.credentials.state.await("closed") { it.kind == null }
         assertTrue("the form stayed", s.form == CredentialForm())
     }
+
+    @Test
+    fun aLatePassOfTheNavigationDoesNotCloseTheSheetOpenedSince() = runBlocking<Unit> {
+        val (core, entry) = started()
+        profileOpen(core, entry)
+        val stall = Stall()
+        entry.credentials.deciding = stall.hook
+        try {
+            core.back(Screen.Profile(entry.serverId))
+            stall.reached()
+            // Meanwhile the screen is back, and the sheet is opened and typed into.
+            core.openProfile(entry.serverId)
+            core.showProfile(entry.serverId)
+            core.openCredentials(entry.serverId, CredentialKind.PASSWORD)
+            assertTrue(entry.credentials.type(CredentialField.NEW_PASSWORD, "Secret-123"))
+        } finally {
+            stall.release()
+        }
+        holds("the sheet opened since was closed by a late pass") { entry.credentials.state.value.kind == CredentialKind.PASSWORD }
+        entry.credentials.deciding = null
+        same("what was typed", "Secret-123", entry.credentials.state.value.form.newPassword)
+    }
+
+    @Test
+    fun aNavigationChangeDuringThePassIsHandledAgain() = runBlocking<Unit> {
+        val (core, first, second) = twoAccounts()
+        profileOpen(core, first)
+        core.openCredentials(first.serverId, CredentialKind.PASSWORD)
+        first.credentials.state.await("open") { it.kind != null && it.profile != null }
+        first.credentials.type(CredentialField.NEW_PASSWORD, "Secret-123")
+        // Leave, return, leave, all within one pass: the pass is held at each account in turn.
+        val one = Stall()
+        val two = Stall()
+        first.credentials.deciding = one.hook
+        second.credentials.deciding = two.hook
+        try {
+            core.back(Screen.Profile(first.serverId))
+            one.reached()
+            core.openProfile(first.serverId)
+            one.release()
+            two.reached()
+            core.back(Screen.Profile(first.serverId))
+        } finally {
+            one.release()
+            two.release()
+        }
+        val s = first.credentials.state.await("the sheet closed") { it.kind == null }
+        assertTrue("the form stayed", s.form == CredentialForm())
+        first.profile.state.await("the profile closed") { !it.open }
+        first.credentials.deciding = null
+        second.credentials.deciding = null
+    }
+
+    @Test
+    fun anAccountSwitchClosesTheSheetAndDropsWhatWasTyped() = runBlocking<Unit> {
+        val (core, first, second) = twoAccounts()
+        profileOpen(core, first)
+        core.openCredentials(first.serverId, CredentialKind.PASSWORD)
+        first.credentials.state.await("open") { it.kind != null && it.profile != null }
+        first.credentials.type(CredentialField.NEW_PASSWORD, "Secret-123")
+        core.openAccountScreen(second.serverId)
+        val s = first.credentials.state.await("closed") { it.kind == null }
+        assertTrue("the form stayed", s.form == CredentialForm())
+    }
+
+    @Test
+    fun aSignOutClosesTheSheetAndDropsWhatWasTyped() = runBlocking<Unit> {
+        val stub = RestStub().also { stubs += it }
+        stub.route("POST", "/api/v1/login", RestStub.Reply.fixture(200, "login_success.json"))
+        stub.route("POST", "/api/v1/logout", RestStub.Reply.json(200, """{"status":"success","data":{}}"""))
+        val core = core()
+        core.launch()
+        core.lifecycle.state.await("started") { it == StartState.Started }
+        core.probe(stub.url).use { core.addServer(it) }
+        val entry = core.accounts.value.single()
+        entry.timed.await("options") { it.snapshot.phase is AccountPhase.SignedOut && it.snapshot.login?.options != null }
+        core.loginPassword(entry.serverId, "alice", "alicepass")
+        entry.timed.await("signed in") { it.snapshot.phase == AccountPhase.SignedIn }
+        core.openAccountScreen(entry.serverId)
+        profileOpen(core, entry)
+        core.openCredentials(entry.serverId, CredentialKind.PASSWORD)
+        entry.credentials.state.await("open") { it.kind != null && it.profile != null }
+        entry.credentials.type(CredentialField.NEW_PASSWORD, "Secret-123")
+        core.logout(entry.serverId)
+        val s = entry.credentials.state.await("closed") { it.kind == null }
+        assertTrue("the form stayed", s.form == CredentialForm())
+    }
+
+    /** A started core with two accounts and the first one's account screen open. */
+    private suspend fun twoAccounts(): Triple<AppCore, AccountEntry, AccountEntry> {
+        val core = core()
+        core.launch()
+        core.lifecycle.state.await("started") { it == StartState.Started }
+        repeat(2) {
+            val s = RestStub().also { stubs += it }
+            core.probe(s.url).use { core.addServer(it) }
+        }
+        val (first, second) = core.accounts.await("two accounts") { it.size == 2 }
+        core.openAccountScreen(first.serverId)
+        return Triple(core, first, second)
+    }
+
+    /** Holds the navigation collector's pass once at a model's seam, until released. */
+    private class Stall {
+        private val entered = CompletableDeferred<Unit>()
+        private val gate = java.util.concurrent.CountDownLatch(1)
+        private val once = java.util.concurrent.atomic.AtomicBoolean()
+        val hook: () -> Unit = {
+            if (once.compareAndSet(false, true)) {
+                entered.complete(Unit)
+                gate.await(10, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        }
+
+        suspend fun reached() = withTimeout(10_000) { entered.await() }
+
+        fun release() = gate.countDown()
+    }
+
+    private fun same(what: String, expected: Any?, actual: Any?) = assertTrue("$what differs", expected == actual)
 
     /** [condition] holds for the whole of a short window (something must not happen). */
     private fun holds(what: String, condition: () -> Boolean) {
