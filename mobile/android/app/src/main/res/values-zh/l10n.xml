@@ -147,7 +147,9 @@
     <string name="directory_teams">团队</string>
     <string name="directory_title">目录</string>
     <string name="directory_users">用户</string>
+    <string name="e2e_err_not_ready">你的加密密钥尚未加载</string>
     <string name="e2e_search_hint">无法搜索加密内容</string>
+    <string name="e2e_wrong_password">E2EE 密码错误</string>
     <string name="errors_certificate">%1$s 的证书不受信任。</string>
     <string name="errors_login_blocked">失败次数过多，请稍后再试。</string>
     <string name="errors_network">无法访问服务器。</string>

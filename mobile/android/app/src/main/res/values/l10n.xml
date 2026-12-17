@@ -147,7 +147,9 @@
     <string name="directory_teams">Teams</string>
     <string name="directory_title">Directory</string>
     <string name="directory_users">Users</string>
+    <string name="e2e_err_not_ready">Your encryption keys are not loaded</string>
     <string name="e2e_search_hint">Encrypted content cannot be searched</string>
+    <string name="e2e_wrong_password">Incorrect E2E password</string>
     <string name="errors_certificate">The certificate of %1$s is not trusted.</string>
     <string name="errors_login_blocked">Too many failed attempts. Try again later.</string>
     <string name="errors_network">The server is unreachable.</string>

@@ -336,6 +336,9 @@ room_panel.search_placeholder
 room_panel.search_hint
 room_panel.no_results
 e2e.search_hint
+# Refusals of the encryption calls (Refusal.ENCRYPTION_*).
+e2e.wrong_password
+e2e.err_not_ready
 # Searching all rooms (search-all slice): the desktop's search view.
 search.placeholder
 search.progress

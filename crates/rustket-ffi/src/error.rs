@@ -253,6 +253,17 @@ pub enum Refusal {
     /// again (the facade read the own record again first) and ask for the
     /// factor it names. Sentence: "Confirm the change again."
     SecondFactorRequired,
+    /// A call on the account's encryption keys does not fit their state
+    /// (`AccountSnapshot.encryption`): `encryption_unlock` while no
+    /// passphrase is asked for, `encryption_passphrase` or
+    /// `encryption_passphrase_saved` while none waits to be saved,
+    /// `encryption_retry` while nothing failed. Nothing was done: follow
+    /// the state. Sentence: "Your encryption keys are not loaded."
+    EncryptionNotWaiting,
+    /// `Account.encryption_unlock`: the passphrase is wrong; the state
+    /// already says so (`PassphraseNeeded { last_wrong: true }`). Sentence:
+    /// "Incorrect E2E password".
+    EncryptionPassphraseWrong,
     /// Another refusal of the server, without a kind of its own.
     Other,
 }

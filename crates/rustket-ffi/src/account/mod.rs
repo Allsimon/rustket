@@ -17,7 +17,8 @@
 //! `rooms` (open rooms), `find` (finding people and rooms), `search`
 //! (searching the messages of every room), `own` (the own status and the
 //! queue of the own writes), `profile` (the own profile and avatar),
-//! `credentials` (the own e-mail address and password), `lifecycle`
+//! `credentials` (the own e-mail address and password), `e2e` (the
+//! end-to-end encryption keys), `lifecycle`
 //! (reconnect, shutdown, suspend and resume), `signout` (signing out,
 //! a session the server ended, purging the secrets of signed-out accounts,
 //! removing a server), `session` (the session runner and sync), `view`
@@ -30,6 +31,7 @@ pub(crate) mod browser;
 pub(crate) mod cache;
 pub(crate) mod credentials;
 pub(crate) mod download;
+pub(crate) mod e2e;
 pub(crate) mod find;
 pub(crate) mod lifecycle;
 pub(crate) mod login;
@@ -406,6 +408,8 @@ impl AccountShared {
             login: None,
             abilities: Abilities::default(),
             saved_data: None,
+            encryption: crate::dto::account::Encryption::Off,
+            insecure: false,
         }
     }
 }

@@ -147,7 +147,9 @@
     <string name="directory_teams">Equipos</string>
     <string name="directory_title">Directorio</string>
     <string name="directory_users">Usuarios</string>
+    <string name="e2e_err_not_ready">Tus claves de cifrado no están cargadas</string>
     <string name="e2e_search_hint">No se puede buscar en el contenido cifrado</string>
+    <string name="e2e_wrong_password">Contraseña E2E incorrecta</string>
     <string name="errors_certificate">El certificado de %1$s no es de confianza.</string>
     <string name="errors_login_blocked">Demasiados intentos fallidos. Inténtalo de nuevo más tarde.</string>
     <string name="errors_network">No se puede acceder al servidor.</string>

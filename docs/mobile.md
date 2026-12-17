@@ -263,7 +263,7 @@ the resume), so from then on the account sends nothing.
 
 #### Account state
 
-`AccountSnapshot { revision, server_id, phase, connection, sync, me, login, abilities, saved_data }`
+`AccountSnapshot { revision, server_id, phase, connection, sync, me, login, abilities, saved_data, encryption, insecure }`
 is published whole on every change; `Account.state()` returns the latest,
 which exists from the moment the handle does. `revision` grows with every
 snapshot of the account, also across a restart of its actor.
@@ -312,6 +312,10 @@ last written (Unix ms), `None` when the saved data does not say. It turns
 is shown (signed out, nothing saved, a cache that could not be opened). A
 host shows a line such as "Showing saved data" while it is set (Offline
 cache, below).
+
+`encryption` is the state of the account's end-to-end encryption keys and
+`insecure` warns that they travel over plain `http://` (End-to-end
+encryption, below).
 
 `Account.info()` (`AccountInfo`) is the configured server, its saved user and
 `server_version`: once the account knows it, signed in the version
@@ -3401,6 +3405,74 @@ queue in `account/own.rs`.
   needs both); new calls `password_policy`, `check_password`,
   `request_profile_code`, `change_password`, `change_email` on `Account`.
 
+#### End-to-end encryption
+
+Each signed-in account runs the core's E2E manager (`rustket_core::e2e`,
+the desktop's) for as long as its session runs: the facade makes it once
+the session is up, the first load is in and the secret store is open, and
+stops it wherever the session stops (suspension, sign-out, shutdown, a new
+session); a resume makes a new one, which loads the keys again from the
+device without asking. While suspended nothing of it runs. It loads or
+creates the user's key pair, unlocks the server's key backup with the
+person's encryption passphrase, keeps every room's keys and hands a room's
+key to members who ask for it (`{rid}/e2e.keyRequest`). This version does
+not decrypt messages yet: encrypted rows stay `MessageBody::Encrypted`.
+
+`AccountSnapshot.encryption` (`Encryption`):
+
+| Value | Meaning | Screen |
+|---|---|---|
+| `Off` | the server has encryption off (`E2E_Enable`), or the account is not signed in | nothing |
+| `Loading` | the keys are being loaded, the server's settings are not known yet, or no session runs | nothing, or a quiet progress mark |
+| `PassphraseNeeded { last_wrong }` | the server holds a key backup this device cannot open alone | ask for the encryption passphrase, `encryption_unlock`; `last_wrong`: "Incorrect E2E password" under the field |
+| `PassphraseToSave` | new keys were made on this device with a generated passphrase, the only way to open them on another device | show the passphrase (`encryption_passphrase`) until the person confirms (`encryption_passphrase_saved`); encrypted rooms work meanwhile |
+| `Ready` | the keys are loaded | nothing |
+| `ReadOnly` | the server turned encryption off while the device has the keys: old encrypted messages can be read, nothing is encrypted | nothing, or a note |
+| `Failed { failure, retrying }` | the keys could not be loaded: `Network`, `Server`, `Storage` (the device's secure storage), `KeysUnusable`, `Internal`; `retrying`: another attempt is scheduled by itself (5 s, doubling to 5 min; a resync retries too) | a line with the kind; a retry button (`encryption_retry`) when not `retrying` |
+
+`insecure` is true while `encryption` is not `Off` and the server's address
+is `http://` and not this device: the key backup and the room keys travel
+unprotected. Warn; nothing is refused.
+
+The calls on `Account` (each answers after a state that shows its outcome
+is published; one with a key operation runs it to its end even when the
+caller stops waiting; `NotSignedIn` signed out, `NotConnected` while no
+session runs; `Refused { EncryptionNotWaiting }` when the state does not
+fit):
+
+- `encryption_unlock(passphrase)`, in `PassphraseNeeded`: unlocks the
+  backup and caches the key on the device; `Ready` after it. A wrong
+  passphrase is `Refused { EncryptionPassphraseWrong }` with the state
+  already `PassphraseNeeded { last_wrong: true }`; `Cancelled` when the
+  session stopped meanwhile; `Network`, `Server`, `Internal` with fixed
+  texts otherwise. The passphrase is never stored or logged.
+- `encryption_passphrase()`, in `PassphraseToSave`: the generated
+  passphrase (words separated by spaces). Keep it on screen only while it
+  is shown; copy it only as sensitive.
+- `encryption_passphrase_saved()`, in `PassphraseToSave`: the device
+  forgets the passphrase; `Ready` after it.
+- `encryption_retry()`, in `Failed`: loads the keys again and answers when
+  that attempt ended (the state shows how).
+- `encryption_pending_passphrase()`: whether a generated passphrase still
+  waits to be saved; ask it before `logout` or `Rustket.remove_server` and
+  warn that it is deleted with them (show it first while the state is
+  `PassphraseToSave`). It reads the device's storage when the keys are not
+  loaded and answers `true` when that cannot be read; it works also while
+  `Restoring` and `WaitingForSecrets`.
+
+Secrets: the private key (`rustket-e2e:<server>:<user>:private_key`) and a
+generated passphrase not saved yet (`…:pending_passphrase`) live in the
+host's secret store, never in a file. A sign-out the person chooses and the
+removal of the server delete both, with the token (the same pending
+deletion and retry as the token's); a sign-out the server ended deletes the
+key and keeps the passphrase, the only copy, for the next sign-in. A key
+write of a manager made before a sign-out is refused (it takes the lock of
+the token writes and compares the sign-out count). No passphrase, key or
+server text reaches a snapshot, an error, a `Debug` output or a log line.
+
+Not built yet: decrypting and encrypting messages, encrypted files, the
+key reset, the room key reset, read receipts of encrypted rooms.
+
 #### Refusals
 
 `FfiError::Refused { refusal }` (inside records `ErrorKind::Refused`): the
@@ -3437,6 +3509,8 @@ that would hide one. `Refusal`, with the sentence each wants:
 | `AppCommand` | `Room.run_command`: the command belongs to an app installed on the server (it may answer with a dialog this app cannot show yet) | "This command cannot be run in this app yet." (keep the text) |
 | `PasswordRejected` | `change_password`: the server refused the new password: the current one (`error-password-same-as-current`), one used before (`error-password-in-history`), or against its policy (`error-password-policy-not-met`); the kept policy is dropped | "This password cannot be used. Choose another one." |
 | `SecondFactorRequired` | `change_password`, `change_email`: the change needs another second factor than the one passed (checked before sending), or the server asked for another one than the one sent (the user's factors or the server's settings changed meanwhile): read `profile()` again and ask for its factor | "Confirm the change again." |
+| `EncryptionNotWaiting` | an encryption call that does not fit `AccountSnapshot.encryption` (End-to-end encryption) | "Your encryption keys are not loaded" (follow the state) |
+| `EncryptionPassphraseWrong` | `encryption_unlock`: the passphrase is wrong | "Incorrect E2E password" |
 | `Other` | any other refusal of the server (a code without a kind of its own); `open_target`: a user name nobody has | "The server refused this." |
 
 Where it applies: the errors of a send (`Delivery::Failed`), of an upload

@@ -16,7 +16,9 @@ use std::time::Duration;
 use rocketchat::session::log_safe;
 use rocketchat::{Credentials, RestClient};
 use rustket_core::ServerId;
-use rustket_core::accounts::{SecretPurge, account_secret_keys, purge_secrets};
+use rustket_core::accounts::{
+    SecretPurge, account_e2e_pending_key, account_secret_keys, purge_secrets,
+};
 use rustket_core::config::TokenKind;
 use rustket_core::secrets::SecretBackend;
 use rustket_core::session::SessionHandle;
@@ -105,11 +107,25 @@ fn reason(raw: &str) -> SignedOutReason {
     }
 }
 
+/// The secrets a sign-out of `uid` deletes: the token and the E2E private
+/// key, and with `pending` (a sign-out the person chose, a removal) also a
+/// generated E2E passphrase not saved yet. A sign-out the server ended keeps
+/// that one: it is the only copy, and the next sign-in unlocks the key
+/// backup with it (the desktop's `forget_keys`).
+fn secret_keys(sid: &ServerId, uid: &str, pending: bool) -> Vec<String> {
+    let mut keys = account_secret_keys(sid, uid).to_vec();
+    if pending {
+        keys.push(account_e2e_pending_key(sid, uid));
+    }
+    keys
+}
+
 /// The account signs out: counts the sign-out (a token write of an earlier
-/// login is skipped from now on), records the secrets of `uid` for deletion,
-/// so that they are never restored, and forgets the saved user, so that the
-/// next start shows the login without reading a token.
-fn mark_secrets(actor: &Actor, uid: Option<&str>) {
+/// login, and a write of the E2E manager made before it, is skipped from now
+/// on), records the secrets of `uid` for deletion ([`secret_keys`]), so that
+/// they are never restored, and forgets the saved user, so that the next
+/// start shows the login without reading a token.
+fn mark_secrets(actor: &Actor, uid: Option<&str>, pending: bool) {
     actor.shared.signouts.fetch_add(1, Ordering::SeqCst);
     let Some(uid) = uid else {
         return;
@@ -117,7 +133,7 @@ fn mark_secrets(actor: &Actor, uid: Option<&str>) {
     let sid = actor.sid.clone();
     let edited = actor.with_app(|app| {
         app.config.edit(|c| {
-            for key in account_secret_keys(&sid, uid) {
+            for key in secret_keys(&sid, uid, pending) {
                 c.mark_secret_deletion(&key);
             }
             if let Some(e) = c
@@ -135,10 +151,8 @@ fn mark_secrets(actor: &Actor, uid: Option<&str>) {
 
 /// Asks for a purge on behalf of this account, which signed out `uid`: it
 /// gets `SecretsNotDeleted` when keys of `uid` are still pending after it.
-fn purge_for(actor: &Actor, uid: Option<&str>) {
-    let keys = uid.map_or_else(Vec::new, |uid| {
-        account_secret_keys(&actor.sid, uid).to_vec()
-    });
+fn purge_for(actor: &Actor, uid: Option<&str>, pending: bool) {
+    let keys = uid.map_or_else(Vec::new, |uid| secret_keys(&actor.sid, uid, pending));
     actor.with_app(|app| request_purge(app, Some((&actor.shared, keys))));
 }
 
@@ -152,7 +166,7 @@ pub(super) fn logged_out(actor: &mut Actor, raw_reason: &str) {
     };
     let reason = reason(raw_reason);
     tracing::info!(server = %actor.sid, ?reason, "the server ended the session");
-    mark_secrets(actor, Some(&credentials.user_id));
+    mark_secrets(actor, Some(&credentials.user_id), false);
     actor.rest = None;
     actor.reset_workspace();
     actor.phase = AccountPhase::SignedOut {
@@ -160,7 +174,7 @@ pub(super) fn logged_out(actor: &mut Actor, raw_reason: &str) {
     };
     actor.shared.notice(AccountNotice::SignedOut { reason });
     login::reload_options(actor);
-    purge_for(actor, Some(&credentials.user_id));
+    purge_for(actor, Some(&credentials.user_id), false);
     // Nobody waits for these: they run on by themselves.
     drop(download::signed_out(actor));
     cache::purge(actor);
@@ -210,7 +224,7 @@ fn logout(actor: &mut Actor, everywhere: bool, reply: Reply<()>, removing: bool)
         .as_ref()
         .map(|c| c.user_id.clone())
         .or(saved_uid);
-    mark_secrets(actor, uid.as_deref());
+    mark_secrets(actor, uid.as_deref(), true);
 
     // Callers waiting for the login options get the fetch started below;
     // a removed account fetches none.
@@ -228,7 +242,7 @@ fn logout(actor: &mut Actor, everywhere: bool, reply: Reply<()>, removing: bool)
     tracing::info!(server = %sid, everywhere, "signing out");
     actor.publish_state();
     ended.cancel();
-    purge_for(actor, uid.as_deref());
+    purge_for(actor, uid.as_deref(), true);
     // The caller's answer waits for these (`download::settled`,
     // `cache::settled`).
     let removal = download::signed_out(actor);
@@ -506,7 +520,7 @@ async fn remove_server(app: &Arc<AppShared>, sid: ServerId) -> Result<(), FfiErr
     app.links.remove_server(&sid);
     let removed = app.config.edit(|c| {
         if let Some(uid) = c.server(&sid).and_then(|e| e.user_id.clone()) {
-            for key in account_secret_keys(&sid, &uid) {
+            for key in secret_keys(&sid, &uid, true) {
                 c.mark_secret_deletion(&key);
             }
         }

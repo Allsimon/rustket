@@ -12,7 +12,7 @@ use rocketchat::rest::{LdapLogin, LoginRequest, LoginResult};
 use rocketchat::session::log_safe;
 use rocketchat::{Error as RcError, RestClient, TwoFactorChallenge};
 use rustket_core::ServerId;
-use rustket_core::accounts::account_secret_keys;
+use rustket_core::accounts::{account_e2e_pending_key, account_secret_keys};
 use rustket_core::config::TokenKind;
 use rustket_core::login::{LoginMeta, fetch_meta};
 use rustket_core::secrets::{SecretStore as _, secret_key};
@@ -860,6 +860,7 @@ pub(super) fn logged_in(actor: &mut Actor, client: RestClient, r: LoginResult) -
             // The secrets of this account are in use again; the token of the
             // account it replaces is not.
             c.clear_secret_deletions(&account_secret_keys(&sid, &uid));
+            c.clear_secret_deletions(&[account_e2e_pending_key(&sid, &uid)]);
             let same = old.as_deref() == Some(uid.as_str());
             let key = old
                 .filter(|o| *o != uid)

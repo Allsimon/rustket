@@ -147,7 +147,9 @@
     <string name="directory_teams">ทีม</string>
     <string name="directory_title">ไดเรกทอรี</string>
     <string name="directory_users">ผู้ใช้</string>
+    <string name="e2e_err_not_ready">ยังไม่ได้โหลดคีย์เข้ารหัสของคุณ</string>
     <string name="e2e_search_hint">ไม่สามารถค้นหาเนื้อหาที่เข้ารหัสได้</string>
+    <string name="e2e_wrong_password">รหัสผ่าน E2E ไม่ถูกต้อง</string>
     <string name="errors_certificate">ใบรับรองของ %1$s ไม่น่าเชื่อถือ</string>
     <string name="errors_login_blocked">พยายามเข้าสู่ระบบไม่สำเร็จหลายครั้งเกินไป โปรดลองอีกครั้งภายหลัง</string>
     <string name="errors_network">ติดต่อเซิร์ฟเวอร์ไม่ได้</string>
