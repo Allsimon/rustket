@@ -1,0 +1,195 @@
+//! What is never logged (test 8): a capturing subscriber at `trace` over every route.
+//!
+//! Its own test binary with one test: the subscriber is the global default, so every
+//! thread's lines are captured and no other test's threads race the callsite cache.
+
+#[path = "gateway/support.rs"]
+mod support;
+
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+
+use rustket_push_gateway::cache::Known;
+use serde_json::json;
+use tracing_subscriber::fmt::MakeWriter;
+
+use support::*;
+
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("lock").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for Capture {
+    type Writer = Capture;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+const TOKEN: &str = "TOKENMARKER";
+const AUTH: &str = "Bearer AUTHMARKER-workspace-credential";
+const TITLE: &str = "TITLEMARKER";
+const TEXT: &str = "TEXTMARKER";
+const ID: &str = "IDMARKER";
+
+fn options(n: &str) -> serde_json::Value {
+    json!({
+        "title": format!("{TITLE}-{n}"),
+        "text": format!("{TEXT}-{n}"),
+        "userId": format!("{ID}-user"),
+        "payload": {"host": "http://h/", "messageId": format!("{ID}-msg"), "rid": format!("{ID}-room"),
+            "name": format!("{ID}-roomname"), "sender": {"_id": format!("{ID}-sender"), "username": format!("{ID}-u")}},
+        "uniqueId": "w"
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_secret_reaches_a_log_line() {
+    let capture = Capture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(capture.clone())
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).expect("the only subscriber");
+
+    let up = Fake::start(|r| {
+        let t = serde_json::from_slice::<serde_json::Value>(&r.body)
+            .ok()
+            .and_then(|v| v["token"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        if t.ends_with("-down") {
+            Action::Close
+        } else if t.ends_with("-406") {
+            Action::body(406, format!("echo {t}").into_bytes())
+        } else {
+            Action::body(200, format!("echo {t}").into_bytes())
+        }
+    })
+    .await;
+    let google = Google::start().await;
+    let gw = start_gateway(Setup {
+        upstream: up.url(),
+        google: Some(google.fake.url()),
+        ..Setup::default()
+    })
+    .await;
+    let relay_only = start_gateway(Setup {
+        upstream: up.url(),
+        ..Setup::default()
+    })
+    .await;
+    let tok = |n: &str| format!("{TOKEN}-{n}");
+
+    // relay only, and the upstream unreachable
+    relay_only
+        .post("gcm", Some(AUTH), &body(&tok("ro"), options("ro")))
+        .await;
+    relay_only
+        .post("gcm", Some(AUTH), &body(&tok("ro-down"), options("ro")))
+        .await;
+    // apn
+    gw.post("apn", Some(AUTH), &body(&tok("apn"), options("apn")))
+        .await;
+    // probe: ours, then cached ours
+    gw.post("gcm", Some(AUTH), &body(&tok("ours"), options("ours")))
+        .await;
+    gw.post("gcm", Some(AUTH), &body(&tok("ours"), options("ours2")))
+        .await;
+    // probe: not ours (relayed), then cached not ours
+    google.set_probe(&tok("foreign-406"), Fcm::Code(404, "UNREGISTERED"));
+    gw.post("gcm", Some(AUTH), &body(&tok("foreign-406"), options("f")))
+        .await;
+    gw.post("gcm", Some(AUTH), &body(&tok("foreign-406"), options("f2")))
+        .await;
+    // probe unknown: relayed unsure
+    google.set_probe(&tok("unsure-406"), Fcm::Code(503, "UNAVAILABLE"));
+    gw.post("gcm", Some(AUTH), &body(&tok("unsure-406"), options("u")))
+        .await;
+    // each send failure
+    for (i, a) in [
+        Fcm::Code(404, "UNREGISTERED"),
+        Fcm::Code(403, "SENDER_ID_MISMATCH"),
+        Fcm::Code(400, "INVALID_ARGUMENT"),
+        Fcm::Code(500, "INTERNAL"),
+        Fcm::Raw(401, format!("{{\"echo\":\"{}\"}}", tok("x")).into_bytes()),
+        Fcm::Close,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t = tok(&format!("send-{i}"));
+        gw.cache_set(&t, Known::Ours);
+        google.set_send(&t, a);
+        gw.post("gcm", Some(AUTH), &body(&t, options("s"))).await;
+    }
+    // token refresh failed
+    google.set_token_mode(TokenMode::Fail(500));
+    gw.clock.advance(4000);
+    gw.cache_set(&tok("norefresh"), Known::Ours);
+    gw.post("gcm", Some(AUTH), &body(&tok("norefresh"), options("n")))
+        .await;
+    // wrong paths, wrong method, bad body, health
+    post_raw(
+        gw.addr,
+        &format!("/k/{SECRET}x/push/gcm/send"),
+        Some(AUTH.as_bytes()),
+        b"{}",
+    )
+    .await;
+    raw(
+        gw.addr,
+        format!("GET {} HTTP/1.1\r\n\r\n", push_path("gcm")).as_bytes(),
+    )
+    .await;
+    gw.post(
+        "gcm",
+        Some(AUTH),
+        format!("{{\"token\":\"{}\"}}", tok("bad")).as_bytes(),
+    )
+    .await;
+    raw(gw.addr, b"GET /healthz HTTP/1.1\r\n\r\n").await;
+    drop(gw);
+    drop(relay_only);
+
+    let text = String::from_utf8(capture.0.lock().expect("lock").clone()).expect("utf8");
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("route=\"probe+fcm\"") || l.contains("probe+fcm")),
+        "debug lines are there"
+    );
+    assert!(lines.iter().any(|l| l.contains("upstream unreachable")));
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("access token refresh failed"))
+    );
+    for line in &lines {
+        for marker in [
+            TOKEN,
+            "AUTHMARKER",
+            "ACCESSMARKER",
+            SECRET,
+            TITLE,
+            TEXT,
+            ID,
+            "/k/",
+            "TOKENECHO",
+        ] {
+            assert!(!line.contains(marker), "{marker} in log line: {line}");
+        }
+    }
+}
