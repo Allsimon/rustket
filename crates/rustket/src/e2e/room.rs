@@ -450,14 +450,14 @@ fn notice<'a, M: 'a>(ic: Icon, label: String) -> Element<'a, M> {
 
 /// Whether `m` is an end-to-end encrypted message.
 pub fn is_encrypted_message(m: &rocketchat::models::Message) -> bool {
-    m.t.as_deref() == Some("e2e") || m.content.is_some()
+    rustket_core::e2e::outgoing::is_encrypted_message(m)
 }
 
 /// Whether an edit of `m` would save over what the client never received
 /// whole (design §3.5 "Actions"; the rule is the core's
 /// `permissions::bound_edit_refusal`).
 pub fn too_long_to_edit(m: &rocketchat::models::Message) -> bool {
-    rustket_core::permissions::bound_edit_refusal(m).is_some()
+    rustket_core::e2e::outgoing::too_long_to_edit(m)
 }
 
 /// Whether `m` can be edited: never when the gate shortened it
