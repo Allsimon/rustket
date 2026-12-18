@@ -385,6 +385,7 @@ The jobs, each with only the permissions it needs:
 | Build x86_64, Build aarch64 | `contents: read` | on native runners (`ubuntu-24.04`, `ubuntu-24.04-arm`): `cargo build --release --locked -p rustket-push-gateway --target <arch>-unknown-linux-musl` (C code of AWS-LC with `musl-gcc`), checks the binary is static, starts it and stops it with SIGTERM; the crate's tests on x86_64; packs the archive |
 | Container image | `contents: read`, `packages: write` | runs no cargo and none of the repository's code: copies the two binaries into `gcr.io/distroless/static-debian12:nonroot` with a Dockerfile that has no `RUN` (checked; so no emulation), pushes one image for `linux/amd64` and `linux/arm64` |
 | Image check (both platforms) | `packages: read` | pulls the pushed image by digest: user 65532, the CA certificates, `--check` of a configuration with a throwaway Firebase key, `/healthz`, a clean `docker stop` |
+| Image tag latest | `packages: write` | moves the tag `latest` to the checked image (a failed check leaves it where it was) |
 | GitHub prerelease | `contents: write` | the release for the tag with the archives and `SHA256SUMS` |
 
 No job uses a secret other than its own `GITHUB_TOKEN`. A manual run of the
@@ -399,8 +400,9 @@ What a release publishes:
   standard library and musl libc, with their licence texts; written by
   `packaging/notices.py --gateway <target>` from `Cargo.lock`) and a short
   `README.txt`; and `SHA256SUMS` over both.
-- The image `ghcr.io/sokolcloud/rustket-push-gateway` with the tags `<version>`
-  and `latest`, with the OCI labels (title, description, source, revision,
+- The image `ghcr.io/sokolcloud/rustket-push-gateway` with the tag `<version>`
+  and, once it passed the image check, `latest` (push one tag at a time: with two
+  releases running at once `latest` goes to whichever finishes last), with the OCI labels (title, description, source, revision,
   version, licence). The release notes name its digest. The licence and the
   notices are in the image under `/usr/share/doc/rustket-push-gateway/`. The base
   image is pinned by digest in the Dockerfile: look the digest up again for each

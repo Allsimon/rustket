@@ -5,8 +5,9 @@ name: Push gateway release
 #
 # - Tag push-gateway-v<version> (version = the gateway crate's own version in its
 #   Cargo.toml): static musl binaries for x86_64 and aarch64, built and tested on native
-#   runners; a multi-architecture image to ghcr.io/sokolcloud/rustket-push-gateway (tags
-#   <version> and latest); a GitHub prerelease with the archives and SHA256SUMS. Never the
+#   runners; a multi-architecture image to ghcr.io/sokolcloud/rustket-push-gateway (tag
+#   <version>; `latest` moves to it once the pushed image passed its check); a GitHub
+#   prerelease with the archives and SHA256SUMS. Never the
 #   "latest" release: the desktop updater reads releases/latest
 #   (crates/rustket/src/updater/github.rs) and must not see a gateway there.
 # - Manual run: builds and tests only; nothing is published, from a tag either.
@@ -347,7 +348,7 @@ jobs:
             --annotation "index:org.opencontainers.image.version=$VERSION" \
             --annotation "index:org.opencontainers.image.revision=$REVISION" \
             --provenance=false --sbom=false --pull \
-            --tag "$IMAGE:$VERSION" --tag "$IMAGE:latest" \
+            --tag "$IMAGE:$VERSION" \
             --metadata-file "$RUNNER_TEMP/metadata.json" \
             --push "$RUNNER_TEMP/context"
           digest="$(jq -r '."containerimage.digest" // empty' "$RUNNER_TEMP/metadata.json")"
@@ -462,10 +463,44 @@ jobs:
         if: always()
         run: docker logout ghcr.io || true
 
+  # Only an image that started on both architectures becomes `latest`: a failed check
+  # leaves `latest` where it was.
+  image-latest:
+    name: Image tag latest
+    needs: [version, image, image-check]
+    if: needs.version.outputs.publish == 'true' && github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: push-gateway-publish-latest
+      cancel-in-progress: false
+    permissions:
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DIGEST: ${{ needs.image.outputs.digest }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Log in to GHCR
+        env:
+          ACTOR: ${{ github.actor }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+      - name: Tag the checked image as latest
+        run: |
+          set -euo pipefail
+          tagged="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)"
+          [ "$tagged" = "$DIGEST" ] || { echo "::error::$IMAGE:$VERSION is $tagged, not $DIGEST"; exit 1; }
+          docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+          now="$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{json .Manifest}}' | jq -r .digest)"
+          [ "$now" = "$DIGEST" ] || { echo "::error::$IMAGE:latest is $now, not $DIGEST"; exit 1; }
+      - name: Log out
+        if: always()
+        run: docker logout ghcr.io || true
+
   # A prerelease that is never "latest" (see the top of this file).
   github-release:
     name: GitHub prerelease
-    needs: [version, image, image-check]
+    needs: [version, image, image-check, image-latest]
     if: needs.version.outputs.publish == 'true' && github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
