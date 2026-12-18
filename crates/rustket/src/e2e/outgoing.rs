@@ -7,20 +7,23 @@ use rocketchat::models::{Message, UploadedFile};
 use rocketchat::rest::EncryptedMediaConfirm;
 use rust_i18n::t;
 use rustket_core::Workspace;
-use rustket_core::e2e::outgoing::room_encrypted;
+use rustket_core::e2e::outgoing::{self, Blocked, EditRefusal, SendRefusal, room_encrypted};
 pub use rustket_core::e2e::outgoing::{
-    Mode, mode, room_known, settings, settings_loaded, slash_commands_blocked,
+    Mode, is_group, mode, room_known, settings, settings_loaded, slash_commands_blocked,
 };
-use rustket_core::e2e::{E2eManager, E2eManagerError, OutgoingEncrypted, PreparedUpload};
+use rustket_core::e2e::{E2eManager, OutgoingEncrypted, PreparedUpload};
 
 /// Why sending to `rid` is refused ([`Mode::Blocked`]), for a toast.
 pub fn blocked_text(ws: &Workspace, rid: &str) -> String {
-    if !settings_loaded(ws) {
-        t!("e2e.composer_settings_unknown").into_owned()
-    } else if !room_known(ws, rid) {
-        t!("e2e.composer_room_unknown").into_owned()
-    } else {
-        t!("e2e.send_blocked").into_owned()
+    blocked_kind_text(outgoing::blocked(ws, rid))
+}
+
+/// The toast text of a [`Blocked`] reason.
+fn blocked_kind_text(b: Blocked) -> String {
+    match b {
+        Blocked::SettingsUnknown => t!("e2e.composer_settings_unknown").into_owned(),
+        Blocked::RoomUnknown => t!("e2e.composer_room_unknown").into_owned(),
+        Blocked::NoKey => t!("e2e.send_blocked").into_owned(),
     }
 }
 
@@ -41,24 +44,21 @@ pub fn prepare_send(
     ws: &Workspace,
     m: &Message,
 ) -> Option<Result<OutgoingEncrypted, rocketchat::Error>> {
-    match mode(ws, &m.rid) {
-        Mode::Plain | Mode::Unencrypted => None,
-        Mode::Blocked => Some(Err(local_error(blocked_text(ws, &m.rid)))),
-        Mode::Encrypt(mgr) => Some(encrypt_text(&mgr, m, &is_group(ws)).map_err(local_error)),
-    }
+    outgoing::prepare_send(ws, &m.rid, &m.msg).map(|r| {
+        r.map_err(|e| {
+            local_error(match e {
+                SendRefusal::Blocked(b) => blocked_kind_text(b),
+                SendRefusal::Encrypt(e) => super::error_text(&e),
+            })
+        })
+    })
 }
 
 /// Whether `text` sent to `rid` now would be encrypted into an envelope too
-/// large to keep ([`E2eManagerError::TooLarge`]). The composer asks before it
+/// large to keep ([`rustket_core::e2e::E2eManagerError::TooLarge`]). The composer asks before it
 /// lets the text go, so a refused text stays in the editor.
 pub fn too_large(ws: &Workspace, rid: &str, text: &str) -> bool {
-    match mode(ws, rid) {
-        Mode::Encrypt(mgr) => matches!(
-            mgr.encrypt_outgoing(rid, text),
-            Err(E2eManagerError::TooLarge)
-        ),
-        _ => false,
-    }
+    outgoing::too_large(ws, rid, text)
 }
 
 /// Sends an outbox message: encrypted when `enc` is given.
@@ -94,24 +94,8 @@ pub fn prepare_edit(
     original: &Message,
     text: &str,
 ) -> Option<Result<OutgoingEncrypted, String>> {
-    let encrypted = original.t.as_deref() == Some("e2e") || original.content.is_some();
-    if !encrypted {
-        // A plaintext message cannot become encrypted (the server refuses
-        // `content` unless the message is `t: 'e2e'`); a plaintext edit goes
-        // out only where unencrypted messages may (§7.6).
-        return plain_edit_refusal(ws, rid).map(Err);
-    }
-    if let Err(e) = super::room::check_edit(ws, original) {
-        return Some(Err(e));
-    }
-    // A copy from another room never decides how this room is written to.
-    if original.rid != rid {
-        return Some(Err(t!("e2e.edit_unavailable").into_owned()));
-    }
-    Some(match mode(ws, rid) {
-        Mode::Encrypt(mgr) => encrypt_edit(&mgr, original, text, &is_group(ws)),
-        _ => Err(t!("e2e.edit_unavailable").into_owned()),
-    })
+    let decrypted = super::shown::is_decrypted(original);
+    outgoing::prepare_edit(ws, rid, original, text, decrypted).map(|r| r.map_err(edit_refusal_text))
 }
 
 /// Why a plaintext message of `rid` cannot be edited (with plaintext), if it
@@ -122,13 +106,18 @@ pub fn plain_edit_refusal(ws: &Workspace, rid: &str) -> Option<String> {
 
 /// The toast text of the core's refusal of a plaintext edit in `rid`.
 pub fn edit_block_text(ws: &Workspace, rid: &str, b: rustket_core::actions::EditBlock) -> String {
-    use rustket_core::actions::EditBlock;
-    match b {
-        EditBlock::Bound(r) => t!(r.i18n_key()).into_owned(),
-        EditBlock::Blocked => blocked_text(ws, rid),
-        EditBlock::PlaintextRefused => t!("e2e.edit_plaintext_refused").into_owned(),
-        EditBlock::Unreadable => t!("e2e.edit_unreadable").into_owned(),
-        EditBlock::Unavailable => t!("e2e.edit_unavailable").into_owned(),
+    edit_refusal_text(outgoing::edit_refusal(ws, rid, b))
+}
+
+/// The toast text of an [`EditRefusal`].
+fn edit_refusal_text(r: EditRefusal) -> String {
+    match r {
+        EditRefusal::Bound(r) => t!(r.i18n_key()).into_owned(),
+        EditRefusal::Blocked(b) => blocked_kind_text(b),
+        EditRefusal::PlaintextRefused => t!("e2e.edit_plaintext_refused").into_owned(),
+        EditRefusal::Unreadable => t!("e2e.edit_unreadable").into_owned(),
+        EditRefusal::Unavailable => t!("e2e.edit_unavailable").into_owned(),
+        EditRefusal::Encrypt(e) => super::error_text(&e),
     }
 }
 
@@ -149,22 +138,6 @@ pub async fn update_message(
     }
 }
 
-/// Whether `name` is one of the account's mention groups (their expansions
-/// list users, not the group, in an encrypted message's plaintext mentions).
-pub fn is_group(ws: &Workspace) -> impl Fn(&str) -> bool + '_ {
-    |name| ws.mention_groups().get(name).is_some()
-}
-
-/// Encrypts an outbox message (text, thread fields stay plaintext).
-pub fn encrypt_text(
-    mgr: &E2eManager,
-    m: &Message,
-    is_group: &dyn Fn(&str) -> bool,
-) -> Result<OutgoingEncrypted, String> {
-    mgr.encrypt_edit(&m.rid, &m.msg, None, is_group)
-        .map_err(|e| super::error_text(&e))
-}
-
 /// Sends an encrypted outbox message (`chat.sendMessage` with `t: 'e2e'`).
 pub async fn send(
     rest: RestClient,
@@ -180,28 +153,6 @@ pub async fn send(
         out.mentions.as_ref(),
     )
     .await
-}
-
-/// An edit of `original` (an encrypted message as shown): re-encrypts
-/// `{msg, attachments, files, file}` of the original decrypted payload with
-/// the current key (never quote attachments added locally, never `text`).
-pub fn encrypt_edit(
-    mgr: &E2eManager,
-    original: &Message,
-    text: &str,
-    is_group: &dyn Fn(&str) -> bool,
-) -> Result<OutgoingEncrypted, String> {
-    let raw = super::shown::raw_view(original);
-    let payload = match mgr.decrypt_message(&raw) {
-        rustket_core::e2e::DecryptResult::Decrypted(d) => Some(d.message.clone()),
-        _ => None,
-    };
-    if payload.is_none() && original.content.is_some() {
-        // Never drop the file keys of a message that could not be read.
-        return Err(t!("e2e.edit_unreadable").into_owned());
-    }
-    mgr.encrypt_edit(&original.rid, text, payload.as_ref(), is_group)
-        .map_err(|e| super::error_text(&e))
 }
 
 /// What the upload path does in `rid` (§2.1 `E2E_Enable_Encrypt_Files`).
@@ -346,6 +297,7 @@ pub async fn upload(
 mod tests {
     use super::*;
     use rocketchat::models::{Room, RoomType, Setting, Subscription};
+    use rustket_core::e2e::E2eManagerError;
     use rustket_core::workspace::Change;
 
     fn ws(enabled: bool, allow: bool, encrypted: bool) -> Workspace {
@@ -492,6 +444,17 @@ mod tests {
         );
         assert!(settings_loaded(&w));
         assert!(matches!(mode(&w, "g"), Mode::Plain));
+    }
+
+    #[test]
+    fn edit_refusals_keep_their_texts() {
+        for (r, key) in [
+            (EditRefusal::Unreadable, "e2e.edit_unreadable"),
+            (EditRefusal::Unavailable, "e2e.edit_unavailable"),
+            (EditRefusal::PlaintextRefused, "e2e.edit_plaintext_refused"),
+        ] {
+            assert_eq!(edit_refusal_text(r), t!(key).into_owned(), "{key}");
+        }
     }
 
     #[test]

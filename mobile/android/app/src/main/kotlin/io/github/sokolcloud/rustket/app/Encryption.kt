@@ -14,6 +14,7 @@ import io.github.sokolcloud.rustket.ffi.MessageBody
 import io.github.sokolcloud.rustket.ffi.MessageRow
 import io.github.sokolcloud.rustket.ffi.Refusal
 import io.github.sokolcloud.rustket.ffi.RoomEncryption
+import io.github.sokolcloud.rustket.ffi.SendEncryption
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -92,6 +93,9 @@ data class EncryptedRoomBody(val title: LocalizedText, val text: LocalizedText, 
 /** The composer's line of an encrypted room: the sentence, and the action's label and what it opens. */
 data class EncryptionLine(val text: LocalizedText, val action: LocalizedText?, val opens: EncryptionOpen?)
 
+/** The composer's mark of what happens to what is typed: [encrypted] a lock described by [text], else [text] as a line. */
+data class SendingMark(val text: LocalizedText, val encrypted: Boolean)
+
 /** What the sheet says after an unlock that did not end with `Ok`, and whether the field is emptied. */
 data class UnlockOutcome(val said: LocalizedText, val detail: LocalizedText?, val clear: Boolean, val wrong: Boolean)
 
@@ -127,8 +131,7 @@ object EncryptionRules {
         } else {
             EncryptionBanner(
                 EncryptionBannerKind.ENTER,
-                // Back to the desktop's "e2e.banner_enter_password" when sending into encrypted rooms is built.
-                text("mobile.e2e.enter_password_to_read"),
+                text("e2e.banner_enter_password"),
                 action = text("e2e.banner_enter_password_action"),
                 later = true,
             )
@@ -217,11 +220,9 @@ object EncryptionRules {
     fun blockText(block: EncryptionBlock): LocalizedText = when (block) {
         EncryptionBlock.SETTINGS_UNKNOWN -> text("e2e.composer_settings_unknown")
         EncryptionBlock.ROOM_UNKNOWN -> text("e2e.composer_room_unknown")
-        // Back to the desktop's "e2e.composer_locked" when sending into encrypted rooms is built.
-        EncryptionBlock.LOCKED -> text("mobile.e2e.enter_password_to_read")
+        EncryptionBlock.LOCKED -> text("e2e.composer_locked")
         EncryptionBlock.WAITING_KEYS -> text("e2e.composer_waiting")
         EncryptionBlock.UNAVAILABLE -> text("e2e.composer_unavailable")
-        EncryptionBlock.NOT_BUILT -> text("mobile.composer.encrypted_not_built")
     }
 
     /** The composer's line for [block]: LOCKED opens the sheet while the account's state asks for the passphrase. */
@@ -234,13 +235,25 @@ object EncryptionRules {
         )
     }
 
+    /**
+     * What the composer says about what is typed, from `RoomEncryption.sending` alone (the facade
+     * decides it): [SendEncryption.ENCRYPTED] a quiet lock described as such, but not over an
+     * edit (an edit keeps its message's own form: a plain message stays plain, as on the
+     * desktop); [SendEncryption.NOT_ENCRYPTED] the desktop's hint as a visible line, also over an
+     * edit and before anything is typed; [SendEncryption.OFF] nothing.
+     */
+    fun sendingMark(sending: SendEncryption, editing: Boolean): SendingMark? = when (sending) {
+        SendEncryption.ENCRYPTED -> if (editing) null else SendingMark(text("mobile.e2e.composer_encrypted"), encrypted = true)
+        SendEncryption.NOT_ENCRYPTED -> SendingMark(text("e2e.composer_unencrypted"), encrypted = false)
+        SendEncryption.OFF -> null
+    }
+
     /** The room's body for [enc] (null: the messages as usual); [room] is the room's name. */
     fun body(enc: RoomEncryption, room: String): EncryptedRoomBody? = when (enc.body) {
         null -> null
         EncryptedBody.ENTER_PASSPHRASE -> EncryptedRoomBody(
             text("e2e.body_encrypted_title", "room" to room),
-            // Back to the desktop's "e2e.body_enter_password" when sending into encrypted rooms is built.
-            text("mobile.e2e.enter_password_to_read"),
+            text("e2e.body_enter_password"),
             text("e2e.banner_enter_password_action"),
             EncryptionOpen.UNLOCK,
         )

@@ -216,6 +216,11 @@ pub enum UploadAvailability {
     OffInDirectMessages,
     /// The room takes no messages from the user: `send` says why.
     Blocked,
+    /// An end-to-end encrypted room: this version sends no files into one
+    /// (`send_file` answers `EncryptionRequired`), also where texts go out
+    /// unencrypted. Sentence: "Files cannot be sent here." or a line of its
+    /// own.
+    Encrypted,
 }
 
 /// The most ids [`RoomHeader::unread_threads`] lists.
@@ -226,8 +231,9 @@ pub const MAX_UNREAD_THREADS: usize = 50;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum SendAvailability {
     Allowed,
-    /// An end-to-end encrypted room: this app cannot encrypt yet, and never
-    /// sends plain text into one; `block` says what stands in the way.
+    /// An end-to-end encrypted room that nothing can be encrypted for now
+    /// (and that does not take unencrypted messages): `block` says what
+    /// stands in the way. Plain text is never sent into one.
     EncryptionRequired {
         block: EncryptionBlock,
     },
@@ -956,7 +962,7 @@ pub(crate) fn header(
 ) -> RoomHeader {
     let send = match permissions::post_block(ws, rid) {
         Some(block) => block.into(),
-        None if !matches!(outgoing::mode(ws, rid), Mode::Plain) => {
+        None if matches!(encryption::send_mode(ws, rid), Mode::Blocked) => {
             SendAvailability::EncryptionRequired {
                 block: encryption::block(ws, rid),
             }
@@ -967,6 +973,8 @@ pub(crate) fn header(
     let (threads, threads_unread, unread_threads) = thread_header(ws, rid, scheme);
     let upload = if send != SendAvailability::Allowed {
         UploadAvailability::Blocked
+    } else if !matches!(outgoing::mode(ws, rid), Mode::Plain) {
+        UploadAvailability::Encrypted
     } else if !ws.settings().file_upload_enabled() {
         UploadAvailability::Off
     } else if rustket_core::files::direct_uploads_off(ws, rid) {
@@ -2490,7 +2498,8 @@ mod tests {
                 block: EncryptionBlock::Unavailable
             }
         );
-        // Even where the server allows unencrypted messages.
+        // Where the server allows unencrypted messages, still not without
+        // a manager that has settled (none here: suspended, or keys loading).
         assert_eq!(
             with(
                 room(json!({"encrypted": true})),

@@ -768,6 +768,9 @@ private fun ComposerArea(
         }
         if (alsoSend && !alsoInline) AlsoSendLine(session)
         state.error?.let { Box(Modifier.padding(horizontal = 16.dp)) { ErrorLine(tr(it)) } }
+        // What happens to what is typed, as the facade says it.
+        val mark = EncryptionRules.sendingMark(header.encryption.sending, editing = editing != null)
+        if (mark != null && !mark.encrypted) SendingLine(tr(mark.text))
         if (state.lookingUp) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
                 CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
@@ -801,6 +804,7 @@ private fun ComposerArea(
                     composer.edit(it.text, base, it.selection.start, it.selection.end)
                 },
                 placeholder = { Text(str(R.string.room_composer_placeholder)) },
+                leadingIcon = mark?.takeIf { it.encrypted }?.let { m -> { SendingLock(tr(m.text)) } },
                 maxLines = 5,
                 // A save under way takes the text as it went.
                 readOnly = editing?.saving == true,
@@ -828,6 +832,23 @@ private fun ComposerArea(
             }
         }
     }
+}
+
+/** The line over the field where what is typed goes out unencrypted ([EncryptionRules.sendingMark]). */
+@Composable
+private fun SendingLine(said: String) {
+    Text(
+        said,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
+    )
+}
+
+/** The field's quiet lock where what is typed is sent encrypted, said by [description]. */
+@Composable
+private fun SendingLock(description: String) {
+    Icon(AppIcons.Locked, contentDescription = description, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
 }
 
 /** A thread's "Also send to channel" box (a 48 dp row, the whole row toggles it). */

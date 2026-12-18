@@ -1,7 +1,12 @@
-//! Sending into encrypted rooms (§7.6): when to encrypt and when to block.
+//! Sending into encrypted rooms (§7.6, §7.8): when to encrypt, when to block,
+//! and the encrypted forms of messages and edits. Refusals are kinds; the
+//! apps word them.
+
+use rocketchat::models::Message;
 
 use crate::Workspace;
-use crate::e2e::{E2eManager, E2eSettings};
+use crate::actions::{EditBlock, check_edit, plain_edit_block};
+use crate::e2e::{DecryptResult, E2eManager, E2eManagerError, E2eSettings, OutgoingEncrypted};
 
 /// How a message to a room goes out.
 #[derive(Debug, Clone)]
@@ -96,7 +101,183 @@ pub fn slash_commands_blocked(ws: &Workspace, rid: &str) -> bool {
         && (!settings_loaded(ws) || (s.enabled && !s.allow_unencrypted))
 }
 
+/// Why sending to a room is refused ([`Mode::Blocked`]), checked in this
+/// order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blocked {
+    /// The server's E2E settings are not loaded.
+    SettingsUnknown,
+    /// Whether the room is encrypted is not known.
+    RoomUnknown,
+    /// The room key is not usable and unencrypted messages are not allowed.
+    NoKey,
+}
+
+/// The reason of a [`Mode::Blocked`] room `rid`.
+pub fn blocked(ws: &Workspace, rid: &str) -> Blocked {
+    if !settings_loaded(ws) {
+        Blocked::SettingsUnknown
+    } else if !room_known(ws, rid) {
+        Blocked::RoomUnknown
+    } else {
+        Blocked::NoKey
+    }
+}
+
+/// Why an outgoing message must not go out (never downgraded to plaintext).
+#[derive(Debug)]
+pub enum SendRefusal {
+    /// The room is [`Mode::Blocked`].
+    Blocked(Blocked),
+    /// Encryption failed (no text of the message in it).
+    Encrypt(E2eManagerError),
+}
+
+/// Why an edit must not go out: the core's [`EditBlock`] with the reason of a
+/// blocked room resolved, or the failure of the encryption.
+#[derive(Debug)]
+pub enum EditRefusal {
+    /// The gate shortened the message (`permissions::bound_edit_refusal`).
+    Bound(crate::permissions::BoundEditRefusal),
+    /// The room is [`Mode::Blocked`].
+    Blocked(Blocked),
+    /// A plaintext message in a room that must stay encrypted.
+    PlaintextRefused,
+    /// An encrypted message that is not shown decrypted, or whose stored
+    /// payload cannot be decrypted now.
+    Unreadable,
+    /// An encrypted message that cannot be written encrypted now (no usable
+    /// key, or a copy from another room).
+    Unavailable,
+    /// Encryption failed.
+    Encrypt(E2eManagerError),
+}
+
+/// The [`EditRefusal`] of the core's `block` for a message of `rid`.
+pub fn edit_refusal(ws: &Workspace, rid: &str, block: EditBlock) -> EditRefusal {
+    match block {
+        EditBlock::Bound(r) => EditRefusal::Bound(r),
+        EditBlock::Blocked => EditRefusal::Blocked(blocked(ws, rid)),
+        EditBlock::PlaintextRefused => EditRefusal::PlaintextRefused,
+        EditBlock::Unreadable => EditRefusal::Unreadable,
+        EditBlock::Unavailable => EditRefusal::Unavailable,
+    }
+}
+
+/// Whether `m` is an end-to-end encrypted message (`t: e2e`, or an envelope).
+pub fn is_encrypted_message(m: &Message) -> bool {
+    m.t.as_deref() == Some("e2e") || m.content.is_some()
+}
+
+/// Whether an edit of `m` would save over what the client never received
+/// whole (the rule is `permissions::bound_edit_refusal`).
+pub fn too_long_to_edit(m: &Message) -> bool {
+    crate::permissions::bound_edit_refusal(m).is_some()
+}
+
+/// Whether `name` is one of the account's mention groups (their expansions
+/// list users, not the group, in an encrypted message's plaintext mentions).
+pub fn is_group(ws: &Workspace) -> impl Fn(&str) -> bool + '_ {
+    |name| ws.mention_groups().get(name).is_some()
+}
+
+/// Encrypts the text of a new message for `rid` (the thread fields stay
+/// plaintext beside it).
+pub fn encrypt_text(
+    mgr: &E2eManager,
+    rid: &str,
+    text: &str,
+    is_group: &dyn Fn(&str) -> bool,
+) -> Result<OutgoingEncrypted, E2eManagerError> {
+    mgr.encrypt_edit(rid, text, None, is_group)
+}
+
+/// The encrypted form of a new message `text` for `rid`: `None` to send it as
+/// is, `Some(Err)` when it must not go out.
+pub fn prepare_send(
+    ws: &Workspace,
+    rid: &str,
+    text: &str,
+) -> Option<Result<OutgoingEncrypted, SendRefusal>> {
+    match mode(ws, rid) {
+        Mode::Plain | Mode::Unencrypted => None,
+        Mode::Blocked => Some(Err(SendRefusal::Blocked(blocked(ws, rid)))),
+        Mode::Encrypt(mgr) => {
+            Some(encrypt_text(&mgr, rid, text, &is_group(ws)).map_err(SendRefusal::Encrypt))
+        }
+    }
+}
+
+/// Whether `text` sent to `rid` now would be encrypted into an envelope too
+/// large to keep ([`E2eManagerError::TooLarge`]). Asked before the text
+/// leaves the composer, so a refused text stays with the writer.
+pub fn too_large(ws: &Workspace, rid: &str, text: &str) -> bool {
+    match mode(ws, rid) {
+        Mode::Encrypt(mgr) => matches!(
+            mgr.encrypt_outgoing(rid, text),
+            Err(E2eManagerError::TooLarge)
+        ),
+        _ => false,
+    }
+}
+
+/// The encrypted form of an edit of `original` (the message as shown when
+/// the edit started, `decrypted` when it is shown decrypted, which the
+/// caller knows) in `rid`: `None` for a plain edit, `Some(Err)` when the edit
+/// must not be sent (an encrypted message is never edited with plaintext).
+pub fn prepare_edit(
+    ws: &Workspace,
+    rid: &str,
+    original: &Message,
+    text: &str,
+    decrypted: bool,
+) -> Option<Result<OutgoingEncrypted, EditRefusal>> {
+    if !is_encrypted_message(original) {
+        // A plaintext message cannot become encrypted (the server refuses
+        // `content` unless the message is `t: 'e2e'`); a plaintext edit goes
+        // out only where unencrypted messages may.
+        return plain_edit_block(ws, rid).map(|b| Err(edit_refusal(ws, rid, b)));
+    }
+    if let Err(b) = check_edit(ws, original, decrypted) {
+        return Some(Err(edit_refusal(ws, &original.rid, b)));
+    }
+    // A copy from another room never decides how this room is written to.
+    if original.rid != rid {
+        return Some(Err(EditRefusal::Unavailable));
+    }
+    Some(match mode(ws, rid) {
+        Mode::Encrypt(mgr) => encrypt_edit(&mgr, original, text, &is_group(ws)),
+        // Not reached: `check_edit` refused every other mode of this room
+        // above. Kept so that a change there fails closed, never plain.
+        _ => Err(EditRefusal::Unavailable),
+    })
+}
+
+/// An edit of `original` (an encrypted message as shown): re-encrypts
+/// `{msg, attachments, files, file}` of the original decrypted payload with
+/// the current key (never quote attachments added locally, never `text`).
+/// Refused when the stored payload cannot be decrypted: its file keys are
+/// never dropped.
+pub fn encrypt_edit(
+    mgr: &E2eManager,
+    original: &Message,
+    text: &str,
+    is_group: &dyn Fn(&str) -> bool,
+) -> Result<OutgoingEncrypted, EditRefusal> {
+    let raw = super::shown::raw_view(original);
+    let payload = match mgr.decrypt_message(&raw) {
+        DecryptResult::Decrypted(d) => Some(d.message.clone()),
+        _ => None,
+    };
+    if payload.is_none() && original.content.is_some() {
+        return Err(EditRefusal::Unreadable);
+    }
+    mgr.encrypt_edit(&original.rid, text, payload.as_ref(), is_group)
+        .map_err(EditRefusal::Encrypt)
+}
+
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use rocketchat::models::{Room, RoomType, Setting, Subscription};
 
@@ -215,5 +396,254 @@ mod tests {
             assert_eq!(room_known(&w, "r"), known, "{case}");
             assert_eq!(room_encrypted(&w, "r"), encrypted, "{case}");
         }
+    }
+
+    /// The refusals without a manager, in the desktop's order of checks.
+    #[test]
+    fn refusals_without_keys_are_kinds() {
+        use RoomIs::*;
+        let blocked_of = |settings, room| blocked(&ws(settings, room), "r");
+        assert_eq!(blocked_of(None, Encrypted), Blocked::SettingsUnknown);
+        assert_eq!(blocked_of(None, SubOnly), Blocked::SettingsUnknown);
+        assert_eq!(
+            blocked_of(Some((true, false)), SubOnly),
+            Blocked::RoomUnknown
+        );
+        assert_eq!(blocked_of(Some((true, false)), Encrypted), Blocked::NoKey);
+        let send = |settings, room| prepare_send(&ws(settings, room), "r", "secret");
+        assert!(send(None, Plain).is_none());
+        assert!(send(Some((true, true)), Encrypted).is_none());
+        for (settings, room, want) in [
+            (None, Encrypted, Blocked::SettingsUnknown),
+            (Some((true, false)), SubOnly, Blocked::RoomUnknown),
+            (Some((true, false)), Encrypted, Blocked::NoKey),
+        ] {
+            assert!(
+                matches!(send(settings, room), Some(Err(SendRefusal::Blocked(b))) if b == want),
+                "{settings:?} {room:?}"
+            );
+        }
+        let e2e = Message {
+            id: "m".into(),
+            rid: "r".into(),
+            t: Some("e2e".into()),
+            content: Some(serde_json::json!({"algorithm": "rc.v2.aes-sha2"})),
+            ..Default::default()
+        };
+        let plain = Message {
+            id: "p".into(),
+            rid: "r".into(),
+            msg: "hello".into(),
+            ..Default::default()
+        };
+        let edit = |w: &Workspace, m: &Message, decrypted| prepare_edit(w, "r", m, "x", decrypted);
+        let w = ws(None, Encrypted);
+        assert!(matches!(
+            edit(&w, &plain, false),
+            Some(Err(EditRefusal::Blocked(Blocked::SettingsUnknown)))
+        ));
+        let w = ws(Some((true, false)), Encrypted);
+        assert!(matches!(
+            edit(&w, &plain, false),
+            Some(Err(EditRefusal::Blocked(Blocked::NoKey)))
+        ));
+        assert!(matches!(
+            edit(&w, &e2e, false),
+            Some(Err(EditRefusal::Unreadable))
+        ));
+        assert!(matches!(
+            edit(&w, &e2e, true),
+            Some(Err(EditRefusal::Unavailable))
+        ));
+        let mut cut = plain.clone();
+        cut.bounded.text_cut = Some(1);
+        let mut cut_e2e = e2e.clone();
+        cut_e2e.bounded = cut.bounded.clone();
+        assert!(too_long_to_edit(&cut) && !too_long_to_edit(&plain));
+        assert!(matches!(
+            edit(&w, &cut_e2e, true),
+            Some(Err(EditRefusal::Bound(_)))
+        ));
+        // Allowed unencrypted: a plaintext message stays plaintext.
+        let w = ws(Some((true, true)), Encrypted);
+        assert!(edit(&w, &plain, false).is_none());
+        assert!(is_encrypted_message(&e2e) && !is_encrypted_message(&plain));
+        let envelope_only = Message {
+            t: None,
+            ..e2e.clone()
+        };
+        assert!(is_encrypted_message(&envelope_only));
+    }
+
+    /// A local HTTP server answering every request with `body` (JSON).
+    async fn stub_server(body: String) -> rocketchat::ServerUrl {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        rocketchat::ServerUrl::parse(&format!("http://127.0.0.1:{port}")).unwrap()
+    }
+
+    /// A ready manager (cached key matching the server's) holding a room
+    /// key for each of the encrypted groups `r` and `other`.
+    async fn ready_manager() -> E2eManager {
+        use crate::secrets::SecretStore;
+        use rocketchat::e2e::{RoomKey, UserPublicKey};
+        let path = format!(
+            "{}/../rocketchat/tests/fixtures/e2e/keychain_pwdv2web.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let kc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let body = serde_json::json!({"public_key": kc["public_key"], "private_key": kc["persisted"],
+            "success": true});
+        let server = stub_server(body.to_string()).await;
+        let tls = rocketchat::TlsConfig::new().build().unwrap();
+        let store = std::sync::Arc::new(crate::secrets::MemoryStore::new());
+        let sid = crate::ServerId("s-outgoing".into());
+        store
+            .set(
+                &crate::e2e::private_key_secret(&sid, "me"),
+                kc["private_key"].as_str().unwrap(),
+            )
+            .unwrap();
+        let mgr = E2eManager::new(
+            rocketchat::RestClient::new(server, &tls).unwrap(),
+            store,
+            &sid,
+            "me",
+            E2eSettings {
+                enabled: true,
+                ..Default::default()
+            },
+            crate::e2e::E2eConfig {
+                auto_distribution: false,
+                ..Default::default()
+            },
+        );
+        mgr.start().await.unwrap();
+        let public = UserPublicKey::from_jwk_str(kc["public_key"].as_str().unwrap()).unwrap();
+        for rid in ["r", "other"] {
+            let key = RoomKey::generate();
+            mgr.update_room(&Room {
+                id: rid.into(),
+                t: RoomType::Private,
+                encrypted: Some(true),
+                e2e_key_id: Some(key.kid.clone()),
+                ..Default::default()
+            })
+            .await;
+            mgr.update_subscription(&Subscription {
+                id: format!("sub-{rid}"),
+                rid: rid.into(),
+                t: RoomType::Private,
+                e2e_key: Some(key.wrap_for(&public).unwrap()),
+                ..Default::default()
+            })
+            .await;
+            assert!(mgr.can_encrypt(rid));
+        }
+        mgr
+    }
+
+    /// With the keys ready: sends and edits are encrypted, a text too large
+    /// for the gate is told before, and an edit refuses what it cannot keep.
+    #[tokio::test]
+    async fn sends_and_edits_with_the_keys() {
+        let mgr = ready_manager().await;
+        let mut w = ws(Some((true, false)), RoomIs::Encrypted);
+        w.set_e2e(Some(mgr.clone()));
+        assert!(mode(&w, "r").manager().is_some());
+        let out = match prepare_send(&w, "r", "secret word") {
+            Some(Ok(out)) => out,
+            other => panic!("not encrypted: {}", other.is_some()),
+        };
+        assert!(!out.content.to_string().contains("secret"));
+        let long = "a".repeat(800_000);
+        assert!(too_large(&w, "r", &long));
+        assert!(!too_large(&w, "r", "short"));
+        assert!(!too_large(
+            &ws(Some((false, false)), RoomIs::Encrypted),
+            "r",
+            &long
+        ));
+        assert!(matches!(
+            prepare_send(&w, "r", &long),
+            Some(Err(SendRefusal::Encrypt(E2eManagerError::TooLarge)))
+        ));
+        let sent = Message {
+            id: "e".into(),
+            rid: "r".into(),
+            t: Some("e2e".into()),
+            content: Some(out.content.clone()),
+            ..Default::default()
+        };
+        let edited = match prepare_edit(&w, "r", &sent, "edited", true) {
+            Some(Ok(e)) => e,
+            other => panic!("not encrypted: {}", other.is_some()),
+        };
+        assert_ne!(edited.content, out.content);
+        assert!(matches!(
+            prepare_edit(&w, "r", &sent, &long, true),
+            Some(Err(EditRefusal::Encrypt(E2eManagerError::TooLarge)))
+        ));
+        // Shown decrypted but the stored envelope does not decrypt.
+        let broken = Message {
+            content: Some(
+                serde_json::json!({"algorithm": "rc.v2.aes-sha2", "kid": "k",
+                "iv": "AAAA", "ciphertext": "AAAA"}),
+            ),
+            id: "b".into(),
+            ..sent.clone()
+        };
+        assert!(matches!(
+            prepare_edit(&w, "r", &broken, "x", true),
+            Some(Err(EditRefusal::Unreadable))
+        ));
+        // Another room's copy, though that room is encrypted with a key too.
+        w.apply_room(
+            Change::Inserted,
+            Room {
+                id: "other".into(),
+                t: RoomType::Private,
+                encrypted: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(mode(&w, "other").manager().is_some());
+        assert!(matches!(
+            prepare_edit(&w, "other", &sent, "x", true),
+            Some(Err(EditRefusal::Unavailable))
+        ));
+        // A plaintext message in a room that must stay encrypted.
+        let plain = Message {
+            id: "p".into(),
+            rid: "r".into(),
+            msg: "old".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            prepare_edit(&w, "r", &plain, "x", false),
+            Some(Err(EditRefusal::PlaintextRefused))
+        ));
     }
 }

@@ -558,9 +558,10 @@ fn no_edit_text_or_server_text_in_errors_or_logs() {
     }
 }
 
-/// An encrypted room's
-/// plaintext message cannot be edited (`EncryptionRequired`), an encrypted
-/// message is `Encrypted` for its source and its link; nothing is sent.
+/// An encrypted room whose keys are not loaded refuses an edit of its
+/// plaintext message (`EncryptionRequired`) and of an encrypted message it
+/// does not show decrypted (`EditUnreadable`, the desktop's order); an
+/// encrypted message is `Encrypted` for its link; nothing is sent.
 #[test]
 fn encrypted_rooms_and_messages_refuse_edits_and_links() {
     if support::proxied() {
@@ -596,7 +597,10 @@ fn encrypted_rooms_and_messages_refuse_edits_and_links() {
         edit(&room, "plain-own", "new"),
         Err(FfiError::EncryptionRequired)
     ));
-    assert_eq!(refused(edit_source(&room, "e2e-own")), Refusal::Encrypted);
+    assert_eq!(
+        refused(edit_source(&room, "e2e-own")),
+        Refusal::EditUnreadable
+    );
     assert_eq!(refused(link(&room, "e2e-own")), Refusal::Encrypted);
     assert!(s.mock.requests_to("POST", "/api/v1/chat.update").is_empty());
 }

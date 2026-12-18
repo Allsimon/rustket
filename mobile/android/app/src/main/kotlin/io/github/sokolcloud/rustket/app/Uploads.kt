@@ -48,13 +48,16 @@ object UploadText {
     /**
      * Why `send_file` refused, or why an upload failed ([UploadState.Failed]): over the limit
      * with the limit when the header names it ([maxBytes]); a file that is not readable any
-     * more ([ErrorKind.InvalidArgument]); otherwise as a message's send ([SendText.failure]).
+     * more ([ErrorKind.InvalidArgument]); an encrypted room ([ErrorKind.EncryptionRequired]: no
+     * files there yet); otherwise as a message's send ([SendText.failure]).
      */
     fun of(error: ErrorInfo, send: SendAvailability?, maxBytes: Long?): FileProblem {
         val kind = error.kind
         return when {
             kind is ErrorKind.Refused && kind.refusal == Refusal.FILE_TOO_LARGE && maxBytes != null -> FileProblem.TooLarge(maxBytes)
             kind == ErrorKind.InvalidArgument -> unreadable()
+            // No file goes into an end-to-end encrypted room in this version, whatever the keys.
+            kind == ErrorKind.EncryptionRequired -> FileProblem.Said(text("mobile.e2e.files_not_available"))
             else -> FileProblem.Said(SendText.failure(error, send))
         }
     }

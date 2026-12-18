@@ -965,7 +965,7 @@ class RoomSessionTest {
         val lines = allSendAvailability.filter { it != SendAvailability.Allowed }.map { SendText.blocked(it)!! }
         assertEquals("each reason its own sentence", lines.size, lines.toSet().size)
         lines.forEach(::assertResolvable)
-        assertEquals(text("mobile.composer.encrypted_not_built"), SendText.failure(ErrorInfo(ErrorKind.EncryptionRequired, null)))
+        assertEquals(text("e2e.composer_unavailable"), SendText.failure(ErrorInfo(ErrorKind.EncryptionRequired, null)))
         // The header's block when it says one.
         assertEquals(
             text("e2e.composer_waiting"),

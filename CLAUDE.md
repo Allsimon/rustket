@@ -150,6 +150,10 @@ need moves from `crates/rustket` into `rustket-core` in separate desktop-first c
 - While the app is suspended no account has, starts or restarts a session: a runner starts
   only in `session::start`, which asks `lifecycle::may_start`. Keep it the one place: a session
   started elsewhere would live through the suspension.
+- Whether a text goes into a room plain, encrypted or not at all is decided only by the core's
+  `e2e::outgoing::mode` (the facade's `rooms::send_how`, read at each send and retry); an
+  encryption that fails fails the send, never a plain fallback. The typed text of an encrypted
+  room is never written anywhere (no outbox, no saved pending row, no log or error text).
 - Which `rocketchat://` link may sign a user in is decided only by the core's
   `deeplink::decide`, under the `LinkState` lock that also takes the claim (`links.rs`): a
   second decision path would reopen login CSRF and duplicate-link races.

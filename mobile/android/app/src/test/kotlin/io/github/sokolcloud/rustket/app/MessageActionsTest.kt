@@ -412,7 +412,7 @@ class MessageActionsTest {
             FfiException.Refused(Refusal.ENCRYPTED) to text("mobile.refusal.encrypted"),
             FfiException.Refused(Refusal.ROOM_NOT_WRITABLE) to text("room_composer.block.read_only"),
             FfiException.MessageTooLong(5000u) to text("room_composer.too_long", "count" to 5000L),
-            FfiException.EncryptionRequired() to text("mobile.composer.encrypted_not_built"),
+            FfiException.EncryptionRequired() to text("e2e.composer_unavailable"),
         )) {
             posted.clear()
             room.sourceAnswer = { throw e }

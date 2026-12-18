@@ -16,6 +16,7 @@ use rustket_core::e2e::outgoing::{self, Mode};
 use rustket_core::e2e::shown::{self, Hooks, Shown, State};
 use rustket_core::e2e::status::{self, BodyState};
 use rustket_core::e2e::{AccountE2eState, RoomE2eState};
+use rustket_core::permissions;
 use rustket_core::room_list::{Preview, PreviewKind};
 
 /// A row whose text arrived end-to-end encrypted and was decrypted on this
@@ -65,9 +66,6 @@ pub enum EncryptionBlock {
     /// Encryption is not available for this room now (the keys are still
     /// loading, or failed).
     Unavailable,
-    /// The keys are ready: only this version's missing encrypted sending
-    /// stands in the way.
-    NotBuilt,
 }
 
 /// A room's end-to-end encryption (`RoomHeader.encryption`).
@@ -83,6 +81,11 @@ pub struct RoomEncryption {
     /// messages, while the account's keys are locked, a generated
     /// passphrase waits to be saved, or the room's key has not arrived.
     pub body: Option<EncryptedBody>,
+    /// What happens to a text sent here now: say "messages you send here
+    /// are encrypted" (`Encrypted`) or "are not encrypted" (`NotEncrypted`:
+    /// the room's key is not usable and the server allows unencrypted
+    /// messages; the desktop's hint above the composer).
+    pub sending: SendEncryption,
 }
 
 impl RoomEncryption {
@@ -91,7 +94,23 @@ impl RoomEncryption {
         encrypted: false,
         key: RoomKeyState::Off,
         body: None,
+        sending: SendEncryption::Off,
     };
+}
+
+/// How a text sent into a room goes out (`RoomEncryption.sending`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum SendEncryption {
+    /// Nothing to say: not an encrypted room, encryption is off on the
+    /// server, or sending is refused (`RoomHeader.send` says why).
+    Off,
+    /// Encrypted on this device with the room's key.
+    Encrypted,
+    /// As plain text: the room is encrypted, its key is not usable here
+    /// (the account's keys are loaded or known to be locked; never while
+    /// they load or the app is suspended), and the server allows
+    /// unencrypted messages.
+    NotEncrypted,
 }
 
 /// The state of a room's key on this device.
@@ -180,12 +199,44 @@ pub(crate) fn guard_preview(shown: &Shown, m: &Message, p: &mut Preview) {
     p.system_type = None;
 }
 
-/// The block of an encrypted room whose send mode is not `Plain` (the
+/// How a text goes into `rid` now: the core's `outgoing::mode`, except that
+/// `Unencrypted` ("this device cannot encrypt here and the server allows
+/// plain text") holds only once this device knows it has no key for the
+/// room ([`no_key_here`]). While the app is suspended (the manager is
+/// stopped), after a session start until the keys are loaded, while loading
+/// them failed, and while the room's own key is still being loaded, created
+/// or accepted, an encrypted room is `Blocked`: the key may be on the
+/// device, so nothing goes out as plain text. The one decision of `send`,
+/// `retry_send`, the suggestions and the header.
+pub(crate) fn send_mode(ws: &Workspace, rid: &str) -> Mode {
+    match outgoing::mode(ws, rid) {
+        Mode::Unencrypted if !no_key_here(ws, rid) => Mode::Blocked,
+        m => m,
+    }
+}
+
+/// The account's manager runs (the facade sets it in the workspace only
+/// while it runs) and knows that it cannot encrypt in `rid`: its keys are
+/// locked (`EnterPassword`), or they are loaded (`Ready`, `SavePassword`)
+/// and the room's handshake ended without a key (`WaitingKeys`: another
+/// member must provide it; `Error`). Not started, loading, read-only and a
+/// failure of the account; a room not started, establishing, creating or
+/// receiving its key, `Ready` and `Disabled` (the workspace says encrypted)
+/// are not.
+fn no_key_here(ws: &Workspace, rid: &str) -> bool {
+    ws.e2e().is_some_and(|m| match m.account_state() {
+        AccountE2eState::EnterPassword { .. } => true,
+        AccountE2eState::Ready | AccountE2eState::SavePassword => matches!(
+            m.room_state(rid),
+            RoomE2eState::WaitingKeys | RoomE2eState::Error(_)
+        ),
+        _ => false,
+    })
+}
+
+/// The block of an encrypted room whose send mode is `Blocked` (the
 /// desktop's composer notice, `e2e::room::composer_block`).
 pub(crate) fn block(ws: &Workspace, rid: &str) -> EncryptionBlock {
-    if matches!(outgoing::mode(ws, rid), Mode::Encrypt(_)) {
-        return EncryptionBlock::NotBuilt;
-    }
     match ws.e2e().map(|m| m.account_state()) {
         _ if !outgoing::settings_loaded(ws) => EncryptionBlock::SettingsUnknown,
         _ if !outgoing::room_known(ws, rid) => EncryptionBlock::RoomUnknown,
@@ -213,9 +264,16 @@ pub(crate) fn room(ws: &Workspace, rid: &str) -> RoomEncryption {
         },
         _ => RoomKeyState::Locked,
     };
+    let sending = match send_mode(ws, rid) {
+        _ if permissions::post_block(ws, rid).is_some() => SendEncryption::Off,
+        Mode::Encrypt(_) => SendEncryption::Encrypted,
+        Mode::Unencrypted => SendEncryption::NotEncrypted,
+        Mode::Plain | Mode::Blocked => SendEncryption::Off,
+    };
     RoomEncryption {
         encrypted: true,
         key,
+        sending,
         body: status::body_state(ws, rid).map(|b| match b {
             BodyState::EnterPassword => EncryptedBody::EnterPassphrase,
             BodyState::SavePassword => EncryptedBody::SavePassphrase,

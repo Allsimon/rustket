@@ -387,11 +387,14 @@ impl RoomsMock {
             let m = &r.json()["message"];
             let now = RcDate::now().timestamp_millis();
             let rid = m["rid"].as_str().unwrap_or_default().to_owned();
+            // An encrypted message (`t: 'e2e'`) has no `msg`: the server
+            // keeps it empty beside the envelope.
+            let msg = m["msg"].as_str().unwrap_or_default();
             let mut echo = json!({
-                "_id": m["_id"], "rid": rid, "msg": m["msg"], "ts": iso(now),
+                "_id": m["_id"], "rid": rid, "msg": msg, "ts": iso(now),
                 "_updatedAt": iso(now), "u": {"_id": UID, "username": "alice", "name": "Alice"},
             });
-            for key in ["tmid", "tshow"] {
+            for key in ["tmid", "tshow", "t", "content", "e2eMentions"] {
                 if !m[key].is_null() {
                     echo[key] = m[key].clone();
                 }

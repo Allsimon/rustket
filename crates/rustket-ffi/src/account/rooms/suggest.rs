@@ -144,9 +144,10 @@ pub(super) fn start(
             return;
         }
     };
-    // `may_write` asks `send`'s rule, which refuses every end-to-end
-    // encrypted room: this covers the rooms where slash commands are blocked.
-    if !may_write(actor, &rid, &kind) {
+    // `may_write` asks `send`'s rule; commands also `run_command`'s, which
+    // refuses every end-to-end encrypted room (where slash commands are
+    // blocked, or not built).
+    if !may_write(actor, &rid, &kind, asked.kind == TriggerKind::Command) {
         let _ = reply.send(Ok(None));
         return;
     }
@@ -176,14 +177,18 @@ pub(super) fn start(
 }
 
 /// Whether the composer of a handle of `rid` (of thread `kind`) may send:
-/// the rules of `Room.send`.
-fn may_write(actor: &Actor, rid: &str, kind: &HandleKind) -> bool {
+/// the rules of `Room.send`, and for a `command` those of `run_command`.
+fn may_write(actor: &Actor, rid: &str, kind: &HandleKind, command: bool) -> bool {
     if let Some(tmid) = kind.tmid()
         && threads::accepts_reply(actor, rid, tmid).is_err()
     {
         return false;
     }
-    room_accepts(actor, rid).is_ok()
+    if command {
+        room_accepts(actor, rid).is_ok()
+    } else {
+        send_how(actor, rid).is_ok()
+    }
 }
 
 /// The client a load may use now: none while suspended, without a client,
