@@ -447,6 +447,17 @@ mod tests {
     }
 
     #[test]
+    fn edit_refusals_keep_their_texts() {
+        for (r, key) in [
+            (EditRefusal::Unreadable, "e2e.edit_unreadable"),
+            (EditRefusal::Unavailable, "e2e.edit_unavailable"),
+            (EditRefusal::PlaintextRefused, "e2e.edit_plaintext_refused"),
+        ] {
+            assert_eq!(edit_refusal_text(r), t!(key).into_owned(), "{key}");
+        }
+    }
+
+    #[test]
     fn unknown_settings_refusals_say_why() {
         let w = ws_without_settings();
         let text = Message {

@@ -1166,8 +1166,10 @@ sending is built).
   and the room list show what the facade sends.
 - The composer of `EncryptionRequired` says the line for its block (with "Enter password" for
   `LOCKED` while the passphrase is needed); a refused or failed send without a block in the
-  header says that encryption is not ready (the facade encrypts sends, retries and edits; the
-  screens do not show `RoomEncryption.sending` yet).
+  header says that encryption is not ready (the facade encrypts sends, retries and edits). Until
+  the composer shows the desktop's "not encrypted" hint, a room whose `RoomEncryption.sending` is
+  `NOT_ENCRYPTED` is treated as blocked (`SendText.gate`: the "not ready" line), so no text goes
+  out unencrypted without a word.
 - Signing out and removing a server ask `encryption_pending_passphrase` first (`LeaveGuard`, at
   most five seconds, a progress naming the account meanwhile; a failed or slow ask counts as
   true; an answer for an account no longer on screen is dropped): when true, a warning naming the

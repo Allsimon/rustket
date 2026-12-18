@@ -705,7 +705,7 @@ private fun ComposerArea(
         JoinBar(bar, session.joining)
         return
     }
-    val send = header.send
+    val send = SendText.gate(header)
     val density = LocalDensity.current
     val windowDp = with(density) { LocalWindowInfo.current.containerSize.height.toDp() }.value.toInt()
     // Above the composer and its bars, in a bounded place; also where the user may not write now.

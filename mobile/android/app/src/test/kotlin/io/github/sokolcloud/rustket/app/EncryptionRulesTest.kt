@@ -154,6 +154,19 @@ class EncryptionRulesTest {
     }
 
     @Test
+    fun unencryptedSendsAreHeldUntilTheComposerSaysSo() {
+        fun sending(s: SendEncryption, send: SendAvailability = SendAvailability.Allowed) =
+            header(send).copy(encryption = RoomEncryption(true, RoomKeyState.WAITING_KEYS, null, s))
+        assertEquals(
+            SendAvailability.EncryptionRequired(EncryptionBlock.UNAVAILABLE),
+            SendText.gate(sending(SendEncryption.NOT_ENCRYPTED)),
+        )
+        assertEquals(SendAvailability.Allowed, SendText.gate(sending(SendEncryption.ENCRYPTED)))
+        assertEquals(SendAvailability.Allowed, SendText.gate(header()))
+        assertEquals(SendAvailability.ReadOnly, SendText.gate(sending(SendEncryption.OFF, SendAvailability.ReadOnly)))
+    }
+
+    @Test
     fun theComposersLinePerBlock() {
         val expected = mapOf(
             EncryptionBlock.SETTINGS_UNKNOWN to "e2e.composer_settings_unknown",

@@ -247,6 +247,8 @@ pub fn prepare_edit(
     }
     Some(match mode(ws, rid) {
         Mode::Encrypt(mgr) => encrypt_edit(&mgr, original, text, &is_group(ws)),
+        // Not reached: `check_edit` refused every other mode of this room
+        // above. Kept so that a change there fails closed, never plain.
         _ => Err(EditRefusal::Unavailable),
     })
 }
@@ -502,7 +504,7 @@ mod tests {
     }
 
     /// A ready manager (cached key matching the server's) holding a room
-    /// key for the encrypted group `r`.
+    /// key for each of the encrypted groups `r` and `other`.
     async fn ready_manager() -> E2eManager {
         use crate::secrets::SecretStore;
         use rocketchat::e2e::{RoomKey, UserPublicKey};
@@ -539,25 +541,27 @@ mod tests {
             },
         );
         mgr.start().await.unwrap();
-        let key = RoomKey::generate();
         let public = UserPublicKey::from_jwk_str(kc["public_key"].as_str().unwrap()).unwrap();
-        mgr.update_room(&Room {
-            id: "r".into(),
-            t: RoomType::Private,
-            encrypted: Some(true),
-            e2e_key_id: Some(key.kid.clone()),
-            ..Default::default()
-        })
-        .await;
-        mgr.update_subscription(&Subscription {
-            id: "sub-r".into(),
-            rid: "r".into(),
-            t: RoomType::Private,
-            e2e_key: Some(key.wrap_for(&public).unwrap()),
-            ..Default::default()
-        })
-        .await;
-        assert!(mgr.can_encrypt("r"));
+        for rid in ["r", "other"] {
+            let key = RoomKey::generate();
+            mgr.update_room(&Room {
+                id: rid.into(),
+                t: RoomType::Private,
+                encrypted: Some(true),
+                e2e_key_id: Some(key.kid.clone()),
+                ..Default::default()
+            })
+            .await;
+            mgr.update_subscription(&Subscription {
+                id: format!("sub-{rid}"),
+                rid: rid.into(),
+                t: RoomType::Private,
+                e2e_key: Some(key.wrap_for(&public).unwrap()),
+                ..Default::default()
+            })
+            .await;
+            assert!(mgr.can_encrypt(rid));
+        }
         mgr
     }
 
@@ -615,7 +619,17 @@ mod tests {
             prepare_edit(&w, "r", &broken, "x", true),
             Some(Err(EditRefusal::Unreadable))
         ));
-        // Another room's copy.
+        // Another room's copy, though that room is encrypted with a key too.
+        w.apply_room(
+            Change::Inserted,
+            Room {
+                id: "other".into(),
+                t: RoomType::Private,
+                encrypted: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(mode(&w, "other").manager().is_some());
         assert!(matches!(
             prepare_edit(&w, "other", &sent, "x", true),
             Some(Err(EditRefusal::Unavailable))

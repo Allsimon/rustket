@@ -3566,14 +3566,23 @@ mentions the desktop computes, `e2eMentions`), never as `msg`, `md` or
 `text`. What the room allows is the core's decision (`e2e::outgoing::mode`),
 read when the call is made:
 
-- `RoomHeader.encryption.sending` (`SendEncryption`): `Encrypted` (texts
-  are encrypted), `NotEncrypted` (the server allows unencrypted messages,
-  `E2E_Allow_Unencrypted_Messages`, and the room's key is not usable: texts
-  go as plain text, as on the desktop; say so near the composer) or `Off`
-  (not an encrypted room, or nothing can be sent: `send` says why).
+- `RoomHeader.encryption.sending` (`SendEncryption`) says at each moment
+  what a send would do: `Encrypted` (texts are encrypted), `NotEncrypted`
+  (the server allows unencrypted messages, `E2E_Allow_Unencrypted_Messages`,
+  and the room's key is not usable: texts go as plain text, as on the
+  desktop; say so near the composer, and send nothing until it does) or
+  `Off` (not an encrypted room, or nothing can be sent: `send` says why;
+  also where the user may not post at all).
 - `RoomHeader.send` is `Allowed` when a text can be sent, else
   `EncryptionRequired { block }` with what the room waits for. A call made
   then is refused `EncryptionRequired` with nothing sent.
+- `NotEncrypted` holds only while the account's keys have settled: its
+  manager runs and its keys are loaded, or known to wait for the passphrase.
+  While the app is suspended, after a session start until the keys are
+  loaded, and while loading them failed, an encrypted room is refused
+  (`EncryptionRequired { block: Unavailable }`, `sending: Off`), also where
+  the server allows unencrypted messages: the keys may be on the device, so
+  nothing goes out as plain text (`dto::encryption::send_mode`).
 - The pending row shows the typed text at once (a decrypted row's lock
   comes with the server's echo, which replaces it without a placeholder in
   between). A text whose envelope would be larger than a client keeps is
@@ -3581,7 +3590,11 @@ read when the call is made:
   whose encryption fails after the call (the keys went meanwhile: a
   suspension, a sign-out) is not sent: its row is `Failed` with
   `EncryptionRequired`; `retry_send` encrypts it again with the key of that
-  moment once the header allows sending.
+  moment once the header allows sending. A message accepted for
+  encryption is only ever sent encrypted: its retry is refused
+  `EncryptionRequired` while the room's key is not usable, also where the
+  server allows unencrypted messages (a message accepted as plain text may
+  be encrypted by a later retry).
 - `edit` and `edit_source` of an encrypted message: only one's own message
   this account shows decrypted, in the room it belongs to; refused
   `EditUnreadable` (not decrypted here), `EditUnavailable` (the room's key

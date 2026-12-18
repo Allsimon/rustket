@@ -2236,7 +2236,8 @@ fn writer(name: &str, prepare: impl FnOnce(&MockRc)) -> Writer {
 /// frame, no saved file, no error and no log line. Seen red: with
 /// `send_how` refusing `Encrypt` as before (`EncryptionRequired`), and with
 /// the task sending the plain message for `Encrypt` (the request check and
-/// the scan fail).
+/// the scan fail). The send is held at the server, so the pending row is
+/// looked at without a race.
 #[test]
 fn a_send_into_an_encrypted_room_is_encrypted() {
     use rustket_ffi::{Delivery, RoomEncryption, RoomKeyState, SendEncryption};
@@ -2257,10 +2258,16 @@ fn a_send_into_an_encrypted_room_is_encrypted() {
         }
     );
     let marker = "plumtree-4411";
+    // The request is held: the row stays pending while the test looks.
+    let gate = Gate::new();
+    *w.rooms.send_gate.lock().unwrap() = Some(gate.clone());
     let id = send(&w.room, &format!("hello {marker}")).unwrap();
     // Answered after the state that shows it: no wait.
     let now = w.room.snapshot();
     assert!(pending_with(&now, &id, marker), "{:?}", enc_row(&now, &id));
+    w.mock
+        .wait_request(|r| r.is("POST", "/api/v1/chat.sendMessage"));
+    gate.open();
     w.obs.wait_timeline("sent and decrypted", |t| {
         delivery(t, &id) == Some(Delivery::Sent) && shows_decrypted(t, &id, marker)
     });
@@ -2564,7 +2571,8 @@ fn edits_in_an_encrypted_room() {
 /// ciphertext; quoting one that is not decrypted is refused. The actions:
 /// a decrypted row offers quote (never a link), an undecrypted one neither
 /// quote nor edit, a plain row of the room quote and its link. Seen red
-/// with `listed` offering quote only in plain rooms as before.
+/// with `listed` offering quote only in plain rooms as before, and with the
+/// quote links dropped from encrypted sends (the decrypted content).
 #[test]
 fn quotes_and_actions_in_an_encrypted_room() {
     use rustket_ffi::MessageAction as A;
@@ -2598,6 +2606,11 @@ fn quotes_and_actions_in_an_encrypted_room() {
     assert_encrypted(&sent[0]);
     let body = sent[0].to_string();
     assert!(!body.contains("e-1") && !body.contains("msg="), "{body}");
+    // The quote's link is inside the ciphertext.
+    let content = rocketchat::e2e::EncryptedContent::from_value(&sent[0]["content"]).unwrap();
+    let inner = room_key().decrypt_json(&content).unwrap();
+    let text = inner["msg"].as_str().unwrap();
+    assert!(text.contains("?msg=e-1") && text.contains(marker), "{text}");
     assert!(matches!(
         send_quoting(&w.room, "about the lost one", &["o-bad"]),
         Err(FfiError::InvalidArgument { .. })
@@ -2649,4 +2662,196 @@ fn a_failed_encrypted_message_is_not_restored() {
     assert!(enc_row(&saved, &id).is_none());
     room.detach();
     drop(rk);
+}
+
+/// The server allows unencrypted messages, the device has the keys: while
+/// the app has put them away (suspended) and after `resume` until they are
+/// loaded again (the key fetch held), the room is refused, `Unavailable`,
+/// `sending: Off`; a failed encrypted row's retry and a new send go nowhere.
+/// Once the keys are back the retry goes out encrypted. Seen red with
+/// `send_mode` passing the core's `Unencrypted` through (the retry while
+/// suspended went out as plain text).
+#[test]
+fn a_device_that_put_its_keys_away_sends_no_plain_text() {
+    use rustket_ffi::{EncryptionBlock, SendAvailability, SendEncryption};
+    use support::rooms::{retry, send};
+
+    if proxied() {
+        return;
+    }
+    let w = writer("e2e-write-paused", |m| {
+        m.set_setting("E2E_Allow_Unencrypted_Messages", json!(true));
+    });
+    assert_eq!(
+        w.room.snapshot().header.encryption.sending,
+        SendEncryption::Encrypted
+    );
+    w.rooms.send_fail.store(1, Ordering::SeqCst);
+    let marker = "quillmarsh-8125";
+    let id = send(&w.room, marker).unwrap();
+    w.obs.wait_timeline("failed", |t| failed_row(t, &id));
+    let refused_here = |t: &TimelineSnapshot| {
+        t.header.send
+            == SendAvailability::EncryptionRequired {
+                block: EncryptionBlock::Unavailable,
+            }
+            && t.header.encryption.sending == SendEncryption::Off
+    };
+    let rk = w.s.rk.clone();
+    block_on_foreign(async move { rk.suspend().await }).unwrap();
+    w.obs.wait_timeline("refused while suspended", refused_here);
+    assert_eq!(retry(&w.room, &id), Err(FfiError::EncryptionRequired));
+    assert_eq!(
+        send(&w.room, "rowanfell-1 suspended"),
+        Err(FfiError::EncryptionRequired)
+    );
+    assert_eq!(sent_messages(&w.mock).len(), 1);
+
+    let gate = Gate::new();
+    w.mock
+        .route("GET", "/api/v1/e2e.fetchMyKeys", my_keys(true).held(&gate));
+    let fetched = w.mock.requests_to("GET", "/api/v1/e2e.fetchMyKeys").len();
+    w.s.rk.resume();
+    wait_until("the keys asked for again", || {
+        w.mock.requests_to("GET", "/api/v1/e2e.fetchMyKeys").len() > fetched
+    });
+    assert_ne!(w.s.account.state().encryption, Encryption::Ready);
+    assert!(refused_here(&w.room.snapshot()));
+    assert_eq!(retry(&w.room, &id), Err(FfiError::EncryptionRequired));
+    assert_eq!(
+        send(&w.room, "rowanfell-2 loading"),
+        Err(FfiError::EncryptionRequired)
+    );
+    assert_eq!(sent_messages(&w.mock).len(), 1);
+
+    gate.open();
+    wait_encryption(&w.s.rec, "the keys again", Encryption::Ready);
+    w.obs.wait_timeline("encrypted again", |t| {
+        t.header.send == SendAvailability::Allowed
+            && t.header.encryption.sending == SendEncryption::Encrypted
+    });
+    assert_eq!(retry(&w.room, &id), Ok(()));
+    w.obs.wait_timeline("sent and decrypted", |t| {
+        delivery(t, &id) == Some(rustket_ffi::Delivery::Sent) && shows_decrypted(t, &id, marker)
+    });
+    let sent = sent_messages(&w.mock);
+    assert_eq!(sent.len(), 2);
+    sent.iter().for_each(assert_encrypted);
+    let traffic = all_traffic(&w.mock);
+    for word in [marker, "rowanfell-"] {
+        assert!(!traffic.contains(word), "{word} went out");
+    }
+    w.room.detach();
+}
+
+/// A row accepted for encryption is only ever sent encrypted: the room's
+/// key goes away for real (the room names a key this device does not have)
+/// on a server that allows unencrypted messages, so a new text may go plain
+/// (the header says `NotEncrypted`), but the failed encrypted row's retry is
+/// refused with nothing sent. Seen red without the retry's sealed check.
+#[test]
+fn a_row_accepted_for_encryption_never_goes_out_plain() {
+    use rustket_ffi::{SendAvailability, SendEncryption};
+    use support::rooms::{retry, room_event, send};
+
+    if proxied() {
+        return;
+    }
+    let w = writer("e2e-write-sealed", |m| {
+        m.set_setting("E2E_Allow_Unencrypted_Messages", json!(true));
+    });
+    w.rooms.send_fail.store(1, Ordering::SeqCst);
+    let marker = "sloeberry-3907";
+    let id = send(&w.room, marker).unwrap();
+    w.obs.wait_timeline("failed", |t| failed_row(t, &id));
+    w.mock.stream(
+        "stream-notify-user",
+        &format!("{UID}/rooms-changed"),
+        json!([
+            "updated",
+            room_event(
+                ENC,
+                json!({"encrypted": true, "e2eKeyId": "a-key-nobody-has"})
+            )
+        ]),
+    );
+    let t = w.obs.wait_timeline("the key gone", |t| {
+        t.header.encryption.sending == SendEncryption::NotEncrypted
+    });
+    assert_eq!(t.header.send, SendAvailability::Allowed);
+    assert_eq!(retry(&w.room, &id), Err(FfiError::EncryptionRequired));
+    assert_eq!(sent_messages(&w.mock).len(), 1);
+    let plain = send(&w.room, "plain as the header says").unwrap();
+    w.obs
+        .wait_timeline("sent", |t| support::rooms::is_sent(t, &plain));
+    let sent = sent_messages(&w.mock);
+    assert_eq!(sent.len(), 2);
+    assert_encrypted(&sent[0]);
+    assert_eq!(sent[1]["msg"], "plain as the header says");
+    assert!(!all_traffic(&w.mock).contains(marker));
+    w.room.detach();
+}
+
+/// A file (and the text and caption with it) and a slash command are
+/// refused in an encrypted room whose key is ready and in one whose server
+/// allows unencrypted messages: no upload request, the typed words in no
+/// request. Seen red with the upload's rule replaced by the text rule
+/// (`send_how`).
+#[test]
+fn files_and_commands_stay_refused_in_encrypted_rooms() {
+    use rustket_ffi::{FileOptions, FileToSend, SendEncryption};
+    use support::rooms::{RoomRec, call, open};
+
+    if proxied() {
+        return;
+    }
+    let try_all = |mock: &MockRc, room: &Arc<rustket_ffi::Room>, case: &str| {
+        let path = std::env::temp_dir().join(format!("rustket-e2e-{case}-{}.txt", UID));
+        std::fs::write(&path, "file body").unwrap();
+        let f = FileToSend {
+            path: path.to_string_lossy().into_owned(),
+            name: "notes.txt".into(),
+            mime: None,
+        };
+        let options = FileOptions {
+            text: Some(format!("hedgewick-{case} text")),
+            description: Some(format!("hedgewick-{case} caption")),
+        };
+        let r = room.clone();
+        let sent = call("send_file", async move { r.send_file(f, options).await });
+        assert_eq!(sent, Err(FfiError::EncryptionRequired), "{case}");
+        let r = room.clone();
+        let command = format!("/shrug hedgewick-{case}");
+        let ran = call("run_command", async move { r.run_command(command).await });
+        assert_eq!(ran, Err(FfiError::EncryptionRequired), "{case}");
+        let traffic = all_traffic(mock);
+        assert!(!traffic.contains("rooms.media"), "{case}: an upload");
+        assert!(!traffic.contains("commands.run"), "{case}: a command");
+        assert!(!traffic.contains("hedgewick-"), "{case}: the typed words");
+        let _ = std::fs::remove_file(&path);
+    };
+
+    let w = writer("e2e-write-files", |_| {});
+    assert_eq!(
+        w.room.snapshot().header.encryption.sending,
+        SendEncryption::Encrypted
+    );
+    try_all(&w.mock, &w.room, "keyed");
+    w.room.detach();
+
+    let (mock, _rooms) = mock(true);
+    mock.set_setting("E2E_Allow_Unencrypted_Messages", json!(true));
+    keyed(&mock, false, json!({}));
+    let store = Arc::new(HostStore::default());
+    let s = signed_in_with(&mock, "e2e-write-files-plain", &store, |sid| {
+        cache_key(&store, sid)
+    });
+    wait_encryption(&s.rec, "the keys", Encryption::Ready);
+    let obs = RoomRec::new();
+    let room = open(&s.account, ENC, &obs).unwrap();
+    obs.wait_timeline("writable unencrypted", |t| {
+        t.header.encryption.sending == SendEncryption::NotEncrypted
+    });
+    try_all(&mock, &room, "unencrypted");
+    room.detach();
 }

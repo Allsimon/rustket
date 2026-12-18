@@ -16,6 +16,7 @@ use rustket_core::e2e::outgoing::{self, Mode};
 use rustket_core::e2e::shown::{self, Hooks, Shown, State};
 use rustket_core::e2e::status::{self, BodyState};
 use rustket_core::e2e::{AccountE2eState, RoomE2eState};
+use rustket_core::permissions;
 use rustket_core::room_list::{Preview, PreviewKind};
 
 /// A row whose text arrived end-to-end encrypted and was decrypted on this
@@ -105,8 +106,10 @@ pub enum SendEncryption {
     Off,
     /// Encrypted on this device with the room's key.
     Encrypted,
-    /// As plain text: the room is encrypted, its key is not usable here, and
-    /// the server allows unencrypted messages.
+    /// As plain text: the room is encrypted, its key is not usable here
+    /// (the account's keys are loaded or known to be locked; never while
+    /// they load or the app is suspended), and the server allows
+    /// unencrypted messages.
     NotEncrypted,
 }
 
@@ -196,6 +199,37 @@ pub(crate) fn guard_preview(shown: &Shown, m: &Message, p: &mut Preview) {
     p.system_type = None;
 }
 
+/// How a text goes into `rid` now: the core's `outgoing::mode`, except that
+/// `Unencrypted` ("this device cannot encrypt here and the server allows
+/// plain text") holds only while the account's manager runs and has settled
+/// ([`keys_settled`]). While the app is suspended (the manager is stopped),
+/// after a session start until the keys are loaded, and while loading them
+/// failed, an encrypted room is `Blocked` (`EncryptionBlock::Unavailable`):
+/// the keys may be on the device, so nothing goes out as plain text. The one
+/// decision of `send`, `retry_send`, the suggestions and the header.
+pub(crate) fn send_mode(ws: &Workspace, rid: &str) -> Mode {
+    match outgoing::mode(ws, rid) {
+        Mode::Unencrypted if !keys_settled(ws) => Mode::Blocked,
+        m => m,
+    }
+}
+
+/// The account's manager runs (the facade sets it in the workspace only
+/// while it runs) and knows where its keys stand: ready, waiting for the
+/// passphrase or to have it saved, or read-only. Loading, not started and a
+/// failure (retried, or retried by hand) are not settled.
+fn keys_settled(ws: &Workspace) -> bool {
+    ws.e2e().is_some_and(|m| {
+        matches!(
+            m.account_state(),
+            AccountE2eState::Ready
+                | AccountE2eState::SavePassword
+                | AccountE2eState::EnterPassword { .. }
+                | AccountE2eState::DisabledReadOnly
+        )
+    })
+}
+
 /// The block of an encrypted room whose send mode is `Blocked` (the
 /// desktop's composer notice, `e2e::room::composer_block`).
 pub(crate) fn block(ws: &Workspace, rid: &str) -> EncryptionBlock {
@@ -226,7 +260,8 @@ pub(crate) fn room(ws: &Workspace, rid: &str) -> RoomEncryption {
         },
         _ => RoomKeyState::Locked,
     };
-    let sending = match outgoing::mode(ws, rid) {
+    let sending = match send_mode(ws, rid) {
+        _ if permissions::post_block(ws, rid).is_some() => SendEncryption::Off,
         Mode::Encrypt(_) => SendEncryption::Encrypted,
         Mode::Unencrypted => SendEncryption::NotEncrypted,
         Mode::Plain | Mode::Blocked => SendEncryption::Off,

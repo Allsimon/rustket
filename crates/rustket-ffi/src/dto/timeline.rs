@@ -962,7 +962,7 @@ pub(crate) fn header(
 ) -> RoomHeader {
     let send = match permissions::post_block(ws, rid) {
         Some(block) => block.into(),
-        None if matches!(outgoing::mode(ws, rid), Mode::Blocked) => {
+        None if matches!(encryption::send_mode(ws, rid), Mode::Blocked) => {
             SendAvailability::EncryptionRequired {
                 block: encryption::block(ws, rid),
             }
@@ -2498,8 +2498,8 @@ mod tests {
                 block: EncryptionBlock::Unavailable
             }
         );
-        // Where the server allows unencrypted messages a text goes plain,
-        // as the desktop sends it.
+        // Where the server allows unencrypted messages, still not without
+        // a manager that has settled (none here: suspended, or keys loading).
         assert_eq!(
             with(
                 room(json!({"encrypted": true})),
@@ -2509,7 +2509,9 @@ mod tests {
                     ("E2E_Allow_Unencrypted_Messages", json!(true)),
                 ]
             ),
-            SendAvailability::Allowed
+            SendAvailability::EncryptionRequired {
+                block: EncryptionBlock::Unavailable
+            }
         );
         // E2E off on the server: plain.
         assert_eq!(

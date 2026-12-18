@@ -371,7 +371,7 @@ fn listed(
     let decrypted = shown.is_decrypted(m);
     let keeps = core::encryption_keeps(ws, m, decrypted);
     // `Room.send` would send here (encrypted, or as the server allows).
-    let writable = !matches!(outgoing::mode(ws, &m.rid), Mode::Blocked);
+    let writable = !matches!(crate::dto::encryption::send_mode(ws, &m.rid), Mode::Blocked);
     let omnichannel = ws
         .room(&m.rid)
         .is_some_and(|e| matches!(e.room_type(), RoomType::Livechat | RoomType::Voip));
@@ -1327,6 +1327,190 @@ mod tests {
             });
             assert_eq!(got, desk, "{name}: the desktop's list");
         }
+    }
+
+    /// A local HTTP server answering every request with `body` (JSON).
+    async fn stub_server(body: String) -> ServerUrl {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        ServerUrl::parse(&format!("http://127.0.0.1:{port}")).unwrap()
+    }
+
+    /// A ready manager (the interop key pair, cached) holding a key for each
+    /// of the encrypted groups `rids`.
+    async fn ready_manager(rids: &[&str]) -> rustket_core::e2e::E2eManager {
+        use rocketchat::e2e::{RoomKey, UserPublicKey};
+        use rustket_core::e2e::{E2eConfig, E2eManager, E2eSettings};
+        use rustket_core::secrets::SecretStore as _;
+        let path = format!(
+            "{}/../rocketchat/tests/fixtures/e2e/keychain_pwdv2web.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let kc: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let body = json!({"public_key": kc["public_key"], "private_key": kc["persisted"],
+            "success": true});
+        let server = stub_server(body.to_string()).await;
+        let tls = rocketchat::TlsConfig::new().build().unwrap();
+        let store = std::sync::Arc::new(rustket_core::secrets::MemoryStore::new());
+        let sid = rustket_core::ServerId("s-actions".into());
+        store
+            .set(
+                &rustket_core::e2e::private_key_secret(&sid, "me"),
+                kc["private_key"].as_str().unwrap(),
+            )
+            .unwrap();
+        let mgr = E2eManager::new(
+            RestClient::new(server, &tls).unwrap(),
+            store,
+            &sid,
+            "me",
+            E2eSettings {
+                enabled: true,
+                ..Default::default()
+            },
+            E2eConfig {
+                auto_distribution: false,
+                ..Default::default()
+            },
+        );
+        mgr.start().await.unwrap();
+        let public = UserPublicKey::from_jwk_str(kc["public_key"].as_str().unwrap()).unwrap();
+        for rid in rids {
+            let key = RoomKey::generate();
+            mgr.update_room(&Room {
+                id: (*rid).into(),
+                t: RoomType::Private,
+                encrypted: Some(true),
+                e2e_key_id: Some(key.kid.clone()),
+                ..Default::default()
+            })
+            .await;
+            mgr.update_subscription(&Subscription {
+                id: format!("sub-{rid}"),
+                rid: (*rid).into(),
+                t: RoomType::Private,
+                e2e_key: Some(key.wrap_for(&public).unwrap()),
+                ..Default::default()
+            })
+            .await;
+            assert!(mgr.can_encrypt(rid));
+        }
+        mgr
+    }
+
+    /// An encrypted message is edited only in the room it belongs to: a
+    /// copy whose `rid` names another room is `Unavailable`, also when both
+    /// rooms are encrypted with a key ready (the listing agrees with the
+    /// core's `prepare_edit`, which checks the same).
+    #[test]
+    fn an_encrypted_message_of_another_room_is_not_edited() {
+        use rustket_core::workspace::Change;
+        let rt = crate::runtime::runtime().unwrap();
+        let mgr = rt.block_on(ready_manager(&["ra", "rb"]));
+        let mut w = Workspace::new();
+        w.apply_setting(
+            Change::Updated,
+            Setting {
+                id: "E2E_Enable".into(),
+                value: json!(true),
+                ..Default::default()
+            },
+        );
+        for rid in ["ra", "rb"] {
+            w.apply_room(
+                Change::Inserted,
+                Room {
+                    id: rid.into(),
+                    t: RoomType::Private,
+                    encrypted: Some(true),
+                    ..Default::default()
+                },
+            );
+        }
+        w.set_e2e(Some(mgr.clone()));
+        let out = outgoing::encrypt_text(&mgr, "ra", "mine", &|_| false).unwrap();
+        let m = Message {
+            id: "m".into(),
+            rid: "ra".into(),
+            t: Some("e2e".into()),
+            content: Some(out.content),
+            ..Default::default()
+        };
+        assert!(edit_encryption(&w, "ra", &m, true).is_none());
+        assert!(matches!(
+            edit_encryption(&w, "rb", &m, true),
+            Some(outgoing::EditRefusal::Unavailable)
+        ));
+        assert!(matches!(
+            outgoing::prepare_edit(&w, "rb", &m, "x", true),
+            Some(Err(outgoing::EditRefusal::Unavailable))
+        ));
+        mgr.stop();
+    }
+
+    /// `RoomEncryption.sending` says what a send would do: `Encrypted` in a
+    /// keyed room the user may post in, `Off` once the room refuses the
+    /// user's posts (read-only), whatever its key.
+    #[test]
+    fn sending_is_off_where_the_user_may_not_post() {
+        use crate::dto::encryption::{SendEncryption, room};
+        use rustket_core::workspace::Change;
+        let rt = crate::runtime::runtime().unwrap();
+        let mgr = rt.block_on(ready_manager(&["ra"]));
+        let mut w = Workspace::new();
+        w.apply_setting(
+            Change::Updated,
+            Setting {
+                id: "E2E_Enable".into(),
+                value: json!(true),
+                ..Default::default()
+            },
+        );
+        let keyed = |ro: bool| Room {
+            id: "ra".into(),
+            t: RoomType::Private,
+            encrypted: Some(true),
+            ro: Some(ro),
+            ..Default::default()
+        };
+        w.apply_room(Change::Inserted, keyed(false));
+        w.apply_subscription(
+            Change::Inserted,
+            Subscription {
+                id: "sub-ra".into(),
+                rid: "ra".into(),
+                t: RoomType::Private,
+                open: true,
+                ..Default::default()
+            },
+        );
+        w.set_e2e(Some(mgr.clone()));
+        assert_eq!(room(&w, "ra").sending, SendEncryption::Encrypted);
+        w.apply_room(Change::Updated, keyed(true));
+        assert!(permissions::post_block(&w, "ra").is_some());
+        assert_eq!(room(&w, "ra").sending, SendEncryption::Off);
+        mgr.stop();
     }
 
     /// What an edit replaces is the core's rule (`edit_source_follows_the_server`

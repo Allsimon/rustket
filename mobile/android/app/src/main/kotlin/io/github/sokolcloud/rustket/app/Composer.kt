@@ -6,7 +6,10 @@ import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.MessageRow
 import io.github.sokolcloud.rustket.ffi.Refusal
+import io.github.sokolcloud.rustket.ffi.EncryptionBlock
+import io.github.sokolcloud.rustket.ffi.RoomHeader
 import io.github.sokolcloud.rustket.ffi.SendAvailability
+import io.github.sokolcloud.rustket.ffi.SendEncryption
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -14,6 +17,18 @@ import kotlinx.coroutines.flow.update
 
 /** The sentences of sending. */
 object SendText {
+    /**
+     * What the composer may do in a room with [header]: its `send`, except that a text the facade
+     * would send unencrypted into an encrypted room (`sending == NOT_ENCRYPTED`) is not sent until
+     * the composer shows the desktop's hint for it: blocked with the "not ready" line.
+     */
+    fun gate(header: RoomHeader): SendAvailability =
+        if (header.encryption.sending == SendEncryption.NOT_ENCRYPTED) {
+            SendAvailability.EncryptionRequired(EncryptionBlock.UNAVAILABLE)
+        } else {
+            header.send
+        }
+
     /** Why the composer is replaced by a line; null when the user may send. */
     fun blocked(send: SendAvailability): LocalizedText? = when (send) {
         SendAvailability.Allowed -> null
