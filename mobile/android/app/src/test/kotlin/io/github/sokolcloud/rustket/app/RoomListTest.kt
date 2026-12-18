@@ -12,6 +12,8 @@ import io.github.sokolcloud.rustket.ffi.FoldedMark
 import io.github.sokolcloud.rustket.ffi.Indicator
 import io.github.sokolcloud.rustket.ffi.Me
 import io.github.sokolcloud.rustket.ffi.PresenceStatus
+import io.github.sokolcloud.rustket.ffi.PushState
+import io.github.sokolcloud.rustket.ffi.PushStatus
 import io.github.sokolcloud.rustket.ffi.RoomKind
 import io.github.sokolcloud.rustket.ffi.RoomListPrefs
 import io.github.sokolcloud.rustket.ffi.RoomListSnapshot
@@ -286,6 +288,7 @@ class RoomListTest {
     ) = AccountSnapshot(
         1u, "s1", phase, connection, sync, user?.let { Me(it, null, null, PresenceStatus.ONLINE, null) }, null,
         Abilities(false, false, false, false, false), saved, Encryption.Off,
+        push = PushState(PushStatus.NO_TOKEN, null),
     )
 
     @Test

@@ -57,6 +57,8 @@ class RoomListCoreTest {
         }
         core = AppCore(r, debug = false, clock = { System.nanoTime() / 1_000_000 }, log = {}, avatarEvents = events, searchPauseMs = 100)
         core.launch()
+        // As an activity's start: the core starts suspended (a process may be started for a push).
+        core.toForeground()
         core.lifecycle.state.await("started") { it == StartState.Started }
         core.probe(s.url).use { core.addServer(it) }
         entry = core.accounts.value.single()

@@ -23,7 +23,7 @@ use serde_json::json;
 use support::account::*;
 use support::mock_rc::{Gate, MockRc, Reply, TOKEN, UID, WAIT};
 use support::rooms::*;
-use support::{dirs, proxied};
+use support::{block_on_foreign, dirs, proxied};
 
 fn suspend(rk: &Arc<Rustket>) -> Result<(), FfiError> {
     let rk = rk.clone();
@@ -426,6 +426,109 @@ fn token_read_while_suspended_starts_no_session() {
     rk.resume();
     rec.wait_state("online", online);
     assert_eq!(mock.ddp_connections(), connections + 1);
+}
+
+/// A saved, signed-in account of a second run on `name`: the first run
+/// signs in and saves the token, then everything of it is dropped.
+fn saved_account(mock: &MockRc, name: &str) -> (Arc<HostStore>, rustket_ffi::HostDirs, String) {
+    let store = Arc::new(HostStore::default());
+    let (rk, account, dirs) = account_with_store(mock, name, &store);
+    let rec = Recorder::new();
+    account.set_observer(Some(rec.clone()));
+    sign_in(&account, &rec);
+    let sid = account.server_id();
+    wait_until("the stored token", || {
+        store.entries().contains_key(&token_entry(&sid))
+    });
+    let id = ServerId(sid.clone());
+    wait_until("the saved user", || {
+        rustket_core::AppConfig::load(Path::new(&dirs.config_dir))
+            .ok()
+            .and_then(|c| c.server(&id).and_then(|e| e.user_id.clone()))
+            .as_deref()
+            == Some(UID)
+    });
+    drop((rk, account, rec));
+    (store, dirs, sid)
+}
+
+/// A process started for a push: `begin_suspended` before `start`, the
+/// saved account restores its token and stays `Suspended` with no session
+/// until `resume`, and a push finds it meanwhile. Seen red with
+/// `begin_suspended` doing nothing.
+#[test]
+fn begin_suspended_starts_no_session_until_resume() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    let (store, dirs, sid) = saved_account(&mock, "life-begin");
+    let connections = mock.ddp_connections();
+    let rk = Rustket::with_host_secrets(dirs.clone(), store.clone()).unwrap();
+    rk.begin_suspended();
+    let r = rk.clone();
+    block_on_foreign(async move { r.start().await }).unwrap();
+    let account = rk.account(sid.clone()).unwrap();
+    wait_until("signed in, suspended", || suspended(&account.state()));
+    assert!(account.info().signed_in);
+    let data = std::collections::HashMap::from([(
+        "ejson".to_owned(),
+        json!({"host": mock.url(), "rid": "r1", "messageId": "m1"}).to_string(),
+    )]);
+    assert_eq!(
+        rk.push_note(data).and_then(|n| n.account_id),
+        Some(sid.clone())
+    );
+    // A window in which no session may start.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(mock.ddp_connections(), connections);
+    assert!(suspended(&account.state()));
+    rk.resume();
+    wait_until("online", || online(&account.state()));
+    assert_eq!(mock.ddp_connections(), connections + 1);
+}
+
+/// `resume` before `start` undoes `begin_suspended` (an activity that starts
+/// while the core is still starting); after `start`, `begin_suspended`
+/// changes nothing. Seen red with `resume` returning before it clears the
+/// flag.
+#[test]
+fn resume_before_start_undoes_begin_suspended() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    let (store, dirs, sid) = saved_account(&mock, "life-begin-undo");
+    let connections = mock.ddp_connections();
+    let rk = Rustket::with_host_secrets(dirs.clone(), store.clone()).unwrap();
+    rk.begin_suspended();
+    rk.resume();
+    let r = rk.clone();
+    block_on_foreign(async move { r.start().await }).unwrap();
+    let account = rk.account(sid).unwrap();
+    wait_until("online", || online(&account.state()));
+    assert_eq!(mock.ddp_connections(), connections + 1);
+    rk.begin_suspended();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(online(&account.state()));
+    assert_eq!(mock.ddp_connections(), connections + 1);
+}
+
+/// Once `start` has loaded the config, `begin_suspended` does nothing: a
+/// server added after it (whose account reads the app's flag when it
+/// starts) signs in and starts its session.
+#[test]
+fn begin_suspended_after_start_does_nothing() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    let rk = start(&dirs("life-begin-late"));
+    rk.begin_suspended();
+    let account = rk.add_server(probe(&rk, mock.url()).unwrap()).unwrap();
+    assert_eq!(login(&account, "alice", "pw"), Ok(LoginOutcome::SignedIn));
+    wait_until("online", || online(&account.state()));
+    assert_eq!(mock.ddp_connections(), 1);
 }
 
 #[test]

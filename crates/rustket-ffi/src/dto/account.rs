@@ -405,6 +405,9 @@ pub struct AccountSnapshot {
     /// unprotected connection. Warn; nothing is refused.
     #[uniffi(default = false)]
     pub insecure: bool,
+    /// The registration of the device's push token with this server
+    /// (`Rustket.set_push_token`).
+    pub push: crate::dto::push::PushState,
 }
 
 /// The state of the account's end-to-end encryption keys. Every call on

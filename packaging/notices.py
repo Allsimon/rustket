@@ -82,6 +82,10 @@ ANDROID_NOTICES = "mobile/android/notices"
 ANDROID_TEXTS = {
     "Apache-2.0": ("Apache License 2.0", APACHE),
     "MPL-2.0": ("Mozilla Public License 2.0", "packaging/licenses/MPL-2.0.txt"),
+    # Google Play services and two Firebase modules: not open source, the terms are Google's.
+    "LicenseRef-Android-SDK-License": (
+        "Android Software Development Kit License", "mobile/android/notices/android-sdk-license.txt",
+    ),
 }
 
 MIT = """Permission is hereby granted, free of charge, to any person obtaining a copy

@@ -4306,3 +4306,125 @@ fn live_e2e_reads_an_encrypted_message() {
     let after = live.finish();
     assert_eq!(after, previous, "E2E_Enable after the test");
 }
+
+/// The device's push token against the real server, with a throwaway user
+/// (deleted at the end) and a made-up token: the facade's registration
+/// (`Registered`) and its removal by `clear_push_token`; a second login of
+/// the user that registers the same token takes the record over (the same
+/// record id); a logout removes its login's record; `push.info` as a normal
+/// user. No message is sent to the user and nothing is registered for a
+/// shared user.
+#[test]
+fn live_push_token_registration() {
+    use rocketchat::rest::{PushTokenKind as Kind, PushTokenRemoved};
+    use rustket_ffi::{PushStatus, PushTokenKind};
+    use serde_json::{Value, json};
+
+    const APP: &str = "rustket-live-test";
+    let Some(server) = server() else { return };
+    let password = format!("Push-{}-pw#7a", rocketchat::ids::random_id_len(6));
+    let mut user = UserGuard::create(&server, &unique("push").to_lowercase(), &password);
+    let name = user.username.clone();
+    let value = format!("fake-rustket-test-{}", rocketchat::ids::random_id_len(12));
+    let rest_login = || {
+        let c = client(&server);
+        block("REST login", c.login_password(&name, &password, None)).unwrap();
+        c
+    };
+    let remove = |c: &rocketchat::RestClient| {
+        block("push.token DELETE", c.push_token_remove(&value)).unwrap()
+    };
+    let register = |c: &rocketchat::RestClient| -> String {
+        let answer: Value = block(
+            "push.token POST",
+            c.post(
+                "push.token",
+                &json!({"type": "gcm", "value": value, "appName": APP}),
+            ),
+        )
+        .unwrap();
+        answer["result"]["_id"].as_str().unwrap().to_owned()
+    };
+
+    let logs = support::account::logs();
+    let device = Device::new(&server, "live-push");
+    let set_token = |v: String| {
+        let rk = device.rk.clone();
+        call("set_push_token", async move {
+            rk.set_push_token(PushTokenKind::Fcm, v, APP.to_owned())
+                .await
+        })
+        .unwrap();
+    };
+    let clear_token = || {
+        let rk = device.rk.clone();
+        call(
+            "clear_push_token",
+            async move { rk.clear_push_token().await },
+        );
+    };
+    let (account, rec) = device.add();
+    assert_eq!(
+        login(&account, &name, &password),
+        Ok(LoginOutcome::SignedIn)
+    );
+    wait_state(&rec, "online and loaded", online);
+    let push = || account.state().push;
+
+    // The facade registers; the hint comes from push.info.
+    set_token(value.clone());
+    poll_until("registered", || push().status == PushStatus::Registered);
+    poll_until("the gateway hint", || push().official_gateway.is_some());
+    let other = rest_login();
+    let info = block("push.info", other.push_info()).unwrap();
+    eprintln!(
+        "push.info: {info:?}; the account's hint: {:?}",
+        push().official_gateway
+    );
+    assert_eq!(info.push_gateway_enabled, Some(true));
+    assert_eq!(push().official_gateway, info.default_push_gateway);
+
+    // A clear removes it: another login of the user then finds none.
+    clear_token();
+    poll_until("no token", || push().status == PushStatus::NoToken);
+    let sid = account.server_id();
+    support::account::wait_log(&logs, &sid, "push token removed");
+    assert_eq!(remove(&other), PushTokenRemoved::NoneThere);
+
+    // Registered again by the facade; the second login takes the record
+    // over: the same record, now its login's.
+    set_token(value.clone());
+    poll_until("registered again", || {
+        push().status == PushStatus::Registered
+    });
+    let first = device.rest_as(&sid, &user.id);
+    let first_id = register(&first);
+    let second_id = register(&other);
+    assert_eq!(
+        first_id, second_id,
+        "the second login made a record of its own"
+    );
+    // DELETE removes the user's records with the token, whichever login
+    // holds them.
+    assert_eq!(remove(&first), PushTokenRemoved::Removed);
+    assert_eq!(remove(&other), PushTokenRemoved::NoneThere);
+
+    // A logout removes its login's record.
+    let third = rest_login();
+    block(
+        "push.token POST",
+        third.push_token_register(Kind::Gcm, &value, APP),
+    )
+    .unwrap();
+    block("logout", third.logout()).unwrap();
+    assert_eq!(
+        remove(&other),
+        PushTokenRemoved::NoneThere,
+        "the record outlived the logout"
+    );
+
+    clear_token();
+    let _ = block("logout", other.logout());
+    assert_eq!(logout(&account), Ok(()));
+    assert!(user.delete(), "the test user is still there");
+}

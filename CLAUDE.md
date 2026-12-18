@@ -168,9 +168,9 @@ need moves from `crates/rustket` into `rustket-core` in separate desktop-first c
   are made only by `account::session::client` and its sessions start only in `session::start`,
   both of which check it (a refused start and a suspension drop the account's client); a new
   path that turns a server address into traffic checks it too.
-- Links, login URLs, credential tokens, auth tokens, passwords and two-factor codes never reach
-  a snapshot, an error text, a `Debug` output or a log line (no `Debug` derive on types that
-  carry them); the `no_*_in_*` and `*_never_reaches_*` tests check it.
+- Links, login URLs, credential tokens, auth tokens, the device's push token, passwords and
+  two-factor codes never reach a snapshot, an error text, a `Debug` output or a log line (no
+  `Debug` derive on types that carry them); the `no_*_in_*` and `*_never_reaches_*` tests check it.
 - Whether an encrypted message is shown decrypted is decided only by the account's own `Shown`
   (`dto::encryption::readable`, `Shown::is_decrypted`), never by the core's nonce-only
   `shown::is_decrypted` or a marker field: a server copy can carry marker fields, and two accounts

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug builds only: a tester feeds a push in on the emulator, which has no Google services:
+     adb shell am broadcast -n io.github.sokolcloud.rustket/.push.PushFeedReceiver with the push's
+     data as string extras (ejson, title, message; mobile/android/README.md, Push notifications).
+     Guarded by DUMP, which only the shell holds. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <receiver
+            android:name=".push.PushFeedReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+    </application>
+</manifest>

@@ -1,6 +1,7 @@
 package io.github.sokolcloud.rustket.app
 
 import io.github.sokolcloud.rustket.ffi.LocalizedText
+import io.github.sokolcloud.rustket.ffi.Rustket
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -14,15 +15,16 @@ import kotlinx.coroutines.launch
 /**
  * Tells when the app goes to the background and comes back, from the started activities
  * (`ActivityLifecycleCallbacks`, on the main thread). An activity stopped for a configuration
- * change (rotation) is not a move to the background: its successor starts at once. The first
- * start of the process is not a return either; [onForeground] follows only an [onBackground].
+ * change (rotation) is not a move to the background: its successor starts at once. The process
+ * starts in the background (the core starts suspended: the process may have been started for a
+ * push, with no activity), so the first activity's start is a move to the foreground too.
  */
 class ForegroundTracker(
     private val onBackground: () -> Unit,
     private val onForeground: () -> Unit,
 ) {
     private var started = 0
-    private var inBackground = false
+    private var inBackground = true
 
     fun activityStarted() {
         started++
@@ -37,6 +39,37 @@ class ForegroundTracker(
         if (started == 0 && !changingConfigurations && !inBackground) {
             inBackground = true
             onBackground()
+        }
+    }
+}
+
+/** The facade's calls behind [CoreLifecycle] (tests record them). */
+interface LifeCalls {
+    fun beginSuspended()
+
+    suspend fun start()
+
+    suspend fun suspend()
+
+    fun resume()
+
+    suspend fun secretsStatus()
+
+    companion object {
+        fun of(rustket: Rustket): LifeCalls = object : LifeCalls {
+            override fun beginSuspended() = rustket.beginSuspended()
+
+            override suspend fun start() {
+                rustket.start()
+            }
+
+            override suspend fun suspend() = rustket.suspend()
+
+            override fun resume() = rustket.resume()
+
+            override suspend fun secretsStatus() {
+                rustket.secretsStatus()
+            }
         }
     }
 }

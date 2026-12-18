@@ -1,0 +1,103 @@
+//! Push notifications: the device token's service (`Rustket.set_push_token`),
+//! an account's registration state (`AccountSnapshot.push`) and an incoming
+//! push read for the host (`Rustket.push_note`).
+
+use super::room_list::RoomKind;
+
+/// The push service of the device's token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PushTokenKind {
+    /// Firebase Cloud Messaging (Android).
+    Fcm,
+    /// Apple Push Notification service (iOS).
+    Apns,
+}
+
+impl From<PushTokenKind> for rocketchat::rest::PushTokenKind {
+    fn from(k: PushTokenKind) -> Self {
+        match k {
+            PushTokenKind::Fcm => Self::Gcm,
+            PushTokenKind::Apns => Self::Apn,
+        }
+    }
+}
+
+/// Where an account's registration of the device's push token stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PushStatus {
+    /// The host gave no token (`set_push_token`), or cleared it.
+    NoToken,
+    /// The server does not send pushes (`Push_enable` is off): nothing is
+    /// registered.
+    ServerOff,
+    /// A token, but no session yet, or a registration under way or due.
+    Waiting,
+    /// The server holds the token for this login.
+    Registered,
+    /// The last attempt failed; the next one comes 60 s later while the
+    /// session lives, otherwise at the next session start.
+    Failed,
+}
+
+/// An account's push registration (`AccountSnapshot.push`). Nothing of the
+/// token itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct PushState {
+    pub status: PushStatus,
+    /// `Some(true)`: the server sends through Rocket.Chat's own gateway,
+    /// which delivers only to Rocket.Chat's own apps, so this app gets no
+    /// push from it. `None`: not known (read once per session after a
+    /// registration).
+    pub official_gateway: Option<bool>,
+}
+
+impl Default for PushState {
+    fn default() -> Self {
+        Self {
+            status: PushStatus::NoToken,
+            official_gateway: None,
+        }
+    }
+}
+
+/// What an incoming push is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PushNoteKind {
+    /// A message, with its room, sender, title and text as the server sent
+    /// them.
+    Message,
+    /// A message whose text the server left out (`message-id-only`: the
+    /// server's setting, or a gateway that shortened a large push): only the
+    /// account, the message id and the room id when sent.
+    IdOnly,
+    /// A push without a message (the server's test push): only the title and
+    /// the text; no account.
+    Plain,
+}
+
+/// An incoming push, read for display (`Rustket.push_note`). Every text is
+/// bounded: names and the title as labels of at most 300 characters, the
+/// text as one line of at most 1000; an id longer than 255 bytes is absent.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PushNote {
+    /// The account (`Account.server_id`) the push is for; absent for
+    /// `Plain`.
+    pub account_id: Option<String>,
+    pub kind: PushNoteKind,
+    pub room_id: Option<String>,
+    pub room_kind: Option<RoomKind>,
+    pub room_name: Option<String>,
+    /// The thread's root message when the message is a thread reply.
+    pub thread_id: Option<String>,
+    pub message_id: Option<String>,
+    pub sender_name: Option<String>,
+    pub sender_username: Option<String>,
+    /// The message is of an end-to-end encrypted room: its text is not
+    /// readable here (the push's text is the server's placeholder).
+    pub encrypted: bool,
+    pub title: Option<String>,
+    pub text: Option<String>,
+    /// The server's notification id: the same for every push of one room
+    /// (the place to group or replace them); 0 when absent.
+    pub group: i32,
+}

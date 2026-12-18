@@ -132,6 +132,8 @@
     <string name="deeplink_duplicate_token">此次登录收到了多个登录链接。请重新通过浏览器登录。</string>
     <string name="deeplink_other_origin_body">链接指向 %1$s，但此工作区配置为 %2$s。已忽略该链接。</string>
     <string name="deeplink_other_origin_title">链接指向其他地址</string>
+    <string name="desktop_encrypted_body">加密消息</string>
+    <string name="desktop_hidden_body">新消息</string>
     <string name="directory_channels">频道</string>
     <string name="directory_empty">未找到结果</string>
     <string name="directory_joined">已加入</string>
@@ -462,6 +464,18 @@
     <string name="mobile_profile_unsaved">你的个人资料有未保存的更改。要放弃吗？</string>
     <string name="mobile_profile_username_elsewhere">请在网页版或桌面应用中更改你的用户名。</string>
     <string name="mobile_profile_wrong_password">密码错误。</string>
+    <string name="mobile_push_blocked">此应用的通知已在系统设置中被阻止。</string>
+    <string name="mobile_push_channel_messages">消息</string>
+    <string name="mobile_push_channel_other">其他</string>
+    <string name="mobile_push_not_in_build">此版本的应用无法接收通知。</string>
+    <string name="mobile_push_official_gateway">此服务器只向 Rocket.Chat 官方应用发送通知。</string>
+    <string name="mobile_push_open_system">打开系统设置</string>
+    <string name="mobile_push_state_failed">注册失败；应用稍后会重试</string>
+    <string name="mobile_push_state_no_token">不接收通知</string>
+    <string name="mobile_push_state_registered">已在服务器上注册</string>
+    <string name="mobile_push_state_server_off">此服务器不发送通知</string>
+    <string name="mobile_push_state_waiting">注册尚未完成</string>
+    <string name="mobile_push_switch">显示新消息通知</string>
     <string name="mobile_refusal_app_command">暂时无法在本应用中执行此命令。</string>
     <string name="mobile_refusal_command_not_sent">命令不能作为消息发送。</string>
     <string name="mobile_refusal_encrypted">不适用于加密消息。</string>
@@ -983,6 +997,7 @@
     <string name="settings_names_real">全名</string>
     <string name="settings_names_server">工作区默认</string>
     <string name="settings_names_usernames">用户名</string>
+    <string name="settings_notifications">通知</string>
     <string name="settings_sort_alpha">A–Z</string>
     <string name="settings_sort_newest">最近活动优先</string>
     <string name="settings_sort_oldest">最早活动优先</string>

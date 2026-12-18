@@ -132,6 +132,8 @@
     <string name="deeplink_duplicate_token">Для этого входа пришло несколько ссылок. Начните вход через браузер заново.</string>
     <string name="deeplink_other_origin_body">Ссылка ведёт на %1$s, а рабочее пространство настроено как %2$s. Ссылка проигнорирована.</string>
     <string name="deeplink_other_origin_title">Ссылка на другой адрес</string>
+    <string name="desktop_encrypted_body">Зашифрованное сообщение</string>
+    <string name="desktop_hidden_body">Новое сообщение</string>
     <string name="directory_channels">Каналы</string>
     <string name="directory_empty">Ничего не найдено</string>
     <string name="directory_joined">вы участник</string>
@@ -477,6 +479,18 @@
     <string name="mobile_profile_unsaved">В профиле есть несохранённые изменения. Отменить их?</string>
     <string name="mobile_profile_username_elsewhere">Имя пользователя можно изменить в веб-версии или в приложении для компьютера.</string>
     <string name="mobile_profile_wrong_password">Неверный пароль.</string>
+    <string name="mobile_push_blocked">Уведомления этого приложения запрещены в настройках системы.</string>
+    <string name="mobile_push_channel_messages">Сообщения</string>
+    <string name="mobile_push_channel_other">Другое</string>
+    <string name="mobile_push_not_in_build">Эта сборка приложения не может получать уведомления.</string>
+    <string name="mobile_push_official_gateway">Этот сервер отправляет уведомления только в официальные приложения Rocket.Chat.</string>
+    <string name="mobile_push_open_system">Открыть настройки системы</string>
+    <string name="mobile_push_state_failed">Зарегистрироваться не удалось; приложение попробует снова позже</string>
+    <string name="mobile_push_state_no_token">Не получает уведомления</string>
+    <string name="mobile_push_state_registered">Зарегистрировано на сервере</string>
+    <string name="mobile_push_state_server_off">Этот сервер не отправляет уведомления</string>
+    <string name="mobile_push_state_waiting">Регистрация ещё не завершена</string>
+    <string name="mobile_push_switch">Показывать уведомления о новых сообщениях</string>
     <string name="mobile_refusal_app_command">Эту команду пока нельзя выполнить в этом приложении.</string>
     <string name="mobile_refusal_command_not_sent">Команды нельзя отправлять как сообщение.</string>
     <string name="mobile_refusal_encrypted">Недоступно для зашифрованных сообщений.</string>
@@ -1043,6 +1057,7 @@
     <string name="settings_names_real">По именам</string>
     <string name="settings_names_server">Как на сервере</string>
     <string name="settings_names_usernames">По логинам</string>
+    <string name="settings_notifications">Уведомления</string>
     <string name="settings_sort_alpha">По алфавиту</string>
     <string name="settings_sort_newest">Сначала новые</string>
     <string name="settings_sort_oldest">Сначала старые</string>

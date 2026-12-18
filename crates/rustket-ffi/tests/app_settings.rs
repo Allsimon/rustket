@@ -1,4 +1,4 @@
-//! The app's theme, language and clock (`Rustket.app_settings`,
+//! The app's theme, language, clock and notifications (`Rustket.app_settings`,
 //! `set_app_settings`): the read before `start`, the write, a restart.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -16,6 +16,7 @@ const DEFAULTS: AppSettings = AppSettings {
     theme: ThemeMode::System,
     language: AppLanguage::System,
     clock: ClockMode::Device,
+    notifications: true,
 };
 
 fn config_file(dirs: &HostDirs) -> PathBuf {
@@ -74,6 +75,7 @@ fn app_settings_before_start_read_the_file() {
         theme: ThemeMode::Dark,
         language: AppLanguage::Thai,
         clock: ClockMode::H12,
+        notifications: true,
     };
     assert_eq!(rk.app_settings(), early);
     // Read once: a change of the file before `start` is not seen.
@@ -164,6 +166,7 @@ fn set_before_start_is_ignored() {
         theme: ThemeMode::Dark,
         language: AppLanguage::Russian,
         clock: ClockMode::H24,
+        notifications: false,
     });
     assert_eq!(rk.app_settings(), DEFAULTS);
     let r = rk.clone();
@@ -181,6 +184,7 @@ fn set_app_settings_survives_a_restart() {
         theme: ThemeMode::Light,
         language: AppLanguage::Chinese,
         clock: ClockMode::H12,
+        notifications: false,
     };
     rk.set_app_settings(chosen);
     assert_eq!(rk.app_settings(), chosen);
@@ -194,6 +198,27 @@ fn set_app_settings_survives_a_restart() {
     let text = std::fs::read_to_string(config_file(&dirs)).unwrap();
     assert!(text.contains("theme = \"light\""), "{text}");
     assert!(text.contains("language = \"zh\""), "{text}");
+    assert!(text.contains("desktop_notifications = false"), "{text}");
+}
+
+#[test]
+fn notifications_before_start_read_the_file() {
+    let dirs = dirs("app-settings-notifications");
+    std::fs::write(config_file(&dirs), "[ui]\ndesktop_notifications = false\n").unwrap();
+    let rk = Rustket::with_memory_secrets(dirs.clone()).unwrap();
+    assert!(!rk.app_settings().notifications);
+    let r = rk.clone();
+    block_on_foreign(async move { r.start().await }).unwrap();
+    assert!(!rk.app_settings().notifications);
+    rk.set_app_settings(AppSettings {
+        notifications: true,
+        ..rk.app_settings()
+    });
+    assert!(rk.app_settings().notifications);
+    flush(&rk);
+    wait_file(&config_file(&dirs), |t| {
+        t.contains("desktop_notifications = true")
+    });
 }
 
 #[test]

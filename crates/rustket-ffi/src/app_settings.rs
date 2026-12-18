@@ -1,5 +1,5 @@
-//! `Rustket.app_settings` and `set_app_settings`: the app's theme, language
-//! and clock, kept in the shared config (`dto::app_settings`).
+//! `Rustket.app_settings` and `set_app_settings`: the app's theme, language,
+//! clock and notifications, kept in the shared config (`dto::app_settings`).
 //!
 //! Before `start` has loaded the config, the read answers from one bounded
 //! read of `<config_dir>/config.toml` with the core's parser, made once and
@@ -62,7 +62,7 @@ fn read_early(dir: &Path) -> AppSettings {
 
 #[uniffi::export]
 impl Rustket {
-    /// The app's theme, language and clock. Also before `start`: then read
+    /// The app's theme, language, clock and notifications. Also before `start`: then read
     /// once from the config file (a small synchronous file read; any failure
     /// gives the defaults) and kept until `start` has loaded the config.
     pub fn app_settings(&self) -> AppSettings {
@@ -72,7 +72,7 @@ impl Rustket {
             .unwrap_or_else(|_| self.early_settings.get(&self.dirs.config_dir))
     }
 
-    /// Saves the app's theme, language and clock; only those that differ
+    /// Saves the app's theme, language, clock and notifications; only those that differ
     /// from what `app_settings` reads are written, so a stored language this
     /// version does not know stays while the language is not changed.
     /// Changes no snapshot. Ignored before `start`.

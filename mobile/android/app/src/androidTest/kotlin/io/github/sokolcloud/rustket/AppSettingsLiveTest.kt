@@ -9,6 +9,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
+import io.github.sokolcloud.rustket.app.AccountEntry
 import io.github.sokolcloud.rustket.app.Screen
 import io.github.sokolcloud.rustket.app.StartState
 import io.github.sokolcloud.rustket.ffi.AccountPhase
@@ -80,22 +81,36 @@ class AppSettingsLiveTest {
         val core = app.core
         withTimeout(20_000) { core.lifecycle.state.first { it == StartState.Started } }
         val before = core.appSettings.value
-        val known = core.accounts.value.map { it.serverId }.toSet()
-        val existing = core.probe(url!!).use { candidate ->
-            candidate.info().existingServerId ?: run {
-                core.addServer(candidate)
-                null
-            }
-        }
-        val id = existing ?: core.accounts.value.map { it.serverId }.first { it !in known }
-        val entry = checkNotNull(core.entry(id))
-        withTimeout(20_000) { entry.timed.first { it.snapshot.phase !is AccountPhase.Restoring } }
-        val signedIn = entry.timed.value.snapshot.phase == AccountPhase.SignedIn
-        if (!signedIn) {
-            core.loginPassword(id, "alice", "alicepass")
-            withTimeout(20_000) { entry.timed.first { it.snapshot.phase == AccountPhase.SignedIn } }
-        }
+        // The activity first: the core starts suspended (a process may be started for a push),
+        // and only an activity's start lets an account sign in or its session start.
         var activity = instrumentation.startActivitySync(Intent(app, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        val known = core.accounts.value.map { it.serverId }.toSet()
+        val existing: String?
+        val id: String
+        val entry: AccountEntry
+        val signedIn: Boolean
+        try {
+            existing = core.probe(url!!).use { candidate ->
+                candidate.info().existingServerId ?: run {
+                    core.addServer(candidate)
+                    null
+                }
+            }
+            id = existing ?: core.accounts.value.map { it.serverId }.first { it !in known }
+            entry = checkNotNull(core.entry(id))
+            withTimeout(20_000) {
+                entry.timed.first { it.snapshot.phase !is AccountPhase.Restoring && it.snapshot.phase != AccountPhase.Suspended }
+            }
+            signedIn = entry.timed.value.snapshot.phase == AccountPhase.SignedIn
+            if (!signedIn) {
+                core.loginPassword(id, "alice", "alicepass")
+                withTimeout(20_000) { entry.timed.first { it.snapshot.phase == AccountPhase.SignedIn } }
+            }
+        } catch (e: Throwable) {
+            val first = activity
+            instrumentation.runOnMainSync { first.finish() }
+            throw e
+        }
         try {
             core.select(id)
             core.openAccountScreen(id)
