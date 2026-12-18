@@ -112,9 +112,13 @@ class RustketApp : Application() {
             // No background playback: the sound stops with the app's screens.
             onBackground = {
                 core.audio?.stop()
+                core.appHidden()
                 core.lifecycle.background()
             },
-            onForeground = core.lifecycle::foreground,
+            onForeground = {
+                core.appShown()
+                core.lifecycle.foreground()
+            },
         )
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityStarted(activity: Activity) = tracker.activityStarted()

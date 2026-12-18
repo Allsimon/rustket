@@ -337,10 +337,10 @@ fn send_refused_in_encrypted_room() {
     let s = setup_with("encrypted", |m| m.set_setting("E2E_Enable", json!(true)));
     let obs = RoomRec::new();
     let room = open(&s.account, ENC, &obs).unwrap();
-    assert_eq!(
+    assert!(matches!(
         room.snapshot().header.send,
-        SendAvailability::EncryptionRequired
-    );
+        SendAvailability::EncryptionRequired { .. }
+    ));
     assert_eq!(send(&room, "plain text"), Err(FfiError::EncryptionRequired));
     assert!(
         s.mock
@@ -462,7 +462,7 @@ fn retry_refused_when_the_room_became_encrypted() {
         json!(["updated", room_event(QUIET, json!({"encrypted": true}))]),
     );
     obs.wait_timeline("encrypted", |t| {
-        t.header.send == SendAvailability::EncryptionRequired
+        matches!(t.header.send, SendAvailability::EncryptionRequired { .. })
     });
     assert_eq!(retry(&room, &id), Err(FfiError::EncryptionRequired));
     assert!(failed(&room.snapshot()));

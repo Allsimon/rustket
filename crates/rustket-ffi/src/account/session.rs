@@ -218,6 +218,8 @@ pub(super) fn start(actor: &mut Actor) {
 /// ready but whose `Ready` is still queued closes the same way. Sync results
 /// of the old session are dropped.
 pub(super) fn stop(actor: &mut Actor) -> Option<Closing> {
+    // The encryption keys' manager goes with the session (`e2e`).
+    super::e2e::stop(actor);
     let sid = actor.sid.clone();
     let s = &mut actor.session;
     let queued = s.runner.take().and_then(|(runner, mut events)| {
@@ -325,6 +327,8 @@ fn on_event(actor: &mut Actor, ev: &SessionEvent) {
     if missing {
         rooms::start_catch_up(actor);
     }
+    // A room key request goes to the manager (the workspace keeps none).
+    super::e2e::key_request(actor, ev);
     let own = actor
         .session
         .handle

@@ -78,7 +78,7 @@ class SlashCommandTest {
             outcome()
         }
         c.type(typed)
-        s.send(c, SendAvailability.ALLOWED)
+        s.send(c, SendAvailability.Allowed)
         waitUntil("command run") { "command:${typed.trim()}" in room.calls }
         // Until it answers: the field stays empty and the button busy.
         assertTrue(c.state.value.sending)
@@ -111,7 +111,7 @@ class SlashCommandTest {
         room.sendAnswer = { throw FfiException.Refused(Refusal.COMMAND_NOT_SENT) }
         c.type("/shrug")
         c.addQuote(QuoteDraft("q1", "bob", "hi"))
-        s.send(c, SendAvailability.ALLOWED)
+        s.send(c, SendAvailability.Allowed)
         val back = c.state.await("refused") { !it.sending }
         assertEquals("/shrug", back.text)
         assertEquals(text("mobile.composer.command_with_quotes"), back.error)
@@ -210,7 +210,7 @@ class SlashCommandTest {
         val gate = CompletableDeferred<Unit>()
         room.commandAnswer = { gate.await() }
         c.type("/kick @bob")
-        s.send(c, SendAvailability.ALLOWED)
+        s.send(c, SendAvailability.Allowed)
         waitUntil("command run") { "command:/kick @bob" in room.calls }
         // The room is left while it runs: the call goes on to its answer.
         s.close()

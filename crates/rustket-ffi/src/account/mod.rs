@@ -17,7 +17,8 @@
 //! `rooms` (open rooms), `find` (finding people and rooms), `search`
 //! (searching the messages of every room), `own` (the own status and the
 //! queue of the own writes), `profile` (the own profile and avatar),
-//! `credentials` (the own e-mail address and password), `lifecycle`
+//! `credentials` (the own e-mail address and password), `e2e` (the
+//! end-to-end encryption keys), `lifecycle`
 //! (reconnect, shutdown, suspend and resume), `signout` (signing out,
 //! a session the server ended, purging the secrets of signed-out accounts,
 //! removing a server), `session` (the session runner and sync), `view`
@@ -30,6 +31,7 @@ pub(crate) mod browser;
 pub(crate) mod cache;
 pub(crate) mod credentials;
 pub(crate) mod download;
+pub(crate) mod e2e;
 pub(crate) mod find;
 pub(crate) mod lifecycle;
 pub(crate) mod login;
@@ -140,6 +142,9 @@ pub(crate) struct AccountShared {
     /// Grows with every sign-out (by the host or the server). A token write
     /// started before a sign-out is skipped (`login::store_token`).
     pub(crate) signouts: Arc<AtomicU64>,
+    /// Rooms visited by the passes that decrypt shown messages (`e2e`), for
+    /// the facade's tests of the work per publish.
+    pub(crate) e2e_room_visits: AtomicU64,
     /// The actor ended after a panic: commands fail with `AccountStopped`.
     stopped: AtomicBool,
     /// The account's downloads (`download`): their limit, the gate a
@@ -179,6 +184,7 @@ impl AccountShared {
             password_policy: Mutex::default(),
             signed_in: AtomicBool::new(false),
             signouts: Arc::default(),
+            e2e_room_visits: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             downloads: download::Downloads::new(),
             browser_dropped: AtomicBool::new(false),
@@ -406,6 +412,8 @@ impl AccountShared {
             login: None,
             abilities: Abilities::default(),
             saved_data: None,
+            encryption: crate::dto::account::Encryption::Off,
+            insecure: false,
         }
     }
 }

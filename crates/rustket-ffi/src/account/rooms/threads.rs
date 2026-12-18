@@ -50,6 +50,7 @@ use std::collections::BTreeSet;
 
 use super::*;
 use rustket_core::Workspace;
+use rustket_core::e2e::shown::Shown;
 use rustket_core::timeline::{Timeline, TimelineItem};
 
 use crate::dto::text::LocalizedText;
@@ -277,11 +278,16 @@ struct ThreadKey {
     sent_here: bool,
     real_names: Option<bool>,
     scheme: IndicatorScheme,
+    e2e_rev: u64,
 }
 
 /// The parts of a snapshot key every open thread of a room shares with it.
-pub(super) struct Common {
+pub(super) struct Common<'a> {
     pub(super) epoch: u64,
+    /// `E2eState::rev` (the header's encryption).
+    pub(super) e2e_rev: u64,
+    /// The account's decryption of shown messages.
+    pub(super) shown: &'a Shown,
     pub(super) revisions: [u64; 5],
     pub(super) presence: u64,
     pub(super) real_names: Option<bool>,
@@ -1824,7 +1830,7 @@ pub(super) fn publish(
     rid: &str,
     room: &mut OpenRoom,
     failed: &HashMap<String, ErrorInfo>,
-    c: &Common,
+    c: &Common<'_>,
 ) {
     let (room_rev, failed_rev) = (room.room_rev, room.failed_rev);
     for (tmid, t) in &mut room.threads {
@@ -1846,16 +1852,24 @@ pub(super) fn publish(
             sent_here: t.sent_here,
             real_names: c.real_names,
             scheme: c.scheme,
+            e2e_rev: c.e2e_rev,
         };
         if t.key.as_ref() != Some(&key) {
             let parent = timeline.and_then(Timeline::parent);
             let stamp = parent
                 .and_then(|p| p.updated_at)
                 .map(|d| d.timestamp_millis());
+            // An encrypted parent's title is made again: it may have been
+            // decrypted since.
+            let encrypted = parent.is_some_and(Message::is_encrypted);
             let title = match &t.title {
-                Some((s, title)) if s.is_some() && *s == stamp && parent.is_some() => title.clone(),
+                Some((s, title))
+                    if s.is_some() && *s == stamp && parent.is_some() && !encrypted =>
+                {
+                    title.clone()
+                }
                 _ => {
-                    let title = dto::thread_title(parent);
+                    let title = dto::thread_title(parent, c.shown);
                     t.title = Some((stamp, title.clone()));
                     title
                 }
@@ -1873,6 +1887,7 @@ pub(super) fn publish(
                 scheme: c.scheme,
                 title,
                 also_send_default: also_send_default(ws, timeline, t.sent_here),
+                shown: c.shown,
             });
             t.key = Some(key);
             if let Some(s) = snapshot

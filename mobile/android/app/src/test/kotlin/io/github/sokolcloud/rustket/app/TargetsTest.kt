@@ -158,11 +158,11 @@ class TargetsTest {
         assertTrue(s.fromTarget)
         s.start { true }
         s.phase.await("open") { it == RoomPhase.Open }
-        room.publish(timeline(send = SendAvailability.NOT_JOINED))
+        room.publish(timeline(send = SendAvailability.NotJoined))
         s.timeline.await("timeline") { it != null }
         assertTrue(s.preview)
-        room.publish(timeline(send = SendAvailability.ALLOWED))
-        s.timeline.await("joined") { it?.header?.send == SendAvailability.ALLOWED }
+        room.publish(timeline(send = SendAvailability.Allowed))
+        s.timeline.await("joined") { it?.header?.send == SendAvailability.Allowed }
         assertFalse(s.preview)
         s.close()
         assertEquals(1, room.calls.count { it == "detach" })

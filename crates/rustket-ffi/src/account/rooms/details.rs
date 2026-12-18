@@ -296,7 +296,7 @@ pub(super) fn done(actor: &mut Actor, done: DetailsDone) {
     let current = done.epoch == actor.epoch && actor.is_signed_in();
     let pref = real_names(actor);
     let names = actor.ws.use_real_names(pref);
-    let (ws, url) = (&actor.ws, &actor.url);
+    let (ws, url, shown) = (&actor.ws, &actor.url, &actor.e2e.shown);
     match done.end {
         End::Members {
             offset,
@@ -314,9 +314,11 @@ pub(super) fn done(actor: &mut Actor, done: DetailsDone) {
             offset,
             result,
             reply,
-        } => answer(current, result, reply, read_error, |page| {
+        } => answer(current, result, reply, read_error, |mut page| {
+            // Outside the workspace: decrypted here, before its rows.
+            crate::dto::encryption::process_list(shown, ws, url, &mut page.items);
             Ok(SearchPage {
-                hits: search::hits(ws, url, &rid, &page.items, names),
+                hits: search::hits(ws, url, &rid, &page.items, names, Some(shown)),
                 next_offset: search::next_offset(offset, page.raw_len),
             })
         }),

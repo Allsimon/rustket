@@ -1,0 +1,261 @@
+//! What the snapshots say about end-to-end encrypted rooms and messages
+//! (`docs/mobile.md`, "End-to-end encryption"): a row's decrypted mark or
+//! why it shows no text, why the composer may not send, a room's key and
+//! what its body shows instead of messages. Every value is an enum or a
+//! bool: no text.
+//!
+//! "Decrypted" is always the verified test of the account's
+//! [`Shown`] (`Shown::is_decrypted`): the marker this instance wrote for
+//! this version of the message, never a marker the server sent or another
+//! account's.
+
+use rocketchat::ServerUrl;
+use rocketchat::models::{Message, MessageAttachment};
+use rustket_core::Workspace;
+use rustket_core::e2e::outgoing::{self, Mode};
+use rustket_core::e2e::shown::{self, Hooks, Shown, State};
+use rustket_core::e2e::status::{self, BodyState};
+use rustket_core::e2e::{AccountE2eState, RoomE2eState};
+use rustket_core::room_list::{Preview, PreviewKind};
+
+/// A row whose text arrived end-to-end encrypted and was decrypted on this
+/// device (`MessageRow.encrypted`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum EncryptedMark {
+    /// Decrypted: draw a lock mark by the row.
+    Decrypted,
+    /// Decrypted, but the server's copy also carried unencrypted content
+    /// (the message was edited in plain text, or the server holds
+    /// attachments the encrypted message does not have): draw the lock and
+    /// a note that part of the message was not encrypted
+    /// (`e2e.msg_plaintext_edit`).
+    DecryptedPlaintextEdited,
+}
+
+/// Why an encrypted row shows no text (`MessageBody::Encrypted`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum EncryptedReason {
+    /// The account's keys are not loaded (the passphrase is not entered,
+    /// encryption is off, or the keys are still loading).
+    Locked,
+    /// The account is ready; the room's key has not arrived yet.
+    Waiting,
+    /// No key of this device opens the message.
+    NoKey,
+    /// The key was found but the message did not decrypt.
+    KeyError,
+    /// A format this app does not read, or a malformed message.
+    Unsupported,
+    /// The encrypted part was larger than the app keeps: nothing to decrypt.
+    TooLarge,
+}
+
+/// Why the composer may not send into an encrypted room
+/// (`SendAvailability::EncryptionRequired`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum EncryptionBlock {
+    /// The server's encryption settings are not known yet.
+    SettingsUnknown,
+    /// Whether the room is encrypted is not known yet.
+    RoomUnknown,
+    /// The account's keys are locked: enter the passphrase.
+    Locked,
+    /// The account is ready; the room's key has not arrived.
+    WaitingKeys,
+    /// Encryption is not available for this room now (the keys are still
+    /// loading, or failed).
+    Unavailable,
+    /// The keys are ready: only this version's missing encrypted sending
+    /// stands in the way.
+    NotBuilt,
+}
+
+/// A room's end-to-end encryption (`RoomHeader.encryption`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct RoomEncryption {
+    /// The room is end-to-end encrypted: draw its key mark.
+    pub encrypted: bool,
+    /// The state of the room's key on this device; `Off` when the room is
+    /// not encrypted.
+    pub key: RoomKeyState,
+    /// What the room's body shows instead of its messages, when anything:
+    /// an encrypted room on a server that does not allow unencrypted
+    /// messages, while the account's keys are locked, a generated
+    /// passphrase waits to be saved, or the room's key has not arrived.
+    pub body: Option<EncryptedBody>,
+}
+
+impl RoomEncryption {
+    /// A room that is not encrypted.
+    pub(crate) const OFF: Self = Self {
+        encrypted: false,
+        key: RoomKeyState::Off,
+        body: None,
+    };
+}
+
+/// The state of a room's key on this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum RoomKeyState {
+    /// The account's keys are not loaded: no room key can be.
+    Locked,
+    /// The key is being loaded or created.
+    Establishing,
+    /// Another member must hand this device the key.
+    WaitingKeys,
+    Ready,
+    Failed,
+    /// Not an encrypted room (or one whose type cannot be).
+    Off,
+}
+
+/// What replaces an encrypted room's messages (`RoomEncryption.body`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum EncryptedBody {
+    /// `Account.encryption_unlock` first.
+    EnterPassphrase,
+    /// A generated passphrase waits to be saved
+    /// (`Account.encryption_passphrase`).
+    SavePassphrase,
+    /// The room's key has not arrived.
+    WaitingKeys,
+}
+
+/// The mark of row `m`: `None` unless `shown` decrypted this version of it.
+pub(crate) fn mark(shown: &Shown, m: &Message) -> Option<EncryptedMark> {
+    if shown::is_stub(m) {
+        return None;
+    }
+    match shown.state(m) {
+        Some(State::Decrypted { plaintext: false }) => Some(EncryptedMark::Decrypted),
+        Some(State::Decrypted { plaintext: true }) => Some(EncryptedMark::DecryptedPlaintextEdited),
+        _ => None,
+    }
+}
+
+/// Why encrypted row `m` shows no text.
+pub(crate) fn reason(ws: &Workspace, shown: &Shown, m: &Message) -> EncryptedReason {
+    if shown::is_stub(m) {
+        return if m.bounded.encrypted_too_large {
+            EncryptedReason::TooLarge
+        } else {
+            EncryptedReason::Unsupported
+        };
+    }
+    match shown.state(m) {
+        Some(State::Locked) => EncryptedReason::Locked,
+        Some(State::Waiting) => EncryptedReason::Waiting,
+        Some(State::NoKey) => EncryptedReason::NoKey,
+        Some(State::KeyError) => EncryptedReason::KeyError,
+        Some(State::Unsupported) => EncryptedReason::Unsupported,
+        // Not processed by this account (yet): by its keys.
+        Some(State::Raw | State::Decrypted { .. }) => {
+            if ws.e2e().is_some_and(|g| g.account_state().has_keys()) {
+                EncryptedReason::Waiting
+            } else {
+                EncryptedReason::Locked
+            }
+        }
+        // `content` on a message of another type: not a format read here.
+        None => EncryptedReason::Unsupported,
+    }
+}
+
+/// Whether `m` shows text: not encrypted, or decrypted by `shown` (and not
+/// a stub, which has nothing to decrypt).
+pub(crate) fn readable(shown: &Shown, m: &Message) -> bool {
+    !m.is_encrypted() || (shown.is_decrypted(m) && !shown::is_stub(m))
+}
+
+/// `p`, the core's preview of `m`, as the encrypted placeholder when `shown`
+/// has not decrypted `m` (the core's own rule believes any marker of this
+/// process).
+pub(crate) fn guard_preview(shown: &Shown, m: &Message, p: &mut Preview) {
+    if p.kind == PreviewKind::Encrypted || readable(shown, m) {
+        return;
+    }
+    p.kind = PreviewKind::Encrypted;
+    p.i18n_key = "preview.encrypted".into();
+    p.text = None;
+    p.system_type = None;
+}
+
+/// The block of an encrypted room whose send mode is not `Plain` (the
+/// desktop's composer notice, `e2e::room::composer_block`).
+pub(crate) fn block(ws: &Workspace, rid: &str) -> EncryptionBlock {
+    if matches!(outgoing::mode(ws, rid), Mode::Encrypt(_)) {
+        return EncryptionBlock::NotBuilt;
+    }
+    match ws.e2e().map(|m| m.account_state()) {
+        _ if !outgoing::settings_loaded(ws) => EncryptionBlock::SettingsUnknown,
+        _ if !outgoing::room_known(ws, rid) => EncryptionBlock::RoomUnknown,
+        Some(AccountE2eState::EnterPassword { .. }) => EncryptionBlock::Locked,
+        Some(s) if s.is_ready() => EncryptionBlock::WaitingKeys,
+        _ => EncryptionBlock::Unavailable,
+    }
+}
+
+/// The encryption of room `rid` for its header.
+pub(crate) fn room(ws: &Workspace, rid: &str) -> RoomEncryption {
+    if !outgoing::room_encrypted(ws, rid) {
+        return RoomEncryption::OFF;
+    }
+    let key = match ws.e2e() {
+        Some(m) if m.account_state().has_keys() => match m.room_state(rid) {
+            RoomE2eState::NotStarted
+            | RoomE2eState::Establishing
+            | RoomE2eState::CreatingKeys
+            | RoomE2eState::KeysReceived => RoomKeyState::Establishing,
+            RoomE2eState::WaitingKeys => RoomKeyState::WaitingKeys,
+            RoomE2eState::Ready => RoomKeyState::Ready,
+            RoomE2eState::Disabled => RoomKeyState::Off,
+            RoomE2eState::Error(_) => RoomKeyState::Failed,
+        },
+        _ => RoomKeyState::Locked,
+    };
+    RoomEncryption {
+        encrypted: true,
+        key,
+        body: status::body_state(ws, rid).map(|b| match b {
+            BodyState::EnterPassword => EncryptedBody::EnterPassphrase,
+            BodyState::SavePassword => EncryptedBody::SavePassphrase,
+            BodyState::WaitingKeys => EncryptedBody::WaitingKeys,
+        }),
+    }
+}
+
+/// An encrypted file of a decrypted message: shown without an address
+/// until files are decrypted here (as an encrypted upload is), and its file
+/// key is not kept.
+fn without_file_address(a: &mut MessageAttachment, _: &ServerUrl, _: &str, _: &str, _: usize) {
+    if a.encryption.is_none() {
+        return;
+    }
+    a.encryption = None;
+    a.title_link = None;
+    a.image_url = None;
+    a.thumb_url = None;
+    a.audio_url = None;
+    a.video_url = None;
+}
+
+/// The hooks of every pass of the facade: no placeholder text (a host
+/// tells an undecrypted pinned message by its kind), encrypted files
+/// without addresses.
+pub(crate) fn hooks() -> Hooks<'static> {
+    Hooks {
+        mark_attachment: Some(&without_file_address),
+        pinned_text: None,
+    }
+}
+
+/// Processes `list` (a page that arrives outside the workspace) with the
+/// account's `shown`, before its rows are built.
+pub(crate) fn process_list(
+    shown: &Shown,
+    ws: &Workspace,
+    server: &ServerUrl,
+    list: &mut [Message],
+) {
+    shown.process_list(ws, server, list, hooks());
+}

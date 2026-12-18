@@ -90,6 +90,7 @@ fun RoomListScreen(core: AppCore, entry: AccountEntry, timed: TimedSnapshot, lis
             .imePadding(),
     ) {
         ConnectionStrip(core, entry, timed)
+        EncryptionBannerLine(core, entry, timed)
         val filter = search?.filter ?: ""
         HeldList(view, filter, listState) { content ->
             when {

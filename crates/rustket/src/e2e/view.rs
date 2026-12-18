@@ -5,7 +5,6 @@ use iced::widget::{column, container, row, text};
 use iced::{Alignment, Element, Length};
 use rocketchat::models::Message as RcMessage;
 use rust_i18n::t;
-use rustket_core::e2e::AccountE2eState;
 use rustket_ui::icon::{self, Icon};
 use rustket_ui::style;
 use rustket_ui::theme::{
@@ -32,22 +31,21 @@ pub enum BannerState {
     DisabledByAdmin,
 }
 
+/// The core's decision (`rustket_core::e2e::status::banner`).
 pub fn banner_state(s: &ServerState) -> Option<BannerState> {
+    use rustket_core::e2e::status::{self, Banner};
     let mgr = s.e2e.manager()?;
     // Settings not loaded yet: `enabled` is a guess, say nothing.
-    if !outgoing::settings_loaded(&s.workspace) {
-        return None;
-    }
-    let enabled = outgoing::settings(&s.workspace).enabled;
-    match mgr.account_state() {
-        AccountE2eState::EnterPassword { .. } if enabled && !s.e2e.banner_hidden => {
-            Some(BannerState::EnterPassword)
-        }
-        AccountE2eState::SavePassword if enabled => Some(BannerState::SavePassword),
-        AccountE2eState::Error(_) if enabled => Some(BannerState::Error),
-        state if !enabled && state.has_keys() => Some(BannerState::DisabledByAdmin),
-        _ => None,
-    }
+    let enabled =
+        outgoing::settings_loaded(&s.workspace).then(|| outgoing::settings(&s.workspace).enabled);
+    Some(
+        match status::banner(enabled, &mgr.account_state(), s.e2e.banner_hidden)? {
+            Banner::EnterPassword => BannerState::EnterPassword,
+            Banner::SavePassword => BannerState::SavePassword,
+            Banner::Error => BannerState::Error,
+            Banner::DisabledByAdmin => BannerState::DisabledByAdmin,
+        },
+    )
 }
 
 /// The account banner above the room area.
@@ -276,37 +274,9 @@ pub fn plaintext_note<M: 'static>(m: &RcMessage) -> Option<Element<'static, M>> 
 /// A plain `http://` server that is not local: keys and the encrypted key
 /// backup travel over an unprotected connection (§7.1).
 fn insecure_server(s: &ServerState) -> bool {
-    insecure_url(s.url.url())
-}
-
-fn insecure_url(url: &url::Url) -> bool {
-    let local = match url.host() {
-        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    };
-    url.scheme() == "http" && !local
+    rustket_core::e2e::status::insecure_url(s.url.url())
 }
 
 fn insecure_note<'a>() -> Element<'a, Message> {
     info_banner(BannerKind::Warning, t!("e2e.insecure_server"), None)
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn insecure_urls() {
-        let u = |s: &str| url::Url::parse(s).unwrap();
-        assert!(!insecure_url(&u("http://localhost:3000")));
-        assert!(!insecure_url(&u("http://127.0.0.2/")));
-        assert!(!insecure_url(&u("http://[::1]:3000")));
-        assert!(!insecure_url(&u("https://chat.example.org")));
-        assert!(insecure_url(&u("http://localhost.example.org")));
-        assert!(insecure_url(&u("http://127.0.0.1.attacker.net")));
-        assert!(insecure_url(&u("http://chat.example.org")));
-    }
 }

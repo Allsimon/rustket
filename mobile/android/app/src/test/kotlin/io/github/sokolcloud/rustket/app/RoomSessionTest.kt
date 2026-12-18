@@ -2,6 +2,7 @@ package io.github.sokolcloud.rustket.app
 
 import io.github.sokolcloud.rustket.await
 import io.github.sokolcloud.rustket.ffi.Delivery
+import io.github.sokolcloud.rustket.ffi.EncryptionBlock
 import io.github.sokolcloud.rustket.ffi.ErrorInfo
 import io.github.sokolcloud.rustket.ffi.ErrorKind
 import io.github.sokolcloud.rustket.ffi.FfiException
@@ -619,12 +620,12 @@ class RoomSessionTest {
         c.type("  hello  ")
         val answer = CompletableDeferred<Unit>()
         room.sendAnswer = { runBlocking { answer.await() }; "id" }
-        s.send(c, SendAvailability.ALLOWED)
+        s.send(c, SendAvailability.Allowed)
         // The field empties at once and stays editable; a second tap while the first is under way does nothing.
         assertEquals("", c.state.value.text)
         assertTrue(c.state.value.sending)
         c.type("next")
-        s.send(c, SendAvailability.ALLOWED)
+        s.send(c, SendAvailability.Allowed)
         answer.complete(Unit)
         c.state.await("sent") { !it.sending }
         assertEquals(listOf("send:hello"), room.calls.filter { it.startsWith("send") })
@@ -635,7 +636,7 @@ class RoomSessionTest {
         c.type("long text")
         val refuse = CompletableDeferred<Unit>()
         room.sendAnswer = { runBlocking { refuse.await() }; throw FfiException.MessageTooLong(5000u) }
-        s.send(c, SendAvailability.ALLOWED)
+        s.send(c, SendAvailability.Allowed)
         c.type("more")
         refuse.complete(Unit)
         val refused = c.state.await("refused") { !it.sending && it.error != null }
@@ -653,7 +654,7 @@ class RoomSessionTest {
         c.type("hello")
         // The room was left (its handle released) between the tap and the call.
         room.released = true
-        s.send(c, SendAvailability.ALLOWED)
+        s.send(c, SendAvailability.Allowed)
         val back = c.state.await("given back") { !it.sending }
         assertEquals("hello", back.text)
         assertEquals(text("room_timeline.not_sent"), back.error)
@@ -960,11 +961,16 @@ class RoomSessionTest {
 
     @Test
     fun theComposerLinesAndRefusalsHaveTheirSentences() {
-        assertNull(SendText.blocked(SendAvailability.ALLOWED))
-        val lines = SendAvailability.entries.filter { it != SendAvailability.ALLOWED }.map { SendText.blocked(it)!! }
+        assertNull(SendText.blocked(SendAvailability.Allowed))
+        val lines = allSendAvailability.filter { it != SendAvailability.Allowed }.map { SendText.blocked(it)!! }
         assertEquals("each reason its own sentence", lines.size, lines.toSet().size)
         lines.forEach(::assertResolvable)
-        assertEquals(text("mobile.composer.encrypted"), SendText.failure(ErrorInfo(ErrorKind.EncryptionRequired, null)))
+        assertEquals(text("mobile.composer.encrypted_not_built"), SendText.failure(ErrorInfo(ErrorKind.EncryptionRequired, null)))
+        // The header's block when it says one.
+        assertEquals(
+            text("e2e.composer_waiting"),
+            SendText.failure(ErrorInfo(ErrorKind.EncryptionRequired, null), SendAvailability.EncryptionRequired(EncryptionBlock.WAITING_KEYS)),
+        )
         // An empty text never leaves the composer; with quotes, the quoted message is what was refused.
         assertEquals(text("app.error"), SendText.failure(ErrorInfo(ErrorKind.InvalidArgument, "x")))
         assertEquals(
@@ -980,13 +986,13 @@ class RoomSessionTest {
         val c = Composer()
         c.type("   \n ")
         assertFalse(c.state.value.canSend)
-        assertNull(c.begin(SendAvailability.ALLOWED))
+        assertNull(c.begin(SendAvailability.Allowed))
         c.type("hi")
-        assertNull(c.begin(SendAvailability.READ_ONLY))
+        assertNull(c.begin(SendAvailability.ReadOnly))
         assertEquals("hi", c.state.value.text)
-        assertEquals("hi", c.begin(SendAvailability.ALLOWED)?.text)
+        assertEquals("hi", c.begin(SendAvailability.Allowed)?.text)
         c.type("x")
-        assertNull("one send at a time", c.begin(SendAvailability.ALLOWED))
+        assertNull("one send at a time", c.begin(SendAvailability.Allowed))
         c.refused(text("mobile.refusal.other"))
         assertEquals("hi\nx", c.state.value.text)
         c.type("hi")
@@ -1000,7 +1006,7 @@ class RoomSessionTest {
         // Not while a send is under way (its text may come back).
         val busy = Composer()
         busy.type("a")
-        busy.begin(SendAvailability.ALLOWED)
+        busy.begin(SendAvailability.Allowed)
         busy.restore("saved")
         assertEquals("", busy.state.value.text)
     }
@@ -1022,7 +1028,7 @@ class RoomSessionTest {
         val c = Composer()
         c.type("burst1")
         val field = c.state.value.version
-        assertEquals("burst1", c.begin(SendAvailability.ALLOWED)?.text)
+        assertEquals("burst1", c.begin(SendAvailability.Allowed)?.text)
         // The field, not drawn again yet, still holds the sent text: only the new letter counts.
         c.edit("burst1b", field)
         assertEquals("b", c.state.value.text)
@@ -1050,7 +1056,7 @@ class RoomSessionTest {
         val c = Composer()
         c.type("too long")
         val typed = c.state.value.version
-        assertEquals("too long", c.begin(SendAvailability.ALLOWED)?.text)
+        assertEquals("too long", c.begin(SendAvailability.Allowed)?.text)
         val sending = c.state.value.version
         val reason = SendText.failure(ErrorInfo(ErrorKind.MessageTooLong(5000u), null))
         c.refused(reason)
@@ -1067,10 +1073,10 @@ class RoomSessionTest {
         c.edit("too lon", back, 7, 7)
         assertNull(c.state.value.error)
         // A send again clears it as well.
-        c.begin(SendAvailability.ALLOWED)
+        c.begin(SendAvailability.Allowed)
         c.refused(reason)
         assertEquals(reason, c.state.value.error)
-        c.begin(SendAvailability.ALLOWED)
+        c.begin(SendAvailability.Allowed)
         assertNull(c.state.value.error)
     }
 
@@ -1085,7 +1091,7 @@ class RoomSessionTest {
         // The field's text goes to the core (the room list's mark), a send clears it.
         composer.type("typed here")
         waitUntil("the draft set") { room.coreDraft == "typed here" }
-        s.send(composer, SendAvailability.ALLOWED)
+        s.send(composer, SendAvailability.Allowed)
         waitUntil("the draft cleared") { room.coreDraft == "" }
         // A field with text keeps it: the core's draft does not replace what was typed.
         room.coreDraft = "other"

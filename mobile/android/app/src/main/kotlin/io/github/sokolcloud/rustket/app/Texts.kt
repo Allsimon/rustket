@@ -153,6 +153,8 @@ object ErrorText {
         Refusal.APP_COMMAND -> text("mobile.refusal.app_command")
         Refusal.PASSWORD_REJECTED -> text("mobile.refusal.password_rejected")
         Refusal.SECOND_FACTOR_REQUIRED -> text("mobile.refusal.second_factor_required")
+        Refusal.ENCRYPTION_NOT_WAITING -> text("e2e.err_not_ready")
+        Refusal.ENCRYPTION_PASSPHRASE_WRONG -> text("e2e.wrong_password")
         Refusal.OTHER -> text("mobile.refusal.other")
     }
 

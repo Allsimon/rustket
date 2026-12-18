@@ -391,9 +391,11 @@ pub fn signed_out(reason: SignedOutReason) -> impl Fn(&AccountSnapshot) -> bool 
 
 /// A host secret store in memory. `fail_set` fails writes, `unavailable`
 /// every call; `fail_token_get` fails reads of every entry but the store's
-/// probe, `fail_delete` deletes of those entries; `get_gate` makes the next
+/// probe and the E2E keys, `fail_delete` deletes of those entries; `get_gate` makes the next
 /// such read wait for the test, `delete_gate` the next such delete,
-/// `set_gate` the next write (of any entry, the probe's included).
+/// `set_gate` the next write (of any entry, the probe's included). The E2E
+/// entries' reads fail only with `fail_e2e_get` and wait only at
+/// `e2e_get_gate` (opt-in: a manager reads its key at every start).
 ///
 /// A held `get_gate`, `delete_gate` or `set_gate` blocks the process-wide keyring thread
 /// that runs every host store call, so every other test of the binary waits
@@ -406,11 +408,13 @@ pub struct HostStore {
     pub fail_set: AtomicBool,
     pub unavailable: AtomicBool,
     pub fail_token_get: AtomicBool,
+    pub fail_e2e_get: AtomicBool,
+    pub e2e_get_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     pub get_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     pub set_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     pub fail_delete: AtomicBool,
     pub delete_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
-    /// Reads of entries other than the probe.
+    /// Reads of entries other than the probe and the E2E keys.
     pub token_gets: AtomicUsize,
     /// Deletes of entries other than the probe, in order.
     pub deleted: Mutex<Vec<String>>,
@@ -440,7 +444,11 @@ impl HostSecretStore for HostStore {
         account: String,
     ) -> Result<Option<Vec<u8>>, HostSecretStoreError> {
         self.check()?;
-        if !account.starts_with("rustket:probe:") {
+        // The E2E manager reads its key at each session start, also of an
+        // account whose `Rustket` the test dropped: `get_gate`,
+        // `fail_token_get` and `token_gets` are about the token's reads.
+        let e2e = account.starts_with(rustket_core::e2e::E2E_SECRET_PREFIX);
+        if !account.starts_with("rustket:probe:") && !e2e {
             self.token_gets.fetch_add(1, Ordering::SeqCst);
             let gate = self.get_gate.lock().unwrap().take();
             if let Some((entered, release)) = gate {
@@ -448,6 +456,18 @@ impl HostSecretStore for HostStore {
                 release.recv().unwrap();
             }
             if self.fail_token_get.load(Ordering::SeqCst) {
+                return Err(HostSecretStoreError::Failure {
+                    reason: "keystore read failed".into(),
+                });
+            }
+        }
+        if e2e {
+            let gate = self.e2e_get_gate.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                entered.send(()).unwrap();
+                release.recv().unwrap();
+            }
+            if self.fail_e2e_get.load(Ordering::SeqCst) {
                 return Err(HostSecretStoreError::Failure {
                     reason: "keystore read failed".into(),
                 });

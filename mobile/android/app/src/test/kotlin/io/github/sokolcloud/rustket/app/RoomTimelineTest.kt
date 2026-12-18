@@ -3,6 +3,7 @@ package io.github.sokolcloud.rustket.app
 import io.github.sokolcloud.rustket.ffi.BlockKind
 import io.github.sokolcloud.rustket.ffi.Delivery
 import io.github.sokolcloud.rustket.ffi.EmojiRef
+import io.github.sokolcloud.rustket.ffi.EncryptedReason
 import io.github.sokolcloud.rustket.ffi.ErrorInfo
 import io.github.sokolcloud.rustket.ffi.ErrorKind
 import io.github.sokolcloud.rustket.ffi.FollowState
@@ -256,10 +257,10 @@ class RoomTimelineTest {
         assertResolvable(RowTexts.replies(3u))
         assertResolvable(RowTexts.reaction("👍", 2u, mine = true))
         assertResolvable(RowTexts.reaction(":party:", 1u, mine = false))
-        assertEquals(text("preview.encrypted"), RowTexts.placeholder(MessageBody.Encrypted))
+        assertEquals(text("e2e.msg_locked"), RowTexts.placeholder(MessageBody.Encrypted(EncryptedReason.LOCKED)))
         assertEquals(text("room_render.sys.rm"), RowTexts.placeholder(MessageBody.Removed))
         assertNull(RowTexts.placeholder(plain("x")))
-        listOf(text("preview.encrypted"), text("room_render.sys.rm")).forEach(::assertResolvable)
+        listOf(text("e2e.msg_locked"), text("room_render.sys.rm")).forEach(::assertResolvable)
         val failed = RowTexts.failed(Delivery.Failed(ErrorInfo(ErrorKind.Network, "dns")))
         assertEquals(listOf(text("room_timeline.not_sent"), text("errors.network")), failed)
         failed.forEach(::assertResolvable)
@@ -273,7 +274,7 @@ class RoomTimelineTest {
         assertEquals(text("room_render.text_cut"), RowTexts.textCut(cut.body))
         assertResolvable(RowTexts.textCut(cut.body)!!)
         assertNull(RowTexts.textCut(plain("whole")))
-        assertNull(RowTexts.textCut(MessageBody.Encrypted))
+        assertNull(RowTexts.textCut(MessageBody.Encrypted(EncryptedReason.LOCKED)))
         assertTrue(RowTexts.hidden(cut).isEmpty())
         // Attachments the row does not list: one note with their count, after the attachments.
         val more = message("m", 1L, moreAttachments = 3u)

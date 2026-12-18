@@ -33,27 +33,27 @@ class JoinTest {
 
     private fun preview(join: JoinOffer?, loaded: Boolean = true, loading: Boolean = false, error: ErrorInfo? = null): TimelineSnapshot =
         timeline(loading = loading, loaded = loaded, error = error).let {
-            it.copy(header = header(send = SendAvailability.NOT_JOINED, join = join, canReact = false))
+            it.copy(header = header(send = SendAvailability.NotJoined, join = join, canReact = false))
         }
 
     @Test
     fun theBarShowsOnlyWhileTheHeaderSaysNotJoined() {
         assertNull(JoinRules.bar(null, busy = false, error = null))
-        assertNull(JoinRules.bar(header(send = SendAvailability.ALLOWED), busy = true, error = null))
-        assertNull(JoinRules.bar(header(send = SendAvailability.READ_ONLY), busy = false, error = null))
+        assertNull(JoinRules.bar(header(send = SendAvailability.Allowed), busy = true, error = null))
+        assertNull(JoinRules.bar(header(send = SendAvailability.ReadOnly), busy = false, error = null))
         // No offer: the sentence alone.
-        assertEquals(JoinBarModel(false, false, false, null), JoinRules.bar(header(send = SendAvailability.NOT_JOINED), true, text("x")))
+        assertEquals(JoinBarModel(false, false, false, null), JoinRules.bar(header(send = SendAvailability.NotJoined), true, text("x")))
         // An offer, then one with a code.
         assertEquals(
             JoinBarModel(true, false, false, null),
-            JoinRules.bar(header(send = SendAvailability.NOT_JOINED, join = JoinOffer(false)), false, null),
+            JoinRules.bar(header(send = SendAvailability.NotJoined, join = JoinOffer(false)), false, null),
         )
-        val withCode = JoinRules.bar(header(send = SendAvailability.NOT_JOINED, join = JoinOffer(true)), busy = false, error = null)!!
+        val withCode = JoinRules.bar(header(send = SendAvailability.NotJoined, join = JoinOffer(true)), busy = false, error = null)!!
         assertTrue(withCode.codeRequired)
         assertFalse(JoinRules.canJoin(withCode, " "))
         assertTrue(JoinRules.canJoin(withCode, "secret"))
         // Busy: no second tap.
-        val busy = JoinRules.bar(header(send = SendAvailability.NOT_JOINED, join = JoinOffer(false)), busy = true, error = null)!!
+        val busy = JoinRules.bar(header(send = SendAvailability.NotJoined, join = JoinOffer(false)), busy = true, error = null)!!
         assertTrue(busy.busy)
         assertFalse(JoinRules.canJoin(busy, ""))
     }
@@ -103,8 +103,8 @@ class JoinTest {
         assertNull(s.joining.error.value)
         // Answered, but the header still says not joined: still the bar (the app decides nothing).
         assertTrue(JoinRules.bar(s.timeline.value?.header, s.joining.busy.value, s.joining.error.value) != null)
-        room.publish(timeline(send = SendAvailability.ALLOWED))
-        val joined = s.timeline.await("joined") { it?.header?.send == SendAvailability.ALLOWED }
+        room.publish(timeline(send = SendAvailability.Allowed))
+        val joined = s.timeline.await("joined") { it?.header?.send == SendAvailability.Allowed }
         assertNull(JoinRules.bar(joined?.header, false, null))
     }
 

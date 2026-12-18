@@ -8,8 +8,28 @@
 //! and checks its own record of processed messages before believing a marker.
 //! Stored markers carry a random per-process nonce, so a marker the server
 //! stored never matches (see [`stored`]).
+//!
+//! Two tests of "shown decrypted", for different callers:
+//! - [`Shown::is_decrypted`] (verified): the marker carries this process's
+//!   nonce *and* the account's [`Shown`] processed this version of the
+//!   message. This is what decides whether a message's text is shown as
+//!   decrypted; a new caller uses it (and [`Shown::undecrypted`],
+//!   [`Shown::state`]).
+//! - [`is_decrypted`] (nonce-only): any marker this process wrote. Kept for
+//!   the callers that only tell processed rows from server rows (the cache's
+//!   sanitizing, the room list's preview rule, the facade's present rows).
+//!
+//! [`Shown`] performs the in-place decryption (`process*`) and holds the
+//! record of what it processed; one instance per account.
 
 use std::sync::OnceLock;
+
+mod pass;
+
+pub use pass::{
+    Env, Hooks, MarkAttachment, Quotes, Shown, State, WantedQuote, WorkspaceQuotes, find_local,
+    quoted_ids, raw_view,
+};
 
 use rocketchat::bound::{Marks, MessageMarks};
 use rocketchat::e2e::DecryptedMessage;
@@ -56,12 +76,25 @@ pub fn stored(kind: &str) -> String {
     format!("{PREFIX}{}:{suffix}", nonce())
 }
 
+/// The stored form of a marker kind written by the [`Shown`] instance
+/// `tag` (`rustket:<nonce>.<tag>:ok`): [`marker`] reads it as any other
+/// marker of this process, [`Shown`] tells its own from another's.
+fn stored_by(kind: &str, tag: u64) -> String {
+    let suffix = kind.strip_prefix(PREFIX).unwrap_or(kind);
+    format!("{PREFIX}{}.{tag}:{suffix}", nonce())
+}
+
 /// Sets the marker of `m` (one of the constants above).
 pub fn set_marker(m: &mut Message, kind: &str) {
     m.e2e = Some(stored(kind));
 }
 
 /// Whether the app shows `m` decrypted (its `msg`/attachments are plaintext).
+///
+/// Nonce-only: true for any marker this process wrote, whichever [`Shown`]
+/// wrote it and for whichever version of the message. A caller that decides
+/// whether to show a message's text as decrypted uses the verified
+/// [`Shown::is_decrypted`] of the account's instance instead.
 pub fn is_decrypted(m: &Message) -> bool {
     matches!(marker(m), Some(DECRYPTED | DECRYPTED_PLAINTEXT))
 }
@@ -69,16 +102,32 @@ pub fn is_decrypted(m: &Message) -> bool {
 /// The marker kind of `m` (one of the constants above), if this process
 /// wrote it.
 pub fn marker(m: &Message) -> Option<&'static str> {
+    marker_and_tag(m).map(|(kind, _)| kind)
+}
+
+/// The marker kind of `m` if this process wrote it, with the tag of the
+/// [`Shown`] instance that wrote it (`None`: written by [`set_marker`]).
+fn marker_and_tag(m: &Message) -> Option<(&'static str, Option<u64>)> {
     let rest = m
         .e2e
         .as_deref()?
         .strip_prefix(PREFIX)?
-        .strip_prefix(nonce())?
-        .strip_prefix(':')?;
+        .strip_prefix(nonce())?;
+    let (tag, rest) = match rest.strip_prefix('.') {
+        Some(tagged) => {
+            let (tag, rest) = tagged.split_once(':')?;
+            if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (Some(tag.parse().ok()?), rest)
+        }
+        None => (None, rest.strip_prefix(':')?),
+    };
     KINDS
         .iter()
         .copied()
         .find(|k| k.strip_prefix(PREFIX) == Some(rest))
+        .map(|k| (k, tag))
 }
 
 /// An end-to-end encrypted message with nothing to decrypt (design §3.3.7):
@@ -154,6 +203,35 @@ mod tests {
         set_marker(&mut m, WAITING);
         assert!(!is_decrypted(&m));
         assert_eq!(marker(&m), Some(WAITING));
+    }
+
+    /// A marker of a `Shown` instance reads as any marker of this process
+    /// and keeps its tag; a malformed tag or another nonce is no marker.
+    #[test]
+    fn tagged_markers() {
+        let mut m = Message {
+            e2e: Some(stored_by(DECRYPTED_PLAINTEXT, 42)),
+            ..Message::default()
+        };
+        assert_eq!(marker(&m), Some(DECRYPTED_PLAINTEXT));
+        assert_eq!(marker_and_tag(&m), Some((DECRYPTED_PLAINTEXT, Some(42))));
+        assert!(is_decrypted(&m) && has_marker_prefix(&m));
+        set_marker(&mut m, WAITING);
+        assert_eq!(marker_and_tag(&m), Some((WAITING, None)));
+        let n = nonce();
+        for forged in [
+            format!("{PREFIX}{n}.:ok"),
+            format!("{PREFIX}{n}.4x:ok"),
+            format!("{PREFIX}{n}.-1:ok"),
+            format!("{PREFIX}{n}.+1:ok"),
+            format!("{PREFIX}{n}.99999999999999999999999:ok"),
+            format!("{PREFIX}{n}.1:okay"),
+            format!("{PREFIX}{n}1:ok"),
+            format!("{PREFIX}other.1:ok"),
+        ] {
+            m.e2e = Some(forged.clone());
+            assert_eq!(marker(&m), None, "{forged}");
+        }
     }
 
     /// The stub is decided by the content alone: a mark neither makes one

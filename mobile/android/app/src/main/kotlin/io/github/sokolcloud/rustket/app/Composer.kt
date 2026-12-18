@@ -16,15 +16,23 @@ import kotlinx.coroutines.flow.update
 object SendText {
     /** Why the composer is replaced by a line; null when the user may send. */
     fun blocked(send: SendAvailability): LocalizedText? = when (send) {
-        SendAvailability.ALLOWED -> null
-        SendAvailability.ENCRYPTION_REQUIRED -> text("mobile.composer.encrypted")
-        SendAvailability.NOT_JOINED -> text("room_composer.block.not_subscribed")
-        SendAvailability.ARCHIVED -> text("room_composer.block.archived")
-        SendAvailability.MUTED -> text("room_composer.block.muted")
-        SendAvailability.READ_ONLY -> text("room_composer.block.read_only")
-        SendAvailability.YOU_BLOCKED -> text("room_composer.block.you_blocked")
-        SendAvailability.BLOCKED_BY_PARTNER -> text("room_composer.block.blocked")
+        SendAvailability.Allowed -> null
+        is SendAvailability.EncryptionRequired -> EncryptionRules.blockText(send.block)
+        SendAvailability.NotJoined -> text("room_composer.block.not_subscribed")
+        SendAvailability.Archived -> text("room_composer.block.archived")
+        SendAvailability.Muted -> text("room_composer.block.muted")
+        SendAvailability.ReadOnly -> text("room_composer.block.read_only")
+        SendAvailability.YouBlocked -> text("room_composer.block.you_blocked")
+        SendAvailability.BlockedByPartner -> text("room_composer.block.blocked")
     }
+
+    /**
+     * Why a send was refused as `EncryptionRequired`: the header's block when it says one, else
+     * that this version cannot send encrypted messages (it never sends plain text into such a room).
+     */
+    fun encryptionRequired(send: SendAvailability?): LocalizedText =
+        (send as? SendAvailability.EncryptionRequired)?.let { EncryptionRules.blockText(it.block) }
+            ?: text("mobile.composer.encrypted_not_built")
 
     /**
      * Why `send` or `retry_send` refused (thrown), or why a row failed (`Delivery.Failed`).
@@ -41,7 +49,7 @@ object SendText {
     ): LocalizedText =
         when (val kind = error.kind) {
             is ErrorKind.MessageTooLong -> text("room_composer.too_long", "count" to kind.max.toLong())
-            ErrorKind.EncryptionRequired -> text("mobile.composer.encrypted")
+            ErrorKind.EncryptionRequired -> encryptionRequired(send)
             ErrorKind.InvalidArgument -> when {
                 !quoting -> ErrorText.room(error)
                 quoteNotLoaded -> text("mobile.composer.quote_not_loaded")
@@ -390,7 +398,7 @@ class Composer {
      */
     fun begin(send: SendAvailability): Outgoing? = synchronized(this) {
         val s = flow.value
-        if (send != SendAvailability.ALLOWED || s.editing != null || !s.canSend) return null
+        if (send != SendAvailability.Allowed || s.editing != null || !s.canSend) return null
         inFlight = s.text
         inFlightQuotes = s.quotes
         replace("", s.copy(sending = true, error = null, quotes = emptyList()))

@@ -6,6 +6,7 @@ import io.github.sokolcloud.rustket.ffi.Author
 import io.github.sokolcloud.rustket.ffi.BlockKind
 import io.github.sokolcloud.rustket.ffi.Delivery
 import io.github.sokolcloud.rustket.ffi.EmojiRef
+import io.github.sokolcloud.rustket.ffi.EncryptionBlock
 import io.github.sokolcloud.rustket.ffi.ErrorInfo
 import io.github.sokolcloud.rustket.ffi.Indicator
 import io.github.sokolcloud.rustket.ffi.JoinOffer
@@ -17,6 +18,8 @@ import io.github.sokolcloud.rustket.ffi.RichText
 import io.github.sokolcloud.rustket.ffi.RoomActions
 import io.github.sokolcloud.rustket.ffi.RoomDetails
 import io.github.sokolcloud.rustket.ffi.RoomHeader
+import io.github.sokolcloud.rustket.ffi.RoomEncryption
+import io.github.sokolcloud.rustket.ffi.RoomKeyState
 import io.github.sokolcloud.rustket.ffi.RoomKind
 import io.github.sokolcloud.rustket.ffi.RoomReading
 import io.github.sokolcloud.rustket.ffi.RoomSettings
@@ -92,7 +95,7 @@ fun message(
 )
 
 fun header(
-    send: SendAvailability = SendAvailability.ALLOWED,
+    send: SendAvailability = SendAvailability.Allowed,
     unreadThreads: List<String> = emptyList(),
     threadsUnread: Indicator? = null,
     threads: Boolean = true,
@@ -103,7 +106,19 @@ fun header(
     detailsDigest: ULong = 0u,
 ) = RoomHeader(
     "room", RoomKind.Channel, "https://chat.example.com/avatar/room/R", null, send, canReact, null, threads, threadsUnread, unreadThreads,
-    upload, uploadMaxBytes, join, detailsDigest,
+    upload, uploadMaxBytes, join, detailsDigest, RoomEncryption(false, RoomKeyState.OFF, null),
+)
+
+/** Every way the composer may be blocked or allowed, one value of each. */
+val allSendAvailability: List<SendAvailability> = listOf(
+    SendAvailability.Allowed,
+    SendAvailability.EncryptionRequired(EncryptionBlock.NOT_BUILT),
+    SendAvailability.NotJoined,
+    SendAvailability.Archived,
+    SendAvailability.Muted,
+    SendAvailability.ReadOnly,
+    SendAvailability.YouBlocked,
+    SendAvailability.BlockedByPartner,
 )
 
 fun timeline(
@@ -113,7 +128,7 @@ fun timeline(
     loading: Boolean = false,
     error: ErrorInfo? = null,
     divider: String? = null,
-    send: SendAvailability = SendAvailability.ALLOWED,
+    send: SendAvailability = SendAvailability.Allowed,
     reading: RoomReading = RoomReading.NOT_WAITING,
     firstUnread: String? = null,
     loaded: Boolean = !loading,

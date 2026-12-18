@@ -13,7 +13,7 @@ use rocketchat::models::Message;
 use rocketchat::models::RoomType;
 use rustket_core::Workspace;
 use rustket_core::e2e::outgoing::{self, Mode};
-use rustket_core::e2e::shown;
+use rustket_core::e2e::shown::Shown;
 use rustket_core::emoji::ResolvedEmoji;
 use rustket_core::indicators::{self, IndicatorScheme, ThreadMarks};
 use rustket_core::own_state::{self, OwnState};
@@ -26,6 +26,7 @@ use rustket_core::workspace::RoomEntry;
 
 use super::account::PresenceStatus;
 use super::attachment::{self, Attachment, AttachmentContext};
+use super::encryption::{self, EncryptedMark, EncryptedReason, EncryptionBlock, RoomEncryption};
 use super::rich::{MAX_TEXT_WEIGHT, MAX_URL_LEN, RichContext, RichText, rich_text_charged};
 use super::room_list::{AVATAR_PX, BadgeVariant, Indicator, RoomKind, avatar_url};
 use super::text::{
@@ -191,6 +192,9 @@ pub struct RoomHeader {
     /// is the callback that tells a details screen to read `Room.details`
     /// again. Compare it, never read anything into its value.
     pub details_digest: u64,
+    /// The room's end-to-end encryption: its key mark, its key's state and
+    /// what its body shows instead of messages.
+    pub encryption: RoomEncryption,
 }
 
 /// How a previewed room may be joined (`RoomHeader.join`).
@@ -223,8 +227,10 @@ pub const MAX_UNREAD_THREADS: usize = 50;
 pub enum SendAvailability {
     Allowed,
     /// An end-to-end encrypted room: this app cannot encrypt yet, and never
-    /// sends plain text into one.
-    EncryptionRequired,
+    /// sends plain text into one; `block` says what stands in the way.
+    EncryptionRequired {
+        block: EncryptionBlock,
+    },
     /// The user is not a member (desktop key `composer.join_to_post`).
     NotJoined,
     /// The room is archived (`composer.archived`).
@@ -312,6 +318,11 @@ pub struct MessageRow {
     /// server, such as a refusal or a command's answer): it is not in the
     /// room's history, so offer no actions for it.
     pub ephemeral: bool,
+    /// The message arrived end-to-end encrypted and its text and
+    /// attachments were decrypted on this device; `None` for every other
+    /// row (an encrypted one that is not decrypted is `Encrypted`).
+    #[uniffi(default)]
+    pub encrypted: Option<EncryptedMark>,
 }
 
 /// Who sent a message.
@@ -348,9 +359,9 @@ pub enum MessageBody {
     /// server (a name, a topic) is on one line and at most 1000 characters
     /// (a longer one ends with `…`).
     System { text: LocalizedText },
-    /// End-to-end encrypted and not decrypted, or with nothing to decrypt
-    /// (its encrypted part was too large to keep): show a placeholder.
-    Encrypted,
+    /// End-to-end encrypted and not decrypted, or with nothing to decrypt:
+    /// show a placeholder; `reason` says why.
+    Encrypted { reason: EncryptedReason },
     /// The message was deleted: show a placeholder.
     Removed,
 }
@@ -556,6 +567,8 @@ pub(crate) struct TimelineInput<'a> {
     pub first_unread_id: Option<String>,
     /// The configured indicator scheme (`ui.indicator_scheme`).
     pub scheme: IndicatorScheme,
+    /// The account's decryption of shown messages.
+    pub shown: &'a Shown,
 }
 
 /// The `in_thread` excerpts of a room's `tshow` rows by parent id, each
@@ -571,9 +584,16 @@ const EXCERPT_SOURCE_CHARS: usize = 2048;
 const EXCERPT_CHARS: usize = 120;
 
 /// The excerpts the `tshow` rows of `items` need, taken from `old` where
-/// the parent's `_updatedAt` is unchanged, made otherwise. Holds only the
-/// parents these rows name.
-fn excerpts(ws: &Workspace, rid: &str, items: &[&TimelineItem], mut old: Excerpts) -> Excerpts {
+/// the parent's `_updatedAt` is unchanged and it is not encrypted (it may
+/// have been decrypted since), made otherwise. Holds only the parents these
+/// rows name.
+fn excerpts(
+    ws: &Workspace,
+    shown: &Shown,
+    rid: &str,
+    items: &[&TimelineItem],
+    mut old: Excerpts,
+) -> Excerpts {
     let mut out = Excerpts::new();
     for m in items.iter().map(|i| &i.message) {
         let Some(tmid) = m.tmid.as_deref().filter(|t| t.len() <= MAX_ID_LEN) else {
@@ -593,8 +613,8 @@ fn excerpts(ws: &Workspace, rid: &str, items: &[&TimelineItem], mut old: Excerpt
         };
         let stamp = parent.updated_at.map(|d| d.timestamp_millis());
         let entry = match old.remove(tmid) {
-            Some(e) if stamp.is_some() && e.0 == stamp => e,
-            _ => (stamp, excerpt(parent)),
+            Some(e) if stamp.is_some() && e.0 == stamp && !parent.is_encrypted() => e,
+            _ => (stamp, excerpt(shown, parent)),
         };
         out.insert(tmid.to_owned(), entry);
     }
@@ -603,8 +623,8 @@ fn excerpts(ws: &Workspace, rid: &str, items: &[&TimelineItem], mut old: Excerpt
 
 /// A parent's text on one line for a `tshow` row: empty when it shows no
 /// text (removed, a system message, undecrypted).
-fn excerpt(parent: &Message) -> String {
-    if !shows_text(parent) {
+fn excerpt(shown: &Shown, parent: &Message) -> String {
+    if !shows_text(shown, parent) {
         return String::new();
     }
     label(
@@ -624,7 +644,7 @@ pub(crate) fn snapshot(input: &TimelineInput<'_>, kept: &mut Excerpts) -> Option
     let items: Vec<&TimelineItem> = t.iter().filter(|i| shown(&i.message)).collect();
     let threads_on = ws.settings().threads_enabled();
     *kept = if threads_on {
-        excerpts(ws, input.rid, &items, std::mem::take(kept))
+        excerpts(ws, input.shown, input.rid, &items, std::mem::take(kept))
     } else {
         Excerpts::new()
     };
@@ -639,6 +659,7 @@ pub(crate) fn snapshot(input: &TimelineInput<'_>, kept: &mut Excerpts) -> Option
         threads_on,
         room_view: true,
         excerpts: kept,
+        shown: input.shown,
     };
     // The newest rows, which a room shows first, draw on the pool first.
     let pool = Cell::new(PUBLISH_POOL);
@@ -695,6 +716,8 @@ pub(crate) struct ThreadInput<'a> {
     pub scheme: IndicatorScheme,
     pub title: LocalizedText,
     pub also_send_default: Option<bool>,
+    /// The account's decryption of shown messages.
+    pub shown: &'a Shown,
 }
 
 /// The snapshot of open thread `input.tmid`; `None` when the workspace has
@@ -718,6 +741,7 @@ pub(crate) fn thread_snapshot(input: &ThreadInput<'_>) -> Option<TimelineSnapsho
         threads_on: ws.settings().threads_enabled(),
         room_view: false,
         excerpts: &none,
+        shown: input.shown,
     };
     let pool = Cell::new(PUBLISH_POOL);
     let mut rows: Vec<MessageRow> = t
@@ -788,11 +812,18 @@ pub(crate) const KEY_THREAD: &str = "room_panel.thread";
 
 /// [`ThreadInfo::title`] of a thread whose parent is `parent`: Rocket.Chat's
 /// `makeThreadName` as the core makes it (`room_list::thread_title`).
-pub(crate) fn thread_title(parent: Option<&Message>) -> LocalizedText {
+/// An encrypted parent `shown` has not decrypted is `preview.encrypted`.
+pub(crate) fn thread_title(parent: Option<&Message>, shown: &Shown) -> LocalizedText {
     let Some(p) = parent.filter(|p| p.t.as_deref() == Some("rm") || !p.is_system()) else {
         return LocalizedText::new(KEY_THREAD);
     };
-    match core_list::thread_title(p) {
+    let title = match core_list::thread_title(p) {
+        core_list::ThreadTitle::Text(_) if !encryption::readable(shown, p) => {
+            core_list::ThreadTitle::Encrypted
+        }
+        title => title,
+    };
+    match title {
         core_list::ThreadTitle::Removed | core_list::ThreadTitle::Unavailable => {
             LocalizedText::new("sidebar.thread_removed")
         }
@@ -926,10 +957,13 @@ pub(crate) fn header(
     let send = match permissions::post_block(ws, rid) {
         Some(block) => block.into(),
         None if !matches!(outgoing::mode(ws, rid), Mode::Plain) => {
-            SendAvailability::EncryptionRequired
+            SendAvailability::EncryptionRequired {
+                block: encryption::block(ws, rid),
+            }
         }
         None => SendAvailability::Allowed,
     };
+    let encryption = encryption::room(ws, rid);
     let (threads, threads_unread, unread_threads) = thread_header(ws, rid, scheme);
     let upload = if send != SendAvailability::Allowed {
         UploadAvailability::Blocked
@@ -975,6 +1009,7 @@ pub(crate) fn header(
             upload_max_bytes,
             join,
             details_digest,
+            encryption,
         };
     };
     // Drawn as the room-list row is (`room_list::item`), without the row's
@@ -1022,6 +1057,7 @@ pub(crate) fn header(
         upload_max_bytes,
         join,
         details_digest,
+        encryption,
     }
 }
 
@@ -1060,6 +1096,8 @@ struct RowContext<'a> {
     /// filled only there.
     room_view: bool,
     excerpts: &'a Excerpts,
+    /// The account's decryption: whether a row is decrypted.
+    shown: &'a Shown,
 }
 
 /// The thread summary of a room's row `m` (see [`MessageRow::thread`]).
@@ -1115,7 +1153,7 @@ fn row_of(
     let actx = cx.attachment_context();
     // A system or removed message shows none; an undecrypted one may carry
     // plaintext next to its envelope that must not be shown.
-    let shows = shows_text(m);
+    let shows = shows_text(cx.shown, m);
     let (shells, fixed, left_out) = if shows {
         attachment::shells(m, &actx, limit / 2)
     } else {
@@ -1153,6 +1191,7 @@ fn row_of(
         reactions,
         more_reactions,
         ephemeral: cx.ws.is_ephemeral(&m.rid, &m.id),
+        encrypted: encryption::mark(cx.shown, m),
         delivery: match state {
             DeliveryState::Sent => Delivery::Sent,
             DeliveryState::Sending => Delivery::Sending,
@@ -1193,12 +1232,11 @@ impl RowContext<'_> {
 }
 
 /// Whether `m`'s body is its text ([`MessageBody::Rich`]): not removed,
-/// a system message, undecrypted or an encrypted stub (`shown::is_stub`).
-/// Only such a message shows attachments.
-pub(crate) fn shows_text(m: &Message) -> bool {
-    m.t.as_deref() != Some("rm")
-        && !m.is_system()
-        && !(m.is_encrypted() && (!shown::is_decrypted(m) || shown::is_stub(m)))
+/// a system message, undecrypted (by `shown`, the account's verified test)
+/// or an encrypted stub (`shown::is_stub`). Only such a message shows
+/// attachments.
+pub(crate) fn shows_text(shown: &Shown, m: &Message) -> bool {
+    m.t.as_deref() != Some("rm") && !m.is_system() && encryption::readable(shown, m)
 }
 
 /// The body of `m`; its text takes its weight from `budget`.
@@ -1209,8 +1247,10 @@ fn body(m: &Message, cx: &RowContext<'_>, budget: &Cell<usize>) -> MessageBody {
         MessageBody::System {
             text: system_text(m, cx.real_names),
         }
-    } else if !shows_text(m) {
-        MessageBody::Encrypted
+    } else if !shows_text(cx.shown, m) {
+        MessageBody::Encrypted {
+            reason: encryption::reason(cx.ws, cx.shown, m),
+        }
     } else {
         let (text, charged, cut) =
             rich_text_charged(m, &cx.rich(), MAX_TEXT_WEIGHT.min(budget.get()));
@@ -1494,7 +1534,8 @@ pub(crate) fn locale_samples() -> Vec<LocalizedText> {
         }
         serde_json::from_value(v).unwrap_or_default()
     };
-    out.push(thread_title(None));
+    let shown = Shown::new();
+    out.push(thread_title(None, &shown));
     for extra in [
         serde_json::json!({}),
         serde_json::json!({"t": "rm"}),
@@ -1502,7 +1543,7 @@ pub(crate) fn locale_samples() -> Vec<LocalizedText> {
         serde_json::json!({"t": "uj"}),
         serde_json::json!({"msg": ""}),
     ] {
-        out.push(thread_title(Some(&parent(extra))));
+        out.push(thread_title(Some(&parent(extra)), &shown));
     }
     out
 }
@@ -1611,6 +1652,7 @@ mod tests {
         scheme: IndicatorScheme,
         excerpts: std::cell::RefCell<Excerpts>,
         ws: &'a Workspace,
+        shown: Shown,
     }
 
     impl<'a> Snap<'a> {
@@ -1622,6 +1664,7 @@ mod tests {
                 scheme: IndicatorScheme::Rustket,
                 excerpts: Default::default(),
                 ws,
+                shown: Shown::new(),
             }
         }
 
@@ -1639,6 +1682,7 @@ mod tests {
                     reading: RoomReading::NotWaiting,
                     first_unread_id: None,
                     scheme: self.scheme,
+                    shown: &self.shown,
                 },
                 &mut self.excerpts.borrow_mut(),
             )
@@ -1679,7 +1723,7 @@ mod tests {
                 "attachments": [{"message_link": link, "text": "quoted"}],
             }),
         );
-        assert_eq!(excerpt(&parent), "hello");
+        assert_eq!(excerpt(&Shown::new(), &parent), "hello");
     }
     #[test]
     fn rows_by_message_kind() {
@@ -1727,7 +1771,13 @@ mod tests {
         );
         assert_eq!(row(&s, "removed").body, MessageBody::Removed);
         let secret = row(&s, "secret");
-        assert_eq!(secret.body, MessageBody::Encrypted);
+        assert_eq!(
+            secret.body,
+            MessageBody::Encrypted {
+                reason: EncryptedReason::Locked
+            }
+        );
+        assert_eq!(secret.encrypted, None);
         assert!(secret.attachments.is_empty());
         let edited = row(&s, "edited");
         assert!(edited.edited);
@@ -1960,7 +2010,7 @@ mod tests {
         );
         assert!(stub.content.is_none() && stub.bounded.encrypted_too_large);
         // Even shown as processed by an app that decrypts in place.
-        shown::set_marker(&mut stub, shown::DECRYPTED);
+        rustket_core::e2e::shown::set_marker(&mut stub, rustket_core::e2e::shown::DECRYPTED);
         ws.apply_message(stub);
         let s = snap(&ws);
 
@@ -1987,7 +2037,12 @@ mod tests {
         assert!(!reactions[0].mine, "the own entry is in the dropped head");
         assert_eq!(reactions[1].count, 30_001);
         assert!(reactions[1].mine);
-        assert_eq!(row(&s, "stub").body, MessageBody::Encrypted);
+        assert_eq!(
+            row(&s, "stub").body,
+            MessageBody::Encrypted {
+                reason: EncryptedReason::TooLarge
+            }
+        );
         assert!(row(&s, "stub").attachments.is_empty());
     }
 
@@ -2004,12 +2059,20 @@ mod tests {
             json!({"t": "e2e", "msg": "", "tcount": 1, "tshow": true,
                    "attachments": [{"title": "plain.txt", "text": "not encrypted"}]}),
         );
-        shown::set_marker(&mut stub, shown::DECRYPTED);
-        assert!(shown::is_stub(&stub) && shown::is_decrypted(&stub));
+        rustket_core::e2e::shown::set_marker(&mut stub, rustket_core::e2e::shown::DECRYPTED);
+        assert!(
+            rustket_core::e2e::shown::is_stub(&stub)
+                && rustket_core::e2e::shown::is_decrypted(&stub)
+        );
         ws.apply_message(stub);
         let s = snap(&ws);
         let r = row(&s, "stub");
-        assert_eq!(r.body, MessageBody::Encrypted);
+        assert_eq!(
+            r.body,
+            MessageBody::Encrypted {
+                reason: EncryptedReason::Unsupported
+            }
+        );
         assert!(r.attachments.is_empty(), "{:?}", r.attachments);
         assert_eq!((r.more_attachments, r.part_hidden), (0, false));
     }
@@ -2363,6 +2426,7 @@ mod tests {
                 upload: UploadAvailability::Allowed,
                 upload_max_bytes: Some(104_857_600),
                 join: None,
+                encryption: RoomEncryption::OFF,
             }
         );
 
@@ -2422,7 +2486,9 @@ mod tests {
         );
         assert_eq!(
             with(room(json!({"encrypted": true})), sub(json!({})), &e2e_on),
-            SendAvailability::EncryptionRequired
+            SendAvailability::EncryptionRequired {
+                block: EncryptionBlock::Unavailable
+            }
         );
         // Even where the server allows unencrypted messages.
         assert_eq!(
@@ -2434,7 +2500,9 @@ mod tests {
                     ("E2E_Allow_Unencrypted_Messages", json!(true)),
                 ]
             ),
-            SendAvailability::EncryptionRequired
+            SendAvailability::EncryptionRequired {
+                block: EncryptionBlock::Unavailable
+            }
         );
         // E2E off on the server: plain.
         assert_eq!(
@@ -2486,6 +2554,7 @@ mod tests {
                 upload: UploadAvailability::Blocked,
                 upload_max_bytes: Some(104_857_600),
                 join: None,
+                encryption: RoomEncryption::OFF,
             }
         );
     }
@@ -3649,6 +3718,7 @@ mod tests {
 
         ws.open_thread("r", "early");
         let failed = HashMap::new();
+        let shown = Shown::new();
         let input = ThreadInput {
             ws: &ws,
             url: &server(),
@@ -3660,8 +3730,9 @@ mod tests {
             real_names: None,
             now: Instant::now(),
             scheme: IndicatorScheme::Rustket,
-            title: thread_title(ws.thread("early").and_then(Timeline::parent)),
+            title: thread_title(ws.thread("early").and_then(Timeline::parent), &shown),
             also_send_default: Some(false),
+            shown: &shown,
         };
         let s = thread_snapshot(&input).unwrap();
         assert_eq!(
@@ -3842,7 +3913,8 @@ mod tests {
             ));
         }
         let failed = HashMap::new();
-        let title = thread_title(ws.thread("p").and_then(Timeline::parent));
+        let shown = Shown::new();
+        let title = thread_title(ws.thread("p").and_then(Timeline::parent), &shown);
         let input = ThreadInput {
             ws: &ws,
             url: &server(),
@@ -3856,6 +3928,7 @@ mod tests {
             scheme: IndicatorScheme::Rustket,
             title,
             also_send_default: Some(false),
+            shown: &shown,
         };
         let s = thread_snapshot(&input).unwrap();
         let info = s.thread.as_ref().unwrap();

@@ -7,6 +7,7 @@ import io.github.sokolcloud.rustket.ffi.AccountSnapshot
 import io.github.sokolcloud.rustket.ffi.AuthRejection
 import io.github.sokolcloud.rustket.ffi.BrowserCompletion
 import io.github.sokolcloud.rustket.ffi.Connection
+import io.github.sokolcloud.rustket.ffi.Encryption
 import io.github.sokolcloud.rustket.ffi.ErrorInfo
 import io.github.sokolcloud.rustket.ffi.ErrorKind
 import io.github.sokolcloud.rustket.ffi.FfiException
@@ -313,7 +314,7 @@ class TextsTest {
     }
 
     private fun account(connection: Connection, saved: SavedData? = null, phase: AccountPhase = AccountPhase.SignedIn) =
-        AccountSnapshot(1u, "s1", phase, connection, SyncStatus.Idle, null, null, Abilities(false, false, false, false, false), saved)
+        AccountSnapshot(1u, "s1", phase, connection, SyncStatus.Idle, null, null, Abilities(false, false, false, false, false), saved, Encryption.Off)
 
     @Test
     fun savedDataShowsItsTimeOfDayTodayAndItsStampOnAnotherDay() {

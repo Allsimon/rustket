@@ -2,7 +2,7 @@
 //! types here so that `rustket-core` stays free of UniFFI.
 //!
 //! One file per area: `text` (localisable text and labels), `account` (servers,
-//! login, account state), `room_list` (the room list), `find` (finding people and rooms), `search` (searching a room's
+//! login, account state), `encryption` (end-to-end encrypted rooms and messages), `room_list` (the room list), `find` (finding people and rooms), `search` (searching a room's
 //! messages), `details` (a room's details, members and files, a user's card), `own` (the own status), `people` (a member's actions, adding people, the invite link), `suggest` (what the composer suggests while the user types), `timeline` (an open room), `thread_list` (a room's thread list), `upload` (sending a file) and `rich` (message text). Errors as values (`ErrorInfo`, `ErrorKind`)
 //! live in `crate::error`, next to `FfiError`, which they mirror.
 
@@ -11,6 +11,7 @@ pub mod actions;
 pub mod app_settings;
 pub mod attachment;
 pub mod details;
+pub mod encryption;
 pub mod find;
 pub mod own;
 pub mod people;

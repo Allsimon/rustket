@@ -31,7 +31,7 @@ generated at build time and never committed (`crates/rustket-ffi/uniffi.toml`).
 | M0 | Library builds; `hello` from Swift and Kotlin; CI | Done. Both apps build; CI runs on pushes (`ci.yml` on the desktop hosts, `mobile.yml` for Android and the iOS simulator). On devices: the Android debug build with all 13 instrumented tests on a Samsung phone (Android 17), and the 7 XCTest cases of the M0 and M1 state on an iPhone 12 Pro (iOS 27.2), keychain backend `platform`. |
 | M1 | Core changes for mobile | Done. Secrets, directories and the User-Agent; the session runner, the session-event dispatcher, the sync driver, the server probe and deep-link rules, the browser-login helpers and the system message texts live in `rustket-core`. |
 | M2 | Facade: server, login, rooms, messages | Done: adding and removing servers, password and two-factor login, browser login and `rocketchat://` links, restoring saved accounts, the room list, open rooms (history, live messages, sending, reading, assets), sign-out, suspend, resume and network changes (below), tested against mock servers and live against the dev server. Android uses the server, login, lifecycle and link parts, the room list and open rooms (M3); the iOS app calls none of it yet. Android has the Flow adapters for the screens (`AccountFlows`, `RoomFlows`). |
-| M3 | Minimal UI | Android: the app's shell, adding a server, signing in (password, two-factor, browser login through a Custom Tab, account confirmation), the room list (sections, folding, search, avatars, how the list is shown, the connection strip), an account screen with sign-out and removing a server, and the room: its messages (rich text, system messages, attachments: pictures, files, quotes, cards, link previews; reactions with custom emoji, thread reply counts, delivery), replies with a quote, paging, reading under rule B with the unread bar, and the composer; message actions (the long-press menu: reply in thread, quote, reactions with the quick row and the picker, who reacted, copy text, copy link, edit, follow and unfollow the thread, delete); threads (a thread opened from its summary, from "Replied in a thread" at that reply, from the menu and from the thread list; its replies, paging and composer with "Also send to channel"; the bell; read by the facade's rule; the room's Threads button with its unread indicator and the thread list with its pills, search, follow bells and paging); pictures and files (`Account.download`: a picture full screen with zoom, a file opened, saved or shared through the app's provider, a sound played in its card, a video on its own screen; photos, the camera's pictures and files sent from the composer's attach button through a "Send files" sheet, with the uploads strip above the composer) ([README](../mobile/android/README.md), App structure, Threads, Pictures and files). iOS: diagnostic screens only. |
+| M3 | Minimal UI | Android: the app's shell, adding a server, signing in (password, two-factor, browser login through a Custom Tab, account confirmation), the room list (sections, folding, search, avatars, how the list is shown, the connection strip), an account screen with sign-out and removing a server, and the room: its messages (rich text, system messages, attachments: pictures, files, quotes, cards, link previews; reactions with custom emoji, thread reply counts, delivery), replies with a quote, paging, reading under rule B with the unread bar, and the composer; message actions (the long-press menu: reply in thread, quote, reactions with the quick row and the picker, who reacted, copy text, copy link, edit, follow and unfollow the thread, delete); threads (a thread opened from its summary, from "Replied in a thread" at that reply, from the menu and from the thread list; its replies, paging and composer with "Also send to channel"; the bell; read by the facade's rule; the room's Threads button with its unread indicator and the thread list with its pills, search, follow bells and paging); pictures and files (`Account.download`: a picture full screen with zoom, a file opened, saved or shared through the app's provider, a sound played in its card, a video on its own screen; photos, the camera's pictures and files sent from the composer's attach button through a "Send files" sheet, with the uploads strip above the composer); end-to-end encryption as far as reading goes (the banner above the room list, the passphrase sheet, the save screen of a generated passphrase, the room's key mark and body, the rows' lock and placeholders, the composer's line, the warning before a sign-out or a removal) ([README](../mobile/android/README.md), App structure, Threads, Pictures and files, End-to-end encryption). iOS: diagnostic screens only. |
 | M4 | Offline cache | Done for Android. The facade saves each signed-in account's state, room list and recent messages on the device, shows the state and the room list at a cold start before the server answers (`AccountSnapshot.saved_data`), shows a room's or a thread's saved messages until its first page arrives (`TimelineSnapshot.saved_rows`), writes what is shown at a suspension, and deletes the saved data at every sign-out, at another user's sign-in and at the removal of the server (Offline cache, below). The Android app shows the saved room list and the saved messages with a strip that says so, and nothing is marked read from them (`mobile/android/README.md`, Saved data). Not built: sending later what was written offline, saved pictures, the thread list's data, search in saved messages, encryption of the saved data, a connection line on a room that shows live rows (Open items). iOS has no screens yet. Suspend, resume and network changes are part of M2. |
 | M5 | Push notifications | Designed (below), not implemented. |
 
@@ -263,7 +263,7 @@ the resume), so from then on the account sends nothing.
 
 #### Account state
 
-`AccountSnapshot { revision, server_id, phase, connection, sync, me, login, abilities, saved_data }`
+`AccountSnapshot { revision, server_id, phase, connection, sync, me, login, abilities, saved_data, encryption, insecure }`
 is published whole on every change; `Account.state()` returns the latest,
 which exists from the moment the handle does. `revision` grows with every
 snapshot of the account, also across a restart of its actor.
@@ -312,6 +312,10 @@ last written (Unix ms), `None` when the saved data does not say. It turns
 is shown (signed out, nothing saved, a cache that could not be opened). A
 host shows a line such as "Showing saved data" while it is set (Offline
 cache, below).
+
+`encryption` is the state of the account's end-to-end encryption keys and
+`insecure` warns that they travel over plain `http://` (End-to-end
+encryption, below).
 
 `Account.info()` (`AccountInfo`) is the configured server, its saved user and
 `server_version`: once the account knows it, signed in the version
@@ -730,8 +734,13 @@ the notice.
   `RoomHeader.upload_max_bytes`: the server's `FileUpload_MaxFileSize`,
   `None` without a limit (Sending files, below).
 - `RoomHeader.send` (`SendAvailability`): `Allowed`, or why the composer is
-  disabled: `EncryptionRequired`, `NotJoined`, `Archived`, `Muted`,
-  `ReadOnly`, `YouBlocked`, `BlockedByPartner`. `RoomHeader.can_react`:
+  disabled: `EncryptionRequired { block }`, `NotJoined`, `Archived`, `Muted`,
+  `ReadOnly`, `YouBlocked`, `BlockedByPartner`. `block` (`EncryptionBlock`)
+  says what an encrypted room waits for, as the desktop's composer says it:
+  `SettingsUnknown`, `RoomUnknown`, `Locked` (the passphrase), `WaitingKeys`
+  (the room's key), `Unavailable`, `NotBuilt` (the keys are there, this
+  version does not encrypt). `RoomHeader.encryption` (`RoomEncryption`):
+  End-to-end encryption, below. `RoomHeader.can_react`:
   whether reaction chips may be tapped (a member, not muted, and in a
   read-only room only where reacting is allowed: the core's `can_react`).
 - `MessageBody`: `Rich { text, text_cut }` (a flat `RichText`: blocks with a
@@ -740,9 +749,13 @@ the notice.
   `text_cut`: the text is only the beginning of the message's text (the
   core keeps at most 1 MiB of it, a row less: Sizes of a row): add a note
   under the body, and a copy of it holds only the beginning),
-  `System { text }` (a `LocalizedText`), `Encrypted` (not decrypted, or an
-  encrypted message whose envelope was too large to keep, however it is
-  marked: a placeholder; such a row has no attachments), `Removed`.
+  `System { text }` (a `LocalizedText`), `Encrypted { reason }` (not
+  decrypted: a placeholder with the reason, End-to-end encryption, below;
+  such a row has no attachments), `Removed`. `MessageRow.encrypted`
+  (`EncryptedMark`) is set on a row decrypted on this device:
+  `Decrypted`, or `DecryptedPlaintextEdited` (the server's copy also
+  carries plain text, an edit made by a client that does not encrypt);
+  `None` on every other row.
   A text too large for the row is cut (Sizes of a row, below). System types
   hidden by the server's or the room's settings, `command` messages, and
   messages whose id is longer than 255 bytes are not in `rows`; a sender
@@ -3401,6 +3414,164 @@ queue in `account/own.rs`.
   needs both); new calls `password_policy`, `check_password`,
   `request_profile_code`, `change_password`, `change_email` on `Account`.
 
+#### End-to-end encryption
+
+Each signed-in account runs the core's E2E manager (`rustket_core::e2e`,
+the desktop's) for as long as its session runs: the facade makes it once
+the session is up, the first load is in and the secret store is open, and
+stops it wherever the session stops (suspension, sign-out, shutdown, a new
+session); a resume makes a new one, which loads the keys again from the
+device without asking. While suspended nothing of it runs. It loads or
+creates the user's key pair, unlocks the server's key backup with the
+person's encryption passphrase, keeps every room's keys and hands a room's
+key to members who ask for it (`{rid}/e2e.keyRequest`). Messages are
+decrypted on the device (Reading encrypted rooms, below); this version
+sends nothing encrypted.
+
+`AccountSnapshot.encryption` (`Encryption`):
+
+| Value | Meaning | Screen |
+|---|---|---|
+| `Off` | the server has encryption off (`E2E_Enable`) or does not publish the setting (it answered the settings' fetch without it), or the account is not signed in | nothing |
+| `Loading` | the keys are being loaded, the server's settings are not known yet (fetched again, 5 s doubling to 5 min), or no session runs | nothing, or a quiet progress mark |
+| `PassphraseNeeded { last_wrong }` | the server holds a key backup this device cannot open alone | ask for the encryption passphrase, `encryption_unlock`; `last_wrong`: "Incorrect E2E password" under the field |
+| `PassphraseToSave` | new keys were made on this device with a generated passphrase, the only way to open them on another device | show the passphrase (`encryption_passphrase`) until the person confirms (`encryption_passphrase_saved`); encrypted rooms work meanwhile |
+| `Ready` | the keys are loaded | nothing |
+| `ReadOnly` | the server turned encryption off while the device has the keys: old encrypted messages can be read, nothing is encrypted; a generated passphrase not saved yet is not offered meanwhile (the desktop's banner says "disabled") | nothing, or a note |
+| `Failed { failure, retrying }` | the keys could not be loaded: `Network`, `Server`, `Storage` (the device's secure storage), `KeysUnusable`, `Internal`; `retrying`: another attempt is scheduled by itself (5 s, doubling to 5 min; a resync retries too) | a line with the kind; a retry button (`encryption_retry`) when not `retrying` |
+
+`insecure` is true while `encryption` is not `Off` and the server's address
+is `http://` and not this device: the key backup and the room keys travel
+unprotected. Warn; nothing is refused.
+
+The calls on `Account` (each answers after a state that shows its outcome
+is published; one with a key operation runs it to its end even when the
+caller stops waiting; `NotSignedIn` signed out, `NotConnected` while no
+session runs; `Refused { EncryptionNotWaiting }` when the snapshot's
+`encryption` is not the one named: the calls agree with the snapshot):
+
+- `encryption_unlock(passphrase)`, in `PassphraseNeeded`: unlocks the
+  backup and caches the key on the device; `Ready` after it. A wrong
+  passphrase is `Refused { EncryptionPassphraseWrong }` with the state
+  already `PassphraseNeeded { last_wrong: true }`; when the session stops
+  meanwhile (suspension, sign-out) the unlock is abandoned with its
+  passphrase and the call answers `NotConnected` (`NotSignedIn` after a
+  sign-out): ask again once it is back; `Network`, `Server`, `Internal`
+  with fixed texts otherwise. The passphrase is never stored or logged.
+- `encryption_passphrase()`, in `PassphraseToSave`: the generated
+  passphrase (words separated by spaces). Keep it on screen only while it
+  is shown; copy it only as sensitive.
+- `encryption_passphrase_saved()`, in `PassphraseToSave`: the device
+  forgets the passphrase; `Ready` after it. A local deletion: it completes
+  and answers by its outcome also when the session stops meanwhile.
+- `encryption_retry()`, in `Failed`: loads the keys again and answers when
+  that attempt ended (the state shows how); `Internal` at once when the
+  keys' worker has ended (not expected).
+- `encryption_pending_passphrase()`: whether a generated passphrase that
+  the removal of the server would delete still waits to be saved; ask it
+  before `logout` or `Rustket.remove_server` and warn that it is deleted
+  with them (show it first while the state is `PassphraseToSave`). In every
+  phase it covers everything a removal deletes: the signed-in or saved
+  user's passphrase (from the keys in memory while signed in, else the
+  device's storage) and those a sign-out the server ended or another user's
+  sign-in kept (below); `false` when there is none. So before a plain
+  sign-out it may be `true` for another, kept user, and after the sign-out
+  it may still be `true`. Every read of the device's storage that fails
+  answers `true`. Signed out it matters before `remove_server` (signing in
+  again as a kept user offers that passphrase again; `logout` is refused
+  signed out).
+
+Secrets: the private key (`rustket-e2e:<server>:<user>:private_key`) and a
+generated passphrase not saved yet (`…:pending_passphrase`) live in the
+host's secret store, never in a file. A sign-out the person chooses and the
+removal of the server delete both, with the token (the same pending
+deletion and retry as the token's); a sign-out the server ended deletes the
+key and keeps the passphrase, the only copy, for the next sign-in, and so
+does another user's sign-in over a saved account for the user it replaces
+(its token and key deleted). The config's server entry lists the users
+whose passphrase is kept this way (`e2e_kept_passphrases`, the store
+cannot list its entries): the removal of the server deletes theirs too; the
+user's own sign-in, or explicit sign-out, takes them off the list. A
+sign-out stops the keys' manager before it counts the sign-out, so a key
+write it refuses is never followed by an upload of that key. A key write of
+a manager made before a sign-out is refused (it takes the lock of the token
+writes and compares the sign-out count). No passphrase, key or
+server text reaches a snapshot, an error, a `Debug` output or a log line.
+
+##### Reading encrypted rooms
+
+After each batch of the account's inputs, before the offline cache saves
+anything and before a snapshot is published, the encrypted messages of the
+rooms the batch changed are decrypted in place with the account's own
+`Shown` (the core's record of what it decrypted, kept for the account's
+life): a message is decrypted once per version. Rooms whose keys changed,
+rooms waiting for a quoted message and, after a change of the account's
+key state, every room with encrypted messages are done again in the next
+batch; nothing else is visited. Pages outside the room's timeline (a thread
+list's page, `message_list`'s pages, a quoted message fetched for a quote)
+are decrypted before their rows are built. A quote of a message found
+nowhere is fetched as the desktop fetches it (at most 6 at once, an id not
+asked again within a minute, at most 1024 and 16 MiB kept, the oldest
+dropped), only while a session runs. The ids wait in a queue of at most 512;
+an id that did not fit, or that failed (after its minute), is asked again
+only once its message is processed again: after the next change of keys
+(a successful quote fetch's revisit, a room key arriving, a new session)
+and a visit of its room. A failed fetch changes nothing, and once the queue has drained the rooms quoting what was
+fetched are done again once, so a room full of quotes costs one more pass,
+not one per answer.
+So a host that waits for the state after `encryption_unlock` then sees the
+rows turn into text as each room's key arrives; nothing has to be asked.
+
+What a host reads:
+
+- `MessageBody::Encrypted { reason }` (`EncryptedReason`): `Locked` (the
+  account's keys are not loaded: ask for the passphrase, or wait for
+  `Loading`), `Waiting` (the room's key has not arrived yet), `NoKey` (no
+  key of this device opens it), `KeyError` (the key does not open it),
+  `Unsupported` (a format this version cannot read, or nothing to decrypt),
+  `TooLarge` (its encrypted part was larger than the app keeps). Show a
+  placeholder; `Waiting` and `Locked` change by themselves.
+- `MessageRow.encrypted`: the mark of a decrypted row (a small lock). A
+  decrypted message is bounded as a plain one (Sizes of a row); its
+  encrypted files show their names, never an address (this version does
+  not open them).
+- `RoomHeader.encryption` (`RoomEncryption { encrypted, key, body }`):
+  `encrypted` the room is end-to-end encrypted (show a lock in the header);
+  `key` (`RoomKeyState`): `Off` (not encrypted, or the server has
+  encryption off), `Locked` (the account's keys are not loaded),
+  `Establishing`, `WaitingKeys`, `Ready`, `Failed`; `body`
+  (`EncryptedBody`), when set, what the room's body shows above its rows:
+  `EnterPassphrase`, `SavePassphrase` (the account's state says the rest),
+  `WaitingKeys`.
+- The room list's preview, a thread list's row, a thread's title, a
+  `tshow` row's excerpt and a `message_list` hit show a decrypted message's
+  text, and the encrypted placeholder (`preview.encrypted`, an empty hit
+  text) for one that is not. `search` and `search_all` hits of encrypted
+  messages stay without text (the server cannot search them).
+
+A message is shown decrypted only when this account's `Shown` decrypted
+that version of it: marker fields a server message carries (any member can
+send them) and the marks of another account of the same process never
+count. The offline cache saves the envelope, never the plaintext: a saved
+room shows its rows `Locked` until the keys load.
+
+Not built yet: encrypting messages and files, opening encrypted files, the
+key reset, the room key reset, read receipts of encrypted rooms, search in
+encrypted rooms.
+
+On Android (`mobile/android/README.md`, End-to-end encryption) the app
+shows what the snapshots say and decides nothing of it: a banner above the
+room list per `AccountSnapshot.encryption`, the passphrase sheet
+(`encryption_unlock`), a full-screen, secure window for a generated
+passphrase (`encryption_passphrase`, `encryption_passphrase_saved`), the
+key mark and the body of an encrypted room, the lock of a decrypted row and
+a placeholder per reason, the composer's line per `EncryptionBlock`, and
+`encryption_pending_passphrase` asked before a sign-out and before a
+server's removal (a failed or slow ask counts as `true`). `Loading` is no
+change of state for these screens: every suspension and session restart
+passes through it. `SearchHit` and the thread list's rows carry no
+decrypted mark, so the message lists show no lock.
+
 #### Refusals
 
 `FfiError::Refused { refusal }` (inside records `ErrorKind::Refused`): the
@@ -3437,6 +3608,8 @@ that would hide one. `Refusal`, with the sentence each wants:
 | `AppCommand` | `Room.run_command`: the command belongs to an app installed on the server (it may answer with a dialog this app cannot show yet) | "This command cannot be run in this app yet." (keep the text) |
 | `PasswordRejected` | `change_password`: the server refused the new password: the current one (`error-password-same-as-current`), one used before (`error-password-in-history`), or against its policy (`error-password-policy-not-met`); the kept policy is dropped | "This password cannot be used. Choose another one." |
 | `SecondFactorRequired` | `change_password`, `change_email`: the change needs another second factor than the one passed (checked before sending), or the server asked for another one than the one sent (the user's factors or the server's settings changed meanwhile): read `profile()` again and ask for its factor | "Confirm the change again." |
+| `EncryptionNotWaiting` | an encryption call that does not fit `AccountSnapshot.encryption` (End-to-end encryption) | "Your encryption keys are not loaded" (follow the state) |
+| `EncryptionPassphraseWrong` | `encryption_unlock`: the passphrase is wrong | "Incorrect E2E password" |
 | `Other` | any other refusal of the server (a code without a kind of its own); `open_target`: a user name nobody has | "The server refused this." |
 
 Where it applies: the errors of a send (`Delivery::Failed`), of an upload

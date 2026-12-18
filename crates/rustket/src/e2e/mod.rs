@@ -417,9 +417,16 @@ pub fn check_sign_out(
     user_id: Option<&str>,
     action: SignOut,
 ) -> SignOutCheck {
-    if let Some(passphrase) = s.e2e.manager().and_then(E2eManager::pending_passphrase) {
-        s.e2e.modal = Some(Modal::SignOutWarning { passphrase, action });
-        return SignOutCheck::Warned;
+    use rustket_core::e2e::status::{PendingPassphrase, pending_passphrase};
+    let in_memory = s.e2e.manager().and_then(E2eManager::pending_passphrase);
+    match pending_passphrase::<_, String>(in_memory, None) {
+        PendingPassphrase::Waiting(passphrase) => {
+            s.e2e.modal = Some(Modal::SignOutWarning { passphrase, action });
+            return SignOutCheck::Warned;
+        }
+        PendingPassphrase::ReadStore
+        | PendingPassphrase::None
+        | PendingPassphrase::Unreadable(_) => {}
     }
     let uid = s
         .credentials
@@ -470,13 +477,16 @@ fn sign_out_checked(
     if s.e2e.sign_out_checking.take().is_none() {
         return (Task::none(), Vec::new());
     }
-    match r {
-        Ok(Some(Passphrase(passphrase))) => {
+    use rustket_core::e2e::status::{PendingPassphrase, pending_passphrase};
+    match pending_passphrase(None, Some(r)) {
+        PendingPassphrase::Waiting(Passphrase(passphrase)) => {
             s.e2e.modal = Some(Modal::SignOutWarning { passphrase, action });
             (Task::none(), vec![Request::ShowModal])
         }
-        Ok(None) => (Task::none(), vec![Request::SignOut(action)]),
-        Err(e) => {
+        PendingPassphrase::None | PendingPassphrase::ReadStore => {
+            (Task::none(), vec![Request::SignOut(action)])
+        }
+        PendingPassphrase::Unreadable(e) => {
             tracing::warn!(error = %e, "cannot read the E2E secrets before signing out");
             s.e2e.keep_pending = true;
             (Task::none(), vec![Request::SignOut(action)])

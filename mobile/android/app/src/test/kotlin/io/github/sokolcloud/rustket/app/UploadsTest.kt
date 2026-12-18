@@ -271,7 +271,7 @@ class UploadsTest {
             UploadRow("g", "gone.txt", 3u, 0u, UploadState.Failed(ErrorInfo(ErrorKind.InvalidArgument, null))),
             UploadRow("n", "net.txt", 3u, 0u, UploadState.Failed(ErrorInfo(ErrorKind.Network, null))),
         )
-        val lines = UploadStrip.lines(rows, SendAvailability.ALLOWED, 250)
+        val lines = UploadStrip.lines(rows, SendAvailability.Allowed, 250)
         assertEquals(listOf("w", "u", "z", "f", "g", "n"), lines.map { it.id })
         assertEquals(UploadLine("w", "wait.png", 100, null, waiting = true, failed = null), lines[0])
         assertEquals(0.25f, lines[1].progress)
@@ -283,7 +283,7 @@ class UploadsTest {
         // Without the header's limit: the plain sentence.
         assertEquals(
             FileProblem.Said(text("mobile.refusal.file_too_large")),
-            UploadStrip.lines(rows.subList(3, 4), SendAvailability.ALLOWED, null)[0].failed,
+            UploadStrip.lines(rows.subList(3, 4), SendAvailability.Allowed, null)[0].failed,
         )
         assertEquals(emptyList<UploadLine>(), UploadStrip.lines(null, null, null))
         // The limit's sentence names it in the user's units.
@@ -292,13 +292,13 @@ class UploadsTest {
 
     @Test
     fun theAttachButtonShowsOnlyWhereFilesMayBeSentAndNotWhileEditing() {
-        assertTrue(AttachRules.shown(UploadAvailability.ALLOWED, SendAvailability.ALLOWED, editing = false))
-        assertFalse(AttachRules.shown(UploadAvailability.ALLOWED, SendAvailability.ALLOWED, editing = true))
+        assertTrue(AttachRules.shown(UploadAvailability.ALLOWED, SendAvailability.Allowed, editing = false))
+        assertFalse(AttachRules.shown(UploadAvailability.ALLOWED, SendAvailability.Allowed, editing = true))
         for (u in listOf(UploadAvailability.OFF, UploadAvailability.OFF_IN_DIRECT_MESSAGES, UploadAvailability.BLOCKED)) {
-            assertFalse(u.name, AttachRules.shown(u, SendAvailability.ALLOWED, editing = false))
+            assertFalse(u.name, AttachRules.shown(u, SendAvailability.Allowed, editing = false))
         }
-        for (s in SendAvailability.entries.filter { it != SendAvailability.ALLOWED }) {
-            assertFalse(s.name, AttachRules.shown(UploadAvailability.ALLOWED, s, editing = false))
+        for (s in allSendAvailability.filter { it != SendAvailability.Allowed }) {
+            assertFalse(s.toString(), AttachRules.shown(UploadAvailability.ALLOWED, s, editing = false))
         }
     }
 
@@ -310,7 +310,7 @@ class UploadsTest {
         assertFalse(UploadText.aboutText(ErrorInfo(ErrorKind.Refused(Refusal.UPLOADS_OFF), null)))
         assertEquals(
             FileProblem.Said(text("room_composer.upload.empty")),
-            UploadText.of(ErrorInfo(ErrorKind.Refused(Refusal.FILE_EMPTY), null), SendAvailability.ALLOWED, 10),
+            UploadText.of(ErrorInfo(ErrorKind.Refused(Refusal.FILE_EMPTY), null), SendAvailability.Allowed, 10),
         )
     }
 }

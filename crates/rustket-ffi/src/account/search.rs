@@ -948,7 +948,7 @@ fn accept(
                 overflow = true;
                 continue;
             }
-            let hit = dto::hit(ws, url, &m, run.real_names);
+            let hit = dto::hit(ws, url, &m, run.real_names, None);
             run.results.insert(&m.rid, updated, hit);
         }
         touched.insert(m.rid.clone());

@@ -80,6 +80,8 @@ import androidx.core.net.toUri
 import androidx.core.os.ConfigurationCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sokolcloud.rustket.R
+import io.github.sokolcloud.rustket.ffi.EncryptedReason
+import io.github.sokolcloud.rustket.app.EncryptionRules
 import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.CardRules
 import io.github.sokolcloud.rustket.app.ClockRules
@@ -207,6 +209,10 @@ fun MessageLine(
     canReact: Boolean = false,
     /** Reactions of this row whose call has not answered. */
     busy: Set<BusyReaction> = emptySet(),
+    /** Opens the passphrase sheet: set while the account asks for it (a locked message's tap). */
+    onUnlock: (() -> Unit)? = null,
+    /** The room's encrypted body above the rows says why they are not shown: locked and waiting rows are short. */
+    encryptedExplained: Boolean = false,
 ) {
     val row = item.row
     val model = item.model
@@ -217,7 +223,7 @@ fun MessageLine(
     val hasText = when (row.body) {
         is MessageBody.Rich -> model.body.orEmpty().any { b -> b.runs.any { it.text.isNotEmpty() } }
         is MessageBody.System -> true
-        MessageBody.Encrypted, MessageBody.Removed -> false
+        is MessageBody.Encrypted, MessageBody.Removed -> false
     }
     val mayAct = MenuRules.mayAct(row)
     val pending = row.delivery == Delivery.Sending
@@ -281,11 +287,23 @@ fun MessageLine(
                     if (!item.grouped) Header(row, formats, Modifier.authorTap(core, serverId, session, row, openMenu, menuLabel))
                     // A mention opens its room over this one: Back returns here.
                     // A person's mention opens their card; a room's opens the room over this one (Back returns here).
-                    Body(row, model.body, revealed, { revealed = true }, formats, openLink) { target, label ->
-                        core.tapMention(session.key, target, label)
+                    // A grouped row has no header: its lock sits at the end of its text, never on a line of its own.
+                    val groupedLock = item.grouped && EncryptionRules.locked(row)
+                    Row(verticalAlignment = Alignment.Top) {
+                        Box(Modifier.weight(1f, fill = false)) {
+                            Body(row, model.body, revealed, { revealed = true }, formats, openLink, onUnlock, encryptedExplained) { target, label ->
+                                core.tapMention(session.key, target, label)
+                            }
+                        }
+                        if (groupedLock) {
+                            Spacer(Modifier.width(4.dp))
+                            LockMark(Modifier.padding(top = 4.dp))
+                        }
                     }
                     RowTexts.textCut(row.body)?.let { Note(tr(it)) }
-                    if (item.grouped && (row.edited || pending)) Marks(row)
+                    // Decrypted, but the server's copy also carried unencrypted content.
+                    EncryptionRules.note(row)?.let { PlaintextNote(tr(it)) }
+                    if (item.grouped && (row.edited || pending)) Marks(row, lock = false)
                     if (model.attachments.isNotEmpty()) {
                         Attachments(
                             model.attachments,
@@ -395,10 +413,15 @@ private fun Header(row: MessageRow, formats: RoomFormats, modifier: Modifier = M
     }
 }
 
-/** "(edited)" and the pending clock. */
+/** The lock of a decrypted row ([lock]: not on a grouped row, whose lock sits with its text), "(edited)" and the pending clock. */
 @Composable
-private fun Marks(row: MessageRow) {
+private fun Marks(row: MessageRow, lock: Boolean = true) {
     Row(verticalAlignment = Alignment.CenterVertically) {
+        // Only what the facade marked decrypted carries the lock.
+        if (lock && EncryptionRules.locked(row)) {
+            LockMark()
+            Spacer(Modifier.width(4.dp))
+        }
         if (row.edited) {
             Text(
                 str(R.string.room_render_edited),
@@ -415,6 +438,27 @@ private fun Marks(row: MessageRow) {
                 modifier = Modifier.size(12.dp),
             )
         }
+    }
+}
+
+/** The lock of a decrypted row, said as "Encrypted message". */
+@Composable
+private fun LockMark(modifier: Modifier = Modifier) {
+    Icon(
+        AppIcons.Locked,
+        contentDescription = tr(EncryptionRules.lockLabel()),
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = modifier.size(12.dp),
+    )
+}
+
+/** The desktop's note under a decrypted message that also carries unencrypted content. */
+@Composable
+private fun PlaintextNote(text: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(AppIcons.Error, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(12.dp))
+        Spacer(Modifier.width(4.dp))
+        Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
     }
 }
 
@@ -457,15 +501,40 @@ private fun Body(
     onReveal: () -> Unit,
     formats: RoomFormats,
     open: (String) -> Unit,
+    onUnlock: (() -> Unit)?,
+    explained: Boolean,
     onMention: (AppTarget, String) -> Unit,
 ) {
-    RowTexts.placeholder(row.body)?.let {
-        Text(
-            tr(it),
-            style = MaterialTheme.typography.bodyMedium,
-            fontStyle = FontStyle.Italic,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+    RowTexts.placeholder(row.body, explained)?.let {
+        val body = row.body
+        // A locked message opens the passphrase sheet while the account asks for it.
+        val unlock = onUnlock?.takeIf { EncryptionRules.placeholderUnlocks(body) }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = if (unlock == null) {
+                Modifier
+            } else {
+                Modifier.heightIn(min = 48.dp).clickable(role = Role.Button, onClickLabel = str(R.string.e2e_banner_enter_password_action), onClick = unlock)
+            },
+        ) {
+            if (body is MessageBody.Encrypted) {
+                Icon(
+                    if (body.reason == EncryptedReason.LOCKED || body.reason == EncryptedReason.WAITING) AppIcons.Locked else AppIcons.Error,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(14.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+            }
+            Text(
+                tr(it),
+                style = MaterialTheme.typography.bodyMedium,
+                fontStyle = FontStyle.Italic,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = if (explained) 1 else Int.MAX_VALUE,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         return
     }
     if (blocks == null) return

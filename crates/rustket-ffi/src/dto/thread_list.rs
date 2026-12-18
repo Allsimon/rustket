@@ -8,6 +8,7 @@
 use rocketchat::ServerUrl;
 use rocketchat::models::{Message, RoomType};
 use rustket_core::Workspace;
+use rustket_core::e2e::shown::Shown;
 use rustket_core::indicators::{IndicatorScheme, ThreadMarks};
 use rustket_core::room_list::{self as core_list, PreviewKind as CorePreview};
 
@@ -111,7 +112,8 @@ pub struct ThreadListRow {
 /// The row of parent `m`, without its unread mark (added at each publish).
 /// `real_names` as the workspace resolves it: it names the author only (the
 /// preview names nobody: no `preview.author`, a system text is the
-/// message's own). Linear in `m`: its preview reads at most
+/// message's own); an encrypted parent `shown` has not decrypted is the
+/// encrypted placeholder. Linear in `m`: its preview reads at most
 /// [`PREVIEW_SOURCE_CHARS`] of its text, its followers one pass over
 /// `replies`.
 pub(crate) fn list_row(
@@ -119,8 +121,10 @@ pub(crate) fn list_row(
     url: &ServerUrl,
     m: &Message,
     real_names: bool,
+    shown: &Shown,
 ) -> ThreadListRow {
     let mut p = core_list::preview(ws, m, RoomType::Direct, false, real_names);
+    super::encryption::guard_preview(shown, m, &mut p);
     p.own = false;
     p.author = None;
     if p.kind == CorePreview::Text {
@@ -256,7 +260,7 @@ mod tests {
         let mut m = parent(json!({"msg": long, "replies": followers}));
         // Past the core's gate, which would refuse it.
         m.replies.as_mut().unwrap().insert(0, "f".repeat(256));
-        let row = list_row(&ws, &url(), &m, false);
+        let row = list_row(&ws, &url(), &m, false, &Shown::new());
         assert_eq!(row.preview.text.key, LocalizedText::new("mobile.text").key);
         let text = text_of(&row.preview);
         assert_eq!(text.chars().count(), 400);
@@ -272,7 +276,7 @@ mod tests {
         assert_eq!(row.following, FollowState::NotFollowing);
         let mut cut = parent(json!({"replies": ["u0"]}));
         cut.bounded.replies_total = Some(30_000);
-        let row = list_row(&ws, &url(), &cut, true);
+        let row = list_row(&ws, &url(), &cut, true, &Shown::new());
         assert_eq!(row.follower_count, 30_000);
         assert_eq!(row.author.name, "Bob");
     }
@@ -291,7 +295,7 @@ mod tests {
                 {"type": "PLAIN_TEXT", "value": " hello"}]}],
             "attachments": [{"message_link": link, "text": "quoted"}],
         }));
-        let row = list_row(&ws, &url(), &m, false);
+        let row = list_row(&ws, &url(), &m, false, &Shown::new());
         assert_eq!(text_of(&row.preview), "hello");
     }
 
@@ -301,7 +305,13 @@ mod tests {
     #[test]
     fn followed_rows() {
         let ws = Workspace::new();
-        let mut row = list_row(&ws, &url(), &parent(json!({"replies": ["bob"]})), false);
+        let mut row = list_row(
+            &ws,
+            &url(),
+            &parent(json!({"replies": ["bob"]})),
+            false,
+            &Shown::new(),
+        );
         followed(&mut row, &url(), "me", true, false);
         followed(&mut row, &url(), "me", true, false);
         assert_eq!(row.following, FollowState::Following);
@@ -314,7 +324,7 @@ mod tests {
         assert_eq!(row.followers.len(), 1);
         let mut cut = parent(json!({"replies": ["bob"]}));
         cut.bounded.replies_total = Some(30_000);
-        let mut row = list_row(&ws, &url(), &cut, false);
+        let mut row = list_row(&ws, &url(), &cut, false, &Shown::new());
         assert_eq!(row.following, FollowState::Unknown);
         followed(&mut row, &url(), "me", true, true);
         assert_eq!(

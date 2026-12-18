@@ -397,6 +397,63 @@ pub struct AccountSnapshot {
     /// nothing saved is shown (signed out, no saved data).
     #[uniffi(default)]
     pub saved_data: Option<SavedData>,
+    /// The account's end-to-end encryption (`docs/mobile.md`, "End-to-end
+    /// encryption"): `Off` while signed out.
+    pub encryption: Encryption,
+    /// The server's address is `http://` and not this device while
+    /// encryption is not `Off`: the keys and the key backup travel over an
+    /// unprotected connection. Warn; nothing is refused.
+    #[uniffi(default = false)]
+    pub insecure: bool,
+}
+
+/// The state of the account's end-to-end encryption keys. Every call on
+/// them (`Account.encryption_unlock`, ...) answers after a state that shows
+/// its outcome is published.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum Encryption {
+    /// The server has encryption turned off, or the account is signed out.
+    Off,
+    /// The keys are being loaded, or the server's settings are not known
+    /// yet; also while no session runs (suspended, offline, starting).
+    Loading,
+    /// The server holds a key backup: ask for the encryption passphrase
+    /// (`Account.encryption_unlock`). `last_wrong`: the last one given was
+    /// wrong.
+    PassphraseNeeded {
+        last_wrong: bool,
+    },
+    /// The keys were made on this device: show the generated passphrase
+    /// (`Account.encryption_passphrase`) until the person confirms they
+    /// saved it (`Account.encryption_passphrase_saved`). Encrypted rooms
+    /// work meanwhile.
+    PassphraseToSave,
+    Ready,
+    /// The server turned encryption off while this device holds the keys:
+    /// messages already encrypted can still be read, nothing is encrypted.
+    ReadOnly,
+    /// The keys could not be loaded. `retrying`: another attempt is
+    /// scheduled by itself; otherwise `Account.encryption_retry` tries again.
+    Failed {
+        failure: EncryptionFailure,
+        retrying: bool,
+    },
+}
+
+/// Why the keys could not be loaded ([`Encryption::Failed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum EncryptionFailure {
+    /// The server could not be reached.
+    Network,
+    /// The server answered with an error or an answer that cannot be used.
+    Server,
+    /// The secure storage of this device could not be read or written
+    /// (not retried by itself: each attempt may ask the person again).
+    Storage,
+    /// The keys or the key backup could not be used.
+    KeysUnusable,
+    /// Anything else.
+    Internal,
 }
 
 /// What [`AccountSnapshot::saved_data`] shows.

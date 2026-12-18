@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sokolcloud.rustket.R
+import io.github.sokolcloud.rustket.app.EncryptionRules
 import io.github.sokolcloud.rustket.app.AccountEntry
 import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.CodeStep
@@ -289,7 +290,7 @@ private fun Input(
 @Composable
 private fun ShowToggle(shown: Boolean, onChange: (Boolean) -> Unit) {
     IconToggleButton(checked = shown, onCheckedChange = onChange) {
-        Icon(if (shown) AppIcons.Hide else AppIcons.Visibility, contentDescription = str(R.string.mobile_profile_show_password))
+        Icon(if (shown) AppIcons.Hide else AppIcons.Visibility, contentDescription = tr(EncryptionRules.toggleLabel(shown)))
     }
 }
 

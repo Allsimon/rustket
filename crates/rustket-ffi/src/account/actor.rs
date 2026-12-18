@@ -24,6 +24,7 @@ use tokio::task::JoinSet;
 use super::AccountShared;
 use super::browser::{self, BrowserCmd, BrowserDone};
 use super::cache::{self, CacheDone, CacheState, OfflineShared};
+use super::e2e::{self, E2eCmd, E2eDone, E2eState};
 use super::find::{self, FindCmd, FindDone, FindState};
 use super::lifecycle::{self, LifeCmd, LifeDone, LifeState};
 use super::login::{self, LoginCmd, LoginDone, LoginState};
@@ -57,6 +58,7 @@ pub(crate) enum Cmd {
     View(ViewCmd),
     Restore(RestoreCmd),
     SignOut(SignOutCmd),
+    E2e(E2eCmd),
     /// Makes the actor panic (the supervisor test).
     #[cfg(test)]
     Panic,
@@ -74,6 +76,7 @@ pub(crate) enum Done {
     Restore(RestoreDone),
     Life(LifeDone),
     Cache(CacheDone),
+    E2e(E2eDone),
     // No sign-out work posts a result: the revoke answers its caller itself.
     #[allow(dead_code)]
     SignOut(SignOutDone),
@@ -126,6 +129,8 @@ pub(super) struct Actor {
     pub(super) view: ViewState,
     /// The offline cache (`cache`).
     pub(super) cache: CacheState,
+    /// The end-to-end encryption keys (`e2e`).
+    pub(super) e2e: E2eState,
     /// The app's offline caches, kept for `Drop` (the app may be gone).
     pub(super) offline: Arc<OfflineShared>,
     /// The last state published, without its revision.
@@ -186,6 +191,7 @@ pub(super) fn spawn(
         life: LifeState::new(app.net.is_suspended()),
         view: ViewState::new(shared.filter()),
         cache: CacheState::default(),
+        e2e: E2eState::default(),
         offline: app.offline.clone(),
         last_state: None,
     };
@@ -307,6 +313,7 @@ impl Actor {
             Input::Cmd(Cmd::View(c)) => view::handle(self, c),
             Input::Cmd(Cmd::Restore(c)) => restore::handle(self, c),
             Input::Cmd(Cmd::SignOut(c)) => return signout::handle(self, c),
+            Input::Cmd(Cmd::E2e(c)) => e2e::handle(self, c),
             #[cfg(test)]
             Input::Cmd(Cmd::Panic) => panic!("test panic in the account actor"),
             Input::Done(Done::Login(d)) => login::done(self, d),
@@ -320,6 +327,7 @@ impl Actor {
             Input::Done(Done::SignOut(d)) => signout::done(self, d),
             Input::Done(Done::Life(d)) => lifecycle::done(self, d),
             Input::Done(Done::Cache(d)) => cache::done(self, d),
+            Input::Done(Done::E2e(d)) => e2e::done(self, d),
             Input::Runner(Some(ev)) => session::on_runner(self, ev),
             Input::Runner(None) => session::runner_closed(self),
             Input::TypingTick => self.ws.expire_typing(Instant::now()),
@@ -328,11 +336,13 @@ impl Actor {
         ControlFlow::Continue(())
     }
 
-    /// The desktop's `after_update`: the offline cache's pass (it reads the
-    /// pending changes), then takes the changes, lets the areas react,
-    /// publishes the state and the room list; last, a suspension held for
-    /// the batch is answered.
+    /// The desktop's `after_update`: the encryption keys' step (it feeds
+    /// the manager with the pending changes, `e2e::after_batch`), the offline
+    /// cache's pass (it reads the pending changes), then takes the changes,
+    /// lets the areas react, publishes the state and the room list; last, a
+    /// suspension held for the batch is answered.
     pub(super) fn after_batch(&mut self) {
+        e2e::after_batch(self);
         cache::pass(self);
         let changes = self.ws.take_changes();
         rooms::after_changes(self, &changes);
@@ -380,6 +390,7 @@ impl Actor {
     }
 
     fn snapshot(&self) -> AccountSnapshot {
+        let encryption = e2e::encryption(self);
         AccountSnapshot {
             revision: 0,
             server_id: self.sid.as_str().to_owned(),
@@ -394,6 +405,8 @@ impl Actor {
                 Abilities::default()
             },
             saved_data: cache::saved_data(self),
+            encryption,
+            insecure: e2e::insecure(self, encryption),
         }
     }
 
@@ -462,6 +475,7 @@ impl Actor {
 /// all the same.
 impl Drop for Actor {
     fn drop(&mut self) {
+        e2e::on_drop(&mut self.e2e);
         // Its downloads end with `AccountStopped` and leave no part file.
         self.shared
             .downloads
@@ -844,6 +858,7 @@ pub(super) mod tests {
             life: LifeState::default(),
             view: ViewState::new(shared.filter()),
             cache: CacheState::default(),
+            e2e: E2eState::default(),
             offline: app.offline.clone(),
             last_state: None,
         };

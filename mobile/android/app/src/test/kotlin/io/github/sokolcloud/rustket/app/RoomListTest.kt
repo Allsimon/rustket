@@ -5,6 +5,7 @@ import io.github.sokolcloud.rustket.ffi.AccountPhase
 import io.github.sokolcloud.rustket.ffi.AccountSnapshot
 import io.github.sokolcloud.rustket.ffi.BadgeVariant
 import io.github.sokolcloud.rustket.ffi.Connection
+import io.github.sokolcloud.rustket.ffi.Encryption
 import io.github.sokolcloud.rustket.ffi.ErrorInfo
 import io.github.sokolcloud.rustket.ffi.ErrorKind
 import io.github.sokolcloud.rustket.ffi.FoldedMark
@@ -284,7 +285,7 @@ class RoomListTest {
         saved: SavedData? = null,
     ) = AccountSnapshot(
         1u, "s1", phase, connection, sync, user?.let { Me(it, null, null, PresenceStatus.ONLINE, null) }, null,
-        Abilities(false, false, false, false, false), saved,
+        Abilities(false, false, false, false, false), saved, Encryption.Off,
     )
 
     @Test

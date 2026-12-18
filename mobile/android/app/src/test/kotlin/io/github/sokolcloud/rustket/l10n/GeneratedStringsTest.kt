@@ -7,6 +7,7 @@ import io.github.sokolcloud.rustket.ffi.Abilities
 import io.github.sokolcloud.rustket.ffi.AccountPhase
 import io.github.sokolcloud.rustket.ffi.AccountSnapshot
 import io.github.sokolcloud.rustket.ffi.Connection
+import io.github.sokolcloud.rustket.ffi.Encryption
 import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.SavedData
 import io.github.sokolcloud.rustket.ffi.SyncStatus
@@ -226,7 +227,7 @@ class GeneratedStringsTest {
             1u, "s1", AccountPhase.SignedIn, connection,
             SyncStatus.Idle, null, null,
             Abilities(false, false, false, false, false),
-            SavedData(1L),
+            SavedData(1L), Encryption.Off,
         )
         val offline = ListRules.strip(account(Connection.Offline), 0, SavedLine("14:05"))
         assertEquals(listOf("Нет соединения", "Показаны данные от 14:05"), offline.map { ru.resolve(it.text) })

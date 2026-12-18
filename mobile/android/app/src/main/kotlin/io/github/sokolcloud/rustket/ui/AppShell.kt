@@ -108,7 +108,6 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
             return@run
         }
 
-        var removing by rememberSaveable { mutableStateOf<String?>(null) }
         var prefsOpen by rememberSaveable { mutableStateOf(false) }
         // The sheet belongs to the list: leaving it (a link opening a room) closes it.
         // The "new" sheet too.
@@ -150,7 +149,7 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
                                 screen !is Screen.ThreadList && screen !is Screen.Viewer && screen !is Screen.Video &&
                                 screen !is Screen.Search && screen !is Screen.Panel && screen !is Screen.SearchAll
                         }
-                        WorkspaceMenu(core, title, accounts, entry, removable, onRemove = { removing = it.serverId })
+                        WorkspaceMenu(core, title, accounts, entry, removable, onRemove = { core.askRemove(it.serverId) })
                     } else {
                         Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
@@ -267,8 +266,9 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
         ) { padding ->
             // The room is covered by a dialog of the app (it is not visible then).
             val warningShown = core.warning.collectAsStateWithLifecycle().value != null
-            val covered = timed?.snapshot?.login?.confirmation != null || warningShown || removing != null
-            Body(core, screen, entry, timed, roomState, covered, accountScroll, settingsScroll, padding, onRemove = { removing = it })
+            val leaving = core.leave.collectAsStateWithLifecycle().value != null
+            val covered = timed?.snapshot?.login?.confirmation != null || warningShown || leaving || encryptionCovers(entry)
+            Body(core, screen, entry, timed, roomState, covered, accountScroll, settingsScroll, padding, onRemove = core::askRemove)
         }
         val prefs by core.prefs.collectAsStateWithLifecycle()
         val shownPrefs = prefs
@@ -306,17 +306,10 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
         }
         val warning by core.warning.collectAsStateWithLifecycle()
         warning?.let { WarningDialog(it, onDismiss = core::dismissWarning) }
-        val toRemove = removing?.let { id -> accounts.firstOrNull { it.serverId == id } }
-        if (toRemove != null) {
-            RemoveServerDialog(
-                core.label(toRemove),
-                onConfirm = {
-                    removing = null
-                    core.removeServer(toRemove.serverId)
-                },
-                onDismiss = { removing = null },
-            )
-        }
+        // The ask, the warning and the confirmation before a sign-out or a removal.
+        LeaveDialogs(core)
+        // The passphrase sheet and the save screen of the account on screen.
+        if (entry != null && screen !is Screen.AddServer) key(entry) { EncryptionHost(core, entry, timed) }
     }
 }
 

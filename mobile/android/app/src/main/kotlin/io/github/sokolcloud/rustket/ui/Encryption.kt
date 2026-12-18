@@ -1,0 +1,604 @@
+package io.github.sokolcloud.rustket.ui
+
+import android.content.ClipData
+import android.os.Build
+import android.os.PersistableBundle
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.InputTransformation
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.TextObfuscationMode
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconToggleButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedSecureTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.autofill.ContentDataType
+import androidx.compose.ui.autofill.ContentType
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDataType
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.contentType
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.sokolcloud.rustket.R
+import io.github.sokolcloud.rustket.app.AccountEntry
+import io.github.sokolcloud.rustket.app.AppCore
+import io.github.sokolcloud.rustket.app.EncryptedRoomBody
+import io.github.sokolcloud.rustket.app.EncryptionBannerKind
+import io.github.sokolcloud.rustket.app.EncryptionLine
+import io.github.sokolcloud.rustket.app.EncryptionModel
+import io.github.sokolcloud.rustket.app.EncryptionRules
+import io.github.sokolcloud.rustket.app.LeaveStep
+import io.github.sokolcloud.rustket.app.TimedSnapshot
+import io.github.sokolcloud.rustket.ffi.AccountPhase
+import io.github.sokolcloud.rustket.ffi.Encryption
+import kotlinx.coroutines.launch
+
+/**
+ * The account's encryption banner above its room list (docs/mobile.md, "End-to-end
+ * encryption"), from `AccountSnapshot.encryption` and nothing else: the passphrase is needed
+ * (with "Enter password" and "Later"), a generated one waits to be saved ("Show password"; never
+ * hidden), the keys failed (why, and Retry, off while a retry runs), the administrator turned
+ * encryption off. Nothing in the other states.
+ */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+fun EncryptionBannerLine(core: AppCore, entry: AccountEntry, timed: TimedSnapshot) {
+    val model = entry.encryption
+    val hidden by model.bannerHidden.collectAsStateWithLifecycle()
+    val retrying by model.retrying.collectAsStateWithLifecycle()
+    val e = timed.snapshot.encryption
+    val banner = EncryptionRules.banner(e, hidden, retrying) ?: return
+    val scheme = MaterialTheme.colorScheme
+    val (back, front) = when (banner.kind) {
+        EncryptionBannerKind.ENTER -> scheme.tertiaryContainer to scheme.onTertiaryContainer
+        EncryptionBannerKind.SAVE -> scheme.secondaryContainer to scheme.onSecondaryContainer
+        EncryptionBannerKind.FAILED -> scheme.errorContainer to scheme.onErrorContainer
+        EncryptionBannerKind.READ_ONLY -> scheme.surfaceContainerHigh to scheme.onSurfaceVariant
+    }
+    Surface(color = back, contentColor = front, modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = if (banner.action == null) 8.dp else 0.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }) {
+                Icon(
+                    if (banner.kind == EncryptionBannerKind.FAILED) AppIcons.Error else AppIcons.EncryptionKey,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Column(Modifier.padding(end = 12.dp)) {
+                    Text(tr(banner.text), style = MaterialTheme.typography.bodyMedium)
+                    banner.detail?.let { Text(tr(it), style = MaterialTheme.typography.bodySmall) }
+                }
+            }
+            if (banner.action != null || banner.later) {
+                FlowRow(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
+                    if (banner.later) {
+                        TextButton(onClick = model::later, modifier = Modifier.heightIn(min = 48.dp)) { Text(str(R.string.e2e_later)) }
+                    }
+                    banner.action?.let { action ->
+                        TextButton(
+                            onClick = {
+                                when (val open = EncryptionRules.opens(e)) {
+                                    null -> model.retry()
+                                    else -> core.openEncryption(entry.serverId, open)
+                                }
+                            },
+                            enabled = banner.actionEnabled,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) { Text(tr(action)) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * The account screen's row "End-to-end encryption" with the state in words; a tap opens the
+ * passphrase sheet or the save screen in the two states that have one.
+ */
+@Composable
+fun EncryptionRow(core: AppCore, entry: AccountEntry, e: Encryption) {
+    val open = EncryptionRules.opens(e)
+    val title = str(R.string.e2e_account_title)
+    val state = tr(EncryptionRules.stateText(e))
+    val base = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+    val modifier = if (open == null) {
+        base.semantics(mergeDescendants = true) {}
+    } else {
+        base.clickable(role = Role.Button) { core.openEncryption(entry.serverId, open) }
+    }
+    Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
+        Icon(AppIcons.EncryptionKey, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(state, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+/** The passphrase sheet and the save screen of the account on screen, while they are open. */
+@Composable
+fun EncryptionHost(core: AppCore, entry: AccountEntry, timed: TimedSnapshot?) {
+    val insecure = timed?.snapshot?.insecure == true
+    val unlock by entry.encryption.unlock.collectAsStateWithLifecycle()
+    val save by entry.encryption.save.collectAsStateWithLifecycle()
+    if (unlock.open) UnlockSheet(entry.encryption, insecure)
+    if (save.open) SaveScreen(core, entry.encryption, insecure)
+}
+
+/** Whether a screen of [entry]'s encryption covers the room (the room is not visible to the facade then). */
+@Composable
+fun encryptionCovers(entry: AccountEntry?): Boolean {
+    entry ?: return false
+    val unlock by entry.encryption.unlock.collectAsStateWithLifecycle()
+    val save by entry.encryption.save.collectAsStateWithLifecycle()
+    return unlock.open || save.open
+}
+
+/**
+ * The passphrase sheet (`encryption_unlock`): the desktop's title and body, one secure field
+ * (hidden, with a show toggle; no autocorrect or suggestions; Done submits), "Enable encryption"
+ * off while the field is empty, the unlock runs or the state is not known yet (`Loading`), and
+ * "Later". A secure window. What is typed is held by the model only, in memory; the field's own
+ * state is remembered, never saved.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun UnlockSheet(model: EncryptionModel, insecure: Boolean) {
+    val s by model.unlock.collectAsStateWithLifecycle()
+    ModalBottomSheet(
+        onDismissRequest = model::closeUnlock,
+        sheetState = rememberSheetState(skipPartiallyExpanded = true),
+        properties = ModalBottomSheetProperties(securePolicy = SecureFlagPolicy.SecureOn),
+    ) {
+        // The texts and the field scroll; the buttons stay under them, above the keyboard (a
+        // landscape screen at a large font has room for a few lines only).
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(
+                Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(str(R.string.e2e_enter_password_title), style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+                Text(str(R.string.e2e_enter_password_body), style = MaterialTheme.typography.bodyMedium)
+                PassphraseField(model, s.typed.value, enabled = !s.busy, error = s.said?.let { tr(it) }, onDone = model::submit)
+                // After a wrong one: it cannot be recovered here, and what can be done.
+                EncryptionRules.lostHint(s)?.let { Text(tr(it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                s.detail?.let { ErrorLine(tr(it)) }
+                if (insecure) InsecureNote()
+                if (s.busy) Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) { Progress(str(R.string.e2e_enable_encryption)) }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(onClick = model::later, enabled = !s.busy, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+                    Text(str(R.string.e2e_later))
+                }
+                Button(onClick = model::submit, enabled = !s.busy && !s.waiting && !s.typed.isEmpty, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+                    Text(str(R.string.e2e_enable_encryption))
+                }
+            }
+        }
+    }
+}
+
+/**
+ * The passphrase's secure field: its text state remembered (never saved) and seeded from the
+ * model, which holds the value; each edit reaches the model before the field shows it, and a
+ * value the model emptied (a wrong passphrase, the background) empties the field. Its autofill
+ * hint replaces the secure field's own "password" ([EncryptionRules.AUTOFILL_HINT]): nothing to
+ * fill, nothing to save.
+ */
+@Composable
+private fun PassphraseField(model: EncryptionModel, value: String, enabled: Boolean, error: String?, onDone: () -> Unit) {
+    val state = remember { TextFieldState(value) }
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(state, value) {
+        val now = model.unlock.value.typed.value
+        if (state.text.toString() != now) state.setTextAndPlaceCursorAtEnd(now)
+    }
+    val input = remember {
+        InputTransformation {
+            val typed = asCharSequence().toString()
+            if (!model.type(typed)) {
+                revertAllChanges()
+            } else {
+                val held = model.unlock.value.typed.value
+                if (held != typed) replace(0, length, held)
+            }
+        }
+    }
+    val hint = ContentType(EncryptionRules.AUTOFILL_HINT)
+    OutlinedSecureTextField(
+        state = state,
+        // No autofill value at all: the framework then starts no session for this field, so
+        // nothing typed here reaches a password manager.
+        modifier = Modifier.fillMaxWidth().semantics { contentType = hint; contentDataType = ContentDataType.None },
+        enabled = enabled,
+        label = { Text(str(R.string.e2e_password_label)) },
+        trailingIcon = {
+            IconToggleButton(checked = shown, onCheckedChange = { shown = it }) {
+                Icon(if (shown) AppIcons.Hide else AppIcons.Visibility, contentDescription = tr(EncryptionRules.toggleLabel(shown)))
+            }
+        },
+        supportingText = error?.let { { Text(it, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } },
+        isError = error != null,
+        inputTransformation = input,
+        textObfuscationMode = if (shown) TextObfuscationMode.Visible else TextObfuscationMode.RevealLastTyped,
+        keyboardOptions = KeyboardOptions(
+            capitalization = KeyboardCapitalization.None,
+            autoCorrectEnabled = false,
+            keyboardType = KeyboardType.Password,
+            imeAction = ImeAction.Done,
+        ),
+        onKeyboardAction = { onDone() },
+    )
+}
+
+/** The desktop's insecure-server line: a warning, nothing is refused. */
+@Composable
+private fun InsecureNote() {
+    Row(verticalAlignment = Alignment.Top) {
+        Icon(AppIcons.Error, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(str(R.string.e2e_insecure_server), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+    }
+}
+
+/**
+ * The full screen that shows a generated passphrase (`encryption_passphrase`) until the person
+ * confirms they saved it (`encryption_passphrase_saved`, after the desktop's once-only warning).
+ * Its own window, secure (no screenshot, no picture in Recents) while it is open; Back and
+ * "Later" leave it (the banner stays), except while "I saved my password" still holds it. The
+ * passphrase is held by the model only, in memory, and is drawn as a monospace block that cannot
+ * be selected (a selection's own "Copy" would write an unmarked clip): "Copy" is the one way to
+ * the clipboard, and marks the clip sensitive. While the state is not known (`Loading`) a
+ * progress stands in place of the block.
+ */
+@Composable
+private fun SaveScreen(core: AppCore, model: EncryptionModel, insecure: Boolean) {
+    val s by model.save.collectAsStateWithLifecycle()
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    var copied by remember { mutableStateOf(false) }
+    Dialog(
+        onDismissRequest = model::closeSave,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            dismissOnClickOutside = false,
+            securePolicy = SecureFlagPolicy.SecureOn,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
+        BackHandler(enabled = s.holding) {}
+        Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+            Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 560.dp)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 24.dp, vertical = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(str(R.string.e2e_save_password_title), style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
+                    Text(str(R.string.e2e_save_password_body), style = MaterialTheme.typography.bodyLarge)
+                    val passphrase = s.passphrase
+                    when {
+                        passphrase != null -> {
+                            Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    passphrase.value,
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    modifier = Modifier.padding(16.dp),
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val text = model.copyText() ?: return@OutlinedButton
+                                    scope.launch {
+                                        clipboard.setClipEntry(ClipEntry(clipOf(null, text, EncryptionRules.clipExtras())))
+                                        copied = EncryptionRules.copied(Build.VERSION.SDK_INT) != null
+                                    }
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Icon(AppIcons.Copy, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text(str(R.string.e2e_copy))
+                            }
+                            if (copied) {
+                                Text(
+                                    str(R.string.e2e_copied),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                )
+                            }
+                        }
+                        s.readFailure != null -> {
+                            ErrorLine(tr(s.readFailure!!))
+                            s.readDetail?.let { ErrorLine(tr(it)) }
+                            TextButton(onClick = model::retryRead, modifier = Modifier.heightIn(min = 48.dp)) { Text(str(R.string.e2e_retry)) }
+                        }
+                        else -> LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 16.dp))
+                    }
+                    if (insecure) InsecureNote()
+                    s.said?.let { said ->
+                        ErrorLine(tr(said))
+                        s.detail?.let { ErrorLine(tr(it)) }
+                        TextButton(onClick = model::confirmSaved, enabled = !s.saving, modifier = Modifier.heightIn(min = 48.dp)) {
+                            Text(str(R.string.e2e_retry))
+                        }
+                    }
+                    if (s.saving) Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) { Progress(str(R.string.e2e_i_saved)) }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(onClick = model::closeSave, enabled = !s.holding, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+                            Text(str(R.string.e2e_later))
+                        }
+                        Button(
+                            onClick = model::askSaved,
+                            enabled = !s.saving && s.passphrase != null,
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) { Text(str(R.string.e2e_i_saved)) }
+                    }
+                }
+            }
+        }
+        if (s.confirming) {
+            AlertDialog(
+                onDismissRequest = model::dismissSaved,
+                text = { Text(tr(EncryptionRules.savedConfirmBody()), style = MaterialTheme.typography.bodyLarge) },
+                confirmButton = { TextButton(onClick = model::confirmSaved) { Text(str(R.string.e2e_i_saved)) } },
+                dismissButton = { TextButton(onClick = model::dismissSaved) { Text(str(R.string.e2e_cancel)) } },
+            )
+        }
+    }
+}
+
+/**
+ * The ask before a sign-out or a removal ([io.github.sokolcloud.rustket.app.LeaveGuard]): while
+ * the facade is asked, a progress over the screen naming the account (Cancel); the warning while
+ * a passphrase may wait, naming the account ("Sign out anyway" / "Remove anyway", Cancel, and
+ * "Show password" with the desktop's texts while the account's state can show it, a sentence
+ * that claims no more otherwise); then the removal's own confirmation.
+ */
+@Composable
+fun LeaveDialogs(core: AppCore) {
+    val ask by core.leave.collectAsStateWithLifecycle()
+    val a = ask ?: return
+    val entry = core.entry(a.serverId)
+    val label = entry?.let(core::label) ?: a.serverId
+    when (a.step) {
+        // The ask (at most PENDING_ASK_MS): the account it is for, a progress, and Cancel; it holds the screen.
+        LeaveStep.ASKING -> AlertDialog(
+            onDismissRequest = core::cancelLeave,
+            title = { Text(label, maxLines = 2) },
+            text = { LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 8.dp)) },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = core::cancelLeave) { Text(str(R.string.e2e_cancel)) } },
+        )
+        LeaveStep.WARNING -> {
+            val snapshot = entry?.timed?.collectAsStateWithLifecycle()?.value?.snapshot
+            val toSave = snapshot?.encryption == Encryption.PassphraseToSave
+            val signedOut = snapshot?.phase is AccountPhase.SignedOut
+            AlertDialog(
+                onDismissRequest = core::cancelLeave,
+                title = { Text(str(R.string.e2e_sign_out_warning_title)) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        // The account it is about.
+                        Text(label, style = MaterialTheme.typography.titleSmall, maxLines = 2)
+                        Text(tr(EncryptionRules.leaveBody(a.leave, toSave, signedOut)), style = MaterialTheme.typography.bodyLarge)
+                        EncryptionRules.leaveHint(toSave)?.let { hint ->
+                            Text(
+                                tr(hint),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (toSave) {
+                            TextButton(onClick = core::leaveToSave, modifier = Modifier.heightIn(min = 48.dp)) {
+                                Text(str(R.string.e2e_banner_save_password_action))
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = core::leaveAnyway) {
+                        Text(tr(EncryptionRules.leaveConfirm(a.leave)), color = MaterialTheme.colorScheme.error)
+                    }
+                },
+                dismissButton = { TextButton(onClick = core::cancelLeave) { Text(str(R.string.e2e_cancel)) } },
+            )
+        }
+        LeaveStep.CONFIRM -> RemoveServerDialog(
+            label,
+            onConfirm = core::confirmRemove,
+            onDismiss = core::cancelLeave,
+        )
+    }
+}
+
+/**
+ * An encrypted room's body ([EncryptionRules.body]): the key (a clock while the keys are
+ * awaited), the title and the line, and the action that opens the sheet or the save screen.
+ * Alone (no rows yet) it stands in the middle; [compact] above the rows it is one strip (the
+ * title, one line, the action), so that the rows keep the screen.
+ */
+@Composable
+fun EncryptedBodyView(core: AppCore, serverId: String, body: EncryptedRoomBody, modifier: Modifier = Modifier, compact: Boolean = false) {
+    val opens = body.opens
+    if (compact) {
+        Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = modifier) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            ) {
+                Icon(
+                    if (opens == null) AppIcons.Pending else AppIcons.EncryptionKey,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f).padding(vertical = 4.dp).semantics(mergeDescendants = true) {}) {
+                    Text(
+                        tr(body.title),
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    Text(
+                        tr(body.text),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (body.action != null && opens != null) {
+                    TextButton(onClick = { core.openEncryption(serverId, opens) }, modifier = Modifier.heightIn(min = 48.dp)) { Text(tr(body.action)) }
+                }
+            }
+        }
+        return
+    }
+    Column(
+        modifier = modifier.padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            if (opens == null) AppIcons.Pending else AppIcons.EncryptionKey,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(48.dp),
+        )
+        Text(
+            tr(body.title),
+            style = MaterialTheme.typography.titleMedium,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.semantics { heading() },
+        )
+        Text(
+            tr(body.text),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        if (body.action != null && opens != null) {
+            Button(onClick = { core.openEncryption(serverId, opens) }, modifier = Modifier.heightIn(min = 48.dp)) { Text(tr(body.action)) }
+        }
+    }
+}
+
+/**
+ * A clip of [text] with the description extras [extras] (the sensitive mark: the system's
+ * clipboard preview does not show it, `EXTRA_IS_SENSITIVE` by its value below API 33).
+ */
+internal fun clipOf(label: String?, text: String, extras: Map<String, Boolean>): ClipData {
+    val clip = ClipData.newPlainText(label, text)
+    if (extras.isNotEmpty()) {
+        clip.description.extras = PersistableBundle().apply { for ((k, v) in extras) putBoolean(k, v) }
+    }
+    return clip
+}
+
+/** The composer's line of an encrypted room ([EncryptionRules.composer]), with its action when it has one. */
+@Composable
+fun EncryptionComposerLine(core: AppCore, serverId: String, line: EncryptionLine) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }) {
+                Icon(AppIcons.Locked, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    tr(line.text),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+            }
+            val opens = line.opens
+            if (line.action != null && opens != null) {
+                TextButton(onClick = { core.openEncryption(serverId, opens) }, modifier = Modifier.heightIn(min = 48.dp)) { Text(tr(line.action)) }
+            }
+        }
+    }
+}
+
+/** The key mark of an encrypted room's header, said as "Encrypted". */
+@Composable
+fun EncryptedRoomMark() {
+    val label = str(R.string.e2e_encrypted_room)
+    Icon(
+        AppIcons.EncryptionKey,
+        contentDescription = label,
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.size(12.dp).semantics { contentDescription = label },
+    )
+}

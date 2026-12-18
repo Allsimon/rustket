@@ -281,8 +281,8 @@ class ShowCoreTest {
         val id = signedIn()
         core.openTarget(id, AppTarget.Room("P"), "P")
         val p = onScreen(id, "P")
-        room("P").publish(timeline(message("m", 5), send = SendAvailability.NOT_JOINED))
-        p.view.await("preview") { it.snapshot?.header?.send == SendAvailability.NOT_JOINED }
+        room("P").publish(timeline(message("m", 5), send = SendAvailability.NotJoined))
+        p.view.await("preview") { it.snapshot?.header?.send == SendAvailability.NotJoined }
         core.openTarget(id, AppTarget.Room("B"), "B", over = true)
         onScreen(id, "B")
         assertEquals(listOf(RoomLayer(OpenRoom(id, "P"))), core.nav.value.below)

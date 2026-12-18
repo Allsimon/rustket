@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sokolcloud.rustket.R
+import io.github.sokolcloud.rustket.app.EncryptionRules
 import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.ClipboardRules
 import io.github.sokolcloud.rustket.app.KindIcon
@@ -220,7 +221,8 @@ private fun MenuSheet(
                                 else -> ""
                             }
                             if (copied.isEmpty()) return@launch
-                            clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("message", copied)))
+                            // A decrypted row's text is marked sensitive, as the passphrase's copy.
+                            clipboard.setClipEntry(ClipEntry(clipOf("message", copied, EncryptionRules.copyExtras(open.row))))
                             ClipboardRules.confirmation(Build.VERSION.SDK_INT, link = false, cut = ClipboardRules.cut(open.row.body))
                                 ?.let(core::post)
                         }

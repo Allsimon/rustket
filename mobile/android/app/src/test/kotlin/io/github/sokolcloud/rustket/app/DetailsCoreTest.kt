@@ -283,7 +283,7 @@ class DetailsCoreTest {
         fake.sendAnswer = { throw FfiException.Refused(Refusal.COMMAND_NOT_SENT) }
         fake.commandAnswer = answer
         s.composer.type("/leave")
-        s.send(s.composer, SendAvailability.ALLOWED)
+        s.send(s.composer, SendAvailability.Allowed)
     }
 
     @Test

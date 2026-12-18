@@ -338,20 +338,14 @@ pub enum BodyState {
     WaitingKeys,
 }
 
+/// The core's decision (`rustket_core::e2e::status::body_state`).
 pub fn body_state(ws: &Workspace, rid: &str) -> Option<BodyState> {
-    let s = outgoing::settings(ws);
-    if !s.enabled || s.allow_unencrypted || !encrypted(ws, rid) || ws.subscription(rid).is_none() {
-        return None;
-    }
-    let mgr = ws.e2e()?;
-    match mgr.account_state() {
-        AccountE2eState::SavePassword => Some(BodyState::SavePassword),
-        AccountE2eState::EnterPassword { .. } => Some(BodyState::EnterPassword),
-        AccountE2eState::Ready if mgr.room_state(rid) == RoomE2eState::WaitingKeys => {
-            Some(BodyState::WaitingKeys)
-        }
-        _ => None,
-    }
+    use rustket_core::e2e::status::{self, BodyState as Core};
+    Some(match status::body_state(ws, rid)? {
+        Core::SavePassword => BodyState::SavePassword,
+        Core::EnterPassword => BodyState::EnterPassword,
+        Core::WaitingKeys => BodyState::WaitingKeys,
+    })
 }
 
 /// The room body replacement, if any.

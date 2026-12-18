@@ -40,7 +40,7 @@ object MenuRules {
      * is the app's own: "Copy text" for a row with text.
      */
     fun mayAct(row: MessageRow): Boolean =
-        row.delivery == Delivery.Sent && !row.ephemeral && (row.body is MessageBody.Rich || row.body == MessageBody.Encrypted)
+        row.delivery == Delivery.Sent && !row.ephemeral && (row.body is MessageBody.Rich || row.body is MessageBody.Encrypted)
 
     /**
      * The menu's entries for the facade's [actions] (in its order), with the app's "Copy text"
@@ -255,7 +255,7 @@ object ActionText {
         return when (val kind = info.kind) {
             is ErrorKind.Refused -> ErrorText.refusal(kind.refusal, send)
             is ErrorKind.MessageTooLong -> text("room_composer.too_long", "count" to kind.max.toLong())
-            ErrorKind.EncryptionRequired -> text("mobile.composer.encrypted")
+            ErrorKind.EncryptionRequired -> SendText.encryptionRequired(send)
             ErrorKind.UnknownRoom -> text("mobile.room.closed_gone")
             else -> ErrorText.room(info)
         }

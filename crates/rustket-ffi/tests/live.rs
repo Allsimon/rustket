@@ -3928,3 +3928,318 @@ fn live_password_change_keeps_this_session() {
     assert_eq!(logout(&account), Ok(()));
     assert!(user.delete(), "the test user is still there");
 }
+
+// --- end-to-end encryption (opt-in: RUSTKET_TEST_E2E=1) ----------------------
+
+/// Key generation and PBKDF2 run unoptimised in the test build.
+const E2E_WAIT: Duration = Duration::from_secs(240);
+
+/// What the encryption live test made and changed, undone when dropped (also
+/// when the test fails): its rooms and users deleted, then `E2E_Enable` set
+/// back to the value it had. Never panics in `drop`.
+struct E2eLive {
+    server: String,
+    /// Signed out when dropped, after the clean-up (fields drop after
+    /// `Drop::drop`).
+    _rest: Rest,
+    admin: rocketchat::RestClient,
+    previous: serde_json::Value,
+    users: Vec<String>,
+    rooms: Vec<String>,
+    done: bool,
+}
+
+async fn set_e2e_enable(
+    admin: &rocketchat::RestClient,
+    value: &serde_json::Value,
+) -> rocketchat::Result<()> {
+    let _: serde_json::Value = admin
+        .post_with(
+            "settings/E2E_Enable",
+            &serde_json::json!({ "value": value }),
+            Some(&rocketchat::auth::TwoFactorCode::password("adminpass")),
+        )
+        .await?;
+    Ok(())
+}
+
+async fn read_e2e_enable(admin: &rocketchat::RestClient) -> rocketchat::Result<serde_json::Value> {
+    let v: serde_json::Value = admin
+        .get("settings/E2E_Enable", &Default::default())
+        .await?;
+    Ok(v["value"].clone())
+}
+
+impl E2eLive {
+    fn start(server: &str) -> Self {
+        let rest = Rest::login(server, "admin");
+        let admin = rest.0.clone();
+        let previous = block("read E2E_Enable", read_e2e_enable(&admin)).unwrap();
+        let live = Self {
+            server: server.to_owned(),
+            _rest: rest,
+            admin,
+            previous,
+            users: Vec::new(),
+            rooms: Vec::new(),
+            done: false,
+        };
+        block(
+            "E2E_Enable on",
+            set_e2e_enable(&live.admin, &serde_json::json!(true)),
+        )
+        .unwrap();
+        live
+    }
+
+    /// A new user (deleted at the end); its id and password.
+    fn user(&mut self, what: &str) -> (String, String, String) {
+        let username = unique(what);
+        let password = format!("{username}-pw");
+        let r: serde_json::Value = block(
+            "users.create",
+            self.admin.post(
+                "users.create",
+                &serde_json::json!({
+                    "username": username, "email": format!("{username}@rustket.local"),
+                    "password": password, "name": format!("Name {username}"),
+                    "verified": true, "requirePasswordChange": false,
+                }),
+            ),
+        )
+        .unwrap_or_else(|e| panic!("users.create: {e}"));
+        let id = r["user"]["_id"].as_str().unwrap().to_owned();
+        self.users.push(id.clone());
+        (id, username, password)
+    }
+
+    async fn undo(
+        admin: rocketchat::RestClient,
+        rooms: Vec<String>,
+        users: Vec<String>,
+        previous: serde_json::Value,
+    ) -> rocketchat::Result<serde_json::Value> {
+        for rid in rooms {
+            if let Err(e) = admin.rooms_delete(&rid).await {
+                eprintln!("clean-up: deleting a room failed: {e}");
+            }
+        }
+        for id in users {
+            let r: rocketchat::Result<serde_json::Value> = admin
+                .post(
+                    "users.delete",
+                    &serde_json::json!({ "userId": id, "confirmRelinquish": true }),
+                )
+                .await;
+            if let Err(e) = r {
+                eprintln!("clean-up: deleting a user failed: {e}");
+            }
+        }
+        let mut last = Ok(());
+        for _ in 0..5 {
+            last = set_e2e_enable(&admin, &previous).await;
+            if last.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        last?;
+        read_e2e_enable(&admin).await
+    }
+
+    /// Undoes everything and answers `E2E_Enable` as read back.
+    fn finish(mut self) -> serde_json::Value {
+        self.done = true;
+        let (rooms, users) = (
+            std::mem::take(&mut self.rooms),
+            std::mem::take(&mut self.users),
+        );
+        block_for(
+            "clean-up",
+            Duration::from_secs(60),
+            Self::undo(self.admin.clone(), rooms, users, self.previous.clone()),
+        )
+        .unwrap_or_else(|e| panic!("restoring E2E_Enable: {e}"))
+    }
+}
+
+impl Drop for E2eLive {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let (admin, rooms, users, previous) = (
+            self.admin.clone(),
+            std::mem::take(&mut self.rooms),
+            std::mem::take(&mut self.users),
+            self.previous.clone(),
+        );
+        let server = self.server.clone();
+        // Its own thread and runtime: a panic may be unwinding here.
+        let _ = std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            match rt.block_on(Self::undo(admin, rooms, users, previous)) {
+                Ok(v) => eprintln!("E2E_Enable on {server} set back to {v}"),
+                Err(e) => eprintln!("E2E_Enable on {server} NOT set back: {e}"),
+            }
+        })
+        .join();
+    }
+}
+
+/// Opt-in (`RUSTKET_TEST_E2E=1`, it turns the server's `E2E_Enable` on for
+/// about a minute and always sets it back): a fresh user signs in through
+/// the facade, saves the generated passphrase, receives the key of an
+/// encrypted group another fresh user made with the core's manager over
+/// REST, and reads that user's encrypted message as text marked decrypted.
+#[test]
+fn live_e2e_reads_an_encrypted_message() {
+    use rocketchat::models::RoomType;
+    use rustket_core::e2e::{E2eConfig, E2eManager, E2eSettings, RoomE2eState};
+    use rustket_ffi::{EncryptedMark, Encryption};
+
+    let Some(server) = server() else { return };
+    if std::env::var("RUSTKET_TEST_E2E").as_deref() != Ok("1") {
+        eprintln!(
+            "\n*** SKIPPED: set RUSTKET_TEST_E2E=1 to toggle E2E_Enable on the test server ***\n"
+        );
+        return;
+    }
+    let url = rocketchat::ServerUrl::parse(&server).unwrap();
+    let mut live = E2eLive::start(&server);
+    let (a_id, a_name, a_pass) = live.user("e2e-sender");
+    let (_, b_name, b_pass) = live.user("e2e-reader");
+
+    // The reader: a fresh user on the facade, keys made on this device.
+    let device = Device::new(&server, "live-e2e");
+    let (account, rec) = device.add();
+    assert_eq!(
+        login(&account, &b_name, &b_pass),
+        Ok(LoginOutcome::SignedIn)
+    );
+    wait_loaded(&rec);
+    let deadline = std::time::Instant::now() + E2E_WAIT;
+    while account.state().encryption != Encryption::PassphraseToSave {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no new keys: {:?}",
+            account.state().encryption
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let a = account.clone();
+    let words = call("encryption_passphrase", async move {
+        a.encryption_passphrase().await
+    })
+    .unwrap();
+    assert!(words.split(' ').count() >= 5);
+    let a = account.clone();
+    call("encryption_passphrase_saved", async move {
+        a.encryption_passphrase_saved().await
+    })
+    .unwrap();
+    assert_eq!(account.state().encryption, Encryption::Ready);
+
+    // The sender: the core's manager over REST.
+    let sender = client(&server);
+    block(
+        "sender login",
+        sender.login_password(&a_name, &a_pass, None),
+    )
+    .unwrap();
+    let mgr = E2eManager::new(
+        sender.clone(),
+        std::sync::Arc::new(rustket_core::secrets::MemoryStore::new()),
+        &rustket_core::ServerId("live-e2e".into()),
+        &a_id,
+        E2eSettings {
+            enabled: true,
+            ..Default::default()
+        },
+        E2eConfig {
+            auto_distribution: false,
+            server_url: Some(url.clone()),
+            ..Default::default()
+        },
+    );
+    block_for("sender keys", E2E_WAIT, mgr.start()).unwrap();
+    let room = block(
+        "groups.create",
+        sender.groups_create(&rocketchat::rest::CreateRoom {
+            members: vec![b_name.clone()],
+            extra_data: Some(serde_json::json!({ "encrypted": true })),
+            ..rocketchat::rest::CreateRoom::new(unique("e2e"))
+        }),
+    )
+    .unwrap();
+    let rid = room.id.clone();
+    live.rooms.push(rid.clone());
+    assert_eq!(room.t, RoomType::Private);
+    let refresh = |mgr: &E2eManager| {
+        let info = block("rooms.info", sender.rooms_info(&rid)).unwrap();
+        block("update_room", mgr.update_room(&info));
+        let sub = block("subscriptions.getOne", sender.subscriptions_get_one(&rid)).unwrap();
+        block("update_subscription", mgr.update_subscription(&sub));
+    };
+    // Either member may make the room's key (the reader's manager sees the
+    // room as soon as it is made): the sender waits for it if so.
+    let deadline = std::time::Instant::now() + E2E_WAIT;
+    loop {
+        refresh(&mgr);
+        if mgr.room_state(&rid) == RoomE2eState::Ready {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sender has no room key: {:?}",
+            mgr.room_state(&rid)
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let out = mgr.encrypt_outgoing(&rid, "a live secret").unwrap();
+    block(
+        "e2e send",
+        sender.e2e_send_message(
+            &rid,
+            &rocketchat::ids::random_id(),
+            None,
+            false,
+            &out.content,
+            out.mentions.as_ref(),
+        ),
+    )
+    .unwrap();
+
+    // The reader gets the room key (suggested at the room's creation, or
+    // handed out by the sender's distribution) and shows the message.
+    let (r, obs) = open(&account, &rid);
+    let deadline = std::time::Instant::now() + E2E_WAIT;
+    loop {
+        let shown = obs.seen.lock().unwrap().timelines.last().is_some_and(|t| {
+            row_with_text(t, "a live secret")
+                .is_some_and(|row| row.encrypted == Some(EncryptedMark::Decrypted))
+        });
+        if shown {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the message was not decrypted"
+        );
+        refresh(&mgr);
+        let _ = block("distribution", mgr.run_distribution_once());
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    r.detach();
+    mgr.stop();
+    assert_eq!(logout(&account), Ok(()));
+    drop((account, rec, device));
+    let previous = live.previous.clone();
+    let after = live.finish();
+    assert_eq!(after, previous, "E2E_Enable after the test");
+}

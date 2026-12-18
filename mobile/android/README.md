@@ -351,7 +351,20 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   it while a change goes on and is said, with its account too, a late pass of the navigation not
   closing what the screen or the sheet opened since, a navigation change during a pass handled
   again, a sign-out and an account switch closing it, nothing of it in the saved navigation or a
-  new core).
+  new core), `EncryptionRulesTest` (the banner per state, its "Later" and Retry, the state in
+  words, each placeholder reason and row mark, the composer's line per block, the room's body,
+  an unlock's outcomes, the copies' sensitive mark (the passphrase's, a decrypted row's), the
+  short rows under a room's body, the texts that promise no sending, the warnings' texts, no
+  passphrase in a `toString`, the screens' source saving nothing, being secure windows, offering
+  nothing to autofill or to a selection), `EncryptionModelTest`
+  (the sheet: empty, busy, a second tap, wrong, another failure, a stopped session, success, the
+  value cleared on close, on a state change and in the background; the save screen: asked on
+  open and on return, dropped on close and in the background, the confirmation and its 10 s hold,
+  each failure, an answer for an earlier visit, closed when the state leaves; both, and "Later",
+  through `Loading`; no passphrase in a log line), `LeaveGuardTest` (true, false, a failed or slow
+  ask, one ask at a time, a cancelled ask's late answer, an answer for an account no longer on
+  screen), `EncryptionCoreTest` (the removal's ask, the app's moves, a late pass of the
+  navigation).
 - `LiveFlowTest` walks the app's path through `AccountFlows` and `RoomFlows` against the dev
   server: alice signs in, a private room made over REST appears, a message is sent and one from
   bob arrives, older pages, read, `use {}`/`detach()`, `onClosed`, suspend and resume, sign-out,
@@ -1102,6 +1115,66 @@ groups, canned responses, an emoji picker, the commands of apps (and their dialo
 a command shows only to the user, and a loading mark before the server's first answer when nothing
 held on the device matched (the list then appears only with that answer).
 
+## End-to-end encryption
+
+The facade reads encrypted rooms (docs/mobile.md, "End-to-end encryption"); the app draws what
+its snapshots say and decides nothing of it (`app/Encryption.kt`: `EncryptionRules`,
+`EncryptionModel`, `LeaveGuard`; `ui/Encryption.kt`). Sending into an encrypted room is not
+built: the composer says why, and no text promises it (the banner, the locked composer and the
+room's body say "Enter your E2E password to read encrypted messages", a mobile-only string, until
+sending is built).
+
+- `Loading` (the keys not known yet: every suspension and session restart passes through it) is
+  no change of state: "Later" and an open sheet or save screen hold through it.
+- A banner above the room list, from `AccountSnapshot.encryption`: the passphrase needed, with
+  "Enter password" and "Later" (hidden until the process ends or the state settles on anything
+  but `PassphraseNeeded`), "Save your new E2E password" with "Show password" (never hidden), the
+  keys' failure with one fixed sentence per `EncryptionFailure` and Retry (off while the facade
+  or a retry of ours runs), "disabled by the administrator" for `ReadOnly`; nothing otherwise.
+  The account screen has the row "End-to-end encryption" with the state in words; a tap opens
+  the sheet or the save screen where the state has one.
+- The passphrase sheet (`encryption_unlock`): a secure window, one secure field (hidden, a show
+  toggle whose description follows it, no autocorrect, Done submits, at most 1,024 UTF-16 units,
+  an autofill hint that is no credential's, so nothing is filled or offered to save), "Enable
+  encryption" off while the field is empty, the call runs or the state is `Loading`, one call per
+  tap; the buttons stay under the scrolling texts, above the keyboard. A wrong passphrase empties
+  the field and says so (also when the state says `last_wrong`), with a line on what to do when
+  it is lost; another failure keeps the value with "could not be unlocked" and the error's
+  sentence; `NotConnected` and `NotSignedIn` keep it and say so; success closes the sheet. The
+  insecure-server line when `insecure`.
+- The save screen: a full-screen, secure dialog (no screenshot, no picture in Recents) with the
+  desktop's title and body, the passphrase in a monospace block that cannot be selected, "Copy"
+  (the one way to the clipboard: the clip marked `EXTRA_IS_SENSITIVE`, by its value on every
+  version; "Copied" said by the app below Android 13), "I saved my password" behind a question
+  ("the app will not show it again"), "Later" and Back leave it (not for the first 10 s of the
+  "saved" call). The passphrase is asked when the screen opens and again once the app is in front
+  and the state is `PassphraseToSave` (a progress meanwhile), and a failed read or save says so
+  with Retry; the state settling elsewhere closes it.
+- A typed or generated passphrase lives only in `EncryptionModel` (wrapped in `Secret`, whose
+  `toString` says nothing), in memory: never in a saved state, a navigation argument or a log
+  line; dropped when its screen closes, when the state leaves and when the app goes to the
+  background (the field empties, the generated one is asked again). A rotation keeps both (the
+  model outlives the activity). Both show over the account on screen only.
+- Rooms: the key mark in an encrypted room's header ("Encrypted"; the details list "Encrypted"
+  as before); the desktop's body for `RoomHeader.encryption.body`, in the middle when there are
+  no rows, or as one strip (title, line, action) above the rows the facade sends; under it locked
+  and waiting rows are one short "Encrypted message" line. A decrypted row carries a lock by its
+  time (a grouped row: at the end of its text) and, for `DECRYPTED_PLAINTEXT_EDITED`, the
+  desktop's note; its "Copy text" is marked sensitive. An `Encrypted` body shows the desktop's
+  placeholder for its reason (`TOO_LARGE`: "Encrypted message"), and a locked one opens the sheet
+  while the passphrase is needed. The thread list, the message lists (their hits carry no mark)
+  and the room list show what the facade sends.
+- The composer of `EncryptionRequired` says the line for its block (with "Enter password" for
+  `LOCKED` while the passphrase is needed); `NOT_BUILT` says that this version cannot send
+  encrypted messages.
+- Signing out and removing a server ask `encryption_pending_passphrase` first (`LeaveGuard`, at
+  most five seconds, a progress naming the account meanwhile; a failed or slow ask counts as
+  true; an answer for an account no longer on screen is dropped): when true, a warning naming the
+  account ("Sign out anyway" / "Remove anyway", Cancel): the desktop's texts with "Show password"
+  while the state is `PassphraseToSave`, a signed-out account's removal says to cancel and sign
+  in to see it, otherwise a sentence that claims no more than the ask knows; the removal then
+  shows its own confirmation, as before.
+
 ## App structure
 
 - `RustketApp` calls `NativeBridge.initTls(applicationContext)` (plain JNI, needed by
@@ -1240,7 +1313,8 @@ held on the device matched (the list then appears only with that answer).
   not known kept on screen as "may have been set" (the sheet stays open after a status pick and
   closes after a text was set; it lives in memory only, a process death brings it back closed);
   then the server's version (`AccountInfo.server_version`), the connection, sign-out and removing
-  the workspace. "Edit profile" opens the own profile (`ui/ProfileScreen`, `app/Profile`:
+  the workspace (both after the encryption ask: End-to-end encryption, above), and the row of the
+  account's end-to-end encryption. "Edit profile" opens the own profile (`ui/ProfileScreen`, `app/Profile`:
   `ProfileRules`, `ProfileModel`; docs/mobile.md, "Own profile"), a screen over the account
   screen (`NavState.profile`, saved over a process death without the edits, which live in memory
   only): the avatar with "Choose a picture" (the system's photo picker; the picture is copied

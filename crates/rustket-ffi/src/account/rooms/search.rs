@@ -115,7 +115,8 @@ pub(super) fn done(actor: &mut Actor, done: SearchDone) {
             let pref = real_names(actor);
             let names = actor.ws.use_real_names(pref);
             Ok(SearchPage {
-                hits: search::hits(&actor.ws, &actor.url, &rid, &page.items, names),
+                // The server searched plain text only: an encrypted hit has none.
+                hits: search::hits(&actor.ws, &actor.url, &rid, &page.items, names, None),
                 next_offset: search::next_offset(offset, page.raw_len),
             })
         }

@@ -365,8 +365,10 @@ fn listed(
     url: &ServerUrl,
     m: &Message,
     now: chrono::DateTime<chrono::Utc>,
+    shown: &rustket_core::e2e::shown::Shown,
 ) -> Vec<MessageAction> {
-    let decrypted = rustket_core::e2e::shown::is_decrypted(m);
+    // Verified: decrypted by this account, this version.
+    let decrypted = shown.is_decrypted(m);
     let keeps = core::encryption_keeps(ws, m, decrypted);
     let plain = matches!(outgoing::mode(ws, &m.rid), Mode::Plain);
     let omnichannel = ws
@@ -408,7 +410,13 @@ fn actions(actor: &Actor, at: &At, id: &str) -> Result<Vec<MessageAction>, FfiEr
     if !sent || m.is_system() || m.t.as_deref() == Some("rm") {
         return Ok(Vec::new());
     }
-    let mut list = listed(&actor.ws, &actor.url, m, rooms::wall_now(actor));
+    let mut list = listed(
+        &actor.ws,
+        &actor.url,
+        m,
+        rooms::wall_now(actor),
+        &actor.e2e.shown,
+    );
     // The parent inside its own thread.
     if at.tmid.as_deref() == Some(id) {
         list.retain(|a| *a != MessageAction::ReplyInThread);
@@ -1236,7 +1244,7 @@ mod tests {
         ];
         for (name, world, m, want) in cases {
             let w = ws(world);
-            let got = listed(&w, &url(), m, now());
+            let got = listed(&w, &url(), m, now(), &Default::default());
             assert_eq!(got, want, "{name}");
             let mut desk = desktop(&w, m);
             let plain_room = matches!(outgoing::mode(&w, "r1"), Mode::Plain);
@@ -1312,7 +1320,9 @@ mod tests {
     fn cut_messages_are_never_edited() {
         let w = ws(&World::default());
         let whole = msg("m1", "me", json!({}));
-        assert!(listed(&w, &url(), &whole, now()).contains(&MessageAction::Edit));
+        assert!(
+            listed(&w, &url(), &whole, now(), &Default::default()).contains(&MessageAction::Edit)
+        );
         assert_eq!(may_edit(&w, "r1", &whole, now()), Ok(()));
         let mut text = msg("m1", "me", json!({}));
         text.bounded.text_cut = Some(3 << 20);
@@ -1326,7 +1336,7 @@ mod tests {
         caption.bounded.cut_attachments = vec![0];
         for m in [&text, &pruned, &caption] {
             assert!(permissions::bound_edit_refusal(m).is_some());
-            let list = listed(&w, &url(), m, now());
+            let list = listed(&w, &url(), m, now(), &Default::default());
             assert!(!list.contains(&MessageAction::Edit), "{:?}", m.bounded);
             assert!(list.contains(&MessageAction::Delete), "{:?}", m.bounded);
             assert_eq!(
@@ -1439,7 +1449,7 @@ mod tests {
         use MessageAction::*;
         let w = ws(&World::default());
         let follows = |w: &Workspace, m: &Message| {
-            listed(w, &url(), m, now())
+            listed(w, &url(), m, now(), &Default::default())
                 .into_iter()
                 .filter(|a| matches!(a, Follow | Unfollow))
                 .collect::<Vec<_>>()

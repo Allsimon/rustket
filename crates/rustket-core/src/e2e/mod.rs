@@ -24,6 +24,7 @@ pub mod outgoing;
 mod room;
 mod room_keys;
 pub mod shown;
+pub mod status;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -36,7 +37,8 @@ pub use room::RoomE2eState;
 pub use store::{E2E_SECRET_PREFIX, E2eSecrets, pending_passphrase_secret, private_key_secret};
 pub use types::{
     AccountE2eState, DecryptFailure, DecryptResult, DecryptedContent, E2E_SETTING_IDS, E2eConfig,
-    E2eEvent, E2eManagerError, E2eSettings, OutgoingEncrypted, PreparedUpload, Result,
+    E2eEvent, E2eFailureKind, E2eManagerError, E2eSettings, OutgoingEncrypted, PreparedUpload,
+    Result,
 };
 
 use std::collections::HashMap;
@@ -84,6 +86,8 @@ struct RoomSummary {
 
 struct Account {
     state: AccountE2eState,
+    /// The kind of the failure while `state` is `Error`.
+    failure: Option<E2eFailureKind>,
     public_key: Option<UserPublicKey>,
     private_key: Option<Arc<UserPrivateKey>>,
     /// `users.e2e.private_key` while waiting for the passphrase.
@@ -96,6 +100,7 @@ impl Default for Account {
     fn default() -> Self {
         Self {
             state: AccountE2eState::Disabled,
+            failure: None,
             public_key: None,
             private_key: None,
             server_envelope: None,
@@ -251,6 +256,14 @@ impl<A: E2eApi> E2eManager<A> {
         read(&self.inner.settings).clone()
     }
 
+    /// The account state with the kind of the failure that left it in
+    /// [`AccountE2eState::Error`] (without its text; `None` in every other
+    /// state), read together: written together, they never disagree.
+    pub fn account_state_with_failure(&self) -> (AccountE2eState, Option<E2eFailureKind>) {
+        let acc = lock(&self.inner.account);
+        (acc.state.clone(), acc.failure)
+    }
+
     /// The generated passphrase the user still has to save (state `SavePassword`).
     pub fn pending_passphrase(&self) -> Option<Zeroizing<String>> {
         lock(&self.inner.account).pending_passphrase.clone()
@@ -281,10 +294,24 @@ impl<A: E2eApi> E2eManager<A> {
     }
 
     fn set_account_state(&self, state: AccountE2eState) {
+        self.set_account_state_with(state, None);
+    }
+
+    /// The account failed with `e`: state `Error` with its text, and its
+    /// kind ([`Self::account_state_with_failure`]).
+    fn set_account_failed(&self, e: &E2eManagerError) {
+        self.set_account_state_with(
+            AccountE2eState::Error(e.to_string()),
+            Some(e.failure_kind()),
+        );
+    }
+
+    fn set_account_state_with(&self, state: AccountE2eState, failure: Option<E2eFailureKind>) {
         let changed = {
             let mut acc = lock(&self.inner.account);
             let changed = acc.state != state;
             acc.state = state.clone();
+            acc.failure = failure;
             changed
         };
         if changed {

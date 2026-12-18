@@ -116,17 +116,17 @@ class RoomReplyTest {
         c.type("answer")
         val answer = CompletableDeferred<Unit>()
         room.sendAnswer = { runBlocking { answer.await() }; "id" }
-        s.send(c, SendAvailability.ALLOWED)
+        s.send(c, SendAvailability.Allowed)
         // Taken out with the text at once: a quote chosen now belongs to the next message.
         assertTrue(c.state.value.quotes.isEmpty())
-        s.send(c, SendAvailability.ALLOWED)
+        s.send(c, SendAvailability.Allowed)
         answer.complete(Unit)
         c.state.await("sent") { !it.sending }
         assertEquals(listOf("send:answer|quoting:q1,q2"), room.calls.filter { it.startsWith("send") })
         assertTrue(c.state.value.quotes.isEmpty())
         // Without a quote: nothing quoted.
         c.type("plain")
-        s.send(c, SendAvailability.ALLOWED)
+        s.send(c, SendAvailability.Allowed)
         c.state.await("sent") { !it.sending && it.text.isEmpty() }
         waitUntil("sent") { "send:plain" in room.calls }
     }
@@ -140,7 +140,7 @@ class RoomReplyTest {
         c.type("/leave now")
         val refuse = CompletableDeferred<Unit>()
         room.sendAnswer = { runBlocking { refuse.await() }; throw FfiException.Refused(Refusal.COMMAND_NOT_SENT) }
-        s.send(c, SendAvailability.ALLOWED)
+        s.send(c, SendAvailability.Allowed)
         c.addQuote(quote("q3"))
         c.addQuote(quote("q1"))
         refuse.complete(Unit)
@@ -152,7 +152,7 @@ class RoomReplyTest {
         // A quote of a message the room no longer shows: its own sentence, the quotes stay.
         c.type("again")
         room.sendAnswer = { throw FfiException.InvalidArgument("quoted") }
-        s.send(c, SendAvailability.ALLOWED)
+        s.send(c, SendAvailability.Allowed)
         val gone = c.state.await("refused") { !it.sending && it.error != null }
         assertEquals(text("mobile.composer.quote_unavailable"), gone.error)
         assertEquals(listOf("q1", "q3"), gone.quotes.map { it.id })
@@ -161,7 +161,7 @@ class RoomReplyTest {
         c.removeQuote("q3")
         room.sendAnswer = { "id" }
         c.type("fine")
-        s.send(c, SendAvailability.ALLOWED)
+        s.send(c, SendAvailability.Allowed)
         waitUntil("sent") { "send:fine" in room.calls }
     }
 
@@ -169,11 +169,11 @@ class RoomReplyTest {
     fun aRoomThatTakesNoMessagesSaysWhyWithItsHeader() = runBlocking<Unit> {
         val c = Composer()
         val s = opened(c)
-        room.publish(timeline(message("a", 1), send = SendAvailability.READ_ONLY))
-        s.timeline.await("header") { it?.header?.send == SendAvailability.READ_ONLY }
+        room.publish(timeline(message("a", 1), send = SendAvailability.ReadOnly))
+        s.timeline.await("header") { it?.header?.send == SendAvailability.ReadOnly }
         c.type("hi")
         room.sendAnswer = { throw FfiException.Refused(Refusal.ROOM_NOT_WRITABLE) }
-        s.send(c, SendAvailability.ALLOWED)
+        s.send(c, SendAvailability.Allowed)
         val refused = c.state.await("refused") { !it.sending && it.error != null }
         assertEquals(text("room_composer.block.read_only"), refused.error)
     }
@@ -185,8 +185,8 @@ class RoomReplyTest {
         sentences.forEach(::assertResolvable)
         assertEquals(text("admin.not_allowed"), ErrorText.refusal(Refusal.NOT_ALLOWED, null))
         assertEquals(text("mobile.refusal.message_locked"), ErrorText.refusal(Refusal.MESSAGE_LOCKED, null))
-        assertEquals(text("mobile.refusal.room_not_writable"), ErrorText.refusal(Refusal.ROOM_NOT_WRITABLE, SendAvailability.ALLOWED))
-        assertEquals(text("room_composer.block.muted"), ErrorText.refusal(Refusal.ROOM_NOT_WRITABLE, SendAvailability.MUTED))
+        assertEquals(text("mobile.refusal.room_not_writable"), ErrorText.refusal(Refusal.ROOM_NOT_WRITABLE, SendAvailability.Allowed))
+        assertEquals(text("room_composer.block.muted"), ErrorText.refusal(Refusal.ROOM_NOT_WRITABLE, SendAvailability.Muted))
         assertEquals(text("mobile.refusal.command_not_sent"), ErrorText.refusal(Refusal.COMMAND_NOT_SENT, null))
         assertEquals(text("mobile.refusal.other"), ErrorText.refusal(Refusal.OTHER, null))
         // Thrown and in records alike; a failed row, a failed page and a failed "mark read".
@@ -236,7 +236,7 @@ class RoomReplyTest {
         room.older = { room.publish(timeline(message("old", 1), message("new", 2))) }
         c.addQuote(quote("old"))
         c.type("answer")
-        s.send(c, SendAvailability.ALLOWED)
+        s.send(c, SendAvailability.Allowed)
         c.state.await("sent") { !it.sending && it.text.isEmpty() && it.error == null }
         waitUntil("sent") { room.calls.any { it.startsWith("send") } }
         val calls = room.calls.filter { it == "older" || it.startsWith("send") }
@@ -245,7 +245,7 @@ class RoomReplyTest {
         room.calls.clear()
         c.addQuote(quote("new"))
         c.type("again")
-        s.send(c, SendAvailability.ALLOWED)
+        s.send(c, SendAvailability.Allowed)
         waitUntil("sent again") { "send:again|quoting:new" in room.calls }
         assertFalse("older" in room.calls)
     }
@@ -260,7 +260,7 @@ class RoomReplyTest {
         room.sendAnswer = { throw FfiException.InvalidArgument("quoted") }
         c.addQuote(quote("old"))
         c.type("answer")
-        s.send(c, SendAvailability.ALLOWED)
+        s.send(c, SendAvailability.Allowed)
         val notLoaded = c.state.await("refused") { !it.sending && it.error != null }
         assertEquals(text("mobile.composer.quote_not_loaded"), notLoaded.error)
         assertEquals(listOf("old"), notLoaded.quotes.map { it.id })
@@ -270,7 +270,7 @@ class RoomReplyTest {
         room.publish(timeline(message("new", 2), epoch = 2u))
         s.timeline.await("whole room") { it?.hasMoreBefore == false }
         c.type("answer 2")
-        s.send(c, SendAvailability.ALLOWED)
+        s.send(c, SendAvailability.Allowed)
         val gone = c.state.await("refused") { !it.sending && it.error != null && it.text.endsWith("2") }
         assertEquals(text("mobile.composer.quote_unavailable"), gone.error)
     }

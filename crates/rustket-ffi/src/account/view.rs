@@ -110,7 +110,20 @@ pub(super) fn publish(actor: &mut Actor) {
     let ui = ui_prefs(actor, prefs_rev);
     let sections = if key.signed_in {
         let opts = dto::options(&ui, &actor.ws, key.kept_unread.clone());
-        let computed = room_list::compute(&actor.ws, &opts, &key.filter);
+        let mut computed = room_list::compute(&actor.ws, &opts, &key.filter);
+        // The core's preview believes any marker of this process: an
+        // encrypted last message this account has not decrypted stays the
+        // placeholder. One lookup per row with an encrypted last message.
+        for item in computed.iter_mut().flat_map(|s| s.items.iter_mut()) {
+            let last = actor
+                .ws
+                .room(&item.rid)
+                .and_then(|e| e.room.as_ref())
+                .and_then(|r| r.last_message.as_deref());
+            if let (Some(p), Some(m)) = (item.preview.as_mut(), last) {
+                crate::dto::encryption::guard_preview(&actor.e2e.shown, m, p);
+            }
+        }
         dto::sections(&computed, &actor.url, ui.indicator_scheme)
     } else {
         Vec::new()
