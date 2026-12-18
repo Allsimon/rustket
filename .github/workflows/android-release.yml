@@ -151,12 +151,34 @@ jobs:
         run: |
           ./gradlew --no-daemon -Prustket.skipRustBuild=true -Prustket.requireHostLib=true \
             testDebugUnitTest lintDebug
-      # No signing variables in this job: the outputs are unsigned.
+      # No signing variables in this job: the outputs are unsigned. The Firebase project of push
+      # notifications comes from repository variables of the build's own parameter names (not
+      # secrets: the values are inside every APK; docs/mobile.md, Push notifications). With any
+      # of the four unset the app is built without push, as before. The log says which, never a
+      # value.
       - name: Build the release APK and bundle
         working-directory: mobile/android
         env:
           BUILD: ${{ steps.version.outputs.build }}
+          RUSTKET_FCM_APP_ID: ${{ vars.RUSTKET_FCM_APP_ID }}
+          RUSTKET_FCM_API_KEY: ${{ vars.RUSTKET_FCM_API_KEY }}
+          RUSTKET_FCM_PROJECT_ID: ${{ vars.RUSTKET_FCM_PROJECT_ID }}
+          RUSTKET_FCM_SENDER_ID: ${{ vars.RUSTKET_FCM_SENDER_ID }}
         run: |
+          set -euo pipefail
+          set_count=0
+          for name in RUSTKET_FCM_APP_ID RUSTKET_FCM_API_KEY RUSTKET_FCM_PROJECT_ID RUSTKET_FCM_SENDER_ID; do
+            value="${!name}"
+            if [ -n "${value//[[:space:]]/}" ]; then set_count=$((set_count + 1)); fi
+          done
+          if [ "$set_count" -eq 4 ]; then
+            echo "push: configured"
+          else
+            echo "push: not configured"
+            if [ "$set_count" -gt 0 ]; then
+              echo "::warning::$set_count of the 4 RUSTKET_FCM_* repository variables are set: the build has no push"
+            fi
+          fi
           ./gradlew --no-daemon -Prustket.skipRustBuild=true -Prustket.requireHostLib=true \
             -Prustket.buildNumber="$BUILD" assembleRelease bundleRelease
       - name: Check the APK and the bundle
