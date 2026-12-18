@@ -43,7 +43,8 @@ class EncryptionRulesTest {
         }
         val enter = EncryptionRules.banner(Encryption.PassphraseNeeded(false), hidden = false, retryInFlight = false)!!
         assertEquals(EncryptionBannerKind.ENTER, enter.kind)
-        assertEquals(text("e2e.banner_enter_password"), enter.text)
+        // Nothing promises sending while this version cannot send encrypted.
+        assertEquals(text("mobile.e2e.enter_password_to_read"), enter.text)
         assertEquals(text("e2e.banner_enter_password_action"), enter.action)
         assertTrue(enter.later)
         assertEquals(EncryptionOpen.UNLOCK, EncryptionRules.opens(Encryption.PassphraseNeeded(true)))
@@ -118,6 +119,21 @@ class EncryptionRulesTest {
             }
         }
         assertFalse(EncryptionRules.placeholderOpens(plain("x"), Encryption.PassphraseNeeded(false)))
+        for (r in EncryptedReason.entries) assertEquals("$r", r == EncryptedReason.LOCKED, EncryptionRules.placeholderUnlocks(MessageBody.Encrypted(r)))
+        assertFalse(EncryptionRules.placeholderUnlocks(plain("x")))
+    }
+
+    @Test
+    fun underTheRoomsBodyLockedAndWaitingRowsAreShort() {
+        for (r in EncryptedReason.entries) {
+            val short = r == EncryptedReason.LOCKED || r == EncryptedReason.WAITING
+            val explained = EncryptionRules.placeholder(r, explained = true)
+            assertEquals("$r", if (short) text("e2e.encrypted_message") else EncryptionRules.placeholder(r), explained)
+            assertEquals(explained, RowTexts.placeholder(MessageBody.Encrypted(r), explained = true))
+            // Where no body explains it, the reason's full sentence.
+            assertEquals(EncryptionRules.placeholder(r), RowTexts.placeholder(MessageBody.Encrypted(r)))
+        }
+        assertEquals(text("e2e.msg_locked"), EncryptionRules.placeholder(EncryptedReason.LOCKED))
     }
 
     @Test
@@ -141,7 +157,7 @@ class EncryptionRulesTest {
         val expected = mapOf(
             EncryptionBlock.SETTINGS_UNKNOWN to "e2e.composer_settings_unknown",
             EncryptionBlock.ROOM_UNKNOWN to "e2e.composer_room_unknown",
-            EncryptionBlock.LOCKED to "e2e.composer_locked",
+            EncryptionBlock.LOCKED to "mobile.e2e.enter_password_to_read",
             EncryptionBlock.WAITING_KEYS to "e2e.composer_waiting",
             EncryptionBlock.UNAVAILABLE to "e2e.composer_unavailable",
             EncryptionBlock.NOT_BUILT to "mobile.composer.encrypted_not_built",
@@ -158,7 +174,7 @@ class EncryptionRulesTest {
             }
         }
         // A refused send says the header's block, or that this version cannot send encrypted.
-        assertEquals(text("e2e.composer_locked"), SendText.encryptionRequired(SendAvailability.EncryptionRequired(EncryptionBlock.LOCKED)))
+        assertEquals(text("mobile.e2e.enter_password_to_read"), SendText.encryptionRequired(SendAvailability.EncryptionRequired(EncryptionBlock.LOCKED)))
         assertEquals(text("mobile.composer.encrypted_not_built"), SendText.encryptionRequired(SendAvailability.Allowed))
         assertEquals(text("mobile.composer.encrypted_not_built"), SendText.encryptionRequired(null))
     }
@@ -168,7 +184,7 @@ class EncryptionRulesTest {
         assertNull(EncryptionRules.body(RoomEncryption(true, RoomKeyState.READY, null), "Room"))
         val enter = EncryptionRules.body(RoomEncryption(true, RoomKeyState.LOCKED, EncryptedBody.ENTER_PASSPHRASE), "Room")!!
         assertEquals(text("e2e.body_encrypted_title", "room" to "Room"), enter.title)
-        assertEquals(text("e2e.body_enter_password"), enter.text)
+        assertEquals(text("mobile.e2e.enter_password_to_read"), enter.text)
         assertEquals(EncryptionOpen.UNLOCK, enter.opens)
         val save = EncryptionRules.body(RoomEncryption(true, RoomKeyState.READY, EncryptedBody.SAVE_PASSPHRASE), "Room")!!
         assertEquals(text("e2e.body_save_password"), save.text)
@@ -214,12 +230,51 @@ class EncryptionRulesTest {
     }
 
     @Test
+    fun aDecryptedRowsCopyIsSensitive() {
+        val clear = message("a", 1)
+        assertEquals(emptyMap<String, Boolean>(), EncryptionRules.copyExtras(clear))
+        for (m in EncryptedMark.entries) {
+            assertEquals("$m", EncryptionRules.clipExtras(), EncryptionRules.copyExtras(clear.copy(encrypted = m)))
+        }
+    }
+
+    @Test
+    fun theSheetsAndTheScreensSmallTexts() {
+        assertNull(EncryptionRules.lostHint(UnlockState(open = true)))
+        assertEquals(text("mobile.e2e.lost_password_hint"), EncryptionRules.lostHint(UnlockState(open = true, wrong = true)))
+        assertEquals(text("mobile.e2e.saved_confirm_body"), EncryptionRules.savedConfirmBody())
+        assertEquals(text("mobile.profile.show_password"), EncryptionRules.toggleLabel(false))
+        assertEquals(text("mobile.profile.hide_password"), EncryptionRules.toggleLabel(true))
+        // Not one of Android's autofill hints for credentials.
+        assertFalse(EncryptionRules.AUTOFILL_HINT.contains("assword", ignoreCase = true))
+        assertFalse(EncryptionRules.AUTOFILL_HINT.contains("username", ignoreCase = true))
+        listOf(
+            EncryptionRules.lostHint(UnlockState(wrong = true))!!,
+            EncryptionRules.savedConfirmBody(),
+            EncryptionRules.toggleLabel(true),
+            text("mobile.e2e.enter_password_to_read"),
+        ).forEach(::assertResolvable)
+    }
+
+    @Test
     fun theWarningsTexts() {
-        assertEquals(text("e2e.sign_out_warning_body"), EncryptionRules.leaveBody(Leave.LOGOUT))
-        assertEquals(text("e2e.remove_warning_body"), EncryptionRules.leaveBody(Leave.REMOVE))
+        // The account's own generated passphrase can be shown: the desktop's texts and hint.
+        assertEquals(text("e2e.sign_out_warning_body"), EncryptionRules.leaveBody(Leave.LOGOUT, showable = true))
+        assertEquals(text("e2e.remove_warning_body"), EncryptionRules.leaveBody(Leave.REMOVE, showable = true))
+        assertEquals(text("e2e.sign_out_warning_hint"), EncryptionRules.leaveHint(true))
+        // It cannot: no claim the ask does not know, no hint that cannot be followed.
+        assertEquals(text("mobile.e2e.sign_out_unsure"), EncryptionRules.leaveBody(Leave.LOGOUT, showable = false))
+        assertEquals(text("mobile.e2e.remove_unsure"), EncryptionRules.leaveBody(Leave.REMOVE, showable = false))
+        assertNull(EncryptionRules.leaveHint(false))
+        // A signed-out account's removal says where it is and how to see it.
+        assertEquals(text("mobile.e2e.remove_signed_out_body"), EncryptionRules.leaveBody(Leave.REMOVE, showable = false, signedOut = true))
+        assertEquals(text("mobile.e2e.sign_out_unsure"), EncryptionRules.leaveBody(Leave.LOGOUT, showable = false, signedOut = true))
         assertEquals(text("e2e.sign_out_anyway"), EncryptionRules.leaveConfirm(Leave.LOGOUT))
         assertEquals(text("e2e.remove_anyway"), EncryptionRules.leaveConfirm(Leave.REMOVE))
-        for (l in Leave.entries) listOf(EncryptionRules.leaveBody(l), EncryptionRules.leaveConfirm(l)).forEach(::assertResolvable)
+        for (l in Leave.entries) {
+            for (show in listOf(true, false)) for (out in listOf(true, false)) assertResolvable(EncryptionRules.leaveBody(l, show, out))
+            assertResolvable(EncryptionRules.leaveConfirm(l))
+        }
         listOf("e2e.sign_out_warning_title", "e2e.sign_out_warning_hint", "e2e.cancel", "e2e.later", "e2e.insecure_server", "e2e.account_title")
             .forEach { assertResolvable(text(it)) }
     }
@@ -261,7 +316,23 @@ class EncryptionRulesTest {
         assertEquals(2, Regex("""securePolicy = SecureFlagPolicy\.SecureOn""").findAll(code).count())
         // One clipboard write, behind the model's copyText (the person's tap), with the sensitive extras.
         assertEquals(1, Regex("""setClipEntry""").findAll(code).count())
-        val copy = code.substring(code.indexOf("model.copyText()"), code.indexOf("setClipEntry"))
-        assertTrue(copy.contains("EncryptionRules.clipExtras()"))
+        assertTrue(code.contains("val text = model.copyText() ?: return@OutlinedButton"))
+        assertTrue(code.contains("clipboard.setClipEntry(ClipEntry(clipOf(null, text, EncryptionRules.clipExtras())))"))
+        assertTrue(code.contains("for ((k, v) in extras) putBoolean(k, v)"))
+        // The block cannot be selected: a selection's own "Copy" would write an unmarked clip.
+        assertFalse(code.contains("SelectionContainer"))
+        // The field starts hidden, and offers nothing to autofill.
+        assertTrue(code.contains("var shown by remember { mutableStateOf(false) }"))
+        assertTrue(code.contains("textObfuscationMode = if (shown) TextObfuscationMode.Visible else TextObfuscationMode.RevealLastTyped"))
+        assertTrue(code.contains("val hint = ContentType(EncryptionRules.AUTOFILL_HINT)"))
+        assertTrue(code.contains("modifier = Modifier.fillMaxWidth().semantics { contentType = hint },"))
+        // The rows: the placeholder's tap and the copy go through the rules.
+        val ui = java.io.File(file.path.substringBefore("Encryption.kt"))
+        val row = SourceGuard.stripComments(ui.resolve("MessageRow.kt").readText())
+        assertTrue(row.contains("val unlock = onUnlock?.takeIf { EncryptionRules.placeholderUnlocks(body) }"))
+        val room = SourceGuard.stripComments(ui.resolve("RoomScreen.kt").readText())
+        assertTrue(room.contains("val onUnlock: (() -> Unit)? = if (EncryptionRules.canOpen(EncryptionOpen.UNLOCK, encryption)) {"))
+        val actions = SourceGuard.stripComments(ui.resolve("MessageActions.kt").readText())
+        assertTrue(actions.contains("clipboard.setClipEntry(ClipEntry(clipOf(\"message\", copied, EncryptionRules.copyExtras(open.row))))"))
     }
 }

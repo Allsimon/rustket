@@ -148,6 +148,39 @@ class EncryptionCoreTest {
         assertTrue(core.accounts.value.size == 2)
     }
 
+    @Test
+    fun aLatePassOfTheNavigationDoesNotCloseWhatWasOpenedSince() = runBlocking<Unit> {
+        val core = started()
+        val entry = add(core)
+        val other = add(core)
+        core.select(entry.serverId)
+        entry.encryption.stateChanged(Encryption.PassphraseToSave)
+        core.openEncryption(entry.serverId, EncryptionOpen.SAVE)
+        entry.encryption.save.await("shown") { it.passphrase != null }
+        // The collector's pass for the other account on screen is held before its decision on this one.
+        val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val gate = java.util.concurrent.CountDownLatch(1)
+        val once = java.util.concurrent.atomic.AtomicBoolean()
+        entry.encryption.deciding = {
+            if (once.compareAndSet(false, true)) {
+                entered.complete(Unit)
+                gate.await(10, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        }
+        val before = entry.encryption.decided
+        try {
+            core.select(other.serverId)
+            kotlinx.coroutines.withTimeout(10_000) { entered.await() }
+            // Meanwhile this account is back on screen, its screen still open.
+            core.select(entry.serverId)
+        } finally {
+            gate.countDown()
+        }
+        waitUntil("the held decision taken") { entry.encryption.decided > before }
+        assertTrue("a late pass closed the screen", entry.encryption.save.value.open)
+        entry.encryption.deciding = null
+    }
+
     private companion object {
         const val MARK = "GENERATED-PASSPHRASE-MARK"
     }

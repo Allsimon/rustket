@@ -48,6 +48,9 @@ class EncryptionModelTest {
     @Volatile private var readGate: CompletableDeferred<Unit>? = null
     @Volatile private var readError: Exception? = null
     @Volatile private var passphrase = GENERATED
+
+    // Per read (1, 2, …): a gate and the value it answers with; unset reads answer at once.
+    private val readGates = java.util.concurrent.ConcurrentHashMap<Int, CompletableDeferred<String>>()
     @Volatile private var saveGate: CompletableDeferred<Unit>? = null
     @Volatile private var saveError: Exception? = null
     @Volatile private var retryGate: CompletableDeferred<Unit>? = null
@@ -70,10 +73,11 @@ class EncryptionModelTest {
         }
 
         override suspend fun passphrase(): String {
-            reads.incrementAndGet()
+            val n = reads.incrementAndGet()
             try {
                 // Held through a cancellation, as a facade call that has already run: its late answer is seen.
                 withContext(NonCancellable) { readGate?.await() }
+                readGates[n]?.let { return withContext(NonCancellable) { it.await() } }
                 readError?.let { throw it }
                 return passphrase
             } finally {
@@ -103,8 +107,8 @@ class EncryptionModelTest {
         override suspend fun pending(): Boolean = false
     }
 
-    private fun model(state: Encryption): EncryptionModel =
-        EncryptionModel(calls, scope, appScope) { logs += it }.also { it.stateChanged(state) }
+    private fun model(state: Encryption, holdMs: Long = EncryptionRules.SAVE_HOLD_MS): EncryptionModel =
+        EncryptionModel(calls, scope, appScope, { logs += it }, holdMs).also { it.stateChanged(state) }
 
     private fun noSecretLogged() {
         for (line in logs) {
@@ -123,7 +127,13 @@ class EncryptionModelTest {
         // A wrong passphrase is the same state: still hidden.
         m.stateChanged(Encryption.PassphraseNeeded(true))
         assertTrue(m.bannerHidden.value)
+        // Not known yet (a suspension, a restart): no change of state.
         m.stateChanged(Encryption.Loading)
+        assertTrue(m.bannerHidden.value)
+        m.stateChanged(Encryption.PassphraseNeeded(false))
+        assertTrue(m.bannerHidden.value)
+        // Settled elsewhere: forgotten.
+        m.stateChanged(Encryption.Ready)
         assertFalse(m.bannerHidden.value)
         m.stateChanged(Encryption.PassphraseNeeded(false))
         assertFalse(m.bannerHidden.value)
@@ -131,6 +141,25 @@ class EncryptionModelTest {
         m.stateChanged(Encryption.PassphraseToSave)
         m.later()
         assertFalse(m.bannerHidden.value)
+    }
+
+    @Test
+    fun aTripToTheBackgroundDoesNotBringTheBannerBack() {
+        val m = model(Encryption.PassphraseNeeded(false))
+        m.later()
+        // As the app does it: the screens' move, then the facade's suspension and resume.
+        m.background()
+        m.stateChanged(Encryption.Loading)
+        m.foreground()
+        m.stateChanged(Encryption.PassphraseNeeded(false))
+        assertTrue(m.bannerHidden.value)
+        // "Later" while not known yet, after the passphrase was asked: holds too.
+        m.stateChanged(Encryption.Ready)
+        m.stateChanged(Encryption.PassphraseNeeded(false))
+        m.stateChanged(Encryption.Loading)
+        m.later()
+        m.stateChanged(Encryption.PassphraseNeeded(false))
+        assertTrue(m.bannerHidden.value)
     }
 
     @Test
@@ -274,7 +303,7 @@ class EncryptionModelTest {
         assertTrue(m.unlock.value.typed.isEmpty)
         m.openUnlock()
         gate.complete(Unit)
-        waitUntil("answered") { unlocksAnswered.get() == 1 }
+        waitUntil("answered") { m.answersSeen == 1 }
         // The reopened sheet is not the one the answer was for.
         val s = m.unlock.value
         assertTrue(s.open)
@@ -301,6 +330,34 @@ class EncryptionModelTest {
         assertTrue(m.unlock.value.open)
         assertTrue(m.unlock.value.typed.isEmpty)
         m.foreground()
+        assertTrue(m.unlock.value.typed.isEmpty)
+    }
+
+    @Test
+    fun theSheetStaysThroughLoading() {
+        val m = model(Encryption.PassphraseNeeded(false))
+        m.openUnlock()
+        m.type(TYPED)
+        m.background()
+        m.stateChanged(Encryption.Loading)
+        m.foreground()
+        val s = m.unlock.value
+        assertTrue(s.open)
+        assertTrue(s.waiting)
+        assertTrue(s.typed.isEmpty)
+        // Typing goes on; the action does nothing until the state asks again.
+        assertTrue(m.type(TYPED))
+        m.submit()
+        assertFalse(m.unlock.value.busy)
+        assertTrue(unlocks.isEmpty())
+        m.stateChanged(Encryption.PassphraseNeeded(false))
+        assertFalse(m.unlock.value.waiting)
+        assertEquals(TYPED, m.unlock.value.typed.value)
+        // Settled elsewhere: it closes.
+        m.stateChanged(Encryption.Loading)
+        assertTrue(m.unlock.value.open)
+        m.stateChanged(Encryption.Ready)
+        assertFalse(m.unlock.value.open)
         assertTrue(m.unlock.value.typed.isEmpty)
     }
 
@@ -370,7 +427,7 @@ class EncryptionModelTest {
         waitUntil("the read") { reads.get() == 1 }
         m.background()
         gate.complete(Unit)
-        waitUntil("answered") { readsAnswered.get() == 1 }
+        waitUntil("answered") { m.answersSeen == 1 }
         assertNull(m.save.value.passphrase)
         // Opened in the background: nothing is asked until the return.
         m.closeSave()
@@ -380,6 +437,69 @@ class EncryptionModelTest {
         m.foreground()
         m.save.await("shown") { it.passphrase != null }
         assertEquals(2, reads.get())
+    }
+
+    @Test
+    fun theSaveScreenStaysThroughLoadingAndAsksAgain() = runBlocking<Unit> {
+        val m = model(Encryption.PassphraseToSave)
+        m.openSave()
+        m.save.await("shown") { it.passphrase != null }
+        // Home: dropped; the suspension: not known yet; the return: nothing asked while it is not known.
+        m.background()
+        m.stateChanged(Encryption.Loading)
+        m.foreground()
+        var s = m.save.value
+        assertTrue(s.open)
+        assertTrue(s.waiting)
+        assertNull(s.passphrase)
+        assertFalse(s.loading)
+        assertEquals(1, reads.get())
+        // It waits again: asked and shown.
+        m.stateChanged(Encryption.PassphraseToSave)
+        s = m.save.await("shown again") { it.passphrase != null }
+        assertFalse(s.waiting)
+        assertEquals(2, reads.get())
+        // Not known while shown (a reconnect): the passphrase goes, the screen stays.
+        m.stateChanged(Encryption.Loading)
+        assertTrue(m.save.value.open)
+        assertNull(m.save.value.passphrase)
+        assertNull(m.copyText())
+        // Settled elsewhere: it closes.
+        m.stateChanged(Encryption.Ready)
+        assertFalse(m.save.value.open)
+    }
+
+    @Test
+    fun aReadAnsweringAfterTheStateWentLoadingIsDropped() = runBlocking<Unit> {
+        val m = model(Encryption.PassphraseToSave)
+        val held = CompletableDeferred<String>().also { readGates[1] = it }
+        m.openSave()
+        waitUntil("the read") { reads.get() == 1 }
+        m.stateChanged(Encryption.Loading)
+        held.complete("STALE-PASSPHRASE")
+        waitUntil("answered") { m.answersSeen == 1 }
+        assertNull(m.save.value.passphrase)
+        assertTrue(m.save.value.waiting)
+        m.stateChanged(Encryption.PassphraseToSave)
+        assertEquals(GENERATED, m.save.await("shown") { it.passphrase != null }.passphrase!!.value)
+    }
+
+    @Test
+    fun aReadForAnEarlierVisitIsDropped() = runBlocking<Unit> {
+        val m = model(Encryption.PassphraseToSave)
+        val first = CompletableDeferred<String>().also { readGates[1] = it }
+        val second = CompletableDeferred<String>().also { readGates[2] = it }
+        m.openSave()
+        waitUntil("the first read") { reads.get() == 1 }
+        m.closeSave()
+        m.openSave()
+        waitUntil("the second read") { reads.get() == 2 }
+        first.complete("EARLIER-PASSPHRASE")
+        waitUntil("the first answer") { m.answersSeen == 1 }
+        assertNull(m.save.value.passphrase)
+        assertTrue(m.save.value.loading)
+        second.complete(GENERATED)
+        assertEquals(GENERATED, m.save.await("shown") { it.passphrase != null }.passphrase!!.value)
     }
 
     @Test
@@ -446,6 +566,59 @@ class EncryptionModelTest {
         m.save.await("closed") { !it.open }
         assertEquals(3, saves.get())
         noSecretLogged()
+    }
+
+    @Test
+    fun savedHoldsTheScreenForAWhileOnly() = runBlocking<Unit> {
+        val m = model(Encryption.PassphraseToSave)
+        m.openSave()
+        m.save.await("shown") { it.passphrase != null }
+        m.askSaved()
+        val gate = CompletableDeferred<Unit>().also { saveGate = it }
+        m.confirmSaved()
+        // Held: "Later" and Back do nothing.
+        assertTrue(m.save.value.holding)
+        m.closeSave()
+        assertTrue(m.save.value.open)
+        gate.complete(Unit)
+        m.save.await("closed") { !it.open }
+        // A save that hangs: after the hold the screen can be left; the answer then says nothing.
+        val n = model(Encryption.PassphraseToSave, holdMs = 50)
+        n.openSave()
+        n.save.await("shown") { it.passphrase != null }
+        n.askSaved()
+        val hung = CompletableDeferred<Unit>().also { saveGate = it }
+        saveError = FfiException.Timeout()
+        n.confirmSaved()
+        n.save.await("let go") { it.saving && !it.holding }
+        n.closeSave()
+        assertFalse(n.save.value.open)
+        hung.complete(Unit)
+        waitUntil("answered") { n.answersSeen == 2 }
+        assertFalse(n.save.value.open)
+        assertNull(n.save.value.said)
+    }
+
+    @Test
+    fun aSaveForAnEarlierVisitSaysNothing() = runBlocking<Unit> {
+        val m = model(Encryption.PassphraseToSave, holdMs = 0)
+        m.openSave()
+        m.save.await("shown") { it.passphrase != null }
+        m.askSaved()
+        val gate = CompletableDeferred<Unit>().also { saveGate = it }
+        saveError = FfiException.Internal("x")
+        m.confirmSaved()
+        m.save.await("let go") { !it.holding }
+        m.closeSave()
+        m.openSave()
+        m.save.await("shown again") { it.passphrase != null }
+        val seen = m.answersSeen
+        gate.complete(Unit)
+        waitUntil("answered") { m.answersSeen == seen + 1 }
+        val s = m.save.value
+        assertTrue(s.open)
+        assertNull(s.said)
+        assertFalse(s.saving)
     }
 
     @Test

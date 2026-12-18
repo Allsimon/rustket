@@ -533,6 +533,42 @@ mobile.e2e.show_failed:
   es: "No se pudo mostrar tu contraseña E2E."
   th: "ไม่สามารถแสดงรหัสผ่าน E2E ของคุณได้"
   zh: "无法显示你的 E2EE 密码。"
+mobile.e2e.enter_password_to_read:
+  en: "Enter your E2E password to read encrypted messages."
+  ru: "Введите пароль E2E, чтобы читать зашифрованные сообщения."
+  es: "Introduce tu contraseña E2E para leer mensajes cifrados."
+  th: "ป้อนรหัสผ่าน E2E เพื่ออ่านข้อความที่เข้ารหัส"
+  zh: "输入你的 E2EE 密码以读取加密消息。"
+mobile.e2e.saved_confirm_body:
+  en: "After this the app will not show this password again. Have you saved it?"
+  ru: "После этого приложение больше не покажет этот пароль. Вы его сохранили?"
+  es: "Después de esto, la aplicación no volverá a mostrar esta contraseña. ¿La has guardado?"
+  th: "หลังจากนี้แอปจะไม่แสดงรหัสผ่านนี้อีก คุณบันทึกรหัสผ่านแล้วหรือยัง"
+  zh: "此后应用将不再显示此密码。你已经保存了吗？"
+mobile.e2e.remove_signed_out_body:
+  en: "An encryption password that was never saved is still stored on this device and will be deleted. To see and save it, cancel and sign in again."
+  ru: "На этом устройстве хранится пароль шифрования, который так и не был сохранён, и он будет удалён. Чтобы увидеть и сохранить его, отмените удаление и войдите снова."
+  es: "En este dispositivo sigue guardada una contraseña de cifrado que nunca se guardó en otro lugar, y se borrará. Para verla y guardarla, cancela e inicia sesión de nuevo."
+  th: "อุปกรณ์นี้ยังเก็บรหัสผ่านการเข้ารหัสที่ไม่เคยบันทึกไว้ และรหัสผ่านนั้นจะถูกลบ หากต้องการดูและบันทึก ให้ยกเลิกแล้วลงชื่อเข้าใช้อีกครั้ง"
+  zh: "此设备上仍存有一个从未保存过的加密密码，它将被删除。要查看并保存它，请取消并重新登录。"
+mobile.e2e.lost_password_hint:
+  en: "Lost this password? Reset your encryption keys in the web or desktop app. Older encrypted messages will then be unreadable."
+  ru: "Потеряли пароль? Сбросьте ключи шифрования в веб- или настольном приложении. После этого старые зашифрованные сообщения прочитать не получится."
+  es: "¿Has perdido esta contraseña? Restablece tus claves de cifrado en la aplicación web o de escritorio. Después, los mensajes cifrados anteriores no se podrán leer."
+  th: "ทำรหัสผ่านนี้หาย? รีเซ็ตคีย์การเข้ารหัสในแอปเว็บหรือแอปเดสก์ท็อป หลังจากนั้นจะอ่านข้อความที่เข้ารหัสก่อนหน้านี้ไม่ได้"
+  zh: "丢失了此密码？请在网页版或桌面应用中重置你的加密密钥。之后将无法读取以前的加密消息。"
+mobile.e2e.sign_out_unsure:
+  en: "An end-to-end encryption password on this device may not be saved yet, and it cannot be shown now. Without it, encrypted messages cannot be read after you sign in again."
+  ru: "Пароль сквозного шифрования на этом устройстве, возможно, ещё не сохранён, а показать его сейчас нельзя. Без него после повторного входа зашифрованные сообщения прочитать не получится."
+  es: "Puede que una contraseña de cifrado de extremo a extremo de este dispositivo aún no esté guardada, y ahora no se puede mostrar. Sin ella, los mensajes cifrados no se podrán leer cuando vuelvas a iniciar sesión."
+  th: "รหัสผ่านการเข้ารหัสแบบต้นทางถึงปลายทางในอุปกรณ์นี้อาจยังไม่ได้บันทึก และไม่สามารถแสดงได้ในขณะนี้ หากไม่มีรหัสผ่านนี้ คุณจะอ่านข้อความที่เข้ารหัสไม่ได้หลังจากลงชื่อเข้าใช้อีกครั้ง"
+  zh: "此设备上的端到端加密密码可能尚未保存，且现在无法显示。没有它，重新登录后将无法读取加密消息。"
+mobile.e2e.remove_unsure:
+  en: "An end-to-end encryption password of this server may not be saved yet, and it cannot be shown now. It is deleted from this device when you remove this server, and without it encrypted messages cannot be read after you add the server and sign in again."
+  ru: "Пароль сквозного шифрования для этого сервера, возможно, ещё не сохранён, а показать его сейчас нельзя. При удалении сервера он будет удалён с этого устройства, а без него после повторного добавления сервера и входа зашифрованные сообщения прочитать не получится."
+  es: "Puede que una contraseña de cifrado de extremo a extremo de este servidor aún no esté guardada, y ahora no se puede mostrar. Se borra de este dispositivo al quitar este servidor y, sin ella, los mensajes cifrados no se podrán leer cuando vuelvas a añadir el servidor e iniciar sesión."
+  th: "รหัสผ่านการเข้ารหัสแบบต้นทางถึงปลายทางของเซิร์ฟเวอร์นี้อาจยังไม่ได้บันทึก และไม่สามารถแสดงได้ในขณะนี้ รหัสผ่านจะถูกลบออกจากอุปกรณ์นี้เมื่อคุณนำเซิร์ฟเวอร์นี้ออก และหากไม่มีรหัสผ่านนี้ คุณจะอ่านข้อความที่เข้ารหัสไม่ได้หลังจากเพิ่มเซิร์ฟเวอร์และลงชื่อเข้าใช้อีกครั้ง"
+  zh: "此服务器的端到端加密密码可能尚未保存，且现在无法显示。移除此服务器时它将从此设备上删除，没有它，重新添加服务器并登录后将无法读取加密消息。"
 mobile.refusal.command_not_sent:
   en: "Commands cannot be sent as a message."
   ru: "Команды нельзя отправлять как сообщение."
@@ -1937,6 +1973,12 @@ mobile.profile.rule_not_met:
   es: "No cumplido"
   th: "ยังไม่ผ่าน"
   zh: "未满足"
+mobile.profile.hide_password:
+  en: "Hide password"
+  ru: "Скрыть пароль"
+  es: "Ocultar contraseña"
+  th: "ซ่อนรหัสผ่าน"
+  zh: "隐藏密码"
 mobile.profile.show_password:
   en: "Show password"
   ru: "Показать пароль"

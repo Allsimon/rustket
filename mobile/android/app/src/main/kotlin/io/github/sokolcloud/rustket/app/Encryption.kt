@@ -17,6 +17,7 @@ import io.github.sokolcloud.rustket.ffi.RoomEncryption
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -101,6 +102,16 @@ object EncryptionRules {
     /** How long an ask of `encryption_pending_passphrase` may take: longer counts as a failed ask (as true). */
     const val PENDING_ASK_MS = 5_000L
 
+    /**
+     * The passphrase field's autofill hint, over the secure field's own "password": not one of
+     * Android's `AUTOFILL_HINT_*` names, so that no password manager fills a sign-in password into
+     * it or offers to save the passphrase as one.
+     */
+    const val AUTOFILL_HINT = "off"
+
+    /** How long "I saved my password" holds the save screen (Back and "Later") while its call runs. */
+    const val SAVE_HOLD_MS = 10_000L
+
     /** The clipboard's extra that keeps the system's preview from showing the passphrase (`ClipDescription.EXTRA_IS_SENSITIVE`). */
     const val SENSITIVE_EXTRA = InviteLinkRules.SENSITIVE_EXTRA
 
@@ -115,7 +126,8 @@ object EncryptionRules {
         } else {
             EncryptionBanner(
                 EncryptionBannerKind.ENTER,
-                text("e2e.banner_enter_password"),
+                // Back to the desktop's "e2e.banner_enter_password" when sending into encrypted rooms is built.
+                text("mobile.e2e.enter_password_to_read"),
                 action = text("e2e.banner_enter_password_action"),
                 later = true,
             )
@@ -164,8 +176,17 @@ object EncryptionRules {
         is Encryption.Failed -> text("e2e.account_state_error")
     }
 
-    /** The placeholder of an encrypted message that is not shown as text, by why. */
-    fun placeholder(reason: EncryptedReason): LocalizedText = when (reason) {
+    /**
+     * The placeholder of an encrypted message that is not shown as text, by why. [explained]: the
+     * room's body above the rows already says why (`RoomHeader.encryption.body`): a locked or
+     * waiting row is then the one short "Encrypted message", not a sentence repeated per row.
+     */
+    fun placeholder(reason: EncryptedReason, explained: Boolean = false): LocalizedText = when {
+        explained && (reason == EncryptedReason.LOCKED || reason == EncryptedReason.WAITING) -> text("e2e.encrypted_message")
+        else -> fullPlaceholder(reason)
+    }
+
+    private fun fullPlaceholder(reason: EncryptedReason): LocalizedText = when (reason) {
         EncryptedReason.LOCKED -> text("e2e.msg_locked")
         EncryptedReason.WAITING -> text("e2e.msg_waiting")
         EncryptedReason.NO_KEY -> text("e2e.msg_no_key")
@@ -176,8 +197,10 @@ object EncryptionRules {
     }
 
     /** Whether a tap on [body] opens the passphrase sheet: a locked message while the passphrase is needed. */
-    fun placeholderOpens(body: MessageBody, e: Encryption): Boolean =
-        body is MessageBody.Encrypted && body.reason == EncryptedReason.LOCKED && e is Encryption.PassphraseNeeded
+    fun placeholderOpens(body: MessageBody, e: Encryption): Boolean = placeholderUnlocks(body) && canOpen(EncryptionOpen.UNLOCK, e)
+
+    /** Whether [body] is a placeholder that the passphrase opens (a locked message): the row's half of [placeholderOpens]. */
+    fun placeholderUnlocks(body: MessageBody): Boolean = body is MessageBody.Encrypted && body.reason == EncryptedReason.LOCKED
 
     /** Whether the row carries the lock mark: only what the facade marked decrypted. */
     fun locked(row: MessageRow): Boolean = row.encrypted != null
@@ -193,7 +216,8 @@ object EncryptionRules {
     fun blockText(block: EncryptionBlock): LocalizedText = when (block) {
         EncryptionBlock.SETTINGS_UNKNOWN -> text("e2e.composer_settings_unknown")
         EncryptionBlock.ROOM_UNKNOWN -> text("e2e.composer_room_unknown")
-        EncryptionBlock.LOCKED -> text("e2e.composer_locked")
+        // Back to the desktop's "e2e.composer_locked" when sending into encrypted rooms is built.
+        EncryptionBlock.LOCKED -> text("mobile.e2e.enter_password_to_read")
         EncryptionBlock.WAITING_KEYS -> text("e2e.composer_waiting")
         EncryptionBlock.UNAVAILABLE -> text("e2e.composer_unavailable")
         EncryptionBlock.NOT_BUILT -> text("mobile.composer.encrypted_not_built")
@@ -214,7 +238,8 @@ object EncryptionRules {
         null -> null
         EncryptedBody.ENTER_PASSPHRASE -> EncryptedRoomBody(
             text("e2e.body_encrypted_title", "room" to room),
-            text("e2e.body_enter_password"),
+            // Back to the desktop's "e2e.body_enter_password" when sending into encrypted rooms is built.
+            text("mobile.e2e.enter_password_to_read"),
             text("e2e.banner_enter_password_action"),
             EncryptionOpen.UNLOCK,
         )
@@ -244,6 +269,18 @@ object EncryptionRules {
     /** The clip's description extras of a copied passphrase: marked sensitive on every version. */
     fun clipExtras(): Map<String, Boolean> = mapOf(SENSITIVE_EXTRA to true)
 
+    /** The clip's extras of a row's "Copy text": a decrypted row's text is marked sensitive as the passphrase is. */
+    fun copyExtras(row: MessageRow): Map<String, Boolean> = if (locked(row)) clipExtras() else emptyMap()
+
+    /** The line under the sheet's "wrong password": the passphrase cannot be recovered here, what can be done. */
+    fun lostHint(u: UnlockState): LocalizedText? = if (u.wrong) text("mobile.e2e.lost_password_hint") else null
+
+    /** The confirmation of "I saved my password": a question (the app shows the password again until then). */
+    fun savedConfirmBody(): LocalizedText = text("mobile.e2e.saved_confirm_body")
+
+    /** The show toggle's description by its state. */
+    fun toggleLabel(shown: Boolean): LocalizedText = text(if (shown) "mobile.profile.hide_password" else "mobile.profile.show_password")
+
     /**
      * An unlock's failure: a wrong passphrase empties the field; a session that stopped under the
      * call (or was never there) keeps the value and says so; anything else is "could not be
@@ -271,9 +308,25 @@ object EncryptionRules {
         }
     }
 
-    /** The warning's body and its button for [leave]. */
-    fun leaveBody(leave: Leave): LocalizedText =
-        text(if (leave == Leave.LOGOUT) "e2e.sign_out_warning_body" else "e2e.remove_warning_body")
+    /**
+     * The warning's body for [leave]: the desktop's while the account's own generated passphrase
+     * waits ([showable]: the state is `PassphraseToSave`, so "Show password" can show it);
+     * a signed-out account's removal says where the password is and how to see it ([signedOut]);
+     * otherwise (a failed or slow ask, a passphrase kept for another user, an account not loaded
+     * yet) a sentence that claims no more than the ask knows.
+     */
+    fun leaveBody(leave: Leave, showable: Boolean, signedOut: Boolean = false): LocalizedText = text(
+        when {
+            showable && leave == Leave.LOGOUT -> "e2e.sign_out_warning_body"
+            showable -> "e2e.remove_warning_body"
+            signedOut && leave == Leave.REMOVE -> "mobile.e2e.remove_signed_out_body"
+            leave == Leave.LOGOUT -> "mobile.e2e.sign_out_unsure"
+            else -> "mobile.e2e.remove_unsure"
+        },
+    )
+
+    /** The warning's hint ("copy it … before you continue"): only where the password can be shown. */
+    fun leaveHint(showable: Boolean): LocalizedText? = if (showable) text("e2e.sign_out_warning_hint") else null
 
     fun leaveConfirm(leave: Leave): LocalizedText =
         text(if (leave == Leave.LOGOUT) "e2e.sign_out_anyway" else "e2e.remove_anyway")
@@ -282,7 +335,8 @@ object EncryptionRules {
 /**
  * The passphrase sheet: [open] and its [visit]; what was typed ([typed], only here, in memory);
  * [busy] while the unlock runs; what the last one said ([said], with [detail]); [wrong]: the last
- * answer was a wrong passphrase.
+ * answer was a wrong passphrase; [waiting]: the account's state is `Loading` (not known yet: the
+ * sheet stays, its action off).
  */
 data class UnlockState(
     val open: Boolean = false,
@@ -292,17 +346,20 @@ data class UnlockState(
     val said: LocalizedText? = null,
     val detail: LocalizedText? = null,
     val wrong: Boolean = false,
+    val waiting: Boolean = false,
 ) {
     // Never the typed value.
     override fun toString(): String =
-        "UnlockState(open=$open, visit=$visit, typed=$typed, busy=$busy, said=${said?.key}, detail=${detail?.key}, wrong=$wrong)"
+        "UnlockState(open=$open, visit=$visit, typed=$typed, busy=$busy, said=${said?.key}, detail=${detail?.key}, wrong=$wrong, waiting=$waiting)"
 }
 
 /**
  * The save screen: [open] and its [visit]; the generated [passphrase] while it is shown (only
  * here, in memory; null while it is read, after a failed read and in the background); [loading]
  * the read and its [readFailure] (with [readDetail]); [confirming] the "I saved it" question;
- * [saving] the call; what a failed save said ([said], with [detail]).
+ * [saving] the call, [holding] while it still holds the screen ([EncryptionRules.SAVE_HOLD_MS]);
+ * what a failed save said ([said], with [detail]); [waiting]: the account's state is `Loading`
+ * (not known yet: the screen stays, a progress in place of the passphrase).
  */
 data class SaveState(
     val open: Boolean = false,
@@ -313,20 +370,25 @@ data class SaveState(
     val readDetail: LocalizedText? = null,
     val confirming: Boolean = false,
     val saving: Boolean = false,
+    val holding: Boolean = false,
     val said: LocalizedText? = null,
     val detail: LocalizedText? = null,
+    val waiting: Boolean = false,
 ) {
     // Never the passphrase.
     override fun toString(): String =
         "SaveState(open=$open, visit=$visit, passphrase=$passphrase, loading=$loading, readFailure=${readFailure?.key}, " +
-            "readDetail=${readDetail?.key}, confirming=$confirming, saving=$saving, said=${said?.key}, detail=${detail?.key})"
+            "readDetail=${readDetail?.key}, confirming=$confirming, saving=$saving, holding=$holding, said=${said?.key}, " +
+            "detail=${detail?.key}, waiting=$waiting)"
 }
 
 /**
  * An account's end-to-end encryption screens (docs/mobile.md, "End-to-end encryption"), all
- * following the facade's state ([stateChanged]), never ahead of it: the banner's "Later" (a flag
- * in memory until the process ends or the state leaves `PassphraseNeeded`) and Retry (one at a
- * time); the passphrase sheet (`encryption_unlock`, one call per tap, the value only here); the
+ * following the facade's state ([stateChanged]), never ahead of it. `Loading` (the keys not
+ * known yet: a suspension, a session's restart) is no change of state: the banner's "Later" (a
+ * flag in memory until the process ends or the state settles on anything but `PassphraseNeeded`)
+ * holds through it, and an open sheet or save screen stays (its action off, its passphrase
+ * dropped) and closes by itself only when the state settles elsewhere. Retry: one at a time; the passphrase sheet (`encryption_unlock`, one call per tap, the value only here); the
  * save screen (`encryption_passphrase` asked when it opens and when the app comes back to the
  * front, `encryption_passphrase_saved` after the confirmation). Writes run on [actionScope] (the
  * app's): closing a screen does not stop them, their answer then says nothing. Reads run on
@@ -335,17 +397,23 @@ data class SaveState(
  * A typed or generated passphrase lives only in [unlock] and [save], in memory: never saved,
  * logged or written out; dropped when its screen closes, when the state leaves the one it belongs
  * to and when the app goes to the background (the typed value is emptied, the generated one
- * dropped and asked again on return). A rotation keeps them (the model outlives the activity).
+ * dropped and asked again once the app is in front and the state is `PassphraseToSave` again). A
+ * rotation keeps them (the model outlives the activity).
  */
 class EncryptionModel(
     private val calls: EncryptionCalls,
     private val scope: CoroutineScope,
     private val actionScope: CoroutineScope,
     private val log: (String) -> Unit,
+    private val holdMs: Long = EncryptionRules.SAVE_HOLD_MS,
 ) {
     private val lock = Any()
     private var visits = 0L
+    private var holdJob: Job? = null
     private var state: Encryption = Encryption.Off
+
+    // The last state other than `Loading`.
+    private var settled: Encryption = Encryption.Off
     private var front = true
     private var readJob: Job? = null
     private val hiddenFlow = MutableStateFlow(false)
@@ -365,27 +433,52 @@ class EncryptionModel(
     @Volatile internal var statesSeen = 0
         private set
 
+    /** How many facade answers (unlock, read, save) were handled, dropped ones included (a test's seam). */
+    @Volatile internal var answersSeen = 0
+        private set
+
+    /** A test's seam: runs first in [closeScreensUnless], before the lock (a test stalls the navigation's collector there). */
+    @Volatile internal var deciding: (() -> Unit)? = null
+
     /** The account's state as the facade published it: screens that no longer belong to it close. */
     fun stateChanged(e: Encryption): Unit = synchronized(lock) {
         statesSeen++
-        val before = state
         state = e
-        if (e !is Encryption.PassphraseNeeded) hiddenFlow.value = false
+        val loading = e == Encryption.Loading
+        val before = settled
+        if (!loading) settled = e
+        if (!loading && e !is Encryption.PassphraseNeeded) hiddenFlow.value = false
         val u = unlockFlow.value
         if (u.open) {
-            if (e !is Encryption.PassphraseNeeded) {
-                unlockFlow.value = UnlockState(visit = u.visit)
-            } else if (e.lastWrong && !(before is Encryption.PassphraseNeeded && before.lastWrong) && !u.busy && !u.wrong) {
-                // The state says the last passphrase was wrong (and the sheet has not said so yet).
-                unlockFlow.value = u.copy(typed = Secret.EMPTY, said = text("e2e.wrong_password"), detail = null, wrong = true)
+            when {
+                loading -> if (!u.waiting) unlockFlow.value = u.copy(waiting = true)
+                e !is Encryption.PassphraseNeeded -> unlockFlow.value = UnlockState(visit = u.visit)
+                e.lastWrong && !(before is Encryption.PassphraseNeeded && before.lastWrong) && !u.busy && !u.wrong ->
+                    // The state says the last passphrase was wrong (and the sheet has not said so yet).
+                    unlockFlow.value = u.copy(typed = Secret.EMPTY, said = text("e2e.wrong_password"), detail = null, wrong = true, waiting = false)
+                u.waiting -> unlockFlow.value = u.copy(waiting = false)
             }
         }
-        if (saveFlow.value.open && e != Encryption.PassphraseToSave) closeSaveLocked()
+        val s = saveFlow.value
+        if (s.open) {
+            when {
+                loading -> {
+                    // Not known yet: the passphrase goes (it is asked again once the state says it waits).
+                    readJob?.cancel()
+                    saveFlow.value = s.copy(waiting = true, passphrase = null, loading = false, confirming = false, readFailure = null, readDetail = null)
+                }
+                e != Encryption.PassphraseToSave -> closeSaveLocked()
+                s.waiting -> {
+                    saveFlow.value = s.copy(waiting = false)
+                    if (front) readLocked(s.visit)
+                }
+            }
+        }
     }
 
-    /** The banner's (or the sheet's) "Later": hidden until the state leaves `PassphraseNeeded` or the process ends. */
+    /** The banner's (or the sheet's) "Later": hidden until the state settles on anything but `PassphraseNeeded`, or the process ends. */
     fun later(): Unit = synchronized(lock) {
-        if (state is Encryption.PassphraseNeeded) hiddenFlow.value = true
+        if (state is Encryption.PassphraseNeeded || (state == Encryption.Loading && settled is Encryption.PassphraseNeeded)) hiddenFlow.value = true
         val u = unlockFlow.value
         if (u.open && !u.busy) unlockFlow.value = UnlockState(visit = u.visit)
     }
@@ -469,6 +562,7 @@ class EncryptionModel(
             }
             if (error != null) log("encryption unlock failed: ${error.javaClass.simpleName}")
             synchronized(lock) {
+                answersSeen++
                 val u = unlockFlow.value
                 if (!u.open || u.visit != visit) return@launch
                 if (error == null) {
@@ -498,13 +592,20 @@ class EncryptionModel(
         true
     }
 
-    /** "Later", Back: the screen closes and the passphrase goes; a save under way goes on. */
-    fun closeSave(): Unit = synchronized(lock) { closeSaveLocked() }
+    /**
+     * "Later", Back: the screen closes and the passphrase goes; a save under way goes on (its
+     * answer then says nothing: the state shows how it ended). Refused while a save still holds
+     * the screen ([SaveState.holding]).
+     */
+    fun closeSave(): Unit = synchronized(lock) {
+        if (saveFlow.value.holding) return
+        closeSaveLocked()
+    }
 
     /** "Retry" after the passphrase could not be read. */
     fun retryRead(): Unit = synchronized(lock) {
         val s = saveFlow.value
-        if (!s.open || s.loading || s.passphrase != null || !front) return
+        if (!s.open || s.loading || s.passphrase != null || !front || state != Encryption.PassphraseToSave) return
         readLocked(s.visit)
     }
 
@@ -530,7 +631,15 @@ class EncryptionModel(
             val s = saveFlow.value
             if (!s.open || s.saving || !(s.confirming || s.said != null)) return
             visit = s.visit
-            saveFlow.value = s.copy(confirming = false, saving = true, said = null, detail = null)
+            saveFlow.value = s.copy(confirming = false, saving = true, holding = true, said = null, detail = null)
+            holdJob?.cancel()
+            holdJob = scope.launch {
+                delay(holdMs)
+                synchronized(lock) {
+                    val now = saveFlow.value
+                    if (now.open && now.visit == visit && now.holding) saveFlow.value = now.copy(holding = false)
+                }
+            }
         }
         actionScope.launch {
             val error = try {
@@ -543,13 +652,15 @@ class EncryptionModel(
             }
             if (error != null) log("encryption passphrase saved failed: ${error.javaClass.simpleName}")
             synchronized(lock) {
+                answersSeen++
                 val s = saveFlow.value
                 if (!s.open || s.visit != visit) return@launch
+                holdJob?.cancel()
                 saveFlow.value = if (error == null) {
                     readJob?.cancel()
                     SaveState(visit = s.visit)
                 } else {
-                    s.copy(saving = false, said = text("e2e.save_failed"), detail = EncryptionRules.detail(error))
+                    s.copy(saving = false, holding = false, said = text("e2e.save_failed"), detail = EncryptionRules.detail(error))
                 }
             }
         }
@@ -569,15 +680,34 @@ class EncryptionModel(
         }
     }
 
-    /** The app is in front again: an open save screen asks for the passphrase again. */
+    /** The app is in front again: an open save screen asks for the passphrase again, once the state says it waits. */
     fun foreground(): Unit = synchronized(lock) {
         front = true
         val s = saveFlow.value
-        if (s.open && s.passphrase == null) readLocked(s.visit)
+        if (s.open && s.passphrase == null && !s.loading && state == Encryption.PassphraseToSave) readLocked(s.visit)
     }
 
-    /** Closes the sheet and the screen (the account is no longer the one shown, or it goes). */
-    fun closeScreens(): Unit = synchronized(lock) {
+    /** Closes the sheet and the screen (the account goes). */
+    fun closeScreens(): Unit = synchronized(lock) { closeScreensLocked() }
+
+    /**
+     * Closes the sheet and the screen unless [shown] (the account is the one on screen), decided
+     * under the model's lock against the navigation as it is then: a late pass of the navigation's
+     * collector cannot close what was opened since.
+     */
+    fun closeScreensUnless(shown: () -> Boolean) {
+        deciding?.invoke()
+        synchronized(lock) {
+            if (!shown()) closeScreensLocked()
+            decided++
+        }
+    }
+
+    /** How many decisions [closeScreensUnless] took (a test's seam). */
+    @Volatile internal var decided = 0
+        private set
+
+    private fun closeScreensLocked() {
         val u = unlockFlow.value
         if (u.open) unlockFlow.value = UnlockState(visit = u.visit)
         closeSaveLocked()
@@ -587,6 +717,7 @@ class EncryptionModel(
         val s = saveFlow.value
         if (!s.open) return
         readJob?.cancel()
+        holdJob?.cancel()
         saveFlow.value = SaveState(visit = s.visit)
     }
 
@@ -604,9 +735,10 @@ class EncryptionModel(
             }
             answer.exceptionOrNull()?.let { log("encryption passphrase read failed: ${it.javaClass.simpleName}") }
             synchronized(lock) {
+                answersSeen++
                 val s = saveFlow.value
-                // Closed, opened anew or in the background since: the answer is dropped.
-                if (!s.open || s.visit != visit || !front) return@launch
+                // Closed, opened anew, in the background or no longer waiting since: the answer is dropped.
+                if (!s.open || s.visit != visit || !front || s.waiting) return@launch
                 saveFlow.value = answer.fold(
                     onSuccess = { s.copy(passphrase = Secret.of(it), loading = false) },
                     onFailure = { s.copy(loading = false, readFailure = text("mobile.e2e.show_failed"), readDetail = EncryptionRules.detail(it)) },
@@ -634,7 +766,8 @@ data class LeaveAsk(val serverId: String, val leave: Leave, val step: LeaveStep,
  * Before a sign-out or a server's removal: asks `encryption_pending_passphrase` and warns when a
  * generated passphrase still waits to be saved (a failed or slow ask counts as one). Without one
  * the sign-out goes on at once and the removal shows its own confirmation, as before. One ask at
- * a time; an answer for an ask that was cancelled or replaced is dropped.
+ * a time; an answer for an ask that was cancelled or replaced is dropped, and so is one for an
+ * account that is no longer the one on screen ([shown]).
  */
 class LeaveGuard(
     private val scope: CoroutineScope,
@@ -642,12 +775,17 @@ class LeaveGuard(
     private val logout: (String) -> Unit,
     private val log: (String) -> Unit,
     private val askMs: Long = EncryptionRules.PENDING_ASK_MS,
+    private val shown: (String) -> Boolean = { true },
 ) {
     private val lock = Any()
     private var ids = 0L
     private val flow = MutableStateFlow<LeaveAsk?>(null)
 
     val state: StateFlow<LeaveAsk?> = flow.asStateFlow()
+
+    /** How many answers of the facade were handled, dropped ones included (a test's seam). */
+    @Volatile internal var answersSeen = 0
+        private set
 
     fun ask(serverId: String, leave: Leave) {
         val id: Long
@@ -666,8 +804,14 @@ class LeaveGuard(
                 true
             }
             val signOut = synchronized(lock) {
+                answersSeen++
                 val s = flow.value
                 if (s == null || s.id != id) return@launch
+                if (!shown(serverId)) {
+                    // Another account is on screen now: its warning would name the wrong one.
+                    flow.value = null
+                    return@launch
+                }
                 when {
                     waits -> {
                         flow.value = s.copy(step = LeaveStep.WARNING)
@@ -708,4 +852,10 @@ class LeaveGuard(
 
     /** Cancel (or the warning's "Show password"): nothing happens; an answer still coming is dropped. */
     fun cancel(): Unit = synchronized(lock) { flow.value = null }
+
+    /** Cancels the ask, warning or confirmation unless its account is still [shown] (the navigation changed). */
+    fun cancelUnless(shown: (String) -> Boolean): Unit = synchronized(lock) {
+        val s = flow.value ?: return
+        if (!shown(s.serverId)) flow.value = null
+    }
 }

@@ -248,7 +248,7 @@ private fun Room(
     val snapshot = view.snapshot
     val encryption = timed.snapshot.encryption
     // A locked message's placeholder opens the passphrase sheet while the account asks for it.
-    val onUnlock: (() -> Unit)? = if (encryption is Encryption.PassphraseNeeded) {
+    val onUnlock: (() -> Unit)? = if (EncryptionRules.canOpen(EncryptionOpen.UNLOCK, encryption)) {
         { core.openEncryption(entry.serverId, EncryptionOpen.UNLOCK) }
     } else {
         null
@@ -283,15 +283,16 @@ private fun Room(
                     )
                 }
                 // An encrypted room the account cannot read yet: the body alone while there are no rows.
-                encryptedBody != null && (snapshot == null || view.messages == 0) ->
+                encryptedBody != null && view.messages == 0 ->
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         EncryptedBodyView(core, entry.serverId, encryptedBody)
                     }
                 // The rows the facade sends stay visible below it.
                 encryptedBody != null -> Column(Modifier.fillMaxSize()) {
-                    EncryptedBodyView(core, entry.serverId, encryptedBody, Modifier.fillMaxWidth())
+                    EncryptedBodyView(core, entry.serverId, encryptedBody, Modifier.fillMaxWidth(), compact = true)
                     Box(Modifier.weight(1f).fillMaxWidth()) {
-                        Messages(core, entry.serverId, session, view, snapshot!!.header.canReact, onUnlock)
+                        // The body says why: locked and waiting rows are one short line each.
+                        Messages(core, entry.serverId, session, view, snapshot.header.canReact, onUnlock, explained = true)
                     }
                 }
                 // The first page still loading (also when a live message came meanwhile), unless
@@ -361,7 +362,15 @@ private fun UnreadBarLine(bar: UnreadBar, onJump: () -> Unit, onMarkRead: () -> 
  * scrolled up it stays, and a button to the bottom says how many messages came below.
  */
 @Composable
-private fun Messages(core: AppCore, serverId: String, session: RoomSession, view: TimelineView, canReact: Boolean, onUnlock: (() -> Unit)?) {
+private fun Messages(
+    core: AppCore,
+    serverId: String,
+    session: RoomSession,
+    view: TimelineView,
+    canReact: Boolean,
+    onUnlock: (() -> Unit)?,
+    explained: Boolean = false,
+) {
     // The place and what the list follows are kept by the session as plain data (a rotation,
     // another screen over the room); the list's state itself lives only in this composition.
     val memory = remember(session, view.epoch) { session.listMemory(view.epoch) }
@@ -492,6 +501,7 @@ private fun Messages(core: AppCore, serverId: String, session: RoomSession, view
                         canReact = canReact,
                         busy = if (busy.isEmpty()) emptySet() else busy.filterTo(HashSet()) { it.id == item.row.id },
                         onUnlock = onUnlock,
+                        encryptedExplained = explained,
                     )
                     is TimelineItem.Day -> DaySeparator(item, formats)
                     is TimelineItem.Divider -> UnreadDivider()

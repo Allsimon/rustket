@@ -347,7 +347,6 @@ e2e.account_state_locked
 e2e.account_state_loading
 e2e.account_state_error
 e2e.account_state_off
-e2e.banner_enter_password
 e2e.banner_enter_password_action
 e2e.banner_save_password
 e2e.banner_save_password_action
@@ -363,7 +362,6 @@ e2e.enable_encryption
 e2e.unlock_failed
 e2e.save_password_title
 e2e.save_password_body
-e2e.save_password_once
 e2e.copy
 e2e.copied
 e2e.i_saved
@@ -378,13 +376,11 @@ e2e.msg_key_error
 e2e.msg_unsupported
 e2e.msg_plaintext_edit
 e2e.body_encrypted_title
-e2e.body_enter_password
 e2e.body_save_password
 e2e.body_waiting_title
 e2e.body_waiting
 e2e.composer_settings_unknown
 e2e.composer_room_unknown
-e2e.composer_locked
 e2e.composer_waiting
 e2e.composer_unavailable
 e2e.err_secret

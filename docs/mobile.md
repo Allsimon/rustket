@@ -3567,7 +3567,10 @@ passphrase (`encryption_passphrase`, `encryption_passphrase_saved`), the
 key mark and the body of an encrypted room, the lock of a decrypted row and
 a placeholder per reason, the composer's line per `EncryptionBlock`, and
 `encryption_pending_passphrase` asked before a sign-out and before a
-server's removal (a failed or slow ask counts as `true`).
+server's removal (a failed or slow ask counts as `true`). `Loading` is no
+change of state for these screens: every suspension and session restart
+passes through it. `SearchHit` and the thread list's rows carry no
+decrypted mark, so the message lists show no lock.
 
 #### Refusals
 

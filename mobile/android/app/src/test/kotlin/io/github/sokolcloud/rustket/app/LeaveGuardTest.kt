@@ -29,17 +29,20 @@ class LeaveGuardTest {
     private val asks = AtomicInteger()
     private val answered = AtomicInteger()
     @Volatile private var gate: CompletableDeferred<Unit>? = null
+    private val gates = java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<Unit>>()
     @Volatile private var answer: () -> Boolean = { false }
+    @Volatile private var onScreen: (String) -> Boolean = { true }
 
     @After
     fun stop() = scope.cancel()
 
     private fun guard(askMs: Long = 10_000) = LeaveGuard(
         scope,
-        pending = { _ ->
+        pending = { id ->
             asks.incrementAndGet()
             try {
                 gate?.await()
+                gates[id]?.await()
                 answer()
             } finally {
                 answered.incrementAndGet()
@@ -48,6 +51,7 @@ class LeaveGuardTest {
         logout = { logouts += it },
         log = {},
         askMs = askMs,
+        shown = { onScreen(it) },
     )
 
     @Test
@@ -126,22 +130,51 @@ class LeaveGuardTest {
 
     @Test
     fun aCancelledAsksAnswerIsDropped() = runBlocking<Unit> {
-        val held = CompletableDeferred<Unit>().also { gate = it }
+        val first = CompletableDeferred<Unit>().also { gates["s1"] = it }
+        val second = CompletableDeferred<Unit>().also { gates["s2"] = it }
         val g = guard()
+        // Nothing waits for s1: its answer, if taken, would sign it out at once.
         g.ask("s1", Leave.LOGOUT)
         waitUntil("asked") { asks.get() == 1 }
         g.cancel()
         assertNull(g.state.value)
-        held.complete(Unit)
-        waitUntil("answered") { answered.get() == 1 }
-        // A new ask after it is its own.
-        gate = null
-        answer = { true }
+        // A new ask meanwhile is its own: the first answer, handled before the second's, changes nothing.
         g.ask("s2", Leave.REMOVE)
+        waitUntil("asked again") { asks.get() == 2 }
+        first.complete(Unit)
+        waitUntil("the first answer handled") { g.answersSeen == 1 }
+        assertEquals(LeaveStep.ASKING, g.state.value?.step)
+        assertEquals("s2", g.state.value?.serverId)
+        assertTrue(logouts.isEmpty())
+        answer = { true }
+        second.complete(Unit)
         val s = g.state.await("warning") { it?.step == LeaveStep.WARNING }!!
         assertEquals("s2", s.serverId)
         assertTrue(logouts.isEmpty())
         g.cancel()
+        assertNull(g.state.value)
+    }
+
+    @Test
+    fun anAnswerForAnAccountNoLongerOnScreenIsDropped() = runBlocking<Unit> {
+        val held = CompletableDeferred<Unit>().also { gates["s1"] = it }
+        val g = guard()
+        g.ask("s1", Leave.LOGOUT)
+        waitUntil("asked") { asks.get() == 1 }
+        // Another account came on screen meanwhile.
+        onScreen = { it != "s1" }
+        held.complete(Unit)
+        waitUntil("answered") { g.answersSeen == 1 }
+        assertNull(g.state.value)
+        assertTrue(logouts.isEmpty())
+        // The navigation's own cancel: an ask, warning or confirmation of an account left goes.
+        onScreen = { true }
+        answer = { true }
+        g.ask("s2", Leave.REMOVE)
+        g.state.await("warning") { it?.step == LeaveStep.WARNING }
+        g.cancelUnless { it == "s2" }
+        assertEquals("s2", g.state.value?.serverId)
+        g.cancelUnless { it == "s3" }
         assertNull(g.state.value)
     }
 }

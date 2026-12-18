@@ -211,6 +211,8 @@ fun MessageLine(
     busy: Set<BusyReaction> = emptySet(),
     /** Opens the passphrase sheet: set while the account asks for it (a locked message's tap). */
     onUnlock: (() -> Unit)? = null,
+    /** The room's encrypted body above the rows says why they are not shown: locked and waiting rows are short. */
+    encryptedExplained: Boolean = false,
 ) {
     val row = item.row
     val model = item.model
@@ -285,13 +287,23 @@ fun MessageLine(
                     if (!item.grouped) Header(row, formats, Modifier.authorTap(core, serverId, session, row, openMenu, menuLabel))
                     // A mention opens its room over this one: Back returns here.
                     // A person's mention opens their card; a room's opens the room over this one (Back returns here).
-                    Body(row, model.body, revealed, { revealed = true }, formats, openLink, onUnlock) { target, label ->
-                        core.tapMention(session.key, target, label)
+                    // A grouped row has no header: its lock sits at the end of its text, never on a line of its own.
+                    val groupedLock = item.grouped && EncryptionRules.locked(row)
+                    Row(verticalAlignment = Alignment.Top) {
+                        Box(Modifier.weight(1f, fill = false)) {
+                            Body(row, model.body, revealed, { revealed = true }, formats, openLink, onUnlock, encryptedExplained) { target, label ->
+                                core.tapMention(session.key, target, label)
+                            }
+                        }
+                        if (groupedLock) {
+                            Spacer(Modifier.width(4.dp))
+                            LockMark(Modifier.padding(top = 4.dp))
+                        }
                     }
                     RowTexts.textCut(row.body)?.let { Note(tr(it)) }
                     // Decrypted, but the server's copy also carried unencrypted content.
                     EncryptionRules.note(row)?.let { PlaintextNote(tr(it)) }
-                    if (item.grouped && (row.edited || pending || EncryptionRules.locked(row))) Marks(row)
+                    if (item.grouped && (row.edited || pending)) Marks(row, lock = false)
                     if (model.attachments.isNotEmpty()) {
                         Attachments(
                             model.attachments,
@@ -401,18 +413,13 @@ private fun Header(row: MessageRow, formats: RoomFormats, modifier: Modifier = M
     }
 }
 
-/** The lock of a decrypted row, "(edited)" and the pending clock. */
+/** The lock of a decrypted row ([lock]: not on a grouped row, whose lock sits with its text), "(edited)" and the pending clock. */
 @Composable
-private fun Marks(row: MessageRow) {
+private fun Marks(row: MessageRow, lock: Boolean = true) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         // Only what the facade marked decrypted carries the lock.
-        if (EncryptionRules.locked(row)) {
-            Icon(
-                AppIcons.Locked,
-                contentDescription = tr(EncryptionRules.lockLabel()),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(12.dp),
-            )
+        if (lock && EncryptionRules.locked(row)) {
+            LockMark()
             Spacer(Modifier.width(4.dp))
         }
         if (row.edited) {
@@ -432,6 +439,17 @@ private fun Marks(row: MessageRow) {
             )
         }
     }
+}
+
+/** The lock of a decrypted row, said as "Encrypted message". */
+@Composable
+private fun LockMark(modifier: Modifier = Modifier) {
+    Icon(
+        AppIcons.Locked,
+        contentDescription = tr(EncryptionRules.lockLabel()),
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = modifier.size(12.dp),
+    )
 }
 
 /** The desktop's note under a decrypted message that also carries unencrypted content. */
@@ -484,12 +502,13 @@ private fun Body(
     formats: RoomFormats,
     open: (String) -> Unit,
     onUnlock: (() -> Unit)?,
+    explained: Boolean,
     onMention: (AppTarget, String) -> Unit,
 ) {
-    RowTexts.placeholder(row.body)?.let {
+    RowTexts.placeholder(row.body, explained)?.let {
         val body = row.body
         // A locked message opens the passphrase sheet while the account asks for it.
-        val unlock = onUnlock?.takeIf { body is MessageBody.Encrypted && body.reason == EncryptedReason.LOCKED }
+        val unlock = onUnlock?.takeIf { EncryptionRules.placeholderUnlocks(body) }
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = if (unlock == null) {
@@ -512,6 +531,8 @@ private fun Body(
                 style = MaterialTheme.typography.bodyMedium,
                 fontStyle = FontStyle.Italic,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = if (explained) 1 else Int.MAX_VALUE,
+                overflow = TextOverflow.Ellipsis,
             )
         }
         return

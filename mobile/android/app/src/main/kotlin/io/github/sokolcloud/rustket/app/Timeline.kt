@@ -219,8 +219,8 @@ object RowTexts {
     fun replies(count: ULong): LocalizedText = text("room_timeline.replies", "count" to count.toLong())
 
     /** The placeholder of a body that is not text; null for text and system messages. */
-    fun placeholder(body: MessageBody): LocalizedText? = when (body) {
-        is MessageBody.Encrypted -> EncryptionRules.placeholder(body.reason)
+    fun placeholder(body: MessageBody, explained: Boolean = false): LocalizedText? = when (body) {
+        is MessageBody.Encrypted -> EncryptionRules.placeholder(body.reason, explained)
         MessageBody.Removed -> text("room_render.sys.rm")
         is MessageBody.Rich, is MessageBody.System -> null
     }

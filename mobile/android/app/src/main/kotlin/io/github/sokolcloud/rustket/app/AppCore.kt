@@ -346,6 +346,7 @@ class AppCore(
         pending = { id -> entry(id)?.encryptionCalls?.pending() ?: false },
         logout = ::logout,
         log = log,
+        shown = { id -> navFlow.value.selected == id },
     )
 
     /** The sign-out's or the removal's ask, warning or confirmation on screen. */
@@ -1771,10 +1772,11 @@ class AppCore(
      * sheets whose screens are gone are closed, each decided against the navigation as it is then.
      */
     private fun closeModels(nav: NavState) {
-        // The encryption sheet and screen show over the account on screen only.
+        // The encryption sheet and screen, and the ask before leaving, belong to the account on screen.
         for (e in accountsFlow.value) {
-            if (nav.selected != e.serverId) e.encryption.closeScreens()
+            if (nav.selected != e.serverId) e.encryption.closeScreensUnless { navFlow.value.selected == e.serverId }
         }
+        if (leaveGuard.state.value.let { it != null && it.serverId != nav.selected }) leaveGuard.cancelUnless { id -> navFlow.value.selected == id }
         // The status sheet belongs to its account screen.
         for (e in accountsFlow.value) {
             if (!StatusSheetRules.onScreen(nav, e.serverId)) e.status.closeUnless { StatusSheetRules.onScreen(navFlow.value, e.serverId) }
