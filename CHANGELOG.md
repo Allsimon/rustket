@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-18
+
+### Added
+
+- Android app (released separately, tags `android-v<version>-<build>`): data
+  saved on the device, so that a start without the server shows the account,
+  the room list and recent messages; the own account's screens (status,
+  profile and avatar, settings, changing the password and the e-mail); and
+  end-to-end encrypted rooms: the passphrase, reading, and writing text
+  (send, retry, edit, quote). Files, the room's encryption switch and key
+  resets are not built there yet.
+
+### Changed
+
+- The decryption of shown messages and the decisions of sending and editing
+  in end-to-end encrypted rooms, the offline cache's rules and the profile,
+  password and status rules moved into the shared core that the mobile apps
+  use. The desktop app is meant to behave as before.
+
+### Fixed
+
+- Changing the e-mail or the password in the profile asks for the second
+  factor the server will check: the authenticator code only where the
+  server's setting for it is on; an e-mailed code only with its setting on, a
+  verified address and, for an OAuth user, the setting that allows it;
+  otherwise the current password. Before, a user with e-mail two-factor and
+  an unverified address was asked for a code the server never mailed, while
+  the password would have worked.
+
 ## [0.5.1] - 2026-12-17
 
 ### Changed
@@ -1048,7 +1077,8 @@ First public release.
 - Auth tokens and end-to-end encryption keys are kept in the desktop keyring,
   with a warned-about private file fallback when no keyring is available.
 
-[Unreleased]: https://github.com/sokolcloud/rustket/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/sokolcloud/rustket/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/sokolcloud/rustket/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/sokolcloud/rustket/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/sokolcloud/rustket/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/sokolcloud/rustket/compare/v0.4.0...v0.4.1
