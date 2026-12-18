@@ -1915,6 +1915,10 @@ fn shown_again_waits_for_a_new_report() {
     obs.wait_timeline("listed", |t| listed(t, "p1"));
     th.set_visible(false);
     th.set_visible(true);
+    // The new viewing's wait starts when the read rule runs after the show:
+    // the clock moves only then (a show and an advance taken in one batch
+    // would start the wait at the advanced time, and nothing would be asked).
+    barrier(&th);
     advance(&s, &th, GRACE + Duration::from_secs(1));
     wait_until("the question", || first_pages(&s, "p1") == 2);
     no_more_marks(&s, &th, 0);
