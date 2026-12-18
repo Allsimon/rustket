@@ -1,0 +1,450 @@
+//! The decision table for `gcm` requests and the 406 rule (test 2).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rustket_push_gateway::Limits;
+use rustket_push_gateway::cache::Known;
+use serde_json::json;
+
+use crate::support::*;
+
+/// Upstream answers per token (default 200); `0` closes the connection.
+struct Upstream {
+    fake: Fake,
+    table: Arc<Mutex<HashMap<String, u16>>>,
+}
+
+impl Upstream {
+    async fn start() -> Upstream {
+        let table: Arc<Mutex<HashMap<String, u16>>> = Arc::new(Mutex::new(HashMap::new()));
+        let t = table.clone();
+        let fake = Fake::start(move |r| {
+            let token = serde_json::from_slice::<serde_json::Value>(&r.body)
+                .ok()
+                .and_then(|v| v["token"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            match t.lock().expect("lock").get(&token).copied().unwrap_or(200) {
+                0 => Action::Close,
+                s => Action::body(s, format!("upstream {s}").into_bytes()),
+            }
+        })
+        .await;
+        Upstream { fake, table }
+    }
+
+    fn set(&self, token: &str, status: u16) {
+        self.table
+            .lock()
+            .expect("lock")
+            .insert(token.into(), status);
+    }
+
+    fn count_for(&self, token: &str) -> usize {
+        self.fake
+            .records()
+            .iter()
+            .filter(|r| r.json()["token"] == token)
+            .count()
+    }
+}
+
+fn gcm(token: &str) -> Vec<u8> {
+    body(token, json!({"title": "t", "text": "x", "uniqueId": "w"}))
+}
+
+async fn setup() -> (Upstream, Google, Gw) {
+    let up = Upstream::start().await;
+    let google = Google::start().await;
+    let gw = start_gateway(Setup {
+        upstream: up.fake.url(),
+        google: Some(google.fake.url()),
+        ..Setup::default()
+    })
+    .await;
+    (up, google, gw)
+}
+
+#[tokio::test]
+async fn row1_relay_only_passes_upstream_answers() {
+    let up = Upstream::start().await;
+    let gw = start_gateway(Setup {
+        upstream: up.fake.url(),
+        ..Setup::default()
+    })
+    .await;
+    for s in [200, 401, 406, 422, 500] {
+        let t = format!("r1-{s}");
+        up.set(&t, s);
+        assert_eq!(gw.post("gcm", Some("Bearer "), &gcm(&t)).await.0, s);
+    }
+}
+
+#[tokio::test]
+async fn row2_cached_not_ours_relays_unchanged() {
+    let (up, google, gw) = setup().await;
+    for s in [200, 401, 406, 422, 500] {
+        let t = format!("r2-{s}");
+        gw.cache_set(&t, Known::NotOurs);
+        up.set(&t, s);
+        let (status, b) = gw.post("gcm", Some("Bearer "), &gcm(&t)).await;
+        assert_eq!((status, b), (s, format!("upstream {s}").into_bytes()));
+        assert_eq!(google.probes_for(&t) + google.sends_for(&t), 0);
+    }
+    let t = "r2-down";
+    gw.cache_set(t, Known::NotOurs);
+    up.set(t, 0);
+    assert_eq!(gw.post("gcm", None, &gcm(t)).await.0, 502);
+}
+
+#[tokio::test]
+async fn row3_cached_ours_answers_by_firebase() {
+    let (up, google, gw) = setup().await;
+    let cases: Vec<(Fcm, u16, Option<Known>)> = vec![
+        (Fcm::Ok, 200, Some(Known::Ours)),
+        (Fcm::Code(404, "UNREGISTERED"), 406, None),
+        (Fcm::Code(403, "SENDER_ID_MISMATCH"), 503, None),
+        (Fcm::Code(400, "INVALID_ARGUMENT"), 422, Some(Known::Ours)),
+        (Fcm::Code(429, "QUOTA_EXCEEDED"), 503, Some(Known::Ours)),
+        (Fcm::Code(503, "UNAVAILABLE"), 503, Some(Known::Ours)),
+        (Fcm::Code(500, "INTERNAL"), 503, Some(Known::Ours)),
+        (
+            Fcm::Code(401, "THIRD_PARTY_AUTH_ERROR"),
+            503,
+            Some(Known::Ours),
+        ),
+        (Fcm::Raw(401, b"{}".to_vec()), 503, Some(Known::Ours)),
+        (Fcm::Raw(403, b"{}".to_vec()), 503, Some(Known::Ours)),
+        (
+            Fcm::Raw(500, b"<html>not json".to_vec()),
+            503,
+            Some(Known::Ours),
+        ),
+        (Fcm::Close, 503, Some(Known::Ours)),
+    ];
+    for (i, (answer, want, after)) in cases.into_iter().enumerate() {
+        let t = format!("r3-{i}");
+        gw.cache_set(&t, Known::Ours);
+        google.set_send(&t, answer);
+        up.set(&t, 406);
+        let (status, _) = gw.post("gcm", Some("Bearer "), &gcm(&t)).await;
+        assert_eq!(status, want, "case {i}");
+        assert_eq!(gw.cache_get(&t), after, "case {i}");
+        assert_eq!(google.probes_for(&t), 0, "case {i}: no probe");
+        assert_eq!(up.count_for(&t), 0, "case {i}: never relayed");
+    }
+}
+
+#[tokio::test]
+async fn row3_timeout_and_no_access_token_are_503() {
+    let up = Upstream::start().await;
+    let google = Google::start().await;
+    let limits = Limits {
+        request_deadline: Duration::from_millis(1000),
+        outbound_margin: Duration::from_millis(200),
+        ..Limits::default()
+    };
+    let gw = start_gateway(Setup {
+        upstream: up.fake.url(),
+        google: Some(google.fake.url()),
+        limits: Some(limits),
+        ..Setup::default()
+    })
+    .await;
+    let t = "r3-slow";
+    gw.cache_set(t, Known::Ours);
+    google.set_send(t, Fcm::Delay(Duration::from_secs(5)));
+    assert_eq!(gw.post("gcm", None, &gcm(t)).await.0, 503);
+    let t = "r3-notoken";
+    gw.cache_set(t, Known::Ours);
+    // the first token was fetched above; make the next fetch fail
+    gw.clock.advance(4000);
+    google.set_token_mode(TokenMode::Fail(500));
+    assert_eq!(gw.post("gcm", None, &gcm(t)).await.0, 503);
+    assert_eq!(gw.cache_get(t), Some(Known::Ours));
+    assert_eq!(up.count_for(t), 0);
+}
+
+#[tokio::test]
+async fn row4_probe_decides() {
+    let (up, google, gw) = setup().await;
+    // ours: cached, then sent
+    let t = "r4-ours";
+    up.set(t, 406);
+    assert_eq!(gw.post("gcm", None, &gcm(t)).await.0, 200);
+    assert_eq!(gw.cache_get(t), Some(Known::Ours));
+    assert_eq!(
+        (google.probes_for(t), google.sends_for(t), up.count_for(t)),
+        (1, 1, 0)
+    );
+    // ours, but the real send says UNREGISTERED: 406 (cached ours when it happened)
+    let t = "r4-ours-dead";
+    google.set_send(t, Fcm::Code(404, "UNREGISTERED"));
+    assert_eq!(gw.post("gcm", None, &gcm(t)).await.0, 406);
+    assert_eq!(gw.cache_get(t), None);
+    // not ours: cached, relayed, upstream's answer unchanged (406 included)
+    for (i, code) in ["UNREGISTERED", "SENDER_ID_MISMATCH", "INVALID_ARGUMENT"]
+        .iter()
+        .enumerate()
+    {
+        for s in [200, 406, 422, 401, 500] {
+            let t = format!("r4-foreign-{i}-{s}");
+            google.set_probe(&t, Fcm::Code(400, code));
+            up.set(&t, s);
+            assert_eq!(
+                gw.post("gcm", Some("Bearer "), &gcm(&t)).await.0,
+                s,
+                "{code} {s}"
+            );
+            assert_eq!(gw.cache_get(&t), Some(Known::NotOurs));
+            assert_eq!(google.sends_for(&t), 0);
+            // the second request does not probe again
+            assert_eq!(gw.post("gcm", Some("Bearer "), &gcm(&t)).await.0, s);
+            assert_eq!(google.probes_for(&t), 1);
+        }
+    }
+    // could not find out: relayed, 406 becomes 503, nothing cached
+    let unsure = [
+        Fcm::Code(503, "UNAVAILABLE"),
+        Fcm::Code(429, "QUOTA_EXCEEDED"),
+        Fcm::Code(500, "INTERNAL"),
+        Fcm::Code(401, "THIRD_PARTY_AUTH_ERROR"),
+        Fcm::Raw(500, b"nope".to_vec()),
+        Fcm::Raw(403, b"{}".to_vec()),
+        Fcm::Close,
+    ];
+    for (i, answer) in unsure.iter().enumerate() {
+        for (s, want) in [
+            (200, 200),
+            (406, 503),
+            (422, 422),
+            (401, 401),
+            (500, 500),
+            (0, 502),
+        ] {
+            let t = format!("r4-unsure-{i}-{s}");
+            google.set_probe(&t, answer.clone());
+            up.set(&t, s);
+            assert_eq!(
+                gw.post("gcm", Some("Bearer "), &gcm(&t)).await.0,
+                want,
+                "{i} {s}"
+            );
+            assert_eq!(gw.cache_get(&t), None);
+            assert_eq!(google.sends_for(&t), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn apn_is_always_relayed() {
+    let (up, google, gw) = setup().await;
+    for s in [200, 406, 500] {
+        let t = format!("apn-{s}");
+        up.set(&t, s);
+        let b = body(&t, json!({"topic": "io.github.sokolcloud.rustket"}));
+        assert_eq!(gw.post("apn", Some("Bearer "), &b).await.0, s);
+    }
+    assert!(google.probes().is_empty() && google.sends().is_empty());
+}
+
+/// Every combination of (classification, upstream answer, probe outcome, send outcome):
+/// 406 comes back exactly where the rule allows it.
+#[tokio::test]
+async fn the_406_rule_over_every_combination() {
+    #[derive(Clone, Copy, Debug)]
+    enum Class {
+        RelayOnly,
+        Apn,
+        CachedNotOurs,
+        CachedOurs,
+        Uncached,
+    }
+    let probes: Vec<(&str, Fcm)> = vec![
+        ("ok", Fcm::Ok),
+        ("unregistered", Fcm::Code(404, "UNREGISTERED")),
+        ("mismatch", Fcm::Code(403, "SENDER_ID_MISMATCH")),
+        ("invalid", Fcm::Code(400, "INVALID_ARGUMENT")),
+        ("unavailable", Fcm::Code(503, "UNAVAILABLE")),
+        ("unreadable", Fcm::Raw(500, b"x".to_vec())),
+    ];
+    let sends: Vec<(&str, Fcm)> = vec![
+        ("ok", Fcm::Ok),
+        ("unregistered", Fcm::Code(404, "UNREGISTERED")),
+        ("mismatch", Fcm::Code(403, "SENDER_ID_MISMATCH")),
+        ("invalid", Fcm::Code(400, "INVALID_ARGUMENT")),
+        ("unavailable", Fcm::Code(503, "UNAVAILABLE")),
+        ("401", Fcm::Raw(401, b"{}".to_vec())),
+    ];
+    let upstreams = [200u16, 401, 406, 422, 500, 0];
+    let (up, google, gw) = setup().await;
+    let relay_only = start_gateway(Setup {
+        upstream: up.fake.url(),
+        ..Setup::default()
+    })
+    .await;
+    let mut checked = 0;
+    let mut seen_406 = 0;
+    for class in [
+        Class::RelayOnly,
+        Class::Apn,
+        Class::CachedNotOurs,
+        Class::CachedOurs,
+        Class::Uncached,
+    ] {
+        for (pn, probe) in &probes {
+            for (sn, send) in &sends {
+                for us in upstreams {
+                    let t = format!("rule-{class:?}-{pn}-{sn}-{us}");
+                    google.set_probe(&t, probe.clone());
+                    google.set_send(&t, send.clone());
+                    up.set(&t, us);
+                    let (target, service) = match class {
+                        Class::RelayOnly => (&relay_only, "gcm"),
+                        Class::Apn => (&gw, "apn"),
+                        _ => (&gw, "gcm"),
+                    };
+                    match class {
+                        Class::CachedNotOurs => gw.cache_set(&t, Known::NotOurs),
+                        Class::CachedOurs => gw.cache_set(&t, Known::Ours),
+                        _ => {}
+                    }
+                    let (status, _) = target.post(service, Some("Bearer "), &gcm(&t)).await;
+                    let probe_ours = *pn == "ok";
+                    let probe_not_ours = matches!(*pn, "unregistered" | "mismatch" | "invalid");
+                    let allowed = match class {
+                        Class::RelayOnly | Class::Apn | Class::CachedNotOurs => us == 406,
+                        Class::CachedOurs => *sn == "unregistered",
+                        Class::Uncached => {
+                            (probe_ours && *sn == "unregistered") || (probe_not_ours && us == 406)
+                        }
+                    };
+                    assert_eq!(status == 406, allowed, "{t}: got {status}");
+                    if status == 406 {
+                        seen_406 += 1;
+                    }
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 5 * 6 * 6 * 6);
+    assert!(seen_406 > 0);
+}
+
+async fn wait_until(what: &str, f: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !f() {
+        assert!(tokio::time::Instant::now() < deadline, "waited for {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn probes_beyond_the_budget_relay_as_unsure() {
+    let up = Upstream::start().await;
+    let google = Google::start().await;
+    let gw = Arc::new(
+        start_gateway(Setup {
+            upstream: up.fake.url(),
+            google: Some(google.fake.url()),
+            limits: Some(Limits {
+                max_probes: 1,
+                ..Limits::default()
+            }),
+            ..Setup::default()
+        })
+        .await,
+    );
+    google.set_probe("budget-slow", Fcm::Delay(Duration::from_millis(1500)));
+    let g = gw.clone();
+    let slow = tokio::spawn(async move { g.post("gcm", None, &gcm("budget-slow")).await.0 });
+    wait_until("the slow probe", || google.probes_for("budget-slow") == 1).await;
+    up.set("budget-other", 406);
+    assert_eq!(gw.post("gcm", None, &gcm("budget-other")).await.0, 503);
+    assert_eq!(google.probes_for("budget-other"), 0);
+    assert_eq!(up.count_for("budget-other"), 1);
+    assert_eq!(gw.cache_get("budget-other"), None);
+    assert_eq!(slow.await.expect("task"), 200);
+    // the slot is free again
+    assert_eq!(gw.post("gcm", None, &gcm("budget-after")).await.0, 200);
+    assert_eq!(google.probes_for("budget-after"), 1);
+}
+
+#[tokio::test]
+async fn a_406_is_held_back_when_the_token_was_found_ours_meanwhile() {
+    use rustket_push_gateway::Gateway;
+    use sha2::Digest;
+    let gate: Arc<std::sync::OnceLock<Arc<Gateway>>> = Arc::new(std::sync::OnceLock::new());
+    let g = gate.clone();
+    let up = Fake::start(move |r| {
+        // a concurrent probe of the same token finds it ours while this relay runs
+        if r.json()["token"] == "race"
+            && let Some(gw) = g.get()
+        {
+            gw.cache()
+                .set(sha2::Sha256::digest(b"race").into(), Known::Ours);
+        }
+        Action::status(406)
+    })
+    .await;
+    let google = Google::start().await;
+    let gw = start_gateway(Setup {
+        upstream: up.url(),
+        google: Some(google.fake.url()),
+        ..Setup::default()
+    })
+    .await;
+    assert!(gate.set(gw.gateway.clone()).is_ok());
+    gw.cache_set("race", Known::NotOurs);
+    gw.cache_set("calm", Known::NotOurs);
+    assert_eq!(gw.post("gcm", None, &gcm("race")).await.0, 503);
+    assert_eq!(gw.cache_get("race"), Some(Known::Ours));
+    assert_eq!(gw.post("gcm", None, &gcm("calm")).await.0, 406);
+}
+
+#[tokio::test]
+async fn a_slow_google_does_not_hold_the_relay() {
+    let up = Upstream::start().await;
+    let google = Google::start().await;
+    // the binary's 15 s, 7 s and 7 s, shortened: 3 s, 1 s and 1 s
+    let gw = start_gateway(Setup {
+        upstream: up.fake.url(),
+        google: Some(google.fake.url()),
+        limits: Some(Limits {
+            request_deadline: Duration::from_secs(3),
+            classify_budget: Duration::from_secs(1),
+            relay_reserve: Duration::from_secs(1),
+            outbound_margin: Duration::from_millis(100),
+            ..Limits::default()
+        }),
+        ..Setup::default()
+    })
+    .await;
+    // Google would answer after 8 s: the request is relayed when the budget ends
+    google.set_probe("slow-google", Fcm::Delay(Duration::from_secs(8)));
+    let started = std::time::Instant::now();
+    assert_eq!(gw.post("gcm", None, &gcm("slow-google")).await.0, 200);
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(up.count_for("slow-google"), 1);
+    assert_eq!(google.probes_for("slow-google"), 1);
+    assert_eq!(gw.cache_get("slow-google"), None);
+    // an upstream 406 after such a probe is 503, as for any unsure relay
+    google.set_probe("slow-google-406", Fcm::Delay(Duration::from_secs(8)));
+    up.set("slow-google-406", 406);
+    assert_eq!(gw.post("gcm", None, &gcm("slow-google-406")).await.0, 503);
+    assert_eq!(gw.cache_get("slow-google-406"), None);
+    // a probe answered just after the budget is never applied later
+    google.set_probe("late-google", Fcm::Delay(Duration::from_millis(1500)));
+    let started = std::time::Instant::now();
+    assert_eq!(gw.post("gcm", None, &gcm("late-google")).await.0, 200);
+    // a window past the moment Google answers, in which nothing may be cached
+    tokio::time::sleep(Duration::from_millis(2500).saturating_sub(started.elapsed())).await;
+    assert_eq!(gw.cache_get("late-google"), None);
+    assert_eq!(google.sends_for("late-google"), 0);
+}

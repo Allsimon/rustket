@@ -1,0 +1,38 @@
+{
+ "method": "POST",
+ "path": "/push/apn/send",
+ "headers": [
+  [
+   "Authorization",
+   "Bearer "
+  ],
+  [
+   "Content-Type",
+   "application/json"
+  ],
+  [
+   "Accept",
+   "*/*"
+  ],
+  [
+   "Content-Length",
+   "809"
+  ],
+  [
+   "User-Agent",
+   "node-fetch/1.0 (+https://github.com/bitinn/node-fetch)"
+  ],
+  [
+   "Accept-Encoding",
+   "gzip,deflate"
+  ],
+  [
+   "Host",
+   "127.0.0.1:47431"
+  ],
+  [
+   "Connection",
+   "close"
+  ]
+ ]
+}

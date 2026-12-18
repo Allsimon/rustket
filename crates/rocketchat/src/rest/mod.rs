@@ -13,6 +13,7 @@ mod files;
 mod livechat;
 mod messages;
 mod misc;
+mod push;
 mod record;
 mod rooms;
 pub mod teams;
@@ -41,6 +42,7 @@ pub use livechat::{
     AgentQuery, CannedResponseQuery, DepartmentQuery, LivechatPage, LivechatRoomsQuery,
 };
 pub use messages::{HistoryCursor, HistoryOptions};
+pub use push::{PushInfo, PushTokenKind, PushTokenRemoved};
 pub(crate) use record::value_within;
 #[doc(hidden)]
 pub use record::{built_depth, streamed_parses};

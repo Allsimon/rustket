@@ -77,6 +77,8 @@ class EncryptionCoreTest {
             encryptionCalls = { _: Account -> calls },
         )
         core.launch()
+        // As an activity's start: the core starts suspended (a process may be started for a push).
+        core.toForeground()
         core.lifecycle.state.await("started") { it == StartState.Started }
         return core
     }

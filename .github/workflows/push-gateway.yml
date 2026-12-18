@@ -1,0 +1,574 @@
+name: Push gateway release
+
+# Release files and container images of the push gateway (crates/rustket-push-gateway;
+# docs/push-gateway.md, Releases and images).
+#
+# - Tag push-gateway-v<version> (version = the gateway crate's own version in its
+#   Cargo.toml): static musl binaries for x86_64 and aarch64, built and tested on native
+#   runners; a multi-architecture image to ghcr.io/sokolcloud/rustket-push-gateway (tag
+#   <version>; `latest` moves to it once the pushed image passed its check); a GitHub
+#   prerelease with the archives and SHA256SUMS. Never the
+#   "latest" release: the desktop updater reads releases/latest
+#   (crates/rustket/src/updater/github.rs) and must not see a gateway there.
+# - Manual run: builds and tests only; nothing is published, from a tag either.
+#
+# Trust boundary: only the build jobs run cargo and the crate's code, with read access and
+# no secret. The image job runs none of the repository's code: it copies the build jobs'
+# binaries into the base image with a Dockerfile that has no RUN (checked), so it needs no
+# emulation either. The image check runs the pushed image with read access to packages
+# only. No job uses a secret other than its own GITHUB_TOKEN.
+on:
+  push:
+    tags: ['push-gateway-v*']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: push-gateway-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  IMAGE: ghcr.io/sokolcloud/rustket-push-gateway
+  PACKAGE: rustket-push-gateway
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The crate's version against the tag
+        id: version
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          manifest="crates/$PACKAGE/Cargo.toml"
+          version="$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' "$manifest")"
+          if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error file=$manifest::the crate needs its own version line MAJOR.MINOR.PATCH (found '$version')"
+            exit 1
+          fi
+          publish=false
+          if [ "$REF_TYPE" = tag ]; then
+            if [ "$REF_NAME" != "push-gateway-v$version" ]; then
+              echo "::error::tag $REF_NAME does not match the version $version of $manifest"
+              exit 1
+            fi
+            [ "$EVENT" != push ] || publish=true
+          fi
+          echo "version $version, publish $publish"
+          {
+            echo "version=$version"
+            echo "publish=$publish"
+          } >>"$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.arch }}
+    needs: [version]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            test: true
+          # Native ARM64 runner: no emulation, no cross C toolchain.
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            test: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends rustup
+            echo "$HOME/.cargo/bin" >>"$GITHUB_PATH"
+          fi
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup default stable
+      # aws-lc-sys (rustls' crypto, and the gateway's RSA signing) compiles C with the C
+      # compiler of the target: musl-gcc. musl-gcc sees only musl's headers; AWS-LC also
+      # includes Linux's (linux/random.h), which come from the system's kernel headers,
+      # searched last and only for those three directories.
+      - name: Install the musl C compiler
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          kh="$RUNNER_TEMP/kernel-headers"
+          mkdir -p "$kh"
+          multiarch="$(gcc -print-multiarch)"
+          ln -s /usr/include/linux "$kh/linux"
+          ln -s /usr/include/asm-generic "$kh/asm-generic"
+          ln -s "/usr/include/$multiarch/asm" "$kh/asm"
+          for d in linux asm-generic asm; do
+            [ -d "$kh/$d/" ] || { echo "::error::no kernel headers for $d"; exit 1; }
+          done
+          t="${TARGET//-/_}"
+          {
+            echo "CC_$t=musl-gcc"
+            echo "CFLAGS_$t=-idirafter $kh"
+          } >>"$GITHUB_ENV"
+          musl-gcc --version | head -1
+      - name: Build
+        run: cargo build --release --locked -p "$PACKAGE" --target "$TARGET"
+      - name: Check that the binary is static
+        run: |
+          set -euo pipefail
+          bin="target/$TARGET/release/$PACKAGE"
+          file "$bin"
+          case "$ARCH" in
+            x86_64) machine='Advanced Micro Devices X86-64' ;;
+            aarch64) machine='AArch64' ;;
+            *) echo "::error::unknown architecture $ARCH"; exit 1 ;;
+          esac
+          readelf -hW "$bin" | grep -F "Machine:" | grep -qF "$machine" \
+            || { echo "::error::$bin is not a $ARCH binary"; exit 1; }
+          if readelf -lW "$bin" | grep -qF 'program interpreter'; then
+            echo "::error::$bin asks for a dynamic loader"
+            exit 1
+          fi
+          if readelf -dW "$bin" | grep -qF '(NEEDED)'; then
+            echo "::error::$bin needs shared libraries: $(readelf -dW "$bin" | grep -F '(NEEDED)' | tr '\n' ' ')"
+            exit 1
+          fi
+      # The binary validates a relay-only configuration, serves /healthz and stops cleanly
+      # on SIGTERM (exit 0).
+      - name: Start and stop the binary
+        run: |
+          set -euo pipefail
+          bin="target/$TARGET/release/$PACKAGE"
+          dir="$RUNNER_TEMP/smoke"
+          mkdir -p "$dir"
+          printf 'listen = "127.0.0.1:18787"\npath_secret = "%s"\n' "$(openssl rand -hex 24)" >"$dir/config.toml"
+          [ "$("$bin" --check "$dir/config.toml")" = ok ]
+          "$bin" "$dir/config.toml" 2>"$dir/log" &
+          pid=$!
+          health=""
+          for _ in $(seq 1 50); do
+            health="$(curl -fsS --noproxy '*' --max-time 2 http://127.0.0.1:18787/healthz 2>/dev/null || true)"
+            [ "$health" != ok ] || break
+            sleep 0.2
+          done
+          kill -TERM "$pid" 2>/dev/null || true
+          rc=0
+          wait "$pid" || rc=$?
+          cat "$dir/log"
+          [ "$health" = ok ] || { echo "::error::/healthz did not answer ok"; exit 1; }
+          [ "$rc" = 0 ] || { echo "::error::the gateway exited with $rc after SIGTERM"; exit 1; }
+      - name: Test
+        if: matrix.test
+        run: cargo test --locked -p "$PACKAGE" --target "$TARGET"
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="$PACKAGE-$VERSION-linux-$ARCH"
+          stage="$RUNNER_TEMP/pkg/$name"
+          mkdir -p "$stage" "$RUNNER_TEMP/dist"
+          install -m 0755 "target/$TARGET/release/$PACKAGE" "$stage/$PACKAGE"
+          install -m 0644 LICENSE "$stage/LICENSE"
+          # Every crate linked into this binary, the Rust standard library and musl.
+          python3 -I packaging/notices.py --gateway "$TARGET" -o "$stage/THIRD-PARTY-NOTICES.txt"
+          chmod 0644 "$stage/THIRD-PARTY-NOTICES.txt"
+          grep -q '^Rust crates (' "$stage/THIRD-PARTY-NOTICES.txt"
+          repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          {
+            echo "$PACKAGE $VERSION, a static binary for Linux $ARCH."
+            echo
+            echo "A push gateway for Rocket.Chat servers: pushes for Rustket's Android app go"
+            echo "out through Firebase Cloud Messaging, everything else is relayed to"
+            echo "Rocket.Chat's gateway."
+            echo
+            echo "  $PACKAGE --check config.toml   validates the configuration"
+            echo "  $PACKAGE config.toml           serves until SIGTERM or Ctrl-C"
+            echo
+            echo "Configuration, deployment and the container image $IMAGE:$VERSION:"
+            echo "$repo/blob/push-gateway-v$VERSION/docs/push-gateway.md"
+            echo
+            echo "Licence: MIT (LICENSE). The software the binary is built from, with its"
+            echo "licences: THIRD-PARTY-NOTICES.txt."
+          } >"$stage/README.txt"
+          epoch="$(git log -1 --format=%ct)"
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
+            -C "$RUNNER_TEMP/pkg" -cf - "$name" | gzip -n -9 >"$RUNNER_TEMP/dist/$name.tar.gz"
+          tar -tvzf "$RUNNER_TEMP/dist/$name.tar.gz"
+          cd "$RUNNER_TEMP/dist"
+          sha256sum -- "$name.tar.gz"
+      - name: Upload the archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/dist/*.tar.gz
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+
+  # Copies the two binaries into one multi-architecture image and pushes it. Runs no cargo
+  # and none of the repository's code; checks out the Dockerfile only.
+  image:
+    name: Container image
+    needs: [version, build]
+    if: needs.version.outputs.publish == 'true' && github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: push-gateway-publish-image
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: crates/rustket-push-gateway/Dockerfile
+          sparse-checkout-cone-mode: false
+      # Nothing may run while the image is built: no RUN, no ADD (which can fetch), no
+      # ONBUILD, no external Dockerfile frontend.
+      - name: Check the Dockerfile
+        run: |
+          set -euo pipefail
+          f="crates/$PACKAGE/Dockerfile"
+          if grep -Eiq '^[[:space:]]*(RUN|ADD|ONBUILD)([[:space:]]|$)' "$f"; then
+            echo "::error file=$f::the image's Dockerfile must not have RUN, ADD or ONBUILD"
+            exit 1
+          fi
+          if grep -Eiq '^#[[:space:]]*syntax[[:space:]]*=' "$f"; then
+            echo "::error file=$f::the image's Dockerfile must not name a frontend"
+            exit 1
+          fi
+      - name: Refuse an existing release
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::a release for $TAG exists already; give the crate a new version instead of replacing it"
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rustket-push-gateway-*-linux-*.tar.gz
+          path: ${{ runner.temp }}/dist
+          merge-multiple: true
+          skip-decompress: true
+      # The build context: bin/<docker arch>/rustket-push-gateway from each archive, after
+      # its listing was checked.
+      - name: Build context
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/dist"
+          ctx="$RUNNER_TEMP/context"
+          mkdir -p "$ctx" "$RUNNER_TEMP/unpack"
+          for pair in x86_64:amd64 aarch64:arm64; do
+            arch="${pair%%:*}"
+            docker_arch="${pair##*:}"
+            name="$PACKAGE-$VERSION-linux-$arch"
+            file="$(find "$dist" -type f -name "$name.tar.gz" | head -1)"
+            [ -n "$file" ] || { echo "::error::$name.tar.gz is missing"; exit 1; }
+            listing="$(tar -tzf "$file" | LC_ALL=C sort | tr '\n' ' ')"
+            want="$name/ $name/LICENSE $name/README.txt $name/THIRD-PARTY-NOTICES.txt $name/$PACKAGE "
+            [ "$listing" = "$want" ] || { echo "::error::unexpected contents of $name.tar.gz: $listing"; exit 1; }
+            tar -xzf "$file" -C "$RUNNER_TEMP/unpack" \
+              "$name/$PACKAGE" "$name/LICENSE" "$name/THIRD-PARTY-NOTICES.txt"
+            install -D -m 0755 "$RUNNER_TEMP/unpack/$name/$PACKAGE" "$ctx/bin/$docker_arch/$PACKAGE"
+            for doc in LICENSE THIRD-PARTY-NOTICES.txt; do
+              install -D -m 0644 "$RUNNER_TEMP/unpack/$name/$doc" "$ctx/doc/$docker_arch/$doc"
+            done
+            sha256sum -- "$file"
+          done
+          find "$ctx" -ls
+      - name: Log in to GHCR
+        env:
+          ACTOR: ${{ github.actor }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+      # The default docker driver cannot push a multi-platform image; the container driver
+      # can, and needs no emulation for a Dockerfile without RUN.
+      - name: Builder
+        run: |
+          set -euo pipefail
+          docker buildx create --name rustket-push-gateway --driver docker-container --use
+          docker buildx inspect --bootstrap
+      - name: Refuse an existing image version
+        run: |
+          set -euo pipefail
+          if docker buildx imagetools inspect "$IMAGE:$VERSION" >/dev/null 2>&1; then
+            echo "::error::$IMAGE:$VERSION exists already; give the crate a new version instead of replacing it"
+            exit 1
+          fi
+      - name: Build and push
+        id: push
+        env:
+          REVISION: ${{ github.sha }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # No comma in an annotation's value (the image's labels carry the long text).
+          desc="Rustket's push gateway for Rocket.Chat servers"
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --file "crates/$PACKAGE/Dockerfile" \
+            --build-arg VERSION --build-arg REVISION --build-arg SOURCE \
+            --annotation "index:org.opencontainers.image.title=$PACKAGE" \
+            --annotation "index:org.opencontainers.image.description=$desc" \
+            --annotation "index:org.opencontainers.image.source=$SOURCE" \
+            --annotation "index:org.opencontainers.image.licenses=MIT" \
+            --annotation "index:org.opencontainers.image.version=$VERSION" \
+            --annotation "index:org.opencontainers.image.revision=$REVISION" \
+            --provenance=false --sbom=false --pull \
+            --tag "$IMAGE:$VERSION" \
+            --metadata-file "$RUNNER_TEMP/metadata.json" \
+            --push "$RUNNER_TEMP/context"
+          digest="$(jq -r '."containerimage.digest" // empty' "$RUNNER_TEMP/metadata.json")"
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::no image digest in the build's metadata"
+            cat "$RUNNER_TEMP/metadata.json"
+            exit 1
+          fi
+          platforms="$(docker buildx imagetools inspect "$IMAGE@$digest" --format '{{json .Manifest}}' \
+            | jq -r '.manifests[].platform | "\(.os)/\(.architecture)"' | LC_ALL=C sort | tr '\n' ' ')"
+          [ "$platforms" = "linux/amd64 linux/arm64 " ] \
+            || { echo "::error::the image's platforms are: $platforms"; exit 1; }
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+          echo "Image: \`$IMAGE:$VERSION\` = \`$IMAGE@$digest\`" >>"$GITHUB_STEP_SUMMARY"
+      - name: Log out
+        if: always()
+        run: |
+          docker logout ghcr.io || true
+          docker buildx rm rustket-push-gateway || true
+
+  # Runs the pushed image on each architecture before the release names it: the user, the
+  # CA certificates, a configuration with a Firebase key that --check accepts, /healthz, a
+  # clean stop. A throwaway configuration and key, made here; no secret.
+  image-check:
+    name: Image check ${{ matrix.platform }}
+    needs: [version, image]
+    if: needs.version.outputs.publish == 'true' && github.event_name == 'push' && github.ref_type == 'tag'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            os: ubuntu-24.04
+          - platform: linux/arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      packages: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DIGEST: ${{ needs.image.outputs.digest }}
+      VERSION: ${{ needs.version.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - name: Log in to GHCR
+        env:
+          ACTOR: ${{ github.actor }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+      - name: The image
+        run: |
+          set -euo pipefail
+          ref="$IMAGE@$DIGEST"
+          tagged="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)"
+          [ "$tagged" = "$DIGEST" ] || { echo "::error::$IMAGE:$VERSION is $tagged, not $DIGEST"; exit 1; }
+          docker pull --platform "$PLATFORM" "$ref"
+          docker image inspect "$ref" --format '{{json .Config}}' | jq .
+          user="$(docker image inspect "$ref" --format '{{.Config.User}}')"
+          [ "$user" = 65532:65532 ] || { echo "::error::the image runs as '$user'"; exit 1; }
+          os_arch="$(docker image inspect "$ref" --format '{{.Os}}/{{.Architecture}}')"
+          [ "$os_arch" = "$PLATFORM" ] || { echo "::error::pulled $os_arch for $PLATFORM"; exit 1; }
+          label="$(docker image inspect "$ref" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')"
+          [ "$label" = "$VERSION" ] || { echo "::error::the image's version label is '$label'"; exit 1; }
+          cid="$(docker create "$ref")"
+          docker cp "$cid:/etc/ssl/certs/ca-certificates.crt" "$RUNNER_TEMP/ca.crt"
+          docker cp "$cid:/usr/share/doc/rustket-push-gateway/THIRD-PARTY-NOTICES.txt" "$RUNNER_TEMP/notices.txt"
+          docker cp "$cid:/usr/share/doc/rustket-push-gateway/LICENSE" "$RUNNER_TEMP/LICENSE"
+          grep -q '^Rust crates (' "$RUNNER_TEMP/notices.txt" \
+            || { echo "::error::the image has no third-party notices"; exit 1; }
+          docker rm "$cid" >/dev/null
+          n="$(grep -c 'BEGIN CERTIFICATE' "$RUNNER_TEMP/ca.crt" || true)"
+          echo "CA certificates in the image: $n"
+          [ "$n" -gt 50 ] || { echo "::error::the image has $n CA certificates"; exit 1; }
+      - name: Run the image
+        run: |
+          set -euo pipefail
+          ref="$IMAGE@$DIGEST"
+          dir="$RUNNER_TEMP/gw"
+          mkdir -p "$dir"
+          secret="$(openssl rand -hex 24)"
+          printf 'listen = "0.0.0.0:8787"\npath_secret = "%s"\n' "$secret" >"$dir/config.toml"
+          printf '[fcm]\nservice_account = "/run/secrets/fcm.json"\n' >"$dir/fcm.toml"
+          cat "$dir/config.toml" "$dir/fcm.toml" >"$dir/config-fcm.toml"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/key.pem" 2>/dev/null
+          jq -n --rawfile key "$dir/key.pem" '{type: "service_account", project_id: "rustket-ci-check",
+            private_key_id: "ci", private_key: $key, client_email: "ci@rustket-ci-check.iam.gserviceaccount.com"}' \
+            >"$dir/fcm.json"
+          rm -f "$dir/key.pem"
+          chmod 0644 "$dir/config.toml" "$dir/config-fcm.toml" "$dir/fcm.json"
+          out="$(docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -v "$dir/config-fcm.toml:/etc/rustket-push-gateway/config.toml:ro" \
+            -v "$dir/fcm.json:/run/secrets/fcm.json:ro" \
+            "$ref" --check /etc/rustket-push-gateway/config.toml)"
+          [ "$out" = ok ] || { echo "::error::--check said: $out"; exit 1; }
+          docker run -d --name gw --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -p 127.0.0.1:18787:8787 \
+            -v "$dir/config.toml:/etc/rustket-push-gateway/config.toml:ro" "$ref"
+          health=""
+          for _ in $(seq 1 50); do
+            health="$(curl -fsS --noproxy '*' --max-time 2 http://127.0.0.1:18787/healthz 2>/dev/null || true)"
+            [ "$health" != ok ] || break
+            sleep 0.2
+          done
+          docker stop -t 20 gw >/dev/null
+          rc="$(docker inspect -f '{{.State.ExitCode}}' gw)"
+          docker logs gw
+          docker rm gw >/dev/null
+          rm -f "$dir/fcm.json"
+          [ "$health" = ok ] || { echo "::error::/healthz did not answer ok"; exit 1; }
+          [ "$rc" = 0 ] || { echo "::error::the gateway exited with $rc after docker stop"; exit 1; }
+      - name: Log out
+        if: always()
+        run: docker logout ghcr.io || true
+
+  # Only an image that started on both architectures becomes `latest`: a failed check
+  # leaves `latest` where it was.
+  image-latest:
+    name: Image tag latest
+    needs: [version, image, image-check]
+    if: needs.version.outputs.publish == 'true' && github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: push-gateway-publish-latest
+      cancel-in-progress: false
+    permissions:
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DIGEST: ${{ needs.image.outputs.digest }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Log in to GHCR
+        env:
+          ACTOR: ${{ github.actor }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+      - name: Tag the checked image as latest
+        run: |
+          set -euo pipefail
+          tagged="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)"
+          [ "$tagged" = "$DIGEST" ] || { echo "::error::$IMAGE:$VERSION is $tagged, not $DIGEST"; exit 1; }
+          docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+          now="$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{json .Manifest}}' | jq -r .digest)"
+          [ "$now" = "$DIGEST" ] || { echo "::error::$IMAGE:latest is $now, not $DIGEST"; exit 1; }
+      - name: Log out
+        if: always()
+        run: docker logout ghcr.io || true
+
+  # A prerelease that is never "latest" (see the top of this file).
+  github-release:
+    name: GitHub prerelease
+    needs: [version, image, image-check, image-latest]
+    if: needs.version.outputs.publish == 'true' && github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: push-gateway-publish-github
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.version.outputs.version }}
+      DIGEST: ${{ needs.image.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rustket-push-gateway-*-linux-*.tar.gz
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
+      - name: Collect and checksum
+        run: |
+          set -euo pipefail
+          mkdir release
+          find dist -type f -name '*.tar.gz' -exec mv -t release {} +
+          cd release
+          listing="$(find . -mindepth 1 | LC_ALL=C sort | tr '\n' ' ')"
+          want="./$PACKAGE-$VERSION-linux-aarch64.tar.gz ./$PACKAGE-$VERSION-linux-x86_64.tar.gz "
+          [ "$listing" = "$want" ] || { echo "::error::unexpected release files: $listing"; exit 1; }
+          sha256sum -- *.tar.gz >SHA256SUMS
+          cat SHA256SUMS
+      - name: Create the release
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::a release for $TAG exists already; give the crate a new version instead of replacing it"
+            exit 1
+          fi
+          repo="$GITHUB_SERVER_URL/$GH_REPO"
+          {
+            echo "Rustket's push gateway $VERSION: a small server that a Rocket.Chat server uses as its"
+            echo "push gateway. Pushes for Rustket's Android app go out through Firebase Cloud Messaging"
+            echo "from Rustket's Firebase project; everything else (the official apps, iOS) is relayed"
+            echo "to Rocket.Chat's gateway unchanged."
+            echo
+            echo "Container image (linux/amd64, linux/arm64):"
+            echo
+            echo "    $IMAGE:$VERSION"
+            echo "    $IMAGE@$DIGEST"
+            echo
+            echo "Static Linux binaries: the archives below; check them against SHA256SUMS."
+            echo
+            echo "Configuration, deployment and verification: $repo/blob/$TAG/docs/push-gateway.md"
+            echo
+            echo "This is not a release of the Rustket app: desktop releases are tagged \`v<version>\`."
+          } >"$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" --verify-tag --prerelease --latest=false \
+            --title "Rustket push gateway $VERSION" --notes-file "$RUNNER_TEMP/notes.md" \
+            release/*.tar.gz release/SHA256SUMS
+      - name: Check that the release is not the latest
+        run: |
+          set -euo pipefail
+          pre="$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq .prerelease)"
+          [ "$pre" = true ] || { echo "::error::the release $TAG is not a prerelease"; exit 1; }
+          latest="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2>/dev/null || true)"
+          echo "latest release: ${latest:-none}"
+          if [ "$latest" = "$TAG" ]; then
+            echo "::error::$TAG became the latest release, which breaks the desktop update check; mark a desktop release as latest"
+            exit 1
+          fi

@@ -5422,6 +5422,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustket-push-gateway"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64",
+ "httparse",
+ "lru",
+ "reqwest",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 1.2.1+spec-1.1.0",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
 name = "rustket-ui"
 version = "0.5.2"
 dependencies = [

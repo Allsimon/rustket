@@ -195,6 +195,14 @@ crates/rustket-core/src/sidebar_layout.rs: KeptThread  LOCAL  a kept thread in R
 crates/rustket-core/src/sidebar_layout.rs: SectionId  LOCAL  a sidebar section id in Rustket's config
 crates/rustket-core/src/sidebar_layout.rs: SidebarGroup  LOCAL  a user-defined sidebar section in Rustket's config
 crates/rustket-core/src/word_filter.rs: HiddenWords  LOCAL  the user's hidden words in Rustket's config
+crates/rustket-push-gateway/src/body.rs: Ids  TRANSPORT  the push gateway (not the client): `host` and `messageId` of a relayed push, within the gateway's request body cap (limits::MAX_BODY_BYTES) and cut to its short-form limits
+crates/rustket-push-gateway/src/body.rs: LenientGcm  TRANSPORT  the push gateway (not the client): `options.gcm` of a push request, within the gateway's request body cap
+crates/rustket-push-gateway/src/body.rs: LenientInt  TRANSPORT  the push gateway (not the client): a number of a push request, within the gateway's request body cap
+crates/rustket-push-gateway/src/body.rs: LenientStr  TRANSPORT  the push gateway (not the client): a string of a push request, within the gateway's request body cap
+crates/rustket-push-gateway/src/body.rs: RawOptions  TRANSPORT  the push gateway (not the client): `options` of a push request, within the gateway's request body cap
+crates/rustket-push-gateway/src/body.rs: RawTop  TRANSPORT  the push gateway (not the client): a push request's envelope, within the gateway's request body cap
+crates/rustket-push-gateway/src/config.rs: RawConfig  ADMIN  the push gateway's configuration file, written by its operator
+crates/rustket-push-gateway/src/config.rs: RawFcm  ADMIN  the Firebase part of the push gateway's configuration file, written by its operator
 crates/rustket/src/screens/account/api.rs: PersonalToken  SELF  users.getPersonalAccessTokens: the user's own tokens
 crates/rustket/src/screens/account/api.rs: TotpSetup  SELF  2fa:enable: the user's own TOTP secret
 crates/rustket/src/screens/account/security.rs: DeviceSession  SELF  sessions/list: the user's own login sessions
@@ -270,6 +278,7 @@ crates/rocketchat/src/rest/livechat.rs: RestClient::livechat_clear_room_priority
 crates/rocketchat/src/rest/livechat.rs: RestClient::livechat_cancel_email_transcript  1  SERVER  DELETE livechat/transcript/:rid: answers success only
 crates/rocketchat/src/rest/livechat.rs: RestClient::delete_canned_response  1  SERVER  DELETE canned-responses/:_id: answers success only
 crates/rocketchat/src/rest/mod.rs: RestClient::post_ok  1  GAP  every action's answer (its many callers: chat.delete, room and member actions, livechat actions, …) is parsed whole into a Value (to JSON_BODY_MAX) only to see `success`, then dropped; answers hold what members set (chat.delete answers the sender's username and name, room actions a room record); a check of `success` that does not build the value would close it for every caller
+crates/rocketchat/src/rest/push.rs: RestClient::push_token_remove  1  SERVER  DELETE push.token of the caller's own device token: answers success only (a 404 when it held none)
 crates/rocketchat/src/rest/rooms.rs: RestClient::dm_set_blocked  1  SERVER  the blockUser / unblockUser method over method.call (servers before im.blockUser; the newer path is post_ok): the method answers true
 crates/rocketchat/src/rest/users.rs: RestClient::users_set_avatar  1  SERVER  users.setAvatar: answers success only
 

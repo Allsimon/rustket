@@ -132,6 +132,8 @@
     <string name="deeplink_duplicate_token">Llegó más de un enlace de inicio de sesión para este acceso. Vuelve a iniciar sesión con el navegador.</string>
     <string name="deeplink_other_origin_body">El enlace apunta a %1$s, pero este espacio de trabajo está configurado como %2$s. Se ignoró el enlace.</string>
     <string name="deeplink_other_origin_title">Enlace a otra dirección</string>
+    <string name="desktop_encrypted_body">Mensaje cifrado</string>
+    <string name="desktop_hidden_body">Mensaje nuevo</string>
     <string name="directory_channels">Canales</string>
     <string name="directory_empty">No se encontró nada</string>
     <string name="directory_joined">unido</string>
@@ -472,6 +474,18 @@
     <string name="mobile_profile_unsaved">Tu perfil tiene cambios sin guardar. ¿Descartarlos?</string>
     <string name="mobile_profile_username_elsewhere">Cambia tu nombre de usuario en la versión web o en la aplicación de escritorio.</string>
     <string name="mobile_profile_wrong_password">Contraseña incorrecta.</string>
+    <string name="mobile_push_blocked">Las notificaciones de esta aplicación están bloqueadas en los ajustes del sistema.</string>
+    <string name="mobile_push_channel_messages">Mensajes</string>
+    <string name="mobile_push_channel_other">Otros</string>
+    <string name="mobile_push_not_in_build">Esta compilación de la aplicación no puede recibir notificaciones.</string>
+    <string name="mobile_push_official_gateway">Este servidor solo envía notificaciones a las aplicaciones oficiales de Rocket.Chat.</string>
+    <string name="mobile_push_open_system">Abrir los ajustes del sistema</string>
+    <string name="mobile_push_state_failed">El registro falló; la aplicación lo intentará más tarde</string>
+    <string name="mobile_push_state_no_token">No recibe notificaciones</string>
+    <string name="mobile_push_state_registered">Registrado en el servidor</string>
+    <string name="mobile_push_state_server_off">Este servidor no envía notificaciones</string>
+    <string name="mobile_push_state_waiting">Registro pendiente</string>
+    <string name="mobile_push_switch">Mostrar notificaciones de mensajes nuevos</string>
     <string name="mobile_refusal_app_command">Este comando todavía no se puede ejecutar en esta aplicación.</string>
     <string name="mobile_refusal_command_not_sent">Los comandos no se pueden enviar como mensaje.</string>
     <string name="mobile_refusal_encrypted">No disponible para mensajes cifrados.</string>
@@ -1023,6 +1037,7 @@
     <string name="settings_names_real">Nombres completos</string>
     <string name="settings_names_server">Predeterminado del espacio de trabajo</string>
     <string name="settings_names_usernames">Nombres de usuario</string>
+    <string name="settings_notifications">Notificaciones</string>
     <string name="settings_sort_alpha">A–Z</string>
     <string name="settings_sort_newest">Actividad más reciente</string>
     <string name="settings_sort_oldest">Actividad más antigua</string>

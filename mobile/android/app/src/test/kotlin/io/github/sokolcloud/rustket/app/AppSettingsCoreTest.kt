@@ -37,13 +37,15 @@ class AppSettingsCoreTest {
         val r = rustket(dirs)
         val core = core(r)
         // Before the start: the defaults (no config file yet), shown at once.
-        assertEquals(AppSettings(ThemeMode.SYSTEM, AppLanguage.SYSTEM, ClockMode.DEVICE), core.appSettings.value)
+        assertEquals(AppSettings(ThemeMode.SYSTEM, AppLanguage.SYSTEM, ClockMode.DEVICE, true), core.appSettings.value)
         core.setThemeMode(ThemeMode.DARK)
         core.setLanguage(AppLanguage.RUSSIAN)
         core.setClock(ClockMode.H12)
-        val chosen = AppSettings(ThemeMode.DARK, AppLanguage.RUSSIAN, ClockMode.H12)
+        val chosen = AppSettings(ThemeMode.DARK, AppLanguage.RUSSIAN, ClockMode.H12, true)
         assertEquals(chosen, core.appSettings.value)
         core.launch()
+        // As an activity's start: the core starts suspended (a process may be started for a push).
+        core.toForeground()
         core.lifecycle.state.await("started") { it == StartState.Started }
         waitUntil("the core has the change") { r.appSettings() == chosen }
         r.suspend()
@@ -58,10 +60,12 @@ class AppSettingsCoreTest {
         val r = rustket(HostLibrary.tempDirs())
         val core = core(r)
         core.launch()
+        // As an activity's start: the core starts suspended (a process may be started for a push).
+        core.toForeground()
         core.lifecycle.state.await("started") { it == StartState.Started }
         core.setClock(ClockMode.H24)
         waitUntil("the core has the clock") { r.appSettings().clock == ClockMode.H24 }
-        core.setAppSettings(AppSettings(ThemeMode.LIGHT, AppLanguage.CHINESE, ClockMode.DEVICE))
-        waitUntil("the core has the rest") { r.appSettings() == AppSettings(ThemeMode.LIGHT, AppLanguage.CHINESE, ClockMode.DEVICE) }
+        core.setAppSettings(AppSettings(ThemeMode.LIGHT, AppLanguage.CHINESE, ClockMode.DEVICE, true))
+        waitUntil("the core has the rest") { r.appSettings() == AppSettings(ThemeMode.LIGHT, AppLanguage.CHINESE, ClockMode.DEVICE, true) }
     }
 }

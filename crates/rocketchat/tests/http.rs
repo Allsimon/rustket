@@ -1265,3 +1265,75 @@ async fn commands_run_keeps_nothing_of_its_answer() {
         Some("The command provided does not exist (or is disabled).")
     );
 }
+
+/// `push.token`: the token goes in the body (never the URL) of a `POST` and
+/// of a `DELETE`; a `DELETE` the server answers 404 ("none held") is a
+/// success of its own; `push.info` reads its two flags.
+#[tokio::test]
+async fn push_token_calls() {
+    use rocketchat::rest::{PushTokenKind, PushTokenRemoved};
+    let (port, log) = serve(|req| {
+        let line = req.lines().next().unwrap_or_default();
+        Some(if line.starts_with("POST /api/v1/push.token ") {
+            json_ok(
+                r#"{"result":{"_id":"r1","token":{"gcm":"tok-1"},"appName":"app","userId":"UID123","enabled":true},"success":true}"#,
+            )
+        } else if line.starts_with("DELETE /api/v1/push.token ") {
+            if body_json(req)["token"] == "tok-1" {
+                json_ok(r#"{"success":true}"#)
+            } else {
+                http_response(
+                    "404 Not Found",
+                    &[("Content-Type", "application/json")],
+                    r#"{"success":false,"error":"Resource not found"}"#,
+                )
+            }
+        } else if line.starts_with("GET /api/v1/push.info ") {
+            json_ok(r#"{"pushGatewayEnabled":true,"defaultPushGateway":true,"success":true}"#)
+        } else {
+            http_response("500 Internal Server Error", &[], "")
+        })
+    })
+    .await;
+    let c = client(&format!("http://127.0.0.1:{port}"));
+    c.push_token_register(PushTokenKind::Gcm, "tok-1", "app")
+        .await
+        .unwrap();
+    assert_eq!(
+        c.push_token_remove("tok-1").await.unwrap(),
+        PushTokenRemoved::Removed
+    );
+    assert_eq!(
+        c.push_token_remove("tok-2").await.unwrap(),
+        PushTokenRemoved::NoneThere
+    );
+    let info = c.push_info().await.unwrap();
+    assert_eq!(info.push_gateway_enabled, Some(true));
+    assert_eq!(info.default_push_gateway, Some(true));
+    let reqs = log.lock().unwrap().clone();
+    assert_eq!(
+        body_json(&reqs[0]),
+        json!({"type": "gcm", "value": "tok-1", "appName": "app"})
+    );
+    for r in &reqs {
+        let line = r.lines().next().unwrap();
+        assert!(!line.contains("tok-"), "{line}");
+        assert!(r.contains("SECRET-AUTH-TOKEN"), "not authenticated: {line}");
+    }
+    assert_eq!(body_json(&reqs[2]), json!({"token": "tok-2"}));
+}
+
+/// A refusal of `DELETE push.token` other than 404 stays an error.
+#[tokio::test]
+async fn push_token_remove_other_errors_stay_errors() {
+    let (port, _) = serve(|_| {
+        Some(http_response(
+            "403 Forbidden",
+            &[("Content-Type", "application/json")],
+            r#"{"success":false,"error":"forbidden"}"#,
+        ))
+    })
+    .await;
+    let c = client(&format!("http://127.0.0.1:{port}"));
+    assert!(c.push_token_remove("tok").await.is_err());
+}

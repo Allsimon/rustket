@@ -14,6 +14,8 @@ import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.Me
 import io.github.sokolcloud.rustket.ffi.PresenceStatus
+import io.github.sokolcloud.rustket.ffi.PushState
+import io.github.sokolcloud.rustket.ffi.PushStatus
 import io.github.sokolcloud.rustket.ffi.SavedData
 import io.github.sokolcloud.rustket.ffi.SignedOutReason
 import io.github.sokolcloud.rustket.ffi.StorageFailure
@@ -314,7 +316,8 @@ class TextsTest {
     }
 
     private fun account(connection: Connection, saved: SavedData? = null, phase: AccountPhase = AccountPhase.SignedIn) =
-        AccountSnapshot(1u, "s1", phase, connection, SyncStatus.Idle, null, null, Abilities(false, false, false, false, false), saved, Encryption.Off)
+        AccountSnapshot(1u, "s1", phase, connection, SyncStatus.Idle, null, null, Abilities(false, false, false, false, false), saved,
+            Encryption.Off, push = PushState(PushStatus.NO_TOKEN, null))
 
     @Test
     fun savedDataShowsItsTimeOfDayTodayAndItsStampOnAnotherDay() {
