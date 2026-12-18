@@ -1280,7 +1280,10 @@ described here.
   exported, so `PushTap` checks the extras whoever sent them (each at most 255 bytes, no control
   characters, the account one of the app's, a thread only with its room); the room is opened by
   the list's normal path (`RoomRequest`, `listOnly`): a room the list lacks is not asked of the
-  server, the account's room list shows with "This room is not in your list".
+  server. The tap waits for it at most 15 s (`AppCore.PUSH_ROOM_WAIT_MS`): the list is the one of
+  before the app went away, and the first message of a new conversation names a room that only
+  the resume's sync brings. Then the account's room list shows with "This room is not in your
+  list".
 - The room on screen while the app is in the foreground cancels its notification; an account's
   sign-out or removal cancels the account's; switching notifications off cancels all.
 - A process started for a push opens no session: the core starts suspended

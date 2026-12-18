@@ -67,7 +67,7 @@ class PushCoreTest {
         assertPushLogsPlain(logs)
     }
 
-    private fun core(waitMs: Long = AppCore.PUSH_START_WAIT_MS): AppCore {
+    private fun core(waitMs: Long = AppCore.PUSH_START_WAIT_MS, roomWaitMs: Long = 300): AppCore {
         val r = Rustket.withMemorySecrets(HostLibrary.tempDirs()).also { rustkets += it }
         val real = LifeCalls.of(r)
         val recorded = object : LifeCalls {
@@ -106,6 +106,7 @@ class PushCoreTest {
             pushCalls = calls,
             lifeCalls = recorded,
             pushStartWaitMs = waitMs,
+            pushRoomWaitMs = roomWaitMs,
         )
     }
 
@@ -329,6 +330,41 @@ class PushCoreTest {
         Thread.sleep(300)
         val after = s.requests.drop(before)
         assertFalse(after.toString(), after.any { r -> listOf(r.path, r.query.orEmpty(), r.body).any { "tapped-" in it } })
+    }
+
+    /**
+     * The first message of a new conversation: its room is not in the list of before the app
+     * went away and comes with the next one. The tap waits for it instead of saying "not in
+     * your list".
+     */
+    @Test
+    fun aTappedRoomThatArrivesWithTheNextListOpens() = runBlocking<Unit> {
+        val core = core(roomWaitMs = 20_000)
+        val (sid, _) = signedIn(core)
+        val entry = core.accounts.value.single()
+        // The list of before: loaded, without the room (the test stands in for the facade's
+        // list, as above), until the room is let in.
+        val arrived = java.util.concurrent.atomic.AtomicBoolean(false)
+        val before = RoomListView.EMPTY.copy(revision = 1u, loaded = true)
+        val after = before.copy(revision = 2u, sections = listOf(section("s", row("new-room-id"))))
+        scope.launch {
+            entry.viewFlow.collect { v ->
+                val want = if (arrived.get()) after else before
+                if (v != want) entry.viewFlow.value = want
+            }
+        }
+        entry.viewFlow.await("the list loaded") { it.loaded }
+        core.openPush(PushTap.ACTION, sid, "new-room-id", null)
+        core.roomRequest.await("the room asked") { it != null }
+        // A window in which the tap must neither give up nor open anything.
+        Thread.sleep(400)
+        assertFalse(core.messages.value.any { it.text.key == "mobile.link.room_not_found" })
+        assertNull(core.nav.value.room)
+        arrived.set(true)
+        entry.viewFlow.value = after
+        core.nav.await("the room opened") { it.room == OpenRoom(sid, "new-room-id") }
+        core.roomRequest.await("the request taken") { it == null }
+        assertFalse(core.messages.value.any { it.text.key == "mobile.link.room_not_found" })
     }
 
     @Test

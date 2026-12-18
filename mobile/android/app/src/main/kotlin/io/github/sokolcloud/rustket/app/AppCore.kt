@@ -275,6 +275,8 @@ class AppCore(
     private val lifeCalls: LifeCalls = LifeCalls.of(rustket),
     /** How long a push waits for the core's start before it is dropped. */
     private val pushStartWaitMs: Long = PUSH_START_WAIT_MS,
+    /** How long a tapped notification's room may take to arrive in its account's list. */
+    private val pushRoomWaitMs: Long = PUSH_ROOM_WAIT_MS,
 ) {
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, e ->
@@ -2158,7 +2160,16 @@ class AppCore(
             val phase = timed.snapshot.phase
             phase == AccountPhase.SignedIn || phase == AccountPhase.Suspended
         }
-        val decision = RoomRequestResolver.await(request, entry.viewFlow, signedIn)
+        var decision = RoomRequestResolver.await(request, entry.viewFlow, signedIn)
+        // A notification's room can be newer than the list: the list is the one of before the
+        // app went away (the account may still be suspended), and the first message of a new
+        // conversation names a room that only the resume's sync brings. "Not in your list" is
+        // said only when the room has not arrived in time; a newer request ends the wait.
+        val tapped = request.rid
+        if (request.listOnly && tapped != null && decision.first == RoomRequestDecision.NotFound) {
+            withTimeoutOrNull(pushRoomWaitMs) { entry.viewFlow.first { it.row(tapped) != null } }
+                ?.let { decision = RoomRequestDecision.Open(tapped) to it }
+        }
         // The request may have been replaced while this waited.
         if (!roomRequestFlow.compareAndSet(request, null)) return
         when (val d = decision.first) {
@@ -2705,5 +2716,8 @@ class AppCore(
 
         /** How long a push waits for the core's start before it is dropped. */
         const val PUSH_START_WAIT_MS = 5_000L
+
+        /** How long a tapped notification waits for its room to arrive in the account's list. */
+        const val PUSH_ROOM_WAIT_MS = 15_000L
     }
 }
