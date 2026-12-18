@@ -1447,7 +1447,11 @@ fn two_accounts_never_verify_each_others_messages() {
     );
     let obs_b = RoomRec::new();
     let room_b = open(&b.account, ENC, &obs_b).unwrap();
-    let t = obs_b.wait_timeline("b's rows", |t| enc_row(t, "x-1").is_some());
+    // The newest copy: when other tests of this process have made many instances the first
+    // page ends before the oldest tags (the pinned pages below carry every tag).
+    assert!(upto > 1);
+    let newest = format!("x-{}", upto - 1);
+    let t = obs_b.wait_timeline("b's rows", |t| enc_row(t, &newest).is_some());
     for r in &t.rows {
         assert!(matches!(r.body, MessageBody::Encrypted { .. }), "{}", r.id);
         assert_eq!(r.encrypted, None);
