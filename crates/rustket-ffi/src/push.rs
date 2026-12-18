@@ -445,6 +445,28 @@ mod tests {
         }
     }
 
+    /// The server's push of an end-to-end encrypted room carries the
+    /// encrypted message in `ejson` (`msg`, `content`): nothing of it is read
+    /// into the note, which keeps the server's placeholder text.
+    #[test]
+    fn an_encrypted_message_body_is_never_read() {
+        const MARK: &str = "zq7CIPHERMARKzq7";
+        let mut d = full();
+        d[0] = ejson(json!({
+            "rid": "r1", "type": "p", "messageId": "m1", "messageType": "e2e",
+            "msg": format!("abc{MARK}"),
+            "content": {"algorithm": "rc.v1.aes-sha2", "ciphertext": MARK, "kid": MARK},
+            "sender": {"_id": "u2", "username": "bob"}}));
+        d[2] = ("message", "Encrypted message".to_owned());
+        let n = note(&d).unwrap();
+        assert!(n.encrypted);
+        assert_eq!(n.text.as_deref(), Some("Encrypted message"));
+        assert!(
+            !format!("{n:?}").contains(MARK),
+            "the encrypted body in the note"
+        );
+    }
+
     #[test]
     fn the_short_form_and_a_plain_push() {
         let n = note(&[ejson(
