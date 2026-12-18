@@ -12,9 +12,18 @@ pub struct ClientBuildError;
 /// A client for one kind of peer. No proxy from the environment (a gateway must not
 /// send tokens through one), no redirects, no cookies. Each request sets its own
 /// timeout from the request's deadline ([`budget`]).
+///
+/// No automatic decompression, whatever features reqwest was built with: in a
+/// workspace build other crates switch them on, and the client would then add an
+/// `accept-encoding` header to a relayed request and inflate an answer before it is
+/// read with a bound.
 pub fn client(connect: Duration) -> Result<reqwest::Client, ClientBuildError> {
     reqwest::Client::builder()
         .no_proxy()
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
+        .no_deflate()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect)
         .build()
