@@ -354,7 +354,7 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   new core), `EncryptionRulesTest` (the banner per state, its "Later" and Retry, the state in
   words, each placeholder reason and row mark, the composer's line per block, the room's body,
   an unlock's outcomes, the copies' sensitive mark (the passphrase's, a decrypted row's), the
-  short rows under a room's body, the texts that promise no sending, the warnings' texts, no
+  short rows under a room's body, the warnings' texts, no
   passphrase in a `toString`, the screens' source saving nothing, being secure windows, offering
   nothing to autofill or to a selection), `EncryptionModelTest`
   (the sheet: empty, busy, a second tap, wrong, another failure, a stopped session, success, the
@@ -364,7 +364,9 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   through `Loading`; no passphrase in a log line), `LeaveGuardTest` (true, false, a failed or slow
   ask, one ask at a time, a cancelled ask's late answer, an answer for an account no longer on
   screen), `EncryptionCoreTest` (the removal's ask, the app's moves, a late pass of the
-  navigation).
+  navigation), `EncryptedWritingTest` (the composer's mark per `sending`, no attach on
+  `ENCRYPTED`, a refused file's and command's sentence, each new refusal of a send and an edit with
+  the text kept, a failed encrypted row, the draft never on disk, the composer's wiring).
 - `LiveFlowTest` walks the app's path through `AccountFlows` and `RoomFlows` against the dev
   server: alice signs in, a private room made over REST appears, a message is sent and one from
   bob arrives, older pages, read, `use {}`/`detach()`, `onClosed`, suspend and resume, sign-out,
@@ -1119,10 +1121,8 @@ held on the device matched (the list then appears only with that answer).
 
 The facade reads encrypted rooms (docs/mobile.md, "End-to-end encryption"); the app draws what
 its snapshots say and decides nothing of it (`app/Encryption.kt`: `EncryptionRules`,
-`EncryptionModel`, `LeaveGuard`; `ui/Encryption.kt`). Sending into an encrypted room is not
-built: the composer says why, and no text promises it (the banner, the locked composer and the
-room's body say "Enter your E2E password to read encrypted messages", a mobile-only string, until
-sending is built).
+`EncryptionModel`, `LeaveGuard`; `ui/Encryption.kt`). It writes into them as the facade does
+(send, retry, edit, quote: the facade encrypts); files and slash commands are not sent there yet.
 
 - `Loading` (the keys not known yet: every suspension and session restart passes through it) is
   no change of state: "Later" and an open sheet or save screen hold through it.
@@ -1164,12 +1164,23 @@ sending is built).
   placeholder for its reason (`TOO_LARGE`: "Encrypted message"), and a locked one opens the sheet
   while the passphrase is needed. The thread list, the message lists (their hits carry no mark)
   and the room list show what the facade sends.
-- The composer of `EncryptionRequired` says the line for its block (with "Enter password" for
-  `LOCKED` while the passphrase is needed); a refused or failed send without a block in the
-  header says that encryption is not ready (the facade encrypts sends, retries and edits). Until
-  the composer shows the desktop's "not encrypted" hint, a room whose `RoomEncryption.sending` is
-  `NOT_ENCRYPTED` is treated as blocked (`SendText.gate`: the "not ready" line), so no text goes
-  out unencrypted without a word.
+- The composer of `EncryptionRequired` says the desktop's line for its block (with "Enter
+  password" for `LOCKED` while the passphrase is needed); a refused or failed send without a block
+  in the header says that encryption is not ready. Where `RoomHeader.send` allows it the composer
+  works as in any room and says what happens to what is typed from `RoomEncryption.sending` alone
+  (`EncryptionRules.sendingMark`): `ENCRYPTED` a quiet lock in the field described "Messages you
+  send here are encrypted" (not over an edit: an edit keeps its message's form, a plain message
+  stays plain); `NOT_ENCRYPTED` the desktop's "Messages are sent unencrypted until the room key is
+  available" as a line over the field, before anything is typed and over an edit, the room's and
+  the thread's composer alike (a failed row's Retry is on the same screen; the facade retries a row
+  that went out encrypted only encrypted); `OFF` nothing. `UploadAvailability.ENCRYPTED` has no
+  attach button, and a file refused there says that files cannot be sent to encrypted rooms in this
+  version yet (the app takes no share or drop of a file from outside). A slash command refused there
+  says that commands are not available in encrypted rooms, its text kept. The new refusals
+  (`ENCRYPTED_TOO_LARGE`, `EDIT_*`) are said where a send's or an edit's refusal is, the text kept.
+  A failed encrypted row is gone after a restart (the facade keeps no outbox). The draft of an
+  encrypted room is kept as a plain room's: in memory and in the activity's saved state, never
+  written to disk by the app.
 - Signing out and removing a server ask `encryption_pending_passphrase` first (`LeaveGuard`, at
   most five seconds, a progress naming the account meanwhile; a failed or slow ask counts as
   true; an answer for an account no longer on screen is dropped): when true, a warning naming the

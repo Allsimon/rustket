@@ -44,8 +44,8 @@ class EncryptionRulesTest {
         }
         val enter = EncryptionRules.banner(Encryption.PassphraseNeeded(false), hidden = false, retryInFlight = false)!!
         assertEquals(EncryptionBannerKind.ENTER, enter.kind)
-        // Nothing promises sending while this version cannot send encrypted.
-        assertEquals(text("mobile.e2e.enter_password_to_read"), enter.text)
+        // The desktop's "read and send": both are true.
+        assertEquals(text("e2e.banner_enter_password"), enter.text)
         assertEquals(text("e2e.banner_enter_password_action"), enter.action)
         assertTrue(enter.later)
         assertEquals(EncryptionOpen.UNLOCK, EncryptionRules.opens(Encryption.PassphraseNeeded(true)))
@@ -154,24 +154,11 @@ class EncryptionRulesTest {
     }
 
     @Test
-    fun unencryptedSendsAreHeldUntilTheComposerSaysSo() {
-        fun sending(s: SendEncryption, send: SendAvailability = SendAvailability.Allowed) =
-            header(send).copy(encryption = RoomEncryption(true, RoomKeyState.WAITING_KEYS, null, s))
-        assertEquals(
-            SendAvailability.EncryptionRequired(EncryptionBlock.UNAVAILABLE),
-            SendText.gate(sending(SendEncryption.NOT_ENCRYPTED)),
-        )
-        assertEquals(SendAvailability.Allowed, SendText.gate(sending(SendEncryption.ENCRYPTED)))
-        assertEquals(SendAvailability.Allowed, SendText.gate(header()))
-        assertEquals(SendAvailability.ReadOnly, SendText.gate(sending(SendEncryption.OFF, SendAvailability.ReadOnly)))
-    }
-
-    @Test
     fun theComposersLinePerBlock() {
         val expected = mapOf(
             EncryptionBlock.SETTINGS_UNKNOWN to "e2e.composer_settings_unknown",
             EncryptionBlock.ROOM_UNKNOWN to "e2e.composer_room_unknown",
-            EncryptionBlock.LOCKED to "mobile.e2e.enter_password_to_read",
+            EncryptionBlock.LOCKED to "e2e.composer_locked",
             EncryptionBlock.WAITING_KEYS to "e2e.composer_waiting",
             EncryptionBlock.UNAVAILABLE to "e2e.composer_unavailable",
         )
@@ -186,8 +173,8 @@ class EncryptionRulesTest {
                 assertEquals(if (unlocks) text("e2e.banner_enter_password_action") else null, line.action)
             }
         }
-        // A refused send says the header's block, or that this version cannot send encrypted.
-        assertEquals(text("mobile.e2e.enter_password_to_read"), SendText.encryptionRequired(SendAvailability.EncryptionRequired(EncryptionBlock.LOCKED)))
+        // A refused send says the header's block, or that encryption is not ready.
+        assertEquals(text("e2e.composer_locked"), SendText.encryptionRequired(SendAvailability.EncryptionRequired(EncryptionBlock.LOCKED)))
         assertEquals(text("e2e.composer_unavailable"), SendText.encryptionRequired(SendAvailability.Allowed))
         assertEquals(text("e2e.composer_unavailable"), SendText.encryptionRequired(null))
     }
@@ -197,7 +184,7 @@ class EncryptionRulesTest {
         assertNull(EncryptionRules.body(RoomEncryption(true, RoomKeyState.READY, null, SendEncryption.ENCRYPTED), "Room"))
         val enter = EncryptionRules.body(RoomEncryption(true, RoomKeyState.LOCKED, EncryptedBody.ENTER_PASSPHRASE, SendEncryption.OFF), "Room")!!
         assertEquals(text("e2e.body_encrypted_title", "room" to "Room"), enter.title)
-        assertEquals(text("mobile.e2e.enter_password_to_read"), enter.text)
+        assertEquals(text("e2e.body_enter_password"), enter.text)
         assertEquals(EncryptionOpen.UNLOCK, enter.opens)
         val save = EncryptionRules.body(RoomEncryption(true, RoomKeyState.READY, EncryptedBody.SAVE_PASSPHRASE, SendEncryption.ENCRYPTED), "Room")!!
         assertEquals(text("e2e.body_save_password"), save.text)
@@ -265,7 +252,6 @@ class EncryptionRulesTest {
             EncryptionRules.lostHint(UnlockState(wrong = true))!!,
             EncryptionRules.savedConfirmBody(),
             EncryptionRules.toggleLabel(true),
-            text("mobile.e2e.enter_password_to_read"),
         ).forEach(::assertResolvable)
     }
 

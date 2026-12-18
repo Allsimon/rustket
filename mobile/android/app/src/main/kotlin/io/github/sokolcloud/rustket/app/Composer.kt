@@ -6,10 +6,7 @@ import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.MessageRow
 import io.github.sokolcloud.rustket.ffi.Refusal
-import io.github.sokolcloud.rustket.ffi.EncryptionBlock
-import io.github.sokolcloud.rustket.ffi.RoomHeader
 import io.github.sokolcloud.rustket.ffi.SendAvailability
-import io.github.sokolcloud.rustket.ffi.SendEncryption
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,18 +14,6 @@ import kotlinx.coroutines.flow.update
 
 /** The sentences of sending. */
 object SendText {
-    /**
-     * What the composer may do in a room with [header]: its `send`, except that a text the facade
-     * would send unencrypted into an encrypted room (`sending == NOT_ENCRYPTED`) is not sent until
-     * the composer shows the desktop's hint for it: blocked with the "not ready" line.
-     */
-    fun gate(header: RoomHeader): SendAvailability =
-        if (header.encryption.sending == SendEncryption.NOT_ENCRYPTED) {
-            SendAvailability.EncryptionRequired(EncryptionBlock.UNAVAILABLE)
-        } else {
-            header.send
-        }
-
     /** Why the composer is replaced by a line; null when the user may send. */
     fun blocked(send: SendAvailability): LocalizedText? = when (send) {
         SendAvailability.Allowed -> null
@@ -92,6 +77,9 @@ object SendText {
         // The text's checks passed at `send`: the server refused the parameters.
         is FfiException.InvalidArgument -> text("mobile.composer.command_bad_params")
         is FfiException.UnknownRoom -> text("room_timeline.not_sent")
+        // Commands never run in an end-to-end encrypted room; a header that refuses sending says why.
+        is FfiException.EncryptionRequired ->
+            (send as? SendAvailability.EncryptionRequired)?.let { EncryptionRules.blockText(it.block) } ?: text("mobile.e2e.slash_unavailable")
         is FfiException -> failure(e, send)
         else -> text("room_timeline.not_sent")
     }

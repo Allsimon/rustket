@@ -509,12 +509,24 @@ mobile.room.sending:
   es: "Enviando…"
   th: "กำลังส่ง…"
   zh: "正在发送…"
-mobile.composer.encrypted_not_built:
-  en: "Sending encrypted messages is not available in this version yet."
-  ru: "Отправка зашифрованных сообщений в этой версии пока недоступна."
-  es: "El envío de mensajes cifrados aún no está disponible en esta versión."
-  th: "เวอร์ชันนี้ยังส่งข้อความที่เข้ารหัสไม่ได้"
-  zh: "此版本暂不支持发送加密消息。"
+mobile.e2e.composer_encrypted:
+  en: "Messages you send here are encrypted"
+  ru: "Сообщения, которые вы отправляете сюда, шифруются"
+  es: "Los mensajes que envías aquí se cifran"
+  th: "ข้อความที่คุณส่งที่นี่จะได้รับการเข้ารหัส"
+  zh: "你在此发送的消息已加密"
+mobile.e2e.slash_unavailable:
+  en: "Slash commands are not available in encrypted rooms."
+  ru: "Команды недоступны в зашифрованных комнатах."
+  es: "Los comandos de barra no están disponibles en salas cifradas."
+  th: "คำสั่งสแลชใช้ไม่ได้ในห้องที่เข้ารหัส"
+  zh: "斜杠命令在加密聊天室中不可用。"
+mobile.e2e.files_not_available:
+  en: "Files cannot be sent to encrypted rooms in this version yet."
+  ru: "В этой версии пока нельзя отправлять файлы в зашифрованные комнаты."
+  es: "En esta versión aún no se pueden enviar archivos a salas cifradas."
+  th: "เวอร์ชันนี้ยังส่งไฟล์ไปยังห้องที่เข้ารหัสไม่ได้"
+  zh: "此版本暂不支持向加密聊天室发送文件。"
 mobile.e2e.state_to_save:
   en: "Password not saved yet"
   ru: "Пароль ещё не сохранён"
@@ -533,12 +545,6 @@ mobile.e2e.show_failed:
   es: "No se pudo mostrar tu contraseña E2E."
   th: "ไม่สามารถแสดงรหัสผ่าน E2E ของคุณได้"
   zh: "无法显示你的 E2EE 密码。"
-mobile.e2e.enter_password_to_read:
-  en: "Enter your E2E password to read encrypted messages."
-  ru: "Введите пароль E2E, чтобы читать зашифрованные сообщения."
-  es: "Introduce tu contraseña E2E para leer mensajes cifrados."
-  th: "ป้อนรหัสผ่าน E2E เพื่ออ่านข้อความที่เข้ารหัส"
-  zh: "输入你的 E2EE 密码以读取加密消息。"
 mobile.e2e.saved_confirm_body:
   en: "After this the app will not show this password again. Have you saved it?"
   ru: "После этого приложение больше не покажет этот пароль. Вы его сохранили?"

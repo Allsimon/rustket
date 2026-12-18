@@ -352,6 +352,7 @@ e2e.account_state_locked
 e2e.account_state_loading
 e2e.account_state_error
 e2e.account_state_off
+e2e.banner_enter_password
 e2e.banner_enter_password_action
 e2e.banner_save_password
 e2e.banner_save_password_action
@@ -381,6 +382,7 @@ e2e.msg_key_error
 e2e.msg_unsupported
 e2e.msg_plaintext_edit
 e2e.body_encrypted_title
+e2e.body_enter_password
 e2e.body_save_password
 e2e.body_waiting_title
 e2e.body_waiting
@@ -388,6 +390,8 @@ e2e.composer_settings_unknown
 e2e.composer_room_unknown
 e2e.composer_waiting
 e2e.composer_unavailable
+e2e.composer_locked
+e2e.composer_unencrypted
 e2e.err_secret
 e2e.err_crypto
 e2e.err_internal
