@@ -2509,6 +2509,11 @@ fn unencrypted_messages_where_the_server_allows_them() {
     });
     assert_eq!(t.header.send, SendAvailability::Allowed);
     assert_eq!(t.header.upload, UploadAvailability::Encrypted);
+    // The room's handshake ended: its key must come from another member.
+    assert_eq!(
+        t.header.encryption.key,
+        rustket_ffi::RoomKeyState::WaitingKeys
+    );
     let id = send(&room, "plain on purpose").unwrap();
     obs.wait_timeline("sent", |t| support::rooms::is_sent(t, &id));
     let sent = sent_messages(&mock);
@@ -2853,5 +2858,58 @@ fn files_and_commands_stay_refused_in_encrypted_rooms() {
         t.header.encryption.sending == SendEncryption::NotEncrypted
     });
     try_all(&mock, &room, "unencrypted");
+    room.detach();
+}
+
+/// The account's keys are loaded but the room's own key is still being
+/// made (no `e2eKeyId` yet: the device creates it, `e2e.setRoomKeyID` held)
+/// on a server that allows unencrypted messages: the header refuses
+/// (`sending: Off`), a send is refused and nothing carries the typed word.
+/// Released, the send goes out encrypted with the new key. Seen red with
+/// `no_key_here` looking only at the account's state (the send went out
+/// plain).
+#[test]
+fn a_room_whose_key_is_being_made_sends_no_plain_text() {
+    use rustket_ffi::{SendAvailability, SendEncryption};
+    use support::rooms::{RoomRec, open, send};
+
+    if proxied() {
+        return;
+    }
+    let (mock, _rooms) = mock(true);
+    mock.set_setting("E2E_Allow_Unencrypted_Messages", json!(true));
+    let gate = Gate::new();
+    mock.route("POST", "/api/v1/e2e.setRoomKeyID", ok().held(&gate));
+    mock.route("POST", "/api/v1/e2e.updateGroupKey", ok());
+    let store = Arc::new(HostStore::default());
+    let s = signed_in_with(&mock, "e2e-write-making", &store, |sid| {
+        cache_key(&store, sid)
+    });
+    wait_encryption(&s.rec, "the keys", Encryption::Ready);
+    mock.wait_request(|r| r.is("POST", "/api/v1/e2e.setRoomKeyID"));
+    let obs = RoomRec::new();
+    let room = open(&s.account, ENC, &obs).unwrap();
+    let t = obs.wait_timeline("the room", |t| t.header.encryption.encrypted);
+    assert!(
+        matches!(t.header.send, SendAvailability::EncryptionRequired { .. }),
+        "{:?}",
+        t.header.send
+    );
+    assert_eq!(t.header.encryption.sending, SendEncryption::Off);
+    let marker = "thornbury-6230";
+    assert_eq!(send(&room, marker), Err(FfiError::EncryptionRequired));
+    assert!(sent_messages(&mock).is_empty());
+
+    gate.open();
+    obs.wait_timeline("the room's key made", |t| {
+        t.header.send == SendAvailability::Allowed
+            && t.header.encryption.sending == SendEncryption::Encrypted
+    });
+    let id = send(&room, &format!("{marker} now")).unwrap();
+    obs.wait_timeline("sent", |t| support::rooms::is_sent(t, &id));
+    let sent = sent_messages(&mock);
+    assert_eq!(sent.len(), 1);
+    assert_encrypted(&sent[0]);
+    assert!(!all_traffic(&mock).contains(marker));
     room.detach();
 }

@@ -3423,16 +3423,17 @@ mod tests {
 
     /// A send's task that cannot encrypt (the manager stopped, or never had
     /// the keys, after the call chose encryption) sends nothing and reports
-    /// `NotEncrypted`: never the plain text. Nothing listens at the client's
-    /// address, so a request would end as a server error instead.
+    /// `NotEncrypted`: never the plain text. A listener at the client's
+    /// address that never answers must see no connection, also one whose
+    /// result the task would ignore.
     #[test]
     fn a_task_that_cannot_encrypt_sends_nothing() {
         use crate::account::actor::tests::{app, bare_actor, next_done};
         use rustket_core::e2e::{E2eConfig, E2eSettings};
         let (_rk, app, _listener) = app();
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://127.0.0.1:{}", closed.local_addr().unwrap().port());
-        drop(closed);
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let url = format!("http://127.0.0.1:{}", server.local_addr().unwrap().port());
         let (mut actor, _cmd_tx) = bare_actor(&app, rustket_core::ServerId("s1".into()), &url);
         let _rt = runtime::runtime().unwrap().enter();
         let tls = rocketchat::TlsConfig::new().build().unwrap();
@@ -3458,6 +3459,15 @@ mod tests {
         };
         assert_eq!(id, m.id);
         assert!(matches!(*result, Err(SendError::NotEncrypted)));
+        // A window in which no connection must come.
+        let until = Instant::now() + std::time::Duration::from_millis(300);
+        while Instant::now() < until {
+            match server.accept() {
+                Ok(_) => panic!("the task connected to the server"),
+                Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]

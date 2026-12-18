@@ -3576,13 +3576,15 @@ read when the call is made:
 - `RoomHeader.send` is `Allowed` when a text can be sent, else
   `EncryptionRequired { block }` with what the room waits for. A call made
   then is refused `EncryptionRequired` with nothing sent.
-- `NotEncrypted` holds only while the account's keys have settled: its
-  manager runs and its keys are loaded, or known to wait for the passphrase.
-  While the app is suspended, after a session start until the keys are
-  loaded, and while loading them failed, an encrypted room is refused
-  (`EncryptionRequired { block: Unavailable }`, `sending: Off`), also where
-  the server allows unencrypted messages: the keys may be on the device, so
-  nothing goes out as plain text (`dto::encryption::send_mode`).
+- `NotEncrypted` holds only once the device knows it has no key for the
+  room: the account's keys wait for the passphrase, or they are loaded and
+  the room's own handshake ended without a key (it waits for another
+  member, or failed). While the app is suspended, after a session start
+  until the account's keys are loaded, while loading them failed, and while
+  the room's key is still being loaded, created or accepted, an encrypted
+  room is refused (`EncryptionRequired { block }`, `sending: Off`), also
+  where the server allows unencrypted messages: the key may be on the
+  device, so nothing goes out as plain text (`dto::encryption::send_mode`).
 - The pending row shows the typed text at once (a decrypted row's lock
   comes with the server's echo, which replaces it without a placeholder in
   between). A text whose envelope would be larger than a client keeps is

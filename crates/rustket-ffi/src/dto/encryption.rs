@@ -201,32 +201,36 @@ pub(crate) fn guard_preview(shown: &Shown, m: &Message, p: &mut Preview) {
 
 /// How a text goes into `rid` now: the core's `outgoing::mode`, except that
 /// `Unencrypted` ("this device cannot encrypt here and the server allows
-/// plain text") holds only while the account's manager runs and has settled
-/// ([`keys_settled`]). While the app is suspended (the manager is stopped),
-/// after a session start until the keys are loaded, and while loading them
-/// failed, an encrypted room is `Blocked` (`EncryptionBlock::Unavailable`):
-/// the keys may be on the device, so nothing goes out as plain text. The one
-/// decision of `send`, `retry_send`, the suggestions and the header.
+/// plain text") holds only once this device knows it has no key for the
+/// room ([`no_key_here`]). While the app is suspended (the manager is
+/// stopped), after a session start until the keys are loaded, while loading
+/// them failed, and while the room's own key is still being loaded, created
+/// or accepted, an encrypted room is `Blocked`: the key may be on the
+/// device, so nothing goes out as plain text. The one decision of `send`,
+/// `retry_send`, the suggestions and the header.
 pub(crate) fn send_mode(ws: &Workspace, rid: &str) -> Mode {
     match outgoing::mode(ws, rid) {
-        Mode::Unencrypted if !keys_settled(ws) => Mode::Blocked,
+        Mode::Unencrypted if !no_key_here(ws, rid) => Mode::Blocked,
         m => m,
     }
 }
 
 /// The account's manager runs (the facade sets it in the workspace only
-/// while it runs) and knows where its keys stand: ready, waiting for the
-/// passphrase or to have it saved, or read-only. Loading, not started and a
-/// failure (retried, or retried by hand) are not settled.
-fn keys_settled(ws: &Workspace) -> bool {
-    ws.e2e().is_some_and(|m| {
-        matches!(
-            m.account_state(),
-            AccountE2eState::Ready
-                | AccountE2eState::SavePassword
-                | AccountE2eState::EnterPassword { .. }
-                | AccountE2eState::DisabledReadOnly
-        )
+/// while it runs) and knows that it cannot encrypt in `rid`: its keys are
+/// locked (`EnterPassword`), or they are loaded (`Ready`, `SavePassword`)
+/// and the room's handshake ended without a key (`WaitingKeys`: another
+/// member must provide it; `Error`). Not started, loading, read-only and a
+/// failure of the account; a room not started, establishing, creating or
+/// receiving its key, `Ready` and `Disabled` (the workspace says encrypted)
+/// are not.
+fn no_key_here(ws: &Workspace, rid: &str) -> bool {
+    ws.e2e().is_some_and(|m| match m.account_state() {
+        AccountE2eState::EnterPassword { .. } => true,
+        AccountE2eState::Ready | AccountE2eState::SavePassword => matches!(
+            m.room_state(rid),
+            RoomE2eState::WaitingKeys | RoomE2eState::Error(_)
+        ),
+        _ => false,
     })
 }
 
