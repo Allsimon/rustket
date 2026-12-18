@@ -1,0 +1,65 @@
+{
+ "data": {
+  "message": {
+   "_id": "TcsF38LQmn8XfxFb3",
+   "alias": "",
+   "msg": "pushcap 4820a39b: a direct message from alice",
+   "attachments": [],
+   "parseUrls": true,
+   "groupable": false,
+   "ts": "2026-12-17T06:42:33.911Z",
+   "u": {
+    "_id": "Er3h8XYKahaopbSA7",
+    "username": "alice",
+    "name": "Alice"
+   },
+   "rid": "6b2384409b4ba379bc1b8ee1",
+   "_updatedAt": "2026-12-17T06:42:33.922Z",
+   "md": [
+    {
+     "type": "PARAGRAPH",
+     "value": [
+      {
+       "type": "PLAIN_TEXT",
+       "value": "pushcap 4820a39b: a direct message from alice"
+      }
+     ]
+    }
+   ],
+   "mentions": [],
+   "channels": [],
+   "urls": []
+  },
+  "notification": {
+   "from": "push",
+   "badge": 1,
+   "sound": "default",
+   "priority": 10,
+   "title": "alice",
+   "text": "pushcap 4820a39b: a direct message from alice",
+   "payload": {
+    "host": "http://localhost:3000/",
+    "messageId": "TcsF38LQmn8XfxFb3",
+    "notificationType": "message",
+    "rid": "6b2384409b4ba379bc1b8ee1",
+    "sender": {
+     "_id": "Er3h8XYKahaopbSA7",
+     "username": "alice",
+     "name": "Alice"
+    },
+    "senderName": "alice",
+    "type": "d"
+   },
+   "userId": "Er3h8XYKahaopbSA7",
+   "notId": -1436853303,
+   "gcm": {
+    "style": "inbox",
+    "image": "http://localhost:3000/images/logo/android-chrome-192x192.png"
+   },
+   "apn": {
+    "category": "MESSAGE"
+   }
+  }
+ },
+ "success": true
+}

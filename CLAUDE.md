@@ -45,7 +45,13 @@ other global setting you change in a test. Setting writes (`POST settings/<id>`)
 headers `x-2fa-method: password` and `x-2fa-code: <sha256 hex of the admin password>`.
 Dev-server state: `Livechat_enabled` true (routing `Auto_Selection`, no departments),
 `E2E_Enable` false (only the opt-in `RUSTKET_TEST_E2E=1` live test turns it on briefly),
-`Accounts_OAuth_Use_Modern_Flow` false.
+`Accounts_OAuth_Use_Modern_Flow` false, push through the default gateway setting and the server
+not registered (`Push_gateway` `https://gateway.rocket.chat`, `Register_Server` false).
+`dev/setup-push-gateway.sh <gateway-url>` points the dev server's pushes at a gateway of yours
+(the pushes of every user with a push token then go there; no registration, the request's
+`Authorization` is `Bearer ` with an empty token) and `dev/setup-push-gateway.sh --off` restores
+the saved values (run it when done). A push sent within a few seconds of the switch can be lost
+by the server itself.
 MongoDB is 7.0 because 8.0 refuses to start on Linux kernel ≥ 6.19.
 Live tests must create their own uniquely named rooms/messages and never depend on
 state left by other tests. Two server facts they have to allow for: an e-mail 2FA code is
@@ -237,6 +243,31 @@ need moves from `crates/rustket` into `rustket-core` in separate desktop-first c
   (`http://10.0.2.2:3000` from the emulator, which it allows with `setAllowCleartext(true)`),
   never a production server.
 
+## Push gateway
+
+Full guide: `docs/push-gateway.md`. `crates/rustket-push-gateway` stands between a Rocket.Chat
+server and the push services: a token of Rustket's Android app goes out through Firebase,
+everything else (the official apps' tokens, every `apn` request) is forwarded unchanged to
+Rocket.Chat's own gateway.
+
+- A 406 makes the server delete the token for every user and app. The gateway answers it only
+  through `decision::send_reply` (a token cached as ours that Firebase reports `UNREGISTERED`)
+  and `decision::relay_reply` with `RelayBasis::Foreign` (the upstream's own 406 for a token
+  known not to be ours); whatever it could not find out is relayed with an upstream 406 turned
+  into 503. Keep the table test `the_406_rule_over_every_combination` green.
+- Rocket.Chat gives a request 20 seconds and never retries a failed or refused connection (only
+  an HTTP error status): every request is answered within `limits::REQUEST_DEADLINE`, each
+  outbound call fits what is left of it, and a relay keeps `limits::RELAY_RESERVE` whatever
+  Google does.
+- A relayed body is forwarded as the bytes received, never decoded and written again (the
+  server cuts texts by UTF-16 units and can leave half a surrogate pair).
+- Nothing of a token, the `Authorization` header, the access token, the key, the request path
+  (it holds the secret) or a notification's content reaches a log line (`tests/logs.rs`).
+- Its outbound clients use `no_proxy()`. Inbound HTTP is the small server in `src/http.rs`
+  (hyper's server needs `httpdate`, which is not in the lock); no new package for it.
+- The Firebase service-account key, an APNs key and a path secret never enter the repository,
+  a command line or a log.
+
 ## Running the GUI from an agent
 
 The user's desktop is a live X11 session on an AMD GPU that has reset (taking the
@@ -260,6 +291,8 @@ spectacle -b -n -a -o <scratchpad>/shot.png
 - `crates/rustket-ffi` — UniFFI facade of the core for the mobile apps (`librustket_ffi`).
 - `crates/rustket-uniffi-bindgen` — host tool that generates the Swift and Kotlin bindings.
 - `crates/rustket-l10n` — host tool that generates the mobile apps' strings from the locale files.
+- `crates/rustket-push-gateway` — the push relay a Rocket.Chat server's `Push_gateway` points at
+  (`docs/push-gateway.md`). Standalone: no workspace crate depends on it or it on them.
 - `mobile/android` — Jetpack Compose app (Gradle), `mobile/android/README.md`.
 - `mobile/ios` — SwiftUI app (XcodeGen spec), `mobile/ios/README.md`.
 
