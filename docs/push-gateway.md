@@ -363,6 +363,171 @@ On the Rocket.Chat server (Administration, Push):
 Trying it on the dev server: `dev/setup-push-gateway.sh <gateway URL>` switches
 the dev server to gateway mode, `dev/setup-push-gateway.sh --off` restores it.
 
+## Releases and images
+
+The gateway has its own version, the `version` line of
+`crates/rustket-push-gateway/Cargo.toml`, independent of the app's. CI
+(`.github/workflows/push-gateway.yml`) builds and publishes it from a tag.
+
+### Making a release
+
+1. Raise the crate's version and refresh the lock file
+   (`cargo update --offline -p rustket-push-gateway`: only the gateway's own line
+   changes); merge into `main`.
+2. Tag that commit `push-gateway-v<version>` and push the tag. The workflow fails
+   at once when the tag and the crate's version differ.
+
+The jobs, each with only the permissions it needs:
+
+| Job | Permissions | What it does |
+|---|---|---|
+| Version | `contents: read` | checks the tag against the crate's version |
+| Build x86_64, Build aarch64 | `contents: read` | on native runners (`ubuntu-24.04`, `ubuntu-24.04-arm`): `cargo build --release --locked -p rustket-push-gateway --target <arch>-unknown-linux-musl` (C code of AWS-LC with `musl-gcc`), checks the binary is static, starts it and stops it with SIGTERM; the crate's tests on x86_64; packs the archive |
+| Container image | `contents: read`, `packages: write` | runs no cargo and none of the repository's code: copies the two binaries into `gcr.io/distroless/static-debian12:nonroot` with a Dockerfile that has no `RUN` (checked; so no emulation), pushes one image for `linux/amd64` and `linux/arm64` |
+| Image check (both platforms) | `packages: read` | pulls the pushed image by digest: user 65532, the CA certificates, `--check` of a configuration with a throwaway Firebase key, `/healthz`, a clean `docker stop` |
+| GitHub prerelease | `contents: write` | the release for the tag with the archives and `SHA256SUMS` |
+
+No job uses a secret other than its own `GITHUB_TOKEN`. A manual run of the
+workflow (from any branch or tag) builds and tests only; it publishes nothing.
+
+What a release publishes:
+
+- `rustket-push-gateway-<version>-linux-x86_64.tar.gz` and
+  `…-linux-aarch64.tar.gz`: the static binary (no shared library, no dynamic
+  loader: it runs on any Linux of that architecture), `LICENSE`,
+  `THIRD-PARTY-NOTICES.txt` (every crate linked into that binary, the Rust
+  standard library and musl libc, with their licence texts; written by
+  `packaging/notices.py --gateway <target>` from `Cargo.lock`) and a short
+  `README.txt`; and `SHA256SUMS` over both.
+- The image `ghcr.io/sokolcloud/rustket-push-gateway` with the tags `<version>`
+  and `latest`, with the OCI labels (title, description, source, revision,
+  version, licence). The release notes name its digest. The licence and the
+  notices are in the image under `/usr/share/doc/rustket-push-gateway/`. The base
+  image is pinned by digest in the Dockerfile: look the digest up again for each
+  release (the CA certificates that verify Google and Rocket.Chat's gateway come
+  from it).
+- The GitHub release is always a **prerelease** and never "latest": the desktop
+  app's updater reads `releases/latest` and must never find a gateway there.
+
+Nothing is replaced: a run stops when a release for the tag or an image of the
+version exists already. When a later job fails after the image was pushed, rerun
+only the failed jobs (`gh run rerun <run id> --failed`); when the image job
+itself failed after its push, give the crate a new version.
+
+**A new package in GHCR is private.** After the first release an owner of the
+`sokolcloud` organisation opens the package (the organisation's Packages tab,
+`rustket-push-gateway`, Package settings) and changes its visibility to Public;
+until then a `docker pull` needs a login with access to it.
+
+### The image
+
+- `/usr/local/bin/rustket-push-gateway` as the entry point; the default argument
+  is `/etc/rustket-push-gateway/config.toml`, so `--check <file>` and
+  `--probe <file>` work by giving the arguments after the image's name.
+- Runs as user and group 65532 (`nonroot`); no shell, no package manager.
+- Port 8787 is declared; the configuration's `listen` decides.
+- No secret and no configuration inside: everything comes from mounted files (see
+  Configuration). The only environment variable the gateway reads is
+  `RUSTKET_PUSH_GATEWAY_LOG` (optional, default `info`).
+- The CA certificates of the base image, `/etc/ssl/certs/ca-certificates.crt`,
+  verify Google and Rocket.Chat's gateway: the gateway reads the system's
+  certificates at start (rustls with `rustls-platform-verifier`, which on Linux
+  reads that file; `SSL_CERT_FILE` points it elsewhere). The binary has no
+  certificates compiled in, so on a host without them it cannot reach either.
+- The gateway lets requests in work end for 18 s after SIGTERM: give the container
+  more than that (`--stop-timeout 20`, Compose `stop_grace_period: 20s`).
+
+The mounted files must be readable by user 65532, for example
+`chown root:65532 <file>` and `chmod 0640 <file>` on the host.
+
+### Running it beside a Rocket.Chat server
+
+Inside a container the gateway listens on all addresses of the container
+(`0.0.0.0:8787`; it logs the warning about a non-loopback address at start). Its
+port is published on no host interface: the Rocket.Chat server reaches it over a
+Docker network of their own, and `allow_from` names that network's subnet.
+
+The configuration file for Firebase (FCM) only, as `config.toml`:
+
+```toml
+listen = "0.0.0.0:8787"
+path_secret_file = "/run/secrets/path_secret"
+allow_from = ["172.30.87.0/24"]          # the network below
+
+[fcm]
+service_account = "/run/secrets/fcm.json"
+```
+
+The path secret (at least 32 characters of `A-Z a-z 0-9 _ -`), for example
+`openssl rand -hex 24 > path_secret`; `fcm.json` is the Firebase project's
+service-account key (see Roll-out for how to check it belongs to the app's
+project).
+
+With Compose, beside the Rocket.Chat service (here `rocketchat`):
+
+```yaml
+services:
+  rocketchat:
+    # … the existing service, plus:
+    networks: [default, push]
+
+  push-gateway:
+    image: ghcr.io/sokolcloud/rustket-push-gateway:<version>   # or @sha256:<digest> from the release notes
+    restart: always
+    stop_grace_period: 20s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [push]
+    volumes:
+      - ./push-gateway/config.toml:/etc/rustket-push-gateway/config.toml:ro
+      - ./push-gateway/path_secret:/run/secrets/path_secret:ro
+      - ./push-gateway/fcm.json:/run/secrets/fcm.json:ro
+    # no ports: only the push network reaches it
+
+networks:
+  push:
+    ipam:
+      config:
+        - subnet: 172.30.87.0/24
+```
+
+Then on the Rocket.Chat server `Push_gateway` =
+`http://push-gateway:8787/k/<path secret>` (no trailing slash) and the rest as in
+Running it.
+
+With `docker run`, on a network the Rocket.Chat container is attached to:
+
+```sh
+img=ghcr.io/sokolcloud/rustket-push-gateway:<version>
+mounts="-v $PWD/push-gateway/config.toml:/etc/rustket-push-gateway/config.toml:ro
+  -v $PWD/push-gateway/path_secret:/run/secrets/path_secret:ro
+  -v $PWD/push-gateway/fcm.json:/run/secrets/fcm.json:ro"
+docker run --rm $mounts "$img" --check /etc/rustket-push-gateway/config.toml   # prints ok
+docker run --rm -i $mounts "$img" --probe /etc/rustket-push-gateway/config.toml < token.txt
+docker run -d --name push-gateway --restart always --stop-timeout 20 \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --network <the push network> $mounts "$img"
+```
+
+**Health check.** The image has no shell and no HTTP client, so a Docker
+`HEALTHCHECK` inside it is not possible. `restart: always` brings the gateway back
+when it exits; to watch it, ask `GET /healthz` (answer `ok`) from a container on
+the same network, for example from the Rocket.Chat container:
+`node -e "fetch('http://push-gateway:8787/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"`.
+`/healthz` needs no path secret and is subject to `allow_from` like any request.
+
+### Checking a downloaded archive
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf rustket-push-gateway-<version>-linux-x86_64.tar.gz
+```
+
+`SHA256SUMS` comes from the same release: it shows that a download is complete
+and unchanged, not who made the release. The image's digest in the release notes
+is the one to pin in a deployment.
+
 ## Roll-out
 
 1. Relay only (no `[fcm]` table): point the server at the gateway. The official
@@ -411,6 +576,6 @@ gateway is back.
 ## Not built yet
 
 - The Apple sender (iOS app): `apn` is relayed for now.
-- A container image and a service unit file.
+- A service unit file.
 - Persistence of the token cache.
 - Metrics.

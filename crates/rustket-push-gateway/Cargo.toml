@@ -2,7 +2,8 @@
 name = "rustket-push-gateway"
 description = "Push gateway for Rocket.Chat servers: Rustket's own Android tokens through Firebase, everything else relayed to Rocket.Chat's gateway"
 edition.workspace = true
-version.workspace = true
+# Its own version: tags push-gateway-v<version> (.github/workflows/push-gateway.yml).
+version = "0.1.0"
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true

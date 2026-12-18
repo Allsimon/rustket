@@ -33,6 +33,14 @@ file, a row or an entry).
 when everything was written: a failed run leaves neither.
 
     python3 -I packaging/notices.py --android aarch64-linux-android -o NOTICES.txt
+
+With --gateway it describes the push gateway's binary (package
+rustket-push-gateway, without what only procedural macros use; the release
+workflow .github/workflows/push-gateway.yml puts it into the archives and the
+image): its crates for the given target triples, the Rust standard library and,
+for a musl target, musl libc, which such a build links statically.
+
+    python3 -I packaging/notices.py --gateway x86_64-unknown-linux-musl -o THIRD-PARTY-NOTICES.txt
 """
 
 import argparse
@@ -55,6 +63,11 @@ ASSETS = [
     ("BIP-39 word list", "packaging/licenses/bip39.txt"),
     ("Rocket.Chat notification sounds", "crates/rustket/assets/sounds/LICENSE"),
 ]
+# The push gateway's binary: no assets, only what every build links, and musl for the
+# static builds.
+GATEWAY = "rustket-push-gateway"
+GATEWAY_STD = ("Rust standard library (statically linked into the binary)", RUST_STD)
+GATEWAY_MUSL = ("musl libc (statically linked into the binary)", "packaging/licenses/musl.txt")
 # Title (saying where it is), notice file, and the SPDX ids whose texts the file refers to the
 # "License texts" section for.
 ANDROID_ASSETS = [
@@ -250,14 +263,22 @@ def main():
         "--android", action="store_true",
         help="the Android app (librustket_ffi.so and its libraries) instead of the binary",
     )
+    parser.add_argument(
+        "--gateway", action="store_true",
+        help="the push gateway's binary (rustket-push-gateway) instead of rustket",
+    )
     args = parser.parse_args()
     if args.android and not args.targets:
         parser.error("--android needs the Android target triples")
+    if args.android and args.gateway:
+        parser.error("--android and --gateway exclude each other")
     target = [a for t in args.targets for a in ("--target", t)]
     platform = [a for t in args.targets for a in ("--filter-platform", t)]
     if args.android:
         # Crates reached only through procedural macros are not in the library.
         wanted = linked_crates(target, "rustket-ffi", "normal,no-proc-macro")
+    elif args.gateway:
+        wanted = linked_crates(target, GATEWAY, "normal,no-proc-macro")
     else:
         wanted = linked_crates(target)
     rows = read_table() if args.android else []
@@ -314,12 +335,22 @@ def main():
             need(needed, ids, f"the entry {title}")
             w(f"{'-' * 78}\n{title}\n{'-' * 78}\n\n{text}\n\n")
     else:
-        w("Third-party software in Rustket\n")
-        w("===============================\n\n")
-        w("The rustket binary is statically linked with the Rust crates listed below and\n")
-        w("embeds the assets in the next section. Their copyright notices and license\n")
-        w("texts follow.\n\n")
-        for title, rel in ASSETS:
+        if args.gateway:
+            musl = any("musl" in t for t in args.targets)
+            assets = [GATEWAY_STD] + ([GATEWAY_MUSL] if musl else [])
+            w("Third-party software in the Rustket push gateway\n")
+            w("================================================\n\n")
+            w(f"The {GATEWAY} binary is statically linked with the Rust crates\n")
+            w("listed below and with what the next section lists. Their copyright notices\n")
+            w("and license texts follow.\n\n")
+        else:
+            assets = ASSETS
+            w("Third-party software in Rustket\n")
+            w("===============================\n\n")
+            w("The rustket binary is statically linked with the Rust crates listed below and\n")
+            w("embeds the assets in the next section. Their copyright notices and license\n")
+            w("texts follow.\n\n")
+        for title, rel in assets:
             with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
                 text = f.read().strip()
             w(f"{'-' * 78}\n{title}\n{'-' * 78}\n\n{text}\n\n")
