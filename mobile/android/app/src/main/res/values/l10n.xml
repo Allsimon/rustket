@@ -169,6 +169,9 @@
     <string name="e2e_composer_waiting">Waiting for the room\'s encryption key. Another member needs to be online to share it.</string>
     <string name="e2e_copied">Copied to the clipboard</string>
     <string name="e2e_copy">Copy</string>
+    <string name="e2e_edit_plaintext_refused">This message was sent unencrypted and cannot be edited in an encrypted room</string>
+    <string name="e2e_edit_unavailable">Encrypted messages can\'t be edited until the room\'s encryption key is available</string>
+    <string name="e2e_edit_unreadable">This encrypted message cannot be edited here</string>
     <string name="e2e_enable_encryption">Enable encryption</string>
     <string name="e2e_encrypted_message">Encrypted message</string>
     <string name="e2e_encrypted_room">Encrypted</string>
@@ -651,6 +654,7 @@
     <string name="room_composer_block_read_only">This room is read only.</string>
     <string name="room_composer_block_you_blocked">You have blocked this user.</string>
     <string name="room_composer_cancel">Cancel</string>
+    <string name="room_composer_cannot_send_too_long">This message is too long to send.</string>
     <string name="room_composer_cmd_Archive">Archive the channel</string>
     <string name="room_composer_cmd_Ban_user_from_room">Ban user from room</string>
     <string name="room_composer_cmd_Create_A_New_Channel">Create a New Channel</string>

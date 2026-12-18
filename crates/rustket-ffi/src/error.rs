@@ -78,7 +78,9 @@ pub enum FfiError {
     /// The server is configured already, as `server_id`.
     #[error("server already added")]
     ServerExists { server_id: String },
-    /// The room is end-to-end encrypted, which this version cannot send to.
+    /// The room is end-to-end encrypted and nothing can be encrypted for
+    /// it now (`RoomHeader.send` says why), or the encryption of a send
+    /// failed (a failed row's error): never sent as plain text.
     #[error("the room requires encryption")]
     EncryptionRequired,
     /// The message is longer than the server's limit of `max` UTF-16 units,
@@ -156,9 +158,9 @@ pub enum Refusal {
     /// message only this client sees (a reply of the server to a command).
     /// Retry or discard a failed message instead.
     NotSent,
-    /// The message is end-to-end encrypted, and this version does not edit
-    /// it or give its link (`edit_source`, `edit`, `message_link`); or the
-    /// room is, and the server cannot search it (`Room.search`).
+    /// The message is end-to-end encrypted, and its link is never given
+    /// (`message_link`); or the room is, and the server cannot search it
+    /// (`Room.search`).
     Encrypted,
     /// The reaction is neither one the message carries nor an emoji this
     /// server knows. Nothing was sent.
@@ -264,6 +266,28 @@ pub enum Refusal {
     /// already says so (`PassphraseNeeded { last_wrong: true }`). Sentence:
     /// "Incorrect E2E password".
     EncryptionPassphraseWrong,
+    /// `Room.send`, `retry_send`, `edit`: in an end-to-end encrypted room,
+    /// the encrypted form of the text would be larger than a client keeps
+    /// of a message (about 786 KiB of JSON). Nothing was sent: keep the
+    /// text. Sentence: "This message is too long to send."
+    /// (`room_composer.cannot_send_too_long`).
+    EncryptedTooLarge,
+    /// `edit`, `edit_source`: the encrypted message is not shown decrypted,
+    /// or its stored envelope cannot be decrypted now (its files' keys
+    /// would be lost). Sentence: "This encrypted message cannot be edited
+    /// here" (`e2e.edit_unreadable`).
+    EditUnreadable,
+    /// `edit`, `edit_source`: the encrypted message cannot be written
+    /// encrypted now (the room's key is not usable, encryption went off, or
+    /// a copy from another room). Sentence: "Encrypted messages can't be
+    /// edited until the room's encryption key is available"
+    /// (`e2e.edit_unavailable`).
+    EditUnavailable,
+    /// `edit`, `edit_source`: a message sent unencrypted, in a room that
+    /// must stay encrypted (it cannot become an encrypted one). Sentence:
+    /// "This message was sent unencrypted and cannot be edited in an
+    /// encrypted room" (`e2e.edit_plaintext_refused`).
+    EditPlaintextRefused,
     /// Another refusal of the server, without a kind of its own.
     Other,
 }

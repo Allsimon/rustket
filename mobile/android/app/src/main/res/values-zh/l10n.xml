@@ -169,6 +169,9 @@
     <string name="e2e_composer_waiting">正在等待聊天室的加密密钥。需要另一位成员在线才能共享该密钥。</string>
     <string name="e2e_copied">已复制到剪贴板</string>
     <string name="e2e_copy">复制</string>
+    <string name="e2e_edit_plaintext_refused">此消息以未加密方式发送，无法在加密聊天室中编辑</string>
+    <string name="e2e_edit_unavailable">在聊天室加密密钥可用之前，无法编辑加密消息</string>
+    <string name="e2e_edit_unreadable">无法在此编辑这条加密消息</string>
     <string name="e2e_enable_encryption">启用加密</string>
     <string name="e2e_encrypted_message">加密消息</string>
     <string name="e2e_encrypted_room">已加密</string>
@@ -639,6 +642,7 @@
     <string name="room_composer_block_read_only">此聊天室为只读。</string>
     <string name="room_composer_block_you_blocked">你已屏蔽此用户。</string>
     <string name="room_composer_cancel">取消</string>
+    <string name="room_composer_cannot_send_too_long">此消息过长，无法发送。</string>
     <string name="room_composer_cmd_Archive">归档频道</string>
     <string name="room_composer_cmd_Ban_user_from_room">将用户从聊天室封禁</string>
     <string name="room_composer_cmd_Create_A_New_Channel">创建新频道</string>

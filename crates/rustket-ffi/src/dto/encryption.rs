@@ -65,9 +65,6 @@ pub enum EncryptionBlock {
     /// Encryption is not available for this room now (the keys are still
     /// loading, or failed).
     Unavailable,
-    /// The keys are ready: only this version's missing encrypted sending
-    /// stands in the way.
-    NotBuilt,
 }
 
 /// A room's end-to-end encryption (`RoomHeader.encryption`).
@@ -83,6 +80,11 @@ pub struct RoomEncryption {
     /// messages, while the account's keys are locked, a generated
     /// passphrase waits to be saved, or the room's key has not arrived.
     pub body: Option<EncryptedBody>,
+    /// What happens to a text sent here now: say "messages you send here
+    /// are encrypted" (`Encrypted`) or "are not encrypted" (`NotEncrypted`:
+    /// the room's key is not usable and the server allows unencrypted
+    /// messages; the desktop's hint above the composer).
+    pub sending: SendEncryption,
 }
 
 impl RoomEncryption {
@@ -91,7 +93,21 @@ impl RoomEncryption {
         encrypted: false,
         key: RoomKeyState::Off,
         body: None,
+        sending: SendEncryption::Off,
     };
+}
+
+/// How a text sent into a room goes out (`RoomEncryption.sending`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum SendEncryption {
+    /// Nothing to say: not an encrypted room, encryption is off on the
+    /// server, or sending is refused (`RoomHeader.send` says why).
+    Off,
+    /// Encrypted on this device with the room's key.
+    Encrypted,
+    /// As plain text: the room is encrypted, its key is not usable here, and
+    /// the server allows unencrypted messages.
+    NotEncrypted,
 }
 
 /// The state of a room's key on this device.
@@ -180,12 +196,9 @@ pub(crate) fn guard_preview(shown: &Shown, m: &Message, p: &mut Preview) {
     p.system_type = None;
 }
 
-/// The block of an encrypted room whose send mode is not `Plain` (the
+/// The block of an encrypted room whose send mode is `Blocked` (the
 /// desktop's composer notice, `e2e::room::composer_block`).
 pub(crate) fn block(ws: &Workspace, rid: &str) -> EncryptionBlock {
-    if matches!(outgoing::mode(ws, rid), Mode::Encrypt(_)) {
-        return EncryptionBlock::NotBuilt;
-    }
     match ws.e2e().map(|m| m.account_state()) {
         _ if !outgoing::settings_loaded(ws) => EncryptionBlock::SettingsUnknown,
         _ if !outgoing::room_known(ws, rid) => EncryptionBlock::RoomUnknown,
@@ -213,9 +226,15 @@ pub(crate) fn room(ws: &Workspace, rid: &str) -> RoomEncryption {
         },
         _ => RoomKeyState::Locked,
     };
+    let sending = match outgoing::mode(ws, rid) {
+        Mode::Encrypt(_) => SendEncryption::Encrypted,
+        Mode::Unencrypted => SendEncryption::NotEncrypted,
+        Mode::Plain | Mode::Blocked => SendEncryption::Off,
+    };
     RoomEncryption {
         encrypted: true,
         key,
+        sending,
         body: status::body_state(ws, rid).map(|b| match b {
             BodyState::EnterPassword => EncryptedBody::EnterPassphrase,
             BodyState::SavePassword => EncryptedBody::SavePassphrase,

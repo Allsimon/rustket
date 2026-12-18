@@ -169,6 +169,9 @@
     <string name="e2e_composer_waiting">กำลังรอคีย์เข้ารหัสของห้อง ต้องมีสมาชิกคนอื่นออนไลน์อยู่เพื่อแชร์คีย์</string>
     <string name="e2e_copied">คัดลอกไปยังคลิปบอร์ดแล้ว</string>
     <string name="e2e_copy">คัดลอก</string>
+    <string name="e2e_edit_plaintext_refused">ข้อความนี้ถูกส่งแบบไม่เข้ารหัส จึงแก้ไขในห้องที่เข้ารหัสไม่ได้</string>
+    <string name="e2e_edit_unavailable">แก้ไขข้อความที่เข้ารหัสไม่ได้จนกว่าคีย์เข้ารหัสของห้องจะพร้อม</string>
+    <string name="e2e_edit_unreadable">ไม่สามารถแก้ไขข้อความที่เข้ารหัสนี้ที่นี่ได้</string>
     <string name="e2e_enable_encryption">เปิดใช้การเข้ารหัส</string>
     <string name="e2e_encrypted_message">ข้อความที่เข้ารหัส</string>
     <string name="e2e_encrypted_room">เข้ารหัสแล้ว</string>
@@ -639,6 +642,7 @@
     <string name="room_composer_block_read_only">ห้องนี้เป็นแบบอ่านอย่างเดียว</string>
     <string name="room_composer_block_you_blocked">คุณได้บล็อกผู้ใช้นี้</string>
     <string name="room_composer_cancel">ยกเลิก</string>
+    <string name="room_composer_cannot_send_too_long">ข้อความนี้ยาวเกินกว่าจะส่งได้</string>
     <string name="room_composer_cmd_Archive">เก็บถาวรช่อง</string>
     <string name="room_composer_cmd_Ban_user_from_room">แบนผู้ใช้จากห้อง</string>
     <string name="room_composer_cmd_Create_A_New_Channel">สร้างช่องใหม่</string>

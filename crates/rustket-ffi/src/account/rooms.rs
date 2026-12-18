@@ -15,12 +15,14 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
+use rocketchat::e2e::Zeroizing;
 use rocketchat::models::{Message, OutgoingMessage, Paginated, RoomType};
 use rocketchat::rest::HistoryCursor;
 use rocketchat::session::{RoomWatch, log_safe};
 use rocketchat::{RcDate, RestClient, ServerUrl};
 use rustket_core::Dirty;
 use rustket_core::compose;
+use rustket_core::e2e::E2eManager;
 use rustket_core::e2e::outgoing::{self, Mode};
 use rustket_core::indicators::IndicatorScheme;
 use rustket_core::permissions;
@@ -303,7 +305,7 @@ pub(crate) enum RoomDone {
         epoch: u64,
         rid: String,
         id: String,
-        result: Box<rocketchat::Result<Message>>,
+        result: Box<Result<Message, SendError>>,
     },
     MarkedRead {
         epoch: u64,
@@ -1831,7 +1833,7 @@ fn send(
     if let Some(tmid) = tmid {
         threads::accepts_reply(actor, &rid, tmid)?;
     }
-    room_accepts(actor, &rid)?;
+    let how = send_how(actor, &rid)?;
     let links = quote_links(actor, &rid, tmid, quoting)?;
     let max = actor.ws.settings().max_message_size();
     let text = compose::message_text(raw, &links, max).map_err(|r| match r {
@@ -1841,12 +1843,13 @@ fn send(
             max: u32::try_from(max).unwrap_or(u32::MAX),
         },
     })?;
+    fits_encrypted(actor, &rid, &how, &text)?;
     let Some(rest) = actor.rest.clone() else {
         return Err(FfiError::NotConnected);
     };
     let m = actor.ws.new_local_message(&rid, &text, tmid, also_to_room);
     let id = m.id.clone();
-    spawn_send(actor, rest, &m);
+    spawn_send(actor, rest, &m, how);
     actor.ws.add_pending(m);
     if let Some(tmid) = tmid {
         threads::sent_here(actor, &rid, tmid);
@@ -1918,39 +1921,144 @@ fn quote_links(
         .collect()
 }
 
-/// The rule of the header's `SendAvailability`: the room accepts posts from
-/// this user and is not encrypted.
+/// The rule of the uploads and the commands: the room accepts posts from
+/// this user and is not end-to-end encrypted (files and commands are never
+/// sent into one by this version, also where unencrypted messages are
+/// allowed).
 fn room_accepts(actor: &Actor, rid: &str) -> Result<(), FfiError> {
-    if permissions::post_block(&actor.ws, rid).is_some() {
-        return Err(FfiError::Refused {
-            refusal: Refusal::RoomNotWritable,
-        });
-    }
+    room_writable(actor, rid)?;
     if !matches!(outgoing::mode(&actor.ws, rid), Mode::Plain) {
         return Err(FfiError::EncryptionRequired);
     }
     Ok(())
 }
 
-/// Sends `m` with its own id; the result settles the pending row.
-fn spawn_send(actor: &Actor, rest: RestClient, m: &Message) {
-    let out = OutgoingMessage {
-        id: Some(m.id.clone()),
-        rid: m.rid.clone(),
-        msg: m.msg.clone(),
-        tmid: m.tmid.clone(),
-        tshow: m.tshow,
-        ..OutgoingMessage::default()
+/// The room accepts posts from this user.
+fn room_writable(actor: &Actor, rid: &str) -> Result<(), FfiError> {
+    if permissions::post_block(&actor.ws, rid).is_some() {
+        return Err(FfiError::Refused {
+            refusal: Refusal::RoomNotWritable,
+        });
+    }
+    Ok(())
+}
+
+/// How a text goes out of a room now (`Room.send`, `retry_send`).
+pub(super) enum SendHow {
+    /// As typed: not an encrypted room, or one without a usable key where
+    /// the server allows unencrypted messages (the header says so).
+    Plain,
+    /// Encrypted in the send's task with the room's key of that moment.
+    Encrypt(E2eManager),
+}
+
+/// The rule of the header's `SendAvailability` for a text: the room accepts
+/// posts from this user, and an end-to-end encrypted room can be written to
+/// encrypted (or, where the server allows it, unencrypted); never plain
+/// text into an encrypted room otherwise (`EncryptionRequired`).
+pub(super) fn send_how(actor: &Actor, rid: &str) -> Result<SendHow, FfiError> {
+    room_writable(actor, rid)?;
+    match outgoing::mode(&actor.ws, rid) {
+        Mode::Plain | Mode::Unencrypted => Ok(SendHow::Plain),
+        Mode::Encrypt(m) => Ok(SendHow::Encrypt(m)),
+        Mode::Blocked => Err(FfiError::EncryptionRequired),
+    }
+}
+
+/// `EncryptedTooLarge` when `text`, encrypted for `rid` now, would be
+/// larger than a client keeps of a message: refused before anything is
+/// sent, so the host keeps the text.
+fn fits_encrypted(actor: &Actor, rid: &str, how: &SendHow, text: &str) -> Result<(), FfiError> {
+    if matches!(how, SendHow::Encrypt(_)) && outgoing::too_large(&actor.ws, rid, text) {
+        return Err(FfiError::Refused {
+            refusal: Refusal::EncryptedTooLarge,
+        });
+    }
+    Ok(())
+}
+
+/// Why a send failed.
+pub(crate) enum SendError {
+    /// The request failed (the server's refusal, the network).
+    Server(rocketchat::Error),
+    /// The text could not be encrypted when its turn came (the keys went
+    /// away: a suspension, a sign-out, a new session; the room's key
+    /// changed): nothing was sent.
+    NotEncrypted,
+}
+
+/// What a send's task sends.
+enum Job {
+    Plain(OutgoingMessage),
+    /// The text to encrypt (held only by this task until it is encrypted),
+    /// with the thread fields that stay plain beside it.
+    Encrypt {
+        mgr: E2eManager,
+        groups: rustket_core::mention_groups::MentionGroups,
+        text: Zeroizing<String>,
+        tmid: Option<String>,
+        tshow: bool,
+    },
+}
+
+/// Sends `m` with its own id; the result settles the pending row. In an
+/// encrypted room (`SendHow::Encrypt`) the task encrypts the text with the
+/// room's key when it runs and sends `t: 'e2e'` with `content` only (no
+/// `msg`, no `md`); when it cannot encrypt, nothing goes out and the row
+/// fails.
+fn spawn_send(actor: &Actor, rest: RestClient, m: &Message, how: SendHow) {
+    let job = match how {
+        SendHow::Plain => Job::Plain(OutgoingMessage {
+            id: Some(m.id.clone()),
+            rid: m.rid.clone(),
+            msg: m.msg.clone(),
+            tmid: m.tmid.clone(),
+            tshow: m.tshow,
+            ..OutgoingMessage::default()
+        }),
+        SendHow::Encrypt(mgr) => Job::Encrypt {
+            mgr,
+            groups: actor.ws.mention_groups().clone(),
+            text: Zeroizing::new(m.msg.clone()),
+            tmid: m.tmid.clone(),
+            tshow: m.tshow == Some(true),
+        },
     };
     let (tx, epoch) = (actor.done_tx.clone(), actor.epoch);
     let (rid, id) = (m.rid.clone(), m.id.clone());
     tokio::spawn(async move {
-        let result = Box::new(rest.send_message(&out).await);
+        let result = match job {
+            Job::Plain(out) => rest.send_message(&out).await.map_err(SendError::Server),
+            Job::Encrypt {
+                mgr,
+                groups,
+                text,
+                tmid,
+                tshow,
+            } => {
+                let enc = outgoing::encrypt_text(&mgr, &rid, &text, &|n| groups.get(n).is_some());
+                drop(text);
+                match enc {
+                    Ok(enc) => rest
+                        .e2e_send_message(
+                            &rid,
+                            &id,
+                            tmid.as_deref(),
+                            tshow,
+                            &enc.content,
+                            enc.mentions.as_ref(),
+                        )
+                        .await
+                        .map_err(SendError::Server),
+                    Err(_) => Err(SendError::NotEncrypted),
+                }
+            }
+        };
         let _ = tx.send(Done::Room(RoomDone::Sent {
             epoch,
             rid,
             id,
-            result,
+            result: Box::new(result),
         }));
     });
 }
@@ -2025,16 +2133,21 @@ fn prune_failed(actor: &mut Actor) {
     });
 }
 
-fn sent(actor: &mut Actor, rid: &str, id: &str, result: rocketchat::Result<Message>) {
+fn sent(actor: &mut Actor, rid: &str, id: &str, result: Result<Message, SendError>) {
     match result {
         Ok(echo) => {
             set_failed(actor, rid, id, None);
+            // An encrypted echo replaces the pending row and is decrypted
+            // by the batch's pass before anything is published.
             actor.ws.apply_message(echo);
         }
         Err(e) => {
             // Neither the server's text nor the message's: the server's
             // refusal may repeat what the user typed.
-            let info = ErrorInfo::from(&FfiError::of_action(&e));
+            let info = ErrorInfo::from(&match e {
+                SendError::Server(e) => FfiError::of_action(&e),
+                SendError::NotEncrypted => FfiError::EncryptionRequired,
+            });
             tracing::warn!(server = %actor.sid, rid, kind = ?info.kind, "sending a message failed");
             // Discarded meanwhile: nothing to mark.
             if let Some(p) = pending(actor, rid, id) {
@@ -2077,13 +2190,14 @@ fn retry(actor: &mut Actor, handle: u64, id: &str) -> Result<(), FfiError> {
     if let Some(tmid) = p.tmid.as_deref() {
         threads::accepts_reply(actor, &rid, tmid)?;
     }
-    room_accepts(actor, &rid)?;
+    let how = send_how(actor, &rid)?;
+    fits_encrypted(actor, &rid, &how, &p.message.msg)?;
     let Some(rest) = actor.rest.clone() else {
         return Err(FfiError::NotConnected);
     };
     actor.ws.mark_pending_sending(&rid, p.tmid.as_deref(), id);
     set_failed(actor, &rid, id, None);
-    spawn_send(actor, rest, &p.message);
+    spawn_send(actor, rest, &p.message, how);
     Ok(())
 }
 

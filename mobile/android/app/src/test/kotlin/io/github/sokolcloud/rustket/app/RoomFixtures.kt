@@ -24,6 +24,7 @@ import io.github.sokolcloud.rustket.ffi.RoomKind
 import io.github.sokolcloud.rustket.ffi.RoomReading
 import io.github.sokolcloud.rustket.ffi.RoomSettings
 import io.github.sokolcloud.rustket.ffi.SendAvailability
+import io.github.sokolcloud.rustket.ffi.SendEncryption
 import io.github.sokolcloud.rustket.ffi.SettingLocks
 import io.github.sokolcloud.rustket.ffi.TextBlock
 import io.github.sokolcloud.rustket.ffi.TextSpan
@@ -106,13 +107,13 @@ fun header(
     detailsDigest: ULong = 0u,
 ) = RoomHeader(
     "room", RoomKind.Channel, "https://chat.example.com/avatar/room/R", null, send, canReact, null, threads, threadsUnread, unreadThreads,
-    upload, uploadMaxBytes, join, detailsDigest, RoomEncryption(false, RoomKeyState.OFF, null),
+    upload, uploadMaxBytes, join, detailsDigest, RoomEncryption(false, RoomKeyState.OFF, null, SendEncryption.OFF),
 )
 
 /** Every way the composer may be blocked or allowed, one value of each. */
 val allSendAvailability: List<SendAvailability> = listOf(
     SendAvailability.Allowed,
-    SendAvailability.EncryptionRequired(EncryptionBlock.NOT_BUILT),
+    SendAvailability.EncryptionRequired(EncryptionBlock.UNAVAILABLE),
     SendAvailability.NotJoined,
     SendAvailability.Archived,
     SendAvailability.Muted,

@@ -4096,7 +4096,9 @@ impl Drop for E2eLive {
 /// about a minute and always sets it back): a fresh user signs in through
 /// the facade, saves the generated passphrase, receives the key of an
 /// encrypted group another fresh user made with the core's manager over
-/// REST, and reads that user's encrypted message as text marked decrypted.
+/// REST, and reads that user's encrypted message as text marked decrypted;
+/// then sends an encrypted answer the other user decrypts, and shows that
+/// user's encrypted edit decrypted.
 #[test]
 fn live_e2e_reads_an_encrypted_message() {
     use rocketchat::models::RoomType;
@@ -4202,11 +4204,12 @@ fn live_e2e_reads_an_encrypted_message() {
         std::thread::sleep(Duration::from_secs(1));
     }
     let out = mgr.encrypt_outgoing(&rid, "a live secret").unwrap();
+    let sender_mid = rocketchat::ids::random_id();
     block(
         "e2e send",
         sender.e2e_send_message(
             &rid,
-            &rocketchat::ids::random_id(),
+            &sender_mid,
             None,
             false,
             &out.content,
@@ -4234,6 +4237,66 @@ fn live_e2e_reads_an_encrypted_message() {
         refresh(&mgr);
         let _ = block("distribution", mgr.run_distribution_once());
         std::thread::sleep(Duration::from_secs(2));
+    }
+
+    // The facade writes: its message is stored encrypted (no text on the
+    // server) and the sender's manager decrypts it.
+    let rr = r.clone();
+    let sent_id = call("send", async move {
+        rr.send("a live answer".into(), Default::default()).await
+    })
+    .unwrap();
+    let deadline = std::time::Instant::now() + E2E_WAIT;
+    let stored = loop {
+        let sent = obs.seen.lock().unwrap().timelines.last().is_some_and(|t| {
+            t.rows.iter().any(|row| {
+                row.id == sent_id
+                    && row.delivery == rustket_ffi::Delivery::Sent
+                    && row.encrypted == Some(EncryptedMark::Decrypted)
+            })
+        });
+        if sent {
+            break block("chat.getMessage", sender.get_message(&sent_id)).unwrap();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the answer was not sent"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(stored.t.as_deref(), Some("e2e"));
+    assert!(stored.msg.is_empty(), "plain text on the server");
+    match mgr.decrypt_message(&stored) {
+        rustket_core::e2e::DecryptResult::Decrypted(d) => {
+            assert_eq!(d.message.msg.as_deref(), Some("a live answer"));
+        }
+        _ => panic!("the sender cannot decrypt the facade's message"),
+    }
+
+    // The sender edits its message; the facade shows the edit decrypted.
+    let edited = mgr
+        .encrypt_edit(&rid, "an edited live secret", None, &|_| false)
+        .unwrap();
+    block(
+        "e2e update",
+        sender.e2e_update_message(&rid, &sender_mid, &edited.content, edited.mentions.as_ref()),
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + E2E_WAIT;
+    loop {
+        let shown = obs.seen.lock().unwrap().timelines.last().is_some_and(|t| {
+            row_with_text(t, "an edited live secret").is_some_and(|row| {
+                row.id == sender_mid && row.encrypted == Some(EncryptedMark::Decrypted)
+            })
+        });
+        if shown {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the edit was not decrypted"
+        );
+        std::thread::sleep(Duration::from_millis(200));
     }
     r.detach();
     mgr.stop();

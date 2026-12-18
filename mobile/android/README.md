@@ -1165,8 +1165,9 @@ sending is built).
   while the passphrase is needed. The thread list, the message lists (their hits carry no mark)
   and the room list show what the facade sends.
 - The composer of `EncryptionRequired` says the line for its block (with "Enter password" for
-  `LOCKED` while the passphrase is needed); `NOT_BUILT` says that this version cannot send
-  encrypted messages.
+  `LOCKED` while the passphrase is needed); a refused or failed send without a block in the
+  header says that encryption is not ready (the facade encrypts sends, retries and edits; the
+  screens do not show `RoomEncryption.sending` yet).
 - Signing out and removing a server ask `encryption_pending_passphrase` first (`LeaveGuard`, at
   most five seconds, a progress naming the account meanwhile; a failed or slow ask counts as
   true; an answer for an account no longer on screen is dropped): when true, a warning naming the

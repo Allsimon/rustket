@@ -11,7 +11,7 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustket_ffi::{FfiError, Refusal, Room, SendAvailability};
+use rustket_ffi::{FfiError, Refusal, Room};
 use serde_json::{Value, json};
 use support::account::*;
 use support::details::{asked, page, posted};
@@ -275,9 +275,8 @@ fn a_room_encrypted_while_the_call_waits_is_refused_at_its_turn() {
         &format!("{UID}/rooms-changed"),
         json!(["updated", room_event(MAIN, json!({"encrypted": true}))]),
     );
-    obs.wait_timeline("encrypted", |t| {
-        matches!(t.header.send, SendAvailability::EncryptionRequired { .. })
-    });
+    // Texts may go unencrypted here (the header allows sending), commands not.
+    obs.wait_timeline("encrypted", |t| t.header.encryption.encrypted);
     gate.open();
     assert_eq!(rx.recv_timeout(WAIT), Ok(Err(FfiError::EncryptionRequired)));
     assert_eq!(posted(&s.mock, RUN_PATH), 0);

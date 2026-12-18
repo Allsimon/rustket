@@ -169,6 +169,9 @@
     <string name="e2e_composer_waiting">Ожидание ключа шифрования комнаты. Для этого в сети должен быть другой участник.</string>
     <string name="e2e_copied">Скопировано в буфер обмена</string>
     <string name="e2e_copy">Копировать</string>
+    <string name="e2e_edit_plaintext_refused">Это сообщение отправлено без шифрования, и его нельзя изменить в зашифрованной комнате</string>
+    <string name="e2e_edit_unavailable">Зашифрованные сообщения нельзя изменять, пока ключ шифрования комнаты недоступен</string>
+    <string name="e2e_edit_unreadable">Это зашифрованное сообщение нельзя изменить здесь</string>
     <string name="e2e_enable_encryption">Включить шифрование</string>
     <string name="e2e_encrypted_message">Зашифрованное сообщение</string>
     <string name="e2e_encrypted_room">Зашифровано</string>
@@ -675,6 +678,7 @@
     <string name="room_composer_block_read_only">Эта комната только для чтения.</string>
     <string name="room_composer_block_you_blocked">Вы заблокировали этого пользователя.</string>
     <string name="room_composer_cancel">Отмена</string>
+    <string name="room_composer_cannot_send_too_long">Сообщение слишком длинное для отправки.</string>
     <string name="room_composer_cmd_Archive">Архивировать канал</string>
     <string name="room_composer_cmd_Ban_user_from_room">Заблокировать пользователя в комнате</string>
     <string name="room_composer_cmd_Create_A_New_Channel">Создать новый канал</string>

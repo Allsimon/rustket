@@ -155,6 +155,10 @@ object ErrorText {
         Refusal.SECOND_FACTOR_REQUIRED -> text("mobile.refusal.second_factor_required")
         Refusal.ENCRYPTION_NOT_WAITING -> text("e2e.err_not_ready")
         Refusal.ENCRYPTION_PASSPHRASE_WRONG -> text("e2e.wrong_password")
+        Refusal.ENCRYPTED_TOO_LARGE -> text("room_composer.cannot_send_too_long")
+        Refusal.EDIT_UNREADABLE -> text("e2e.edit_unreadable")
+        Refusal.EDIT_UNAVAILABLE -> text("e2e.edit_unavailable")
+        Refusal.EDIT_PLAINTEXT_REFUSED -> text("e2e.edit_plaintext_refused")
         Refusal.OTHER -> text("mobile.refusal.other")
     }
 

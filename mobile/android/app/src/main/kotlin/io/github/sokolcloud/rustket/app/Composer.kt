@@ -28,11 +28,12 @@ object SendText {
 
     /**
      * Why a send was refused as `EncryptionRequired`: the header's block when it says one, else
-     * that this version cannot send encrypted messages (it never sends plain text into such a room).
+     * that encryption is not ready (the keys went while the message was on its way: it was not
+     * sent, never as plain text).
      */
     fun encryptionRequired(send: SendAvailability?): LocalizedText =
         (send as? SendAvailability.EncryptionRequired)?.let { EncryptionRules.blockText(it.block) }
-            ?: text("mobile.composer.encrypted_not_built")
+            ?: text("e2e.composer_unavailable")
 
     /**
      * Why `send` or `retry_send` refused (thrown), or why a row failed (`Delivery.Failed`).

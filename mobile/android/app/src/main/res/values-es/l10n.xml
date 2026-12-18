@@ -169,6 +169,9 @@
     <string name="e2e_composer_waiting">Esperando la clave de cifrado de la sala. Otro miembro tiene que estar conectado para compartirla.</string>
     <string name="e2e_copied">Copiado al portapapeles</string>
     <string name="e2e_copy">Copiar</string>
+    <string name="e2e_edit_plaintext_refused">Este mensaje se envió sin cifrar y no se puede editar en una sala cifrada</string>
+    <string name="e2e_edit_unavailable">Los mensajes cifrados no se pueden editar hasta que la clave de cifrado de la sala esté disponible</string>
+    <string name="e2e_edit_unreadable">Este mensaje cifrado no se puede editar aquí</string>
     <string name="e2e_enable_encryption">Activar cifrado</string>
     <string name="e2e_encrypted_message">Mensaje cifrado</string>
     <string name="e2e_encrypted_room">Cifrada</string>
@@ -663,6 +666,7 @@
     <string name="room_composer_block_read_only">Esta sala es de solo lectura.</string>
     <string name="room_composer_block_you_blocked">Has bloqueado a este usuario.</string>
     <string name="room_composer_cancel">Cancelar</string>
+    <string name="room_composer_cannot_send_too_long">Este mensaje es demasiado largo para enviarlo.</string>
     <string name="room_composer_cmd_Archive">Archivar el canal</string>
     <string name="room_composer_cmd_Ban_user_from_room">Expulsar al usuario de la sala</string>
     <string name="room_composer_cmd_Create_A_New_Channel">Crear un canal nuevo</string>

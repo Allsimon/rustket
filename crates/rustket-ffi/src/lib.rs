@@ -67,6 +67,7 @@ pub use dto::details::{
 };
 pub use dto::encryption::{
     EncryptedBody, EncryptedMark, EncryptedReason, EncryptionBlock, RoomEncryption, RoomKeyState,
+    SendEncryption,
 };
 pub use dto::find::{
     DirectoryKind, DirectoryPage, DirectoryQuery, DirectoryRow, DirectoryRowKind, DirectorySort,

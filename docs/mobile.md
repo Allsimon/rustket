@@ -730,7 +730,9 @@ the notice.
 - `RoomHeader.upload` (`UploadAvailability`): `Allowed`, `Off` (the server
   takes no files, `FileUpload_Enabled`), `OffInDirectMessages`
   (`FileUpload_Enabled_Direct` off and this is a direct message) or
-  `Blocked` (the room takes no messages from the user: `send` says why).
+  `Blocked` (the room takes no messages from the user: `send` says why) or
+  `Encrypted` (an end-to-end encrypted room: this version sends no files
+  there, `send_file` is refused `EncryptionRequired`).
   `RoomHeader.upload_max_bytes`: the server's `FileUpload_MaxFileSize`,
   `None` without a limit (Sending files, below).
 - `RoomHeader.send` (`SendAvailability`): `Allowed`, or why the composer is
@@ -738,8 +740,7 @@ the notice.
   `ReadOnly`, `YouBlocked`, `BlockedByPartner`. `block` (`EncryptionBlock`)
   says what an encrypted room waits for, as the desktop's composer says it:
   `SettingsUnknown`, `RoomUnknown`, `Locked` (the passphrase), `WaitingKeys`
-  (the room's key), `Unavailable`, `NotBuilt` (the keys are there, this
-  version does not encrypt). `RoomHeader.encryption` (`RoomEncryption`):
+  (the room's key), `Unavailable`. `RoomHeader.encryption` (`RoomEncryption`):
   End-to-end encryption, below. `RoomHeader.can_react`:
   whether reaction chips may be tapped (a member, not muted, and in a
   read-only room only where reacting is allowed: the core's `can_react`).
@@ -1110,8 +1111,8 @@ the notice.
     first attachment's `description`) when the message has one, otherwise
     its `msg`, a quote reply's `[ ](link)` lines included (the desktop's
     edit field shows them too; the user may keep or remove them), after
-    the check `Edit` is listed by: `Encrypted` for an
-    encrypted message, `NotAllowed` without the permission (moderators may
+    the check `Edit` is listed by: in an encrypted room the refusals of
+    Writing into encrypted rooms (below), `NotAllowed` without the permission (moderators may
     edit other people's messages where `edit-message` allows it),
     `MessageLocked` past the time limit, `RoomNotWritable`,
     `EncryptionRequired` in an encrypted room, `MessageTooLong { max }`
@@ -3425,8 +3426,9 @@ device without asking. While suspended nothing of it runs. It loads or
 creates the user's key pair, unlocks the server's key backup with the
 person's encryption passphrase, keeps every room's keys and hands a room's
 key to members who ask for it (`{rid}/e2e.keyRequest`). Messages are
-decrypted on the device (Reading encrypted rooms, below); this version
-sends nothing encrypted.
+decrypted on the device (Reading encrypted rooms, below) and texts are
+encrypted on the device before they are sent (Writing into encrypted rooms,
+below).
 
 `AccountSnapshot.encryption` (`Encryption`):
 
@@ -3535,7 +3537,7 @@ What a host reads:
   decrypted message is bounded as a plain one (Sizes of a row); its
   encrypted files show their names, never an address (this version does
   not open them).
-- `RoomHeader.encryption` (`RoomEncryption { encrypted, key, body }`):
+- `RoomHeader.encryption` (`RoomEncryption { encrypted, key, body, sending }`):
   `encrypted` the room is end-to-end encrypted (show a lock in the header);
   `key` (`RoomKeyState`): `Off` (not encrypted, or the server has
   encryption off), `Locked` (the account's keys are not loaded),
@@ -3555,9 +3557,56 @@ send them) and the marks of another account of the same process never
 count. The offline cache saves the envelope, never the plaintext: a saved
 room shows its rows `Locked` until the keys load.
 
-Not built yet: encrypting messages and files, opening encrypted files, the
-key reset, the room key reset, read receipts of encrypted rooms, search in
-encrypted rooms.
+##### Writing into encrypted rooms
+
+`send`, `retry_send`, `edit` and a quote in an end-to-end encrypted room go
+out encrypted, as the desktop sends them: the text is encrypted with the
+room's key on the device and posted as `t: 'e2e'` with `content` (and the
+mentions the desktop computes, `e2eMentions`), never as `msg`, `md` or
+`text`. What the room allows is the core's decision (`e2e::outgoing::mode`),
+read when the call is made:
+
+- `RoomHeader.encryption.sending` (`SendEncryption`): `Encrypted` (texts
+  are encrypted), `NotEncrypted` (the server allows unencrypted messages,
+  `E2E_Allow_Unencrypted_Messages`, and the room's key is not usable: texts
+  go as plain text, as on the desktop; say so near the composer) or `Off`
+  (not an encrypted room, or nothing can be sent: `send` says why).
+- `RoomHeader.send` is `Allowed` when a text can be sent, else
+  `EncryptionRequired { block }` with what the room waits for. A call made
+  then is refused `EncryptionRequired` with nothing sent.
+- The pending row shows the typed text at once (a decrypted row's lock
+  comes with the server's echo, which replaces it without a placeholder in
+  between). A text whose envelope would be larger than a client keeps is
+  refused `Refused { EncryptedTooLarge }` with nothing shown. A message
+  whose encryption fails after the call (the keys went meanwhile: a
+  suspension, a sign-out) is not sent: its row is `Failed` with
+  `EncryptionRequired`; `retry_send` encrypts it again with the key of that
+  moment once the header allows sending.
+- `edit` and `edit_source` of an encrypted message: only one's own message
+  this account shows decrypted, in the room it belongs to; refused
+  `EditUnreadable` (not decrypted here), `EditUnavailable` (the room's key
+  is not usable), `EditPlaintextRefused` (a plaintext message in a room
+  whose server does not allow unencrypted messages), `EncryptedTooLarge`,
+  `EncryptionRequired` (the room waits for its keys). The new text is
+  encrypted before anything is sent; the row shows the decrypted edit.
+- A quote of a decrypted message travels inside the ciphertext; a quote of
+  one that is not decrypted is `InvalidArgument`. `message_actions` offers
+  edit and quote of decrypted messages where the call would go, never a
+  link, a forward or a selection of an encrypted message.
+- Files, slash commands and their suggestions stay refused in every
+  encrypted room (`UploadAvailability::Encrypted`, `EncryptionRequired`),
+  also where the server allows unencrypted messages.
+
+The typed text of an encrypted room is never written anywhere: a pending
+or failed row lives in memory only (the offline cache saves no pending
+message and the facade keeps no outbox), so a failed encrypted message is
+gone after the app restarts; the text is in no request, error text or log
+line.
+
+Not built yet: encrypted files (sending and opening), the room encryption
+switch, the room key reset, the key reset, a change of the passphrase,
+new direct messages encrypted by default, read receipts of encrypted rooms,
+search in encrypted rooms.
 
 On Android (`mobile/android/README.md`, End-to-end encryption) the app
 shows what the snapshots say and decides nothing of it: a banner above the
@@ -3591,7 +3640,11 @@ that would hide one. `Refusal`, with the sentence each wants:
 | `CommandNotSent` | the text is a slash command (`send`, `retry_send`, `edit`) | none for a `send` without quotes: run it with `Room.run_command`; else "Commands cannot be sent as a message." (keep the text) |
 | `MessageGone` | the message is not a row of this room (deleted meanwhile, never loaded, an id of another room), or the server no longer has it (`error-message-not-found`, `error-invalid-message`, "No message found"); `Room.locate`: a message of another room or one the user may not read (`error-not-allowed`) | "This message no longer exists." (refresh the menu) |
 | `NotSent` | the message is not on the server yet: `Sending`, `Failed`, or `ephemeral` | "This message has not been sent." (offer retry or discard for a failed one) |
-| `Encrypted` | the message is end-to-end encrypted and this version does not edit it or give its link; `Room.search` in an encrypted room (the server cannot search it) | "Not available for encrypted messages." (for a search: "Messages of encrypted rooms cannot be searched.") |
+| `Encrypted` | the message is end-to-end encrypted and this version does not give its link; `Room.search` in an encrypted room (the server cannot search it) | "Not available for encrypted messages." (for a search: "Messages of encrypted rooms cannot be searched.") |
+| `EncryptedTooLarge` | `send`, `retry_send`, `edit` in an encrypted room: the encrypted message would be larger than a client keeps | "This message is too long to send." |
+| `EditUnreadable` | `edit`, `edit_source`: the encrypted message is not decrypted on this device | the desktop's "This encrypted message cannot be edited here" |
+| `EditUnavailable` | `edit`, `edit_source`: the room's key is not usable for an edit | the desktop's "Encrypted messages can't be edited until the room's encryption key is available" |
+| `EditPlaintextRefused` | `edit`, `edit_source`: a plaintext message in an encrypted room whose server does not allow unencrypted messages | the desktop's "This message was sent unencrypted and cannot be edited in an encrypted room" |
 | `ThreadsOff` | threads are turned off on the server (`Threads_enabled`): `open_thread`, a reply, a thread page, `follow_thread`, `thread_list` | "Threads are turned off on this server." |
 | `UnknownEmoji` | `react` with a reaction that is neither a key of the message nor an emoji of the server | "This emoji is not available on this server." |
 | `FileTooLarge` | `download`: the file is larger than the `max_bytes` the host passed; `send_file`: larger than `FileUpload_MaxFileSize` (`error-file-too-large`); `set_avatar`: larger than `OwnProfile.avatar.max_bytes` | "This file is too large." |

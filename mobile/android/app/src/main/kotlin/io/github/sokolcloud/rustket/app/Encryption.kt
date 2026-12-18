@@ -221,7 +221,6 @@ object EncryptionRules {
         EncryptionBlock.LOCKED -> text("mobile.e2e.enter_password_to_read")
         EncryptionBlock.WAITING_KEYS -> text("e2e.composer_waiting")
         EncryptionBlock.UNAVAILABLE -> text("e2e.composer_unavailable")
-        EncryptionBlock.NOT_BUILT -> text("mobile.composer.encrypted_not_built")
     }
 
     /** The composer's line for [block]: LOCKED opens the sheet while the account's state asks for the passphrase. */

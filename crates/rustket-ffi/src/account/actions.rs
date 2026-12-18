@@ -1,9 +1,9 @@
 //! Actions on one message of an open room: the list of what the user may do
 //! (`Room.message_actions`), reactions, edits, deletes, links and who
 //! reacted. The rules are the desktop's, from the core
-//! (`rustket_core::actions`, `rustket_core::permissions`); the facade is
-//! stricter where its sending is (no edit in an encrypted room, no command
-//! posted by way of an edit).
+//! (`rustket_core::actions`, `rustket_core::permissions`, the core's
+//! `e2e::outgoing` for encrypted rooms); the facade is stricter where its
+//! sending is (no command posted by way of an edit).
 //!
 //! Each call checks the message again at the time of the call, with the
 //! same check the list makes, so a list shown a while ago never lets a call
@@ -370,7 +370,8 @@ fn listed(
     // Verified: decrypted by this account, this version.
     let decrypted = shown.is_decrypted(m);
     let keeps = core::encryption_keeps(ws, m, decrypted);
-    let plain = matches!(outgoing::mode(ws, &m.rid), Mode::Plain);
+    // `Room.send` would send here (encrypted, or as the server allows).
+    let writable = !matches!(outgoing::mode(ws, &m.rid), Mode::Blocked);
     let omnichannel = ws
         .room(&m.rid)
         .is_some_and(|e| matches!(e.room_type(), RoomType::Livechat | RoomType::Voip));
@@ -381,13 +382,16 @@ fn listed(
             Act::React => Some(MessageAction::React),
             // `open_thread` refuses an omnichannel room.
             Act::ReplyInThread => (!omnichannel).then_some(MessageAction::ReplyInThread),
-            Act::Quote => (plain && !is_e2e(m) && link(ws, url, &m.rid, &m.id).is_some())
-                .then_some(MessageAction::Quote),
+            // `keeps` drops a quote of an encrypted message not shown
+            // decrypted; the quote link travels inside the ciphertext.
+            Act::Quote => {
+                (writable && link(ws, url, &m.rid, &m.id).is_some()).then_some(MessageAction::Quote)
+            }
             Act::Reactions => Some(MessageAction::Reactions),
             Act::CopyLink => link(ws, url, &m.rid, &m.id).map(|_| MessageAction::CopyLink),
-            Act::Edit => {
-                (plain && source_fits(ws, m).is_ok() && !is_e2e(m)).then_some(MessageAction::Edit)
-            }
+            Act::Edit => (edit_encryption(ws, &m.rid, m, readable(shown, m)).is_none()
+                && source_fits(ws, m).is_ok())
+            .then_some(MessageAction::Edit),
             Act::Delete => Some(MessageAction::Delete),
             // `follow_thread` refuses these (`follow_target`).
             Act::Follow | Act::Unfollow => {
@@ -750,20 +754,26 @@ fn patch_follow(actor: &mut Actor, rid: &str, tmid: &str, follow: bool) {
 /// list.
 fn editable<'a>(actor: &'a Actor, at: &At, id: &str) -> Result<&'a Message, FfiError> {
     let m = sent(actor, at, id)?;
-    may_edit(&actor.ws, &at.rid, m, rooms::wall_now(actor))?;
+    let decrypted = readable(&actor.e2e.shown, m);
+    may_edit(&actor.ws, &at.rid, m, rooms::wall_now(actor), decrypted)?;
     Ok(m)
 }
 
-/// The checks of [`editable`] on a sent message `m` of room `rid`.
+/// Whether `m` shows text: not encrypted, or decrypted by this account
+/// (verified, this version; not a stub).
+fn readable(shown: &rustket_core::e2e::shown::Shown, m: &Message) -> bool {
+    crate::dto::encryption::readable(shown, m)
+}
+
+/// The checks of [`editable`] on a sent message `m` of room `rid`;
+/// `decrypted`: `m` is shown decrypted by this account.
 fn may_edit(
     ws: &Workspace,
     rid: &str,
     m: &Message,
     now: chrono::DateTime<chrono::Utc>,
+    decrypted: bool,
 ) -> Result<(), FfiError> {
-    if is_e2e(m) {
-        return Err(refused(Refusal::Encrypted));
-    }
     if let Some(b) = permissions::edit_block(ws, m, now) {
         return Err(blocked(b));
     }
@@ -772,10 +782,48 @@ fn may_edit(
     if permissions::bound_edit_refusal(m).is_some() {
         return Err(refused(Refusal::NotAllowed));
     }
-    if !matches!(outgoing::mode(ws, rid), Mode::Plain) {
-        return Err(FfiError::EncryptionRequired);
+    if let Some(r) = edit_encryption(ws, rid, m, decrypted) {
+        return Err(edit_refused(r));
     }
     source_fits(ws, m)
+}
+
+/// Why `m` cannot be edited in `rid` as far as encryption goes: the checks
+/// of the core's `outgoing::prepare_edit`, in its order, without encrypting.
+/// An encrypted message only when it is shown decrypted, is of this room and
+/// the room's key is usable now; a plaintext one as the core's
+/// `plain_edit_block` says.
+fn edit_encryption(
+    ws: &Workspace,
+    rid: &str,
+    m: &Message,
+    decrypted: bool,
+) -> Option<outgoing::EditRefusal> {
+    if !outgoing::is_encrypted_message(m) {
+        return core::plain_edit_block(ws, rid).map(|b| outgoing::edit_refusal(ws, rid, b));
+    }
+    if let Err(b) = core::check_edit(ws, m, decrypted) {
+        return Some(outgoing::edit_refusal(ws, &m.rid, b));
+    }
+    (m.rid != rid || !matches!(outgoing::mode(ws, rid), Mode::Encrypt(_)))
+        .then_some(outgoing::EditRefusal::Unavailable)
+}
+
+/// The refusal of an edit for the core's kind (no text of the core's).
+fn edit_refused(r: outgoing::EditRefusal) -> FfiError {
+    use outgoing::EditRefusal as R;
+    match r {
+        R::Bound(_) => refused(Refusal::NotAllowed),
+        // The header's `send` says why.
+        R::Blocked(_) => FfiError::EncryptionRequired,
+        R::PlaintextRefused => refused(Refusal::EditPlaintextRefused),
+        R::Unreadable => refused(Refusal::EditUnreadable),
+        R::Encrypt(rustket_core::e2e::E2eManagerError::TooLarge) => {
+            refused(Refusal::EncryptedTooLarge)
+        }
+        // The key went away between the check and the encryption.
+        R::Unavailable | R::Encrypt(_) => refused(Refusal::EditUnavailable),
+    }
 }
 
 fn edit(actor: &mut Actor, at: &At, id: &str, raw: &str) -> Result<Option<Start>, FfiError> {
@@ -802,13 +850,29 @@ fn edit(actor: &mut Actor, at: &At, id: &str, raw: &str) -> Result<Option<Start>
             max: u32::try_from(max).unwrap_or(u32::MAX),
         },
     })?;
+    // An encrypted message is edited encrypted (`chat.update` with
+    // `content` only, its files' keys kept), never with plain text.
+    let decrypted = readable(&actor.e2e.shown, m);
+    let body = match outgoing::prepare_edit(&actor.ws, &at.rid, m, &text, decrypted) {
+        None => EditBody::Plain(text),
+        Some(Ok(enc)) => EditBody::Encrypted(enc),
+        Some(Err(r)) => return Err(edit_refused(r)),
+    };
     let Some(rest) = actor.rest.clone() else {
         return Err(FfiError::NotConnected);
     };
     let (rid, id) = (at.rid.clone(), id.to_owned());
     Ok(Some(Box::new(move |actor: &mut Actor, reply| {
-        spawn_edit(actor, rest, rid, id, text, reply);
+        spawn_edit(actor, rest, rid, id, body, reply);
     })))
+}
+
+/// What an edit sends.
+enum EditBody {
+    /// `chat.update` with `text`.
+    Plain(String),
+    /// `chat.update` with `content` (and the plaintext mentions), no `text`.
+    Encrypted(rustket_core::e2e::OutgoingEncrypted),
 }
 
 fn spawn_edit(
@@ -816,12 +880,18 @@ fn spawn_edit(
     rest: RestClient,
     rid: String,
     id: String,
-    text: String,
+    body: EditBody,
     reply: Reply<()>,
 ) {
     let (tx, epoch) = (actor.done_tx.clone(), actor.epoch);
     tokio::spawn(async move {
-        let result = Box::new(rest.update_message(&rid, &id, &text).await);
+        let result = Box::new(match body {
+            EditBody::Plain(text) => rest.update_message(&rid, &id, &text).await,
+            EditBody::Encrypted(e) => {
+                rest.e2e_update_message(&rid, &id, &e.content, e.mentions.as_ref())
+                    .await
+            }
+        });
         let _ = tx.send(Done::Room(RoomDone::Act(ActDone::Edited {
             epoch,
             result,
@@ -1004,9 +1074,9 @@ mod tests {
             .collect()
     }
 
-    /// The facade lists what the desktop lists, less quote and edit where
-    /// `Room.send` would not send (an encrypted room) and less edit of an
-    /// encrypted message or of a source over the limit. Follow and Unfollow
+    /// The facade lists what the desktop lists, less quote where `Room.send`
+    /// would not send (an encrypted room without its key) and less edit of
+    /// a source over the limit. Follow and Unfollow
     /// as the desktop (threads on, no message has followers here).
     #[test]
     fn action_lists_follow_the_desktop() {
@@ -1247,12 +1317,12 @@ mod tests {
             let got = listed(&w, &url(), m, now(), &Default::default());
             assert_eq!(got, want, "{name}");
             let mut desk = desktop(&w, m);
-            let plain_room = matches!(outgoing::mode(&w, "r1"), Mode::Plain);
+            let writable = !matches!(outgoing::mode(&w, "r1"), Mode::Blocked);
             let has_link = link(&w, &url(), "r1", &m.id).is_some();
             desk.retain(|a| match a {
-                Quote => plain_room && !is_e2e(m) && has_link,
+                Quote => writable && has_link,
                 CopyLink => has_link,
-                Edit => plain_room && !is_e2e(m) && source_fits(&w, m).is_ok(),
+                Edit => source_fits(&w, m).is_ok(),
                 _ => true,
             });
             assert_eq!(got, desk, "{name}: the desktop's list");
@@ -1323,7 +1393,7 @@ mod tests {
         assert!(
             listed(&w, &url(), &whole, now(), &Default::default()).contains(&MessageAction::Edit)
         );
-        assert_eq!(may_edit(&w, "r1", &whole, now()), Ok(()));
+        assert_eq!(may_edit(&w, "r1", &whole, now(), true), Ok(()));
         let mut text = msg("m1", "me", json!({}));
         text.bounded.text_cut = Some(3 << 20);
         let mut pruned = msg("m1", "me", json!({}));
@@ -1340,7 +1410,7 @@ mod tests {
             assert!(!list.contains(&MessageAction::Edit), "{:?}", m.bounded);
             assert!(list.contains(&MessageAction::Delete), "{:?}", m.bounded);
             assert_eq!(
-                may_edit(&w, "r1", m, now()),
+                may_edit(&w, "r1", m, now(), true),
                 Err(refused(Refusal::NotAllowed)),
                 "{:?}",
                 m.bounded
