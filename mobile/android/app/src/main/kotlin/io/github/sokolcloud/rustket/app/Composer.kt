@@ -17,7 +17,7 @@ object SendText {
     /** Why the composer is replaced by a line; null when the user may send. */
     fun blocked(send: SendAvailability): LocalizedText? = when (send) {
         SendAvailability.Allowed -> null
-        is SendAvailability.EncryptionRequired -> text("mobile.composer.encrypted")
+        is SendAvailability.EncryptionRequired -> EncryptionRules.blockText(send.block)
         SendAvailability.NotJoined -> text("room_composer.block.not_subscribed")
         SendAvailability.Archived -> text("room_composer.block.archived")
         SendAvailability.Muted -> text("room_composer.block.muted")
@@ -25,6 +25,14 @@ object SendText {
         SendAvailability.YouBlocked -> text("room_composer.block.you_blocked")
         SendAvailability.BlockedByPartner -> text("room_composer.block.blocked")
     }
+
+    /**
+     * Why a send was refused as `EncryptionRequired`: the header's block when it says one, else
+     * that this version cannot send encrypted messages (it never sends plain text into such a room).
+     */
+    fun encryptionRequired(send: SendAvailability?): LocalizedText =
+        (send as? SendAvailability.EncryptionRequired)?.let { EncryptionRules.blockText(it.block) }
+            ?: text("mobile.composer.encrypted_not_built")
 
     /**
      * Why `send` or `retry_send` refused (thrown), or why a row failed (`Delivery.Failed`).
@@ -41,7 +49,7 @@ object SendText {
     ): LocalizedText =
         when (val kind = error.kind) {
             is ErrorKind.MessageTooLong -> text("room_composer.too_long", "count" to kind.max.toLong())
-            ErrorKind.EncryptionRequired -> text("mobile.composer.encrypted")
+            ErrorKind.EncryptionRequired -> encryptionRequired(send)
             ErrorKind.InvalidArgument -> when {
                 !quoting -> ErrorText.room(error)
                 quoteNotLoaded -> text("mobile.composer.quote_not_loaded")

@@ -2,6 +2,7 @@ package io.github.sokolcloud.rustket.app
 
 import io.github.sokolcloud.rustket.await
 import io.github.sokolcloud.rustket.ffi.Delivery
+import io.github.sokolcloud.rustket.ffi.EncryptionBlock
 import io.github.sokolcloud.rustket.ffi.ErrorInfo
 import io.github.sokolcloud.rustket.ffi.ErrorKind
 import io.github.sokolcloud.rustket.ffi.FfiException
@@ -964,7 +965,12 @@ class RoomSessionTest {
         val lines = allSendAvailability.filter { it != SendAvailability.Allowed }.map { SendText.blocked(it)!! }
         assertEquals("each reason its own sentence", lines.size, lines.toSet().size)
         lines.forEach(::assertResolvable)
-        assertEquals(text("mobile.composer.encrypted"), SendText.failure(ErrorInfo(ErrorKind.EncryptionRequired, null)))
+        assertEquals(text("mobile.composer.encrypted_not_built"), SendText.failure(ErrorInfo(ErrorKind.EncryptionRequired, null)))
+        // The header's block when it says one.
+        assertEquals(
+            text("e2e.composer_waiting"),
+            SendText.failure(ErrorInfo(ErrorKind.EncryptionRequired, null), SendAvailability.EncryptionRequired(EncryptionBlock.WAITING_KEYS)),
+        )
         // An empty text never leaves the composer; with quotes, the quoted message is what was refused.
         assertEquals(text("app.error"), SendText.failure(ErrorInfo(ErrorKind.InvalidArgument, "x")))
         assertEquals(

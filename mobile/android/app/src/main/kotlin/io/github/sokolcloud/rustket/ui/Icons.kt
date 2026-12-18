@@ -218,6 +218,9 @@ object AppIcons {
     )
     val Edit: ImageVector get() = Pencil
     val Locked: ImageVector get() = Lock
+
+    /** End-to-end encryption: the banner, the account's row, an encrypted room's header and body. */
+    val EncryptionKey: ImageVector get() = Key
     val Archive = filled(
         "archive",
         "M20.54,5.23l-1.39,-1.68C18.88,3.21 18.47,3 18,3H6c-0.47,0 -0.88,0.21 -1.16,0.55L3.46,5.23C3.17,5.57 3,6.02 3,6.5V19" +

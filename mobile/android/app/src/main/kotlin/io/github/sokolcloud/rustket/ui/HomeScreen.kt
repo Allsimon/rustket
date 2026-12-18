@@ -87,6 +87,8 @@ fun AccountScreen(
         OutlinedButton(onClick = { core.openAppSettings(entry.serverId) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
             Text(str(R.string.settings_title))
         }
+        // The account's end-to-end encryption: its state, and the sheet or the save screen where it has one.
+        EncryptionRow(core, entry, snapshot.encryption)
         val label = core.label(entry)
         Text(label, style = MaterialTheme.typography.titleMedium)
         // The label is the address itself when the name does not tell this workspace apart.
@@ -116,12 +118,16 @@ fun AccountScreen(
     }
 }
 
-/** `logout(false)`, locked while it runs (a second tap would be refused as not signed in). */
+/**
+ * `logout(false)`, locked while it runs (a second tap would be refused as not signed in); first
+ * the ask and the warning while a generated encryption passphrase waits ([AppCore.askLogout]).
+ */
 @Composable
 private fun LogoutButton(core: AppCore, serverId: String, signingOut: Boolean) {
+    val leave by core.leave.collectAsStateWithLifecycle()
     OutlinedButton(
-        onClick = { core.logout(serverId) },
-        enabled = !signingOut,
+        onClick = { core.askLogout(serverId) },
+        enabled = !signingOut && leave == null,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Text(str(R.string.status_menu_logout))

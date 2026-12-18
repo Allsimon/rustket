@@ -140,6 +140,11 @@ class AccountEntry internal constructor(
     /** The profile screen's sheet that changes the own password or e-mail ([CredentialModel]): in memory only. */
     lateinit var credentials: CredentialModel
         internal set
+
+    /** The account's end-to-end encryption screens ([EncryptionModel]): in memory only. */
+    lateinit var encryption: EncryptionModel
+        internal set
+    internal lateinit var encryptionCalls: EncryptionCalls
     internal val jobs = mutableListOf<Job>()
 
     /** Whether the last login this app started here was a browser login (for its timeout). */
@@ -257,6 +262,8 @@ class AppCore(
     private val profileCalls: (Account) -> ProfileCalls = ProfileCalls::of,
     /** The facade's own password and e-mail calls of an account (tests answer them). */
     private val credentialCalls: (Account) -> CredentialCalls = CredentialCalls::of,
+    /** The facade's end-to-end encryption calls of an account (tests answer them). */
+    private val encryptionCalls: (Account) -> EncryptionCalls = EncryptionCalls::of,
     /** The device's time zone now (read at each use: it may change while the app runs). */
     private val zone: () -> ZoneId = ZoneId::systemDefault,
 ) {
@@ -332,6 +339,17 @@ class AppCore(
     /** What the next thread list session of [NavState.threadList] shows first ([openThreadList], [restoreNav]). */
     @Volatile private var listStart: Pair<OpenThreadList, ThreadQuery>? = null
     private val draftOwners = DraftOwners()
+
+    /** The ask before a sign-out or a server's removal while a generated passphrase waits ([LeaveGuard]). */
+    private val leaveGuard = LeaveGuard(
+        scope,
+        pending = { id -> entry(id)?.encryptionCalls?.pending() ?: false },
+        logout = ::logout,
+        log = log,
+    )
+
+    /** The sign-out's or the removal's ask, warning or confirmation on screen. */
+    val leave: StateFlow<LeaveAsk?> = leaveGuard.state
 
     /** The app's one sound at a time; null without a platform player (tests). */
     val audio: AudioController? = if (newSound != null && audioFocus != null) {
@@ -1753,6 +1771,10 @@ class AppCore(
      * sheets whose screens are gone are closed, each decided against the navigation as it is then.
      */
     private fun closeModels(nav: NavState) {
+        // The encryption sheet and screen show over the account on screen only.
+        for (e in accountsFlow.value) {
+            if (nav.selected != e.serverId) e.encryption.closeScreens()
+        }
         // The status sheet belongs to its account screen.
         for (e in accountsFlow.value) {
             if (!StatusSheetRules.onScreen(nav, e.serverId)) e.status.closeUnless { StatusSheetRules.onScreen(navFlow.value, e.serverId) }
@@ -2117,6 +2139,51 @@ class AppCore(
         }
     }
 
+    /** Sign out of [serverId], after the ask and the warning while a generated passphrase waits ([LeaveGuard]). */
+    fun askLogout(serverId: String) {
+        val entry = entry(serverId) ?: return
+        if (entry.signingOutFlow.value) return
+        leaveGuard.ask(serverId, Leave.LOGOUT)
+    }
+
+    /** Remove [serverId], after the ask and the warning while a generated passphrase waits, then its confirmation. */
+    fun askRemove(serverId: String) {
+        if (entry(serverId) == null) return
+        leaveGuard.ask(serverId, Leave.REMOVE)
+    }
+
+    /** The warning's "Sign out anyway" / "Remove anyway". */
+    fun leaveAnyway() = leaveGuard.goOn()
+
+    fun cancelLeave() = leaveGuard.cancel()
+
+    /** The warning's "Show password": the save screen of the account (in place of the warning). */
+    fun leaveToSave() {
+        val ask = leaveGuard.state.value ?: return
+        leaveGuard.cancel()
+        entry(ask.serverId)?.encryption?.openSave()
+    }
+
+    /** The removal's confirmation answered yes. */
+    fun confirmRemove() {
+        leaveGuard.confirmed()?.let(::removeServer)
+    }
+
+    /** Opens the passphrase sheet or the save screen of [serverId], when its state has it. */
+    fun openEncryption(serverId: String, open: EncryptionOpen) {
+        entry(serverId)?.encryption?.open(open)
+    }
+
+    /** The app's screens went to the background: the encryption screens drop their passphrases. */
+    fun appHidden() {
+        accountsFlow.value.forEach { it.encryption.background() }
+    }
+
+    /** The app's screens are in front again: an open save screen asks for its passphrase again. */
+    fun appShown() {
+        accountsFlow.value.forEach { it.encryption.foreground() }
+    }
+
     fun removeServer(serverId: String) {
         scope.launch {
             try {
@@ -2183,11 +2250,17 @@ class AppCore(
             post = ::post,
             log = log,
         )
+        entry.encryptionCalls = encryptionCalls(account)
+        entry.encryption = EncryptionModel(entry.encryptionCalls, scope, actionScope = scope, log = log)
         // The search starts closed: a filter the facade kept (a search open when the process
         // ended) is cleared.
         entry.filter.now("")
         entry.jobs += scope.launch { watchState(entry) }
         entry.jobs += scope.launch { entry.flows.notices.collect { onNotice(entry, it) } }
+        // The encryption screens follow the account's state, never ahead of it.
+        entry.jobs += scope.launch {
+            entry.timedFlow.map { it.snapshot.encryption }.distinctUntilChanged().collect { entry.encryption.stateChanged(it) }
+        }
         // The own-account screens write only while the account is connected; they follow it.
         entry.jobs += scope.launch {
             entry.timedFlow.map { connected(it.snapshot) }.distinctUntilChanged().collect { c ->
@@ -2224,6 +2297,7 @@ class AppCore(
         entry.jobs.forEach { it.cancel() }
         entry.status.close()
         entry.credentials.close()
+        entry.encryption.closeScreens()
         entry.profile.close()
         entry.downloads.drop()
         entry.staged.dropAll()

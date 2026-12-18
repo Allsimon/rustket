@@ -255,7 +255,7 @@ object ActionText {
         return when (val kind = info.kind) {
             is ErrorKind.Refused -> ErrorText.refusal(kind.refusal, send)
             is ErrorKind.MessageTooLong -> text("room_composer.too_long", "count" to kind.max.toLong())
-            ErrorKind.EncryptionRequired -> text("mobile.composer.encrypted")
+            ErrorKind.EncryptionRequired -> SendText.encryptionRequired(send)
             ErrorKind.UnknownRoom -> text("mobile.room.closed_gone")
             else -> ErrorText.room(info)
         }

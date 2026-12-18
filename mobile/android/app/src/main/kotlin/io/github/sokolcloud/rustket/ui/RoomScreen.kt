@@ -88,11 +88,15 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sokolcloud.rustket.R
+import io.github.sokolcloud.rustket.ffi.SendAvailability
+import io.github.sokolcloud.rustket.ffi.Encryption
 import io.github.sokolcloud.rustket.app.AccountEntry
 import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.AttachRules
 import io.github.sokolcloud.rustket.app.JoinRules
 import io.github.sokolcloud.rustket.app.Composer
+import io.github.sokolcloud.rustket.app.EncryptionOpen
+import io.github.sokolcloud.rustket.app.EncryptionRules
 import io.github.sokolcloud.rustket.app.ErrorText
 import io.github.sokolcloud.rustket.app.ThreadRules
 import io.github.sokolcloud.rustket.app.FollowRules
@@ -242,6 +246,15 @@ private fun Room(
     val timed by entry.timed.collectAsStateWithLifecycle()
     val me = timed.snapshot.me?.username ?: entry.info.username
     val snapshot = view.snapshot
+    val encryption = timed.snapshot.encryption
+    // A locked message's placeholder opens the passphrase sheet while the account asks for it.
+    val onUnlock: (() -> Unit)? = if (encryption is Encryption.PassphraseNeeded) {
+        { core.openEncryption(entry.serverId, EncryptionOpen.UNLOCK) }
+    } else {
+        null
+    }
+    // An encrypted room's body in place of (or above) its messages, as the facade says.
+    val encryptedBody = snapshot?.header?.let { EncryptionRules.body(it.encryption, it.name) }
     // The pickers belong to the screen, so that an answer after a rotation finds them.
     val attach = rememberAttach(core, session)
     var attachOpen by rememberSaveable { mutableStateOf(false) }
@@ -269,18 +282,30 @@ private fun Room(
                         textAlign = TextAlign.Center,
                     )
                 }
+                // An encrypted room the account cannot read yet: the body alone while there are no rows.
+                encryptedBody != null && (snapshot == null || view.messages == 0) ->
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        EncryptedBodyView(core, entry.serverId, encryptedBody)
+                    }
+                // The rows the facade sends stay visible below it.
+                encryptedBody != null -> Column(Modifier.fillMaxSize()) {
+                    EncryptedBodyView(core, entry.serverId, encryptedBody, Modifier.fillMaxWidth())
+                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                        Messages(core, entry.serverId, session, view, snapshot!!.header.canReact, onUnlock)
+                    }
+                }
                 // The first page still loading (also when a live message came meanwhile), unless
                 // saved rows stand in for it.
                 snapshot == null || TimelineRules.loadingFirst(snapshot) ->
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Progress(str(R.string.room_timeline_loading))
                     }
-                else -> Messages(core, entry.serverId, session, view, snapshot.header.canReact)
+                else -> Messages(core, entry.serverId, session, view, snapshot.header.canReact, onUnlock)
             }
         }
         Typing(snapshot?.typing?.let { tr(it) })
         if (snapshot != null) {
-            ComposerArea(session.composer, session, snapshot.header, core.clock, onAttach = { attachOpen = true })
+            ComposerArea(core, entry.serverId, encryption, session.composer, session, snapshot.header, core.clock, onAttach = { attachOpen = true })
         }
     }
     if (attachOpen) AttachSheet(attach) { attachOpen = false }
@@ -336,7 +361,7 @@ private fun UnreadBarLine(bar: UnreadBar, onJump: () -> Unit, onMarkRead: () -> 
  * scrolled up it stays, and a button to the bottom says how many messages came below.
  */
 @Composable
-private fun Messages(core: AppCore, serverId: String, session: RoomSession, view: TimelineView, canReact: Boolean) {
+private fun Messages(core: AppCore, serverId: String, session: RoomSession, view: TimelineView, canReact: Boolean, onUnlock: (() -> Unit)?) {
     // The place and what the list follows are kept by the session as plain data (a rotation,
     // another screen over the room); the list's state itself lives only in this composition.
     val memory = remember(session, view.epoch) { session.listMemory(view.epoch) }
@@ -466,6 +491,7 @@ private fun Messages(core: AppCore, serverId: String, session: RoomSession, view
                         highlighted = item.row.id == highlight,
                         canReact = canReact,
                         busy = if (busy.isEmpty()) emptySet() else busy.filterTo(HashSet()) { it.id == item.row.id },
+                        onUnlock = onUnlock,
                     )
                     is TimelineItem.Day -> DaySeparator(item, formats)
                     is TimelineItem.Divider -> UnreadDivider()
@@ -652,7 +678,16 @@ private fun TopLine(item: TimelineItem.Top, messages: Int, offerMore: Boolean, o
  * the room or a refused send never loses it.
  */
 @Composable
-private fun ComposerArea(composer: Composer, session: RoomSession, header: RoomHeader, clock: () -> Long, onAttach: () -> Unit) {
+private fun ComposerArea(
+    core: AppCore,
+    serverId: String,
+    encryption: Encryption,
+    composer: Composer,
+    session: RoomSession,
+    header: RoomHeader,
+    clock: () -> Long,
+    onAttach: () -> Unit,
+) {
     // A room the user has not joined: the join bar in place of the composer, until the header says joined.
     val joinBusy by session.joining.busy.collectAsStateWithLifecycle()
     val joinError by session.joining.error.collectAsStateWithLifecycle()
@@ -665,6 +700,11 @@ private fun ComposerArea(composer: Composer, session: RoomSession, header: RoomH
     val windowDp = with(density) { LocalWindowInfo.current.containerSize.height.toDp() }.value.toInt()
     // Above the composer and its bars, in a bounded place; also where the user may not write now.
     UploadsStrip(session, header, QuoteBars.maxHeightDp(windowDp).coerceAtMost(UPLOADS_MAX_DP))
+    // An encrypted room: the facade's block, with "Enter password" where the account asks for it.
+    if (send is SendAvailability.EncryptionRequired) {
+        EncryptionComposerLine(core, serverId, EncryptionRules.composer(send.block, encryption))
+        return
+    }
     val blocked = SendText.blocked(send)
     if (blocked != null) {
         Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
@@ -948,6 +988,11 @@ fun RoomTitle(core: AppCore, serverId: String, rid: String, state: RoomScreenSta
                     modifier = Modifier.size(12.dp),
                 )
                 Spacer(Modifier.width(4.dp))
+                // The key of an end-to-end encrypted room (said as "Encrypted").
+                if (header?.encryption?.encrypted == true) {
+                    EncryptedRoomMark()
+                    Spacer(Modifier.width(4.dp))
+                }
                 Text(
                     topic ?: presence?.let { tr(RowRules.presenceText(it)) } ?: tr(RowRules.kindText(kind)),
                     style = MaterialTheme.typography.bodySmall,
