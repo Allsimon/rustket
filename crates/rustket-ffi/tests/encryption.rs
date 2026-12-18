@@ -968,8 +968,13 @@ fn encrypted_rows_turn_into_text_after_the_passphrase() {
         assert!(std::time::Instant::now() < deadline, "the marker line");
         std::thread::sleep(Duration::from_millis(10));
     };
+    // The two texts, not the bare word: on Windows the keyring's own debug line of a store
+    // write says "set secret for entry".
     for l in &logged {
-        assert!(!l.contains("secret"), "plaintext in the log: {l}");
+        assert!(
+            !l.contains("first secret") && !l.contains("second secret"),
+            "plaintext in the log: {l}"
+        );
     }
     room.detach();
 }

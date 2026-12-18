@@ -444,7 +444,9 @@ fn server_refusals_by_code() {
     }
     assert_eq!(posted(&s.mock, RUN_PATH), 7);
     let lines = logs.flushed_since_start();
-    let leaked: Vec<&String> = lines.iter().filter(|l| l.contains("secret")).collect();
+    // The parameter, not the bare word "secret": the keyring's debug line of a store write
+    // has it on Windows.
+    let leaked: Vec<&String> = lines.iter().filter(|l| l.contains("secretparam")).collect();
     assert!(leaked.is_empty(), "{leaked:?}");
     room.detach();
 }
