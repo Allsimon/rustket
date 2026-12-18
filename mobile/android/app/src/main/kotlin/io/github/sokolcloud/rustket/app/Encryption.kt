@@ -104,8 +104,9 @@ object EncryptionRules {
 
     /**
      * The passphrase field's autofill hint, over the secure field's own "password": not one of
-     * Android's `AUTOFILL_HINT_*` names, so that no password manager fills a sign-in password into
-     * it or offers to save the passphrase as one.
+     * Android's `AUTOFILL_HINT_*` names. The hint alone does not keep a password manager away (the
+     * field is still a password input to it): the field also declares no autofill value
+     * (`ContentDataType.None` in `ui/Encryption.kt`), so that no fill or save session starts for it.
      */
     const val AUTOFILL_HINT = "off"
 
@@ -387,8 +388,9 @@ data class SaveState(
  * following the facade's state ([stateChanged]), never ahead of it. `Loading` (the keys not
  * known yet: a suspension, a session's restart) is no change of state: the banner's "Later" (a
  * flag in memory until the process ends or the state settles on anything but `PassphraseNeeded`)
- * holds through it, and an open sheet or save screen stays (its action off, its passphrase
- * dropped) and closes by itself only when the state settles elsewhere. Retry: one at a time; the passphrase sheet (`encryption_unlock`, one call per tap, the value only here); the
+ * holds through it, and an open sheet or save screen stays (its action off; the save screen's
+ * passphrase dropped, the sheet's typed value dropped when the app goes to the background and
+ * kept through a `Loading` in front) and closes by itself only when the state settles elsewhere. Retry: one at a time; the passphrase sheet (`encryption_unlock`, one call per tap, the value only here); the
  * save screen (`encryption_passphrase` asked when it opens and when the app comes back to the
  * front, `encryption_passphrase_saved` after the confirmation). Writes run on [actionScope] (the
  * app's): closing a screen does not stop them, their answer then says nothing. Reads run on

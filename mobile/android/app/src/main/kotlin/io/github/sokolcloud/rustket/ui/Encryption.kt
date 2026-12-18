@@ -51,11 +51,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.autofill.ContentDataType
 import androidx.compose.ui.autofill.ContentType
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDataType
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.contentType
 import androidx.compose.ui.semantics.heading
@@ -271,7 +273,9 @@ private fun PassphraseField(model: EncryptionModel, value: String, enabled: Bool
     val hint = ContentType(EncryptionRules.AUTOFILL_HINT)
     OutlinedSecureTextField(
         state = state,
-        modifier = Modifier.fillMaxWidth().semantics { contentType = hint },
+        // No autofill value at all: the framework then starts no session for this field, so
+        // nothing typed here reaches a password manager.
+        modifier = Modifier.fillMaxWidth().semantics { contentType = hint; contentDataType = ContentDataType.None },
         enabled = enabled,
         label = { Text(str(R.string.e2e_password_label)) },
         trailingIcon = {
