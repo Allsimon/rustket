@@ -11,7 +11,8 @@ Rocket.Chat's gateway. Colleagues who use the official apps on the same server
 keep getting their pushes.
 
 Setting it up on a server, step by step, for administrators:
-[push-setup.md](push-setup.md). This file is the reference.
+[push-setup.md](push-setup.md); its first section is the short way for a server
+whose official apps already get pushes. This file is the reference.
 
 It is a small service for one or a few workspaces, run beside the Rocket.Chat
 server. It is not a public service: its port must be reachable by the Rocket.Chat
@@ -377,7 +378,9 @@ The gateway has its own version, the `version` line of
 
 1. Raise the crate's version and refresh the lock file
    (`cargo update --offline -p rustket-push-gateway`: only the gateway's own line
-   changes); merge into `main`.
+   changes), and the version in the commands of
+   [push-setup.md](push-setup.md#the-short-way) (`v=…`, three places); merge
+   into `main`.
 2. Tag that commit `push-gateway-v<version>` and push the tag. The workflow fails
    at once when the tag and the crate's version differ.
 

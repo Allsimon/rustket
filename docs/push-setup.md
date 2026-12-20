@@ -19,8 +19,225 @@ the official apps keep working as before, Rustket registers its own token.
 This is the step-by-step guide. The reference of every key, bound, log line and
 answer is [push-gateway.md](push-gateway.md).
 
+If the official apps already get pushes on your server and you only want to add
+Rustket, [the short way](#the-short-way) is all you need: one pasted block and
+one setting.
+
 Verified with Rocket.Chat 8.9.1 and Rustket for Android 0.5.2 (build 2), the
 first build that receives pushes. Rustket for iOS has no push notifications yet.
+
+## The short way
+
+For the administrator of a Rocket.Chat server on which the official mobile apps
+receive push notifications today, and whose users now also want them in Rustket
+for Android. It is one sitting of about ten minutes: one small service beside
+the server and one changed server setting. Rocket.Chat is not restarted, nothing
+is installed or changed on anybody's phone, and the way back is that one setting.
+
+The official apps keep getting their pushes from Rocket.Chat's own gateway, as
+today: the new service passes them on unchanged, with the server's own
+credential.
+
+**You need one file** from whoever publishes the Rustket build your users
+install: the Firebase service-account key, called `fcm.json` below. It is a
+secret (it can send notifications to every installation of that build): have it
+handed over the way you would hand over a password, and keep it out of chats,
+tickets and repositories. For the app of this project's releases its
+`project_id` line says `rustket-push`.
+
+Copy the file to the host as `~/fcm.json`, then follow A or B, by how
+Rocket.Chat runs. Each block is meant to be pasted whole into a shell of a user
+who may use `sudo` (as root, leave `sudo` out). `v` is the gateway's version: the
+newest "Rustket push gateway" on the
+[releases page](https://github.com/sokolcloud/rustket/releases).
+
+### A. Rocket.Chat runs on the host itself
+
+A snap, packages or a tarball: the gateway is a package with a systemd service
+and listens on the loopback address only.
+
+Install it. Debian and Ubuntu:
+
+```sh
+v=0.1.1
+url=https://github.com/sokolcloud/rustket/releases/download/push-gateway-v$v
+pkg=rustket-push-gateway_$v-1_$(dpkg --print-architecture).deb
+curl -fsSL -O "$url/$pkg" -O "$url/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS && sudo apt install "./$pkg"
+```
+
+RHEL, AlmaLinux, Rocky Linux and Fedora:
+
+```sh
+v=0.1.1
+url=https://github.com/sokolcloud/rustket/releases/download/push-gateway-v$v
+pkg=rustket-push-gateway-$v-1.$(uname -m).rpm
+curl -fsSL -O "$url/$pkg" -O "$url/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS && sudo dnf install "./$pkg"
+```
+
+Then, on either:
+
+```sh
+d=/etc/rustket-push-gateway
+sudo install -m 0640 -g rustket-push-gateway ~/fcm.json $d/fcm.json
+openssl rand -hex 24 | sudo tee $d/path_secret >/dev/null
+sudo tee $d/config.toml >/dev/null <<'EOF'
+listen = "127.0.0.1:8787"
+path_secret_file = "/etc/rustket-push-gateway/path_secret"
+
+[fcm]
+service_account = "/etc/rustket-push-gateway/fcm.json"
+EOF
+sudo chown root:rustket-push-gateway $d/path_secret $d/config.toml
+sudo chmod 0640 $d/path_secret $d/config.toml
+
+sudo -u rustket-push-gateway rustket-push-gateway --check $d/config.toml &&
+  sudo systemctl enable --now rustket-push-gateway &&
+  sleep 2 &&
+  curl -fsS http://127.0.0.1:8787/healthz && echo &&
+  echo "Push_gateway = http://127.0.0.1:8787/k/$(sudo cat $d/path_secret)"
+sudo journalctl -u rustket-push-gateway -n 5 --no-pager -o cat
+```
+
+It prints `ok` twice (the configuration is valid, the service answers), then the
+line for the server's setting, then the service's first log lines, among them
+`Firebase configured project_id=…` with the project of your key. If a line is
+missing, stop: nothing on the server has changed yet.
+
+### B. Rocket.Chat runs in Docker
+
+The gateway is a container on a network the Rocket.Chat container is already
+on, in a Compose project of its own: your server's Compose file is not touched
+and no port is published. Run this in the directory where you keep such things;
+it makes the directory `rustket-push-gateway` there.
+
+```sh
+v=0.1.1
+rc=rocketchat     # the name of the Rocket.Chat container, as `docker ps` shows it
+net=$(docker inspect "$rc" --format '{{range $name, $cfg := .NetworkSettings.Networks}}{{println $name}}{{end}}' | head -n 1)
+echo "network: $net"
+
+mkdir rustket-push-gateway && cd rustket-push-gateway
+cp ~/fcm.json fcm.json
+openssl rand -hex 24 > path_secret
+cat > config.toml <<'EOF'
+listen = "0.0.0.0:8787"
+path_secret_file = "/run/secrets/path_secret"
+
+[fcm]
+service_account = "/run/secrets/fcm.json"
+EOF
+cat > docker-compose.yml <<EOF
+services:
+  rustket-push-gateway:
+    image: ghcr.io/sokolcloud/rustket-push-gateway:$v
+    restart: always
+    stop_grace_period: 20s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [rocketchat]
+    volumes:
+      - ./config.toml:/etc/rustket-push-gateway/config.toml:ro
+      - ./path_secret:/run/secrets/path_secret:ro
+      - ./fcm.json:/run/secrets/fcm.json:ro
+networks:
+  rocketchat:
+    external: true
+    name: $net
+EOF
+sudo chown root:65532 config.toml path_secret fcm.json
+sudo chmod 0640 config.toml path_secret fcm.json
+
+docker compose run --rm rustket-push-gateway --check /etc/rustket-push-gateway/config.toml &&
+  docker compose up -d &&
+  sleep 2 &&
+  docker exec "$rc" node -e "fetch('http://rustket-push-gateway:8787/healthz').then(r => r.text()).then(console.log)" &&
+  echo "Push_gateway = http://rustket-push-gateway:8787/k/$(sudo cat path_secret)"
+docker compose logs --tail 5
+```
+
+Between Compose's own lines it prints `ok` twice (the configuration is valid,
+the Rocket.Chat container reaches the gateway by its name), then the line for
+the server's setting, then the gateway's first log lines, among them
+`Firebase configured project_id=…` with the project of your key. The warning that the listen address is not
+loopback belongs to this layout. If a line is missing, stop: nothing on the
+server has changed yet.
+
+- The files belong to group 65532, the user the container runs as, and nobody
+  else reads them.
+- A Rocket.Chat container on several networks: any of them will do; set `net`
+  yourself to choose. If the only one is Docker's default `bridge` (a container
+  started without a network of its own), names do not resolve on it: put both
+  containers on a network you create, and keep the Rocket.Chat container on it
+  whenever you recreate it.
+- Every container on that network can reach the gateway's port; the secret in
+  its address still has to be known. A network for the two containers alone is
+  the stricter layout
+  ([push-gateway.md](push-gateway.md#running-it-beside-a-rocketchat-server)); it
+  needs a change in your server's Compose file.
+- A `docker compose down` of the server's own project cannot remove that network
+  while the gateway is on it and says that it is still in use; the server's
+  containers are removed and come back with `up` as usual, and reach the
+  gateway again.
+
+### One setting on the server
+
+In Rocket.Chat as an administrator, under Administration, Settings, Push:
+
+1. **Gateway** (`Push_gateway`): replace `https://gateway.rocket.chat` with the
+   address the block printed after `Push_gateway = `, with no slash at its end.
+   **Enable Gateway** stays on. Save.
+2. **Enable** (`Push_enable`): switch it off, save, switch it on, save. The
+   server reads the gateway's address only at that moment (a restart of
+   Rocket.Chat does the same).
+
+Wait ten seconds before the test. The address holds the secret: it belongs in
+this setting and nowhere else.
+
+### Test: two messages
+
+1. To a colleague whose **official** app is in the background: the push arrives
+   as before.
+2. To a colleague with **Rustket for Android** 0.5.2 (build 2) or later, who has
+   opened Rustket once after your change (it registers its token with the
+   server then) and left it at least half a minute ago: the push arrives. Sent
+   sooner, it comes two minutes late: Rocket.Chat holds a push while it still
+   counts the receiver as online.
+
+Both arrived: done. Delete your copy of the key (`rm ~/fcm.json`).
+
+If one did not, go back first (below), then see
+[When something does not work](#when-something-does-not-work); Step 3 shows how
+to make the gateway log one line per push.
+
+### The way back
+
+Put `https://gateway.rocket.chat` back into **Gateway**, save, and switch
+**Enable** off and on again. The server is where it was before; the official
+apps get their pushes directly again. The gateway can then be stopped:
+`sudo systemctl disable --now rustket-push-gateway`, or `docker compose down` in
+its directory.
+
+### What you now run
+
+- **It has to stay up.** While the gateway is down, pushes are lost for every
+  app, the official ones included: Rocket.Chat does not try a refused connection
+  again. The service restarts within a second, forever, and so does the
+  container (`restart: always`); `GET /healthz` answers `ok` for your
+  monitoring.
+- **Updates**: install the newer package, or raise the version in
+  `docker-compose.yml` and run `docker compose up -d`, at a quiet moment: a
+  restart takes about a second and a push sent in it is lost.
+- **What it sees**: every notification as the server sends it, by default with
+  the message text and the names. It writes nothing to disk and none of it to
+  its log. [What to know before you rely on it](#what-to-know-before-you-rely-on-it)
+  has the rest.
+
+The steps below are the same set-up one change at a time (the official apps
+through the gateway first, the key for Rustket a day later if you like), with
+the reason for each step.
 
 ## What you need
 
@@ -123,15 +340,18 @@ Make the secret that becomes part of the gateway's address, and the
 configuration (the service's group must be able to read both, nobody else):
 
 ```sh
-cd /etc/rustket-push-gateway
-openssl rand -hex 24 | sudo tee path_secret >/dev/null
-sudo tee config.toml >/dev/null <<'EOF'
+d=/etc/rustket-push-gateway
+openssl rand -hex 24 | sudo tee $d/path_secret >/dev/null
+sudo tee $d/config.toml >/dev/null <<'EOF'
 listen = "127.0.0.1:8787"
 path_secret_file = "/etc/rustket-push-gateway/path_secret"
 EOF
-sudo chown root:rustket-push-gateway path_secret config.toml
-sudo chmod 0640 path_secret config.toml
+sudo chown root:rustket-push-gateway $d/path_secret $d/config.toml
+sudo chmod 0640 $d/path_secret $d/config.toml
 ```
+
+(The directory is closed to everybody but root and the service's group, so the
+commands name the files by their whole path instead of changing into it.)
 
 `listen` is the address the Rocket.Chat server will connect to: `127.0.0.1` when
 both run on one host. If the server is on another machine, use the gateway
