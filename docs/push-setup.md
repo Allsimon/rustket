@@ -1,0 +1,322 @@
+# Push notifications for Rustket and the official apps on one server
+
+A Rocket.Chat server sends every push notification to one gateway. Rocket.Chat's
+own gateway (`https://gateway.rocket.chat`) delivers only to the official store
+apps. This guide puts Rustket's gateway, `rustket-push-gateway`, between the
+server and Rocket.Chat's gateway, so that both kinds of apps get their pushes
+from the same server:
+
+```
+                                   ┌─ a token of the Rustket Android app ──► Firebase (FCM) ──► Rustket
+Rocket.Chat ──► rustket-push-gateway
+   server                          └─ everything else, unchanged ──► gateway.rocket.chat ──► official apps
+                                      (official Android and iOS apps, every iOS push)
+```
+
+The server needs one changed setting (`Push_gateway`). The phones need nothing:
+the official apps keep working as before, Rustket registers its own token.
+
+This is the step-by-step guide. The reference of every key, bound, log line and
+answer is [push-gateway.md](push-gateway.md).
+
+Verified with Rocket.Chat 8.9.1 and Rustket for Android 0.5.2 (build 2), the
+first build that receives pushes. Rustket for iOS has no push notifications yet.
+
+## What you need
+
+- Administrator access to the Rocket.Chat server, and a server where **the
+  official apps already receive pushes**. That means the workspace is registered
+  with Rocket.Chat Cloud (the Workspace page of Administration says so) and its
+  settings `Push_enable` and `Push_enable_gateway` are on. If the official apps
+  get no pushes today, fix that first: the gateway relays their pushes with the
+  workspace's own credential and cannot replace it.
+- A Linux host for the gateway that the Rocket.Chat server reaches over a
+  private path (the same host, the same Docker network, or a private network),
+  and that reaches `gateway.rocket.chat`, `oauth2.googleapis.com` and
+  `fcm.googleapis.com` on port 443. Nothing connects to the gateway from the
+  internet, and it stores nothing on disk.
+- For Rustket's pushes: the service-account key of the Firebase project the
+  Rustket Android build belongs to (see [Which Firebase key](#which-firebase-key)).
+  Without it the gateway still works and only relays.
+- A moment in which a lost push does not hurt: the server rereads its push
+  settings when `Push_enable` is switched off and on, and a push sent while the
+  gateway is down is lost (Rocket.Chat does not retry a refused connection).
+
+Do the steps in this order. After step 3 the official apps work through the
+gateway and nothing else has changed; Rustket's pushes come with step 4.
+
+## Step 0. Note where you start
+
+In Administration, Settings, Push (or with `GET /api/v1/settings/<id>`), write
+down the current values of `Push_gateway` (normally `https://gateway.rocket.chat`),
+`Push_enable` and `Push_enable_gateway`. Send yourself a message from another
+account while the official app is in the background and see that its push
+arrives: that is the behaviour to get back to if anything goes wrong
+([Roll-back](#roll-back)).
+
+## Step 1. Install the gateway
+
+Every release is on the repository's
+[releases page](https://github.com/sokolcloud/rustket/releases) under the name
+"Rustket push gateway `<version>`" (tag `push-gateway-v<version>`). The packages
+and archives hold the same static binary; it needs no library, only the
+system's CA certificates. Check a download with
+`sha256sum --check --ignore-missing SHA256SUMS`.
+
+Pick by how Rocket.Chat runs:
+
+| Rocket.Chat runs | Use |
+|---|---|
+| in Docker or Compose | the container image, on a network shared with the Rocket.Chat container |
+| on the host (snap, packages, a tarball) on Debian or Ubuntu | the `.deb` |
+| on the host on RHEL, AlmaLinux, Rocky Linux, Fedora | the `.rpm` |
+| anything else with systemd | the static archive and its unit file |
+
+### Debian and Ubuntu
+
+```sh
+sudo apt install ./rustket-push-gateway_<version>-1_amd64.deb     # or _arm64.deb
+```
+
+### RHEL, AlmaLinux, Rocky Linux, Fedora
+
+```sh
+sudo dnf install ./rustket-push-gateway-<version>-1.x86_64.rpm    # or .aarch64.rpm
+```
+
+Both packages install `/usr/bin/rustket-push-gateway`, the systemd unit
+`rustket-push-gateway.service`, the system user `rustket-push-gateway` and the
+directory `/etc/rustket-push-gateway` (mode 0750, group of that user) with no
+file in it. They start nothing: the service runs only once its configuration
+exists. An example configuration is
+`/usr/share/doc/rustket-push-gateway/config.example.toml`.
+
+### Docker and Compose
+
+The image is `ghcr.io/sokolcloud/rustket-push-gateway:<version>` (linux/amd64 and
+linux/arm64, public; the release notes name its digest). It runs as user 65532,
+has no shell and takes its configuration from three mounted files. The Compose
+service, the `docker run` lines and the file permissions are in
+[push-gateway.md, Running it beside a Rocket.Chat server](push-gateway.md#running-it-beside-a-rocketchat-server).
+In the steps below, replace the service commands by `docker compose up -d
+push-gateway` and `docker compose logs push-gateway`, and the configuration's
+paths by the mounted ones (`/run/secrets/…`).
+
+### Any other Linux
+
+```sh
+tar -xzf rustket-push-gateway-<version>-linux-x86_64.tar.gz       # or -aarch64
+cd rustket-push-gateway-<version>-linux-x86_64
+sudo install -m 0755 rustket-push-gateway /usr/bin/
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin rustket-push-gateway
+sudo install -d -m 0750 -g rustket-push-gateway /etc/rustket-push-gateway
+sudo install -m 0644 rustket-push-gateway.service /etc/systemd/system/
+sudo systemctl daemon-reload
+```
+
+Without systemd, run `rustket-push-gateway /etc/rustket-push-gateway/config.toml`
+under a supervisor that restarts it at once.
+
+## Step 2. Configure it, relay only
+
+Make the secret that becomes part of the gateway's address, and the
+configuration (the service's group must be able to read both, nobody else):
+
+```sh
+cd /etc/rustket-push-gateway
+openssl rand -hex 24 | sudo tee path_secret >/dev/null
+sudo tee config.toml >/dev/null <<'EOF'
+listen = "127.0.0.1:8787"
+path_secret_file = "/etc/rustket-push-gateway/path_secret"
+EOF
+sudo chown root:rustket-push-gateway path_secret config.toml
+sudo chmod 0640 path_secret config.toml
+```
+
+`listen` is the address the Rocket.Chat server will connect to: `127.0.0.1` when
+both run on one host. If the server is on another machine, use the gateway
+host's private address, add `allow_from = ["<the server's address>"]` and close
+the port to everything else with a firewall: the gateway is not a public
+service, and the secret in its address travels in clear on that path.
+
+Check and start:
+
+```sh
+sudo -u rustket-push-gateway rustket-push-gateway --check /etc/rustket-push-gateway/config.toml   # prints ok
+sudo systemctl enable --now rustket-push-gateway
+curl http://127.0.0.1:8787/healthz                                                               # prints ok
+sudo journalctl -u rustket-push-gateway -n 20
+```
+
+The log says `Firebase not configured: relay only` and `listening`. A warning
+about a listen address that is not loopback is expected when the server is on
+another machine.
+
+## Step 3. Point the Rocket.Chat server at the gateway
+
+1. Set `Push_gateway` (Administration, Settings, Push, "Gateway") to
+
+   ```
+   http://127.0.0.1:8787/k/<the content of path_secret>
+   ```
+
+   with the address of `listen`, **without a trailing slash**: Rocket.Chat
+   appends `/push/…` as it is, and `//push` is a 404 for every push. Only the
+   first line of the setting is used. Leave `Push_enable_gateway` on.
+2. Switch `Push_enable` off, save, switch it on, save (or restart Rocket.Chat).
+   The server reads the gateway's address only then.
+3. Wait some seconds, then test with the official app in the background: a
+   message from another account, or Administration, Settings, Push, "Send a
+   test push to my user". The push arrives as before.
+
+To see what the gateway did, raise its log level for the test:
+
+```sh
+sudo systemctl edit rustket-push-gateway      # add the two lines below, save
+#   [Service]
+#   Environment=RUSTKET_PUSH_GATEWAY_LOG=debug
+sudo systemctl restart rustket-push-gateway
+sudo journalctl -u rustket-push-gateway -f
+```
+
+Each push is one line: `push service="gcm" route="relay" … status=200`
+(`service="apn"` for an iPhone). The line carries the first 8 hex digits of the
+token's hash, never the token, the text or the address with its secret.
+
+Stop here for a day if you like: this state is safe to keep. The official apps
+work, and nothing of Rustket is involved yet.
+
+## Step 4. Add the Firebase key for Rustket
+
+### Which Firebase key
+
+Google delivers a push only when it is sent with the key of the Firebase project
+the app build was made for. So the key decides which Rustket builds the gateway
+can reach:
+
+- **The Rustket Android app from this project's releases** (GitHub, Google Play)
+  belongs to the Rustket project's own Firebase project. Its service-account key
+  is not public and never will be: whoever holds it can send notifications to
+  every installation of that build. The servers of the people who publish Rustket
+  get it from them directly.
+- **Your own build of Rustket.** Create a Firebase project, add an Android app
+  with the package name of your build, build the app with the project's four
+  values (`RUSTKET_FCM_APP_ID`, `RUSTKET_FCM_API_KEY`, `RUSTKET_FCM_PROJECT_ID`,
+  `RUSTKET_FCM_SENDER_ID`; [mobile.md](mobile.md), Push notifications, Android)
+  and use a service-account key of that project. A role that may send messages
+  is enough (Firebase Cloud Messaging API Admin); the gateway uses only the
+  scope `firebase.messaging`.
+
+The key is Google's service-account JSON file (`client_email`, `private_key`,
+`private_key_id`, `project_id`). Treat it like a password.
+
+### Install and check the key
+
+```sh
+sudo install -m 0640 -g rustket-push-gateway <the key file>.json /etc/rustket-push-gateway/fcm.json
+sudo tee -a /etc/rustket-push-gateway/config.toml >/dev/null <<'EOF'
+
+[fcm]
+service_account = "/etc/rustket-push-gateway/fcm.json"
+EOF
+sudo -u rustket-push-gateway rustket-push-gateway --check /etc/rustket-push-gateway/config.toml
+```
+
+Before the restart, make sure the key and the app belong together. A key of
+another project fails silently: the gateway would take every Rustket token for
+a foreign one and relay it.
+
+- `project_id` in the key file equals the project id of the app's build
+  (`RUSTKET_FCM_PROJECT_ID`, or `project_id` in its `google-services.json`).
+- Better, with a real token of a phone that has Rustket installed and signed in
+  (an administrator finds it in the database collection `_raix_push_app_tokens`,
+  field `token.gcm`): put it in a file and run
+
+  ```sh
+  sudo -u rustket-push-gateway rustket-push-gateway --probe /etc/rustket-push-gateway/config.toml < token.txt
+  ```
+
+  `ours` is right. `not ours (SENDER_ID_MISMATCH)` means the key of another
+  project: stop and get the right key. The token is read from standard input
+  only and is never printed.
+
+Then:
+
+```sh
+sudo systemctl restart rustket-push-gateway
+```
+
+The log now says `Firebase configured` with the project's id.
+
+By default the title and the text of a notification pass through Google on the
+way to the phone, as they do for the official apps. With `content = "id-only"`
+in the `[fcm]` table Google sees only the server's address and the message id,
+and the app fetches the text from the server itself.
+
+## Step 5. On the phones
+
+- **Rustket for Android**: version 0.5.2 (build 2) or later, from a build with
+  push. Sign in, allow notifications when the system asks, and keep
+  "Notifications" on in the app's settings. The app registers its token with the
+  server by itself; nothing is entered by hand. Google Play services must be on
+  the device.
+- **Official apps**: nothing changes.
+
+Test with the debug log level on: a message to a Rustket user whose app is in
+the background logs `route="probe+fcm"` the first time and `route="fcm"` after
+that; a message to an official Android app logs `route="probe+relay"`, then
+`route="relay"`; an iPhone is always `service="apn" route="relay"`. Each phone
+shows its push. Remove the debug level again afterwards (`systemctl edit`, delete
+the lines, restart).
+
+## When something does not work
+
+| What you see | Why, and what to do |
+|---|---|
+| No push for anybody after step 3, nothing in the gateway's log | The server does not reach the gateway. `Push_enable` was not switched off and on; the address or port in `Push_gateway` is wrong; a firewall or `allow_from` refuses the server (a `warn` line counts refused peers). The Rocket.Chat log shows the failed request, with the gateway's whole address in it. |
+| The gateway logs nothing, Rocket.Chat logs 404 | A trailing slash in `Push_gateway`, or a wrong secret. A wrong path is answered 404 with an empty body and is not logged. |
+| Official apps get nothing, the gateway warns about an upstream 401 | Rocket.Chat's gateway does not accept the workspace: it is not registered with Rocket.Chat Cloud, or the registration is broken. The same would happen without Rustket's gateway. |
+| Official apps get nothing, upstream 5xx or 502 in the log | Rocket.Chat's gateway is failing or cannot be reached from the gateway's host (DNS, outbound HTTPS, a proxy that is required: the gateway ignores proxy variables on purpose). The server retries these after 1, 2, 4, 8 and 16 minutes. |
+| A Rustket phone gets nothing, its pushes log `route="probe+relay"` | The key is of another Firebase project, or the app is a build for another project. Run `--probe` with that phone's token. The hourly `info` line "ours=0" says the same. |
+| A Rustket phone gets nothing, no line at all for it | The server has no token for that user: notifications are off in the app or in the system's settings, the build has no push, or the user is signed out. The server also sends no push to a user who is reading that room. |
+| A push comes two minutes late | Rocket.Chat holds a push for 120 s while the receiver counts as online, and a phone that has just left the app still counts as online for up to half a minute. A message sent later than that arrives in seconds. |
+| `route="probe+relay-unsure"` | Google could not be asked in time about a token the gateway did not know yet (slow, down, a revoked key). The push was relayed as a precaution; had Rocket.Chat's gateway asked to delete the token, the answer became 503 and the server tries again: nothing is deleted on a guess. Repeated lines: check outbound HTTPS to Google and the key. |
+| The service does not start, exit status 2 | A configuration error; the journal names the key and the rule (never a secret's value). Fix it and run `--check`. |
+| The service is "inactive" after a start, no error | `/etc/rustket-push-gateway/config.toml` does not exist: the unit starts only with a configuration. |
+
+## Updating
+
+Install the newer package (the service is restarted by the package), or pull the
+newer image and recreate the container. A restart takes about a second; a push
+the server sends in that moment is lost, so update at a quiet time. The token
+cache is in memory: after a restart the first push of each phone is classified
+again, which costs one extra request to Google.
+
+## Roll-back
+
+Set `Push_gateway` back to the value noted in step 0
+(`https://gateway.rocket.chat`), switch `Push_enable` off and on, wait some
+seconds and test. The official apps get their pushes from Rocket.Chat's gateway
+directly again; Rustket phones get none until the gateway is back. The gateway
+can then be stopped (`sudo systemctl disable --now rustket-push-gateway`) or
+removed (`apt remove` or `dnf remove`; the files in `/etc/rustket-push-gateway`
+stay until you delete them).
+
+## What to know before you rely on it
+
+- **The gateway sees what the server sends**: with the default settings and no
+  enterprise licence that is the message text (up to 240 characters), the
+  sender's names and the room's name, and the workspace's credential for
+  Rocket.Chat's gateway. Run it on a host you trust as much as the server.
+  It writes none of this to disk or to its log.
+- **The secret in the address is a second line of defence, not the only one**:
+  keep the port unreachable for everything but the Rocket.Chat server.
+  Rocket.Chat writes the gateway's whole address into its own error log when a
+  connection fails; treat that log like the setting.
+- **A stopped gateway loses pushes** for all apps, official ones included. The
+  unit restarts it within a second, forever; in Docker use `restart: always`.
+- **Tokens are never deleted on a guess**: the answer that makes Rocket.Chat
+  forget a token is given only for a token known to be Rustket's that Google
+  reports as unregistered, or passed on from Rocket.Chat's gateway for a token
+  known not to be Rustket's.
+- The details behind each of these are in [push-gateway.md](push-gateway.md).

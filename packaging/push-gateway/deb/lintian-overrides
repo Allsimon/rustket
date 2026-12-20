@@ -1,0 +1,5 @@
+# A static musl binary on purpose: one binary for every distribution, the one the
+# release's tests ran against.
+rustket-push-gateway: statically-linked-binary [usr/bin/rustket-push-gateway]
+# The binary goes in as it was built and tested; its symbols name functions in a backtrace.
+rustket-push-gateway: unstripped-binary-or-object [usr/bin/rustket-push-gateway]

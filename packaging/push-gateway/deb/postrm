@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+# The files in the configuration directory are the administrator's (a key, a secret):
+# a purge removes the directory only when it is empty. The service's user stays.
+if [ "$1" = purge ]; then
+    rmdir /etc/rustket-push-gateway 2>/dev/null || true
+fi

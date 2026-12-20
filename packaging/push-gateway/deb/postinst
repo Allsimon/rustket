@@ -1,0 +1,23 @@
+#!/bin/sh
+# Rustket push gateway: the service's user and the configuration directory.
+set -e
+
+if [ "$1" = configure ]; then
+    if ! getent passwd rustket-push-gateway >/dev/null; then
+        adduser --system --group --quiet --no-create-home --home /nonexistent \
+            rustket-push-gateway
+    fi
+    # The administrator's configuration and secrets: readable by the service's group only.
+    if ! dpkg-statoverride --list /etc/rustket-push-gateway >/dev/null 2>&1; then
+        chown root:rustket-push-gateway /etc/rustket-push-gateway
+        chmod 0750 /etc/rustket-push-gateway
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        # An upgrade restarts a running gateway. A new installation starts nothing:
+        # there is no configuration yet.
+        if [ -n "$2" ]; then
+            systemctl try-restart rustket-push-gateway.service >/dev/null 2>&1 || true
+        fi
+    fi
+fi

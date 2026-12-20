@@ -1,0 +1,55 @@
+# systemd unit of Rustket's push gateway (docs/push-gateway.md, Packages and the service).
+# Installed by the deb and rpm packages; the release archives carry it for a manual install.
+
+[Unit]
+Description=Rustket push gateway for Rocket.Chat
+Documentation=https://github.com/sokolcloud/rustket/blob/main/docs/push-gateway.md
+Wants=network-online.target
+After=network-online.target
+# The packages install no configuration (it holds a secret): no start without one.
+ConditionPathExists=/etc/rustket-push-gateway/config.toml
+# A push sent while the gateway is down is lost: never give up restarting.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=rustket-push-gateway
+Group=rustket-push-gateway
+ExecStart=/usr/bin/rustket-push-gateway /etc/rustket-push-gateway/config.toml
+Restart=always
+RestartSec=1
+# Exit code 2 is a usage or configuration error: a restart cannot help.
+RestartPreventExitStatus=2
+# After SIGTERM the gateway lets requests in work end for 18 s.
+TimeoutStopSec=25
+LimitNOFILE=4096
+# The log level (default info): systemctl edit rustket-push-gateway
+#Environment=RUSTKET_PUSH_GATEWAY_LOG=debug
+
+# It needs the network, its configuration and the system's CA certificates, nothing else.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

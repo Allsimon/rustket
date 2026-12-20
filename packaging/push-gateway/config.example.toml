@@ -1,0 +1,32 @@
+# Rustket's push gateway: an example of /etc/rustket-push-gateway/config.toml.
+# Every key is explained in docs/push-gateway.md (Configuration); the whole set-up, step by
+# step, in docs/push-setup.md. An unknown key is an error.
+#
+# The file and what it names hold secrets. For the service of the deb and rpm packages:
+#   chown root:rustket-push-gateway <file> && chmod 0640 <file>
+# Check it before a start:  rustket-push-gateway --check /etc/rustket-push-gateway/config.toml
+
+# The address the Rocket.Chat server reaches the gateway at. Loopback when both run on
+# one host; otherwise a private address, with allow_from and a firewall.
+listen = "127.0.0.1:8787"
+
+# The secret part of the address in the server's Push_gateway setting,
+#   Push_gateway = http://127.0.0.1:8787/k/<the secret>     (no trailing slash)
+# at least 32 characters of A-Z a-z 0-9 _ -, for example:  openssl rand -hex 24
+path_secret_file = "/etc/rustket-push-gateway/path_secret"
+
+# Where everything that is not Rustket's goes (the official apps, iOS). This default:
+# upstream = "https://gateway.rocket.chat"
+
+# Only these peers may connect (IP addresses and networks):
+# allow_from = ["127.0.0.1", "::1"]
+
+# Only these Rocket.Chat workspaces (their uniqueId) are served:
+# workspaces = ["<uniqueId>"]
+
+# Pushes for the Rustket Android app go out through Firebase Cloud Messaging with the
+# service-account key of the Firebase project the app was built for. Without this table
+# the gateway only relays.
+# [fcm]
+# service_account = "/etc/rustket-push-gateway/fcm.json"
+# content = "full"      # or "id-only": Google sees no title and no text

@@ -10,6 +10,9 @@ forwarded byte for byte, with the server's own `Authorization` header, to
 Rocket.Chat's gateway. Colleagues who use the official apps on the same server
 keep getting their pushes.
 
+Setting it up on a server, step by step, for administrators:
+[push-setup.md](push-setup.md). This file is the reference.
+
 It is a small service for one or a few workspaces, run beside the Rocket.Chat
 server. It is not a public service: its port must be reachable by the Rocket.Chat
 server only (loopback, a private network with a firewall, or `allow_from`). The
@@ -345,7 +348,8 @@ is closed.
 **While the gateway is down or restarting, every push is lost**: a refused
 connection is never retried by Rocket.Chat. Run it under a supervisor that
 restarts it at once (systemd `Restart=always`, `RestartSec=1`), and give it a file
-limit above its connection cap (`LimitNOFILE=4096`). The host needs the system's
+limit above its connection cap (`LimitNOFILE=4096`): the unit of the packages
+does both (Packages and the service). The host needs the system's
 CA certificates: Google and Rocket.Chat's gateway are verified through them.
 
 On the Rocket.Chat server (Administration, Push):
@@ -382,14 +386,15 @@ The jobs, each with only the permissions it needs:
 | Job | Permissions | What it does |
 |---|---|---|
 | Version | `contents: read` | checks the tag against the crate's version |
-| Build x86_64, Build aarch64 | `contents: read` | on native runners (`ubuntu-24.04`, `ubuntu-24.04-arm`): `cargo build --release --locked -p rustket-push-gateway --target <arch>-unknown-linux-musl` (C code of AWS-LC with `musl-gcc`), checks the binary is static, starts it and stops it with SIGTERM; the crate's tests on x86_64; packs the archive |
+| Build x86_64, Build aarch64 | `contents: read` | on native runners (`ubuntu-24.04`, `ubuntu-24.04-arm`): `cargo build --release --locked -p rustket-push-gateway --target <arch>-unknown-linux-musl` (C code of AWS-LC with `musl-gcc`), checks the binary is static, starts it and stops it with SIGTERM; the crate's tests on x86_64; packs the archive; wraps the same binary into a deb and an rpm, installs each in clean containers (Debian 12, Ubuntu 22.04, AlmaLinux 9, the current Fedora) with `packaging/push-gateway/check-install.sh`, and runs the deb's service under the runner's systemd |
 | Container image | `contents: read`, `packages: write` | runs no cargo and none of the repository's code: copies the two binaries into `gcr.io/distroless/static-debian12:nonroot` with a Dockerfile that has no `RUN` (checked; so no emulation), pushes one image for `linux/amd64` and `linux/arm64` |
 | Image check (both platforms) | `packages: read` | pulls the pushed image by digest: user 65532, the CA certificates, `--check` of a configuration with a throwaway Firebase key, `/healthz`, a clean `docker stop` |
 | Image tag latest | `packages: write` | moves the tag `latest` to the checked image (a failed check leaves it where it was) |
-| GitHub prerelease | `contents: write` | the release for the tag with the archives and `SHA256SUMS` |
+| GitHub prerelease | `contents: write` | the release for the tag with the archives, the packages and `SHA256SUMS` |
 
 No job uses a secret other than its own `GITHUB_TOKEN`. A manual run of the
-workflow (from any branch or tag) builds and tests only; it publishes nothing.
+workflow (from any branch or tag) builds and tests only, the packages and their
+checks included; it publishes nothing.
 
 What a release publishes:
 
@@ -398,8 +403,12 @@ What a release publishes:
   loader: it runs on any Linux of that architecture), `LICENSE`,
   `THIRD-PARTY-NOTICES.txt` (every crate linked into that binary, the Rust
   standard library and musl libc, with their licence texts; written by
-  `packaging/notices.py --gateway <target>` from `Cargo.lock`) and a short
-  `README.txt`; and `SHA256SUMS` over both.
+  `packaging/notices.py --gateway <target>` from `Cargo.lock`), the unit file
+  and the example configuration of the packages, and a short `README.txt`.
+- `rustket-push-gateway_<version>-1_amd64.deb` and `…_arm64.deb`,
+  `rustket-push-gateway-<version>-1.x86_64.rpm` and `….aarch64.rpm`: the same
+  binary with a systemd unit (Packages and the service).
+- `SHA256SUMS` over the six files.
 - The image `ghcr.io/sokolcloud/rustket-push-gateway` with the tag `<version>`
   and, once it passed the image check, `latest` (push one tag at a time: with two
   releases running at once `latest` goes to whichever finishes last), with the OCI labels (title, description, source, revision,
@@ -416,10 +425,51 @@ version exists already. When a later job fails after the image was pushed, rerun
 only the failed jobs (`gh run rerun <run id> --failed`); when the image job
 itself failed after its push, give the crate a new version.
 
-**A new package in GHCR is private.** After the first release an owner of the
-`sokolcloud` organisation opens the package (the organisation's Packages tab,
-`rustket-push-gateway`, Package settings) and changes its visibility to Public;
-until then a `docker pull` needs a login with access to it.
+**A new package in GHCR is private** until an owner of the `sokolcloud`
+organisation changes its visibility to Public (the organisation's Packages tab,
+`rustket-push-gateway`, Package settings), once. The gateway's image is public:
+`docker pull` needs no login.
+
+### Packages and the service
+
+`packaging/push-gateway/build.sh deb|rpm <unpacked archive> <out dir>` wraps the
+binary of a release archive; it compiles nothing, so a package holds the binary
+the release's tests ran against. Both packages install:
+
+| Path | What |
+|---|---|
+| `/usr/bin/rustket-push-gateway` | the static binary |
+| `/usr/lib/systemd/system/rustket-push-gateway.service` | the unit (`packaging/push-gateway/rustket-push-gateway.service`) |
+| `/etc/rustket-push-gateway/` | empty, mode 0750, group `rustket-push-gateway`: the administrator's configuration, path secret and key |
+| `/usr/share/doc/rustket-push-gateway/` | `config.example.toml`, the third-party notices; the licence (rpm: `/usr/share/licenses/rustket-push-gateway/`) |
+
+- They depend on `ca-certificates` only (the deb also on `adduser`), and create
+  the system user and group `rustket-push-gateway`.
+- An installation enables and starts nothing, and installs no configuration (it
+  would hold a secret). The unit has `ConditionPathExists=` on
+  `/etc/rustket-push-gateway/config.toml`: without the file a start is skipped,
+  not failed. `systemctl enable --now rustket-push-gateway` once it exists.
+- An upgrade restarts a running service (`try-restart`); a removal stops and
+  disables it and leaves `/etc/rustket-push-gateway` with the administrator's
+  files and the user (a purge of the deb removes the directory only when it is
+  empty).
+- The unit: `Restart=always` after 1 s and no start limit (a stopped gateway
+  loses pushes), except after exit code 2, a configuration error, which a
+  restart cannot cure; `TimeoutStopSec=25` for the 18 s the gateway gives
+  requests in work; `LimitNOFILE=4096`; the service's own user, no capability,
+  a read-only system (`ProtectSystem=strict`), no home directories, only IPv4
+  and IPv6 sockets, a system-call filter. The log goes to the journal; the level
+  through a drop-in (`systemctl edit`,
+  `Environment=RUSTKET_PUSH_GATEWAY_LOG=debug`).
+- Files the service reads belong to `root:rustket-push-gateway` with mode 0640.
+  `--check` and `--probe` run as the service's user:
+  `sudo -u rustket-push-gateway rustket-push-gateway --check /etc/rustket-push-gateway/config.toml`.
+- The packages are not signed and there is no package repository: install the
+  file from the release and check it against `SHA256SUMS`.
+
+A manual install from the archive: the binary to `/usr/bin`, the archive's unit
+file to `/etc/systemd/system`, a system user `rustket-push-gateway` and the
+directory as above ([push-setup.md](push-setup.md), Any other Linux).
 
 ### The image
 
@@ -578,6 +628,7 @@ gateway is back.
 ## Not built yet
 
 - The Apple sender (iOS app): `apn` is relayed for now.
-- A service unit file.
+- Signed packages and a package repository; packages for Alpine and Arch Linux
+  (the static archive runs there).
 - Persistence of the token cache.
 - Metrics.

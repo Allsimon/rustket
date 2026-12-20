@@ -268,6 +268,10 @@ Rocket.Chat's own gateway.
   (hyper's server needs `httpdate`, which is not in the lock); no new package for it.
 - The Firebase service-account key, an APNs key and a path secret never enter the repository,
   a command line or a log.
+- Its deb and rpm (`packaging/push-gateway/`, built by `push-gateway.yml` from the release
+  archive's own binary) install no configuration and start nothing; the unit never gives up
+  restarting. The administrator's guide is `docs/push-setup.md`: keep it in step with the
+  reference when a step, a path or a log text changes.
 
 ## Running the GUI from an agent
 

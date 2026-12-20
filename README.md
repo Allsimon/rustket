@@ -144,6 +144,12 @@ templates (`Rustket-<version>-policy-templates.zip` on the releases page) and
 diagnostics, including what has been verified on real systems so far (its section 8);
 [docs/policies.md](docs/policies.md) is the reference of every key.
 
+Push notifications of the mobile app: a Rocket.Chat server delivers them through
+Rustket's own small gateway, which keeps the official apps' notifications working
+on the same server. [docs/push-setup.md](docs/push-setup.md) is the step-by-step
+guide for server administrators (deb, rpm, a static binary or a container image);
+[docs/push-gateway.md](docs/push-gateway.md) is the reference.
+
 ### Build from source
 
 Rust 1.90 or newer (rustup). No system `-dev` packages are needed (TLS is rustls,
