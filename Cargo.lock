@@ -5423,7 +5423,7 @@ dependencies = [
 
 [[package]]
 name = "rustket-push-gateway"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "base64",
