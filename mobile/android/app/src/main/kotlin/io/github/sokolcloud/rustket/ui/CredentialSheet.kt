@@ -179,6 +179,7 @@ private fun SheetBody(model: CredentialModel, s: CredentialState, kind: Credenti
                 }
             }
             s.codeSaid?.let { ErrorLine(tr(it)) }
+            CredentialRules.codeStepError(s)?.let { ErrorLine(tr(it)) }
         }
         if (CredentialRules.showsProof(factor, s.code)) {
             // Its own field per factor: a prompt for another factor starts empty and, for the

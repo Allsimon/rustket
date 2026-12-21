@@ -324,6 +324,12 @@ class CredentialRulesTest {
         val path = "src/main/kotlin/io/github/sokolcloud/rustket/ui/CredentialSheet.kt"
         val file = listOf(java.io.File(path), java.io.File("app/$path")).firstOrNull { it.isFile } ?: error("$path not found")
         val source = file.readText()
+        // The proof field's line where the field is not drawn: under the code's button.
+        val drawn = SourceGuard.stripComments(source)
+        val step = drawn.indexOf("if (CredentialRules.asksForCode(factor)) {")
+        assertTrue(step >= 0)
+        val line = drawn.indexOf("CredentialRules.codeStepError(s)?.let { ErrorLine(tr(it)) }")
+        assertTrue(line > step && line < drawn.indexOf("if (CredentialRules.showsProof(factor, s.code)) {"))
         val banned = listOf(
             "rememberTextFieldState", "SavedStateHandle", "Log.", "Clipboard", "SaveableStateHolder",
             "SaveableStateRegistry", "registerProvider", "println(", "Timber",

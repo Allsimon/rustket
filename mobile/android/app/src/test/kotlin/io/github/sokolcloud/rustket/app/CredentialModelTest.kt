@@ -453,6 +453,31 @@ class CredentialModelTest {
         same("address", "new@example.org", s.form.address)
         assertEquals("mobile.error.two_factor_attempts", s.fieldError!!.second.key)
         assertEquals(1, codeRequests.get())
+        // The proof field is not drawn now: its line is said under the code's button, in every sheet.
+        assertFalse(CredentialRules.showsProof(s.factor, s.code))
+        assertEquals(s.fieldError!!.second, CredentialRules.codeStepError(s))
+        // A new code sent: the field is back, the line gone.
+        c.requestCode()
+        val again = c.state.await("sent again") { it.code == CodeStep.SENT }
+        assertNull(CredentialRules.codeStepError(again))
+        assertTrue(CredentialRules.showsProof(again.factor, again.code))
+        c.close()
+        for (kind in listOf(CredentialKind.PASSWORD, CredentialKind.ENCRYPTION_RESET)) {
+            opened(c, kind)
+            if (kind == CredentialKind.PASSWORD) typePassword(c)
+            c.requestCode()
+            c.state.await("sent $kind") { it.code == CodeStep.SENT }
+            c.type(CredentialField.PROOF, "111111")
+            c.submit()
+            val t = c.state.await("answered $kind") { !it.sending && it.fieldError != null }
+            assertEquals(CodeStep.NOT_SENT, t.code)
+            assertEquals(text("mobile.error.two_factor_attempts"), CredentialRules.codeStepError(t))
+            c.requestCode()
+            assertNull(CredentialRules.codeStepError(c.state.await("new code $kind") { it.code == CodeStep.SENT }))
+            c.close()
+        }
+        // Where the field shows, its own line says it: nothing under the button.
+        assertNull(CredentialRules.codeStepError(CredentialState()))
     }
 
     @Test

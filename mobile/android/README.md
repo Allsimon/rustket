@@ -1195,9 +1195,12 @@ its snapshots say and decides nothing of it (`app/Encryption.kt`: `EncryptionRul
   `Loading`, and a tap the model takes in `Loading` keeps the warning) opens the credentials' sheet for the reset (`CredentialKind.ENCRYPTION_RESET`; `AppCore.openCredentials` refuses that kind): the
   same second factor's turn as a password change (the factor from the profile read, the current
   password, an authenticator code or an e-mailed code on the person's tap, the same refusals and
-  sentences, a refusal with no field of the reset's own said in its sheet), its own title and the warning's last sentence, and a "Reset E2E password" button in
-  the error colour; for the `None` factor that button is the one tap after the warning. A wrong
-  code empties the code and keeps the turn; a second factor wanted reads the profile again;
+  sentences, a refusal with no field of the reset's own said in its sheet), its own title and the
+  warning's last sentence, and a "Reset E2E password" button in the error colour; for the `None`
+  factor that button is the one tap after the warning. A wrong code empties the code and keeps the
+  turn; too many wrong e-mailed codes hide the code's field until a new code is sent, and say so
+  under the code's button meanwhile (`CredentialRules.codeStepError`, in the password and e-mail
+  sheets too); a second factor wanted reads the profile again;
   encryption off or a reset under way says the desktop's "not ready"; a lost answer says the keys
   may have been reset. Success (the facade answers once the account is signed out, with or without
   the server's reason) shows no notice: the login screen of the account says the desktop's "E2E

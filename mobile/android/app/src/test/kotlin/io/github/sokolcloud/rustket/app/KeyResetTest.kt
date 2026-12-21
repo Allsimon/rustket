@@ -127,6 +127,37 @@ class KeyResetTest {
         return SourceGuard.stripComments(file.readText())
     }
 
+    /**
+     * The sites in `src/main` that open a [CredentialModel]'s turn: `credentials.open(`, any
+     * `.open(CredentialKind…`, and, in the files that hold the model, any `.open(` with an argument
+     * (but on a receiver known to be something else) or a call of `open(` with one inside the
+     * model's own file. Each as "file:function".
+     */
+    private fun credentialOpenSites(): List<String> {
+        val root = listOf(java.io.File("src/main/kotlin"), java.io.File("app/src/main/kotlin")).first { it.isDirectory }
+        val anywhere = Regex("""credentials\??\.open\(|\.open\(\s*CredentialKind\b""")
+        val holders = Regex("""(\w+)\??\.open\(\s*[\w(]""")
+        // Receivers that are known not to be a credential model (a new one is reviewed here).
+        val others = setOf("showSteps", "encryption")
+        val own = Regex("""(?<![.\w])open\(\s*[\w(]""")
+        val sites = mutableListOf<String>()
+        for (f in root.walkTopDown().filter { it.isFile && it.name.endsWith(".kt") }) {
+            val code = SourceGuard.stripComments(f.readText())
+            val holdsModel = code.contains("CredentialModel") || code.contains(".credentials")
+            val found = sortedSetOf<Int>()
+            anywhere.findAll(code).forEach { found += it.range.first }
+            if (holdsModel) holders.findAll(code).filter { it.groupValues[1] !in others }.forEach { found += it.range.first }
+            if (f.name == "Credentials.kt") own.findAll(code).forEach { found += it.range.first }
+            for (at in found) {
+                // Leave out the declaration `fun open(kind: …)`.
+                if (code.lastIndexOf("fun ", at).let { it >= 0 && code.substring(it, at).matches(Regex("""fun\s+$""")) }) continue
+                val fn = Regex("""fun\s+(?:<[^>]*>\s*)?(?:\w+\.)?(\w+)\s*\(""").findAll(code.substring(0, at)).lastOrNull()?.groupValues?.get(1)
+                sites += "${f.name}:$fn"
+            }
+        }
+        return sites.sorted()
+    }
+
     private fun function(code: String, start: String): String {
         val at = code.indexOf(start)
         assertTrue("$start not found", at >= 0)
@@ -153,7 +184,9 @@ class KeyResetTest {
         val ask = function(core.replace("\n    }\n", "\n}\n"), "fun askKeyReset(")
         assertTrue(ask.contains(".reset) return"))
         assertTrue(ask.contains("entry.keys.askReset()"))
-        // The one place that opens the reset's turn, and only after the warning's confirmation.
+        // Every call in the app that opens a credential turn, by the function it is in: exactly the
+        // two known ones (a new path with a computed kind fails here).
+        assertEquals(listOf("AppCore.kt:confirmKeyReset", "AppCore.kt:openCredentials"), credentialOpenSites())
         assertEquals(1, Regex("""credentials\.open\(CredentialKind\.ENCRYPTION_RESET\)""").findAll(core).count())
         assertTrue(core.contains("if (entry.keys.confirmReset() && ProfileRules.onScreen(navFlow.value, serverId)) entry.credentials.open(CredentialKind.ENCRYPTION_RESET)"))
         // The general way into the credentials' turns refuses the reset's: only the warning opens it.

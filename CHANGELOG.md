@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Android app: a file that could no longer be encrypted says so and can be
   retried, and a download refused because the file's hash does not match or
   its key is missing says why, where a stopgap text stood before.
+- Android app: after too many wrong e-mailed codes the password and e-mail
+  sheets say so under "Send code"; the line was hidden together with the
+  code's field.
 
 ## [0.5.3] - 2026-12-21
 

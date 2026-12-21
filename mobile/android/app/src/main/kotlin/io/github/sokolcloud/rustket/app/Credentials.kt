@@ -243,6 +243,13 @@ object CredentialRules {
     /** Whether the "Send code" step shows (the `Email` factor): the first tap asks for a code, a later one for a new code. */
     fun asksForCode(factor: CredentialFactor?): Boolean = factor == CredentialFactor.EMAIL
 
+    /**
+     * The proof field's error where that field is not drawn (the e-mailed code back to "not sent",
+     * as after too many wrong codes): said under the code's button until a new code is sent.
+     */
+    fun codeStepError(s: CredentialState): LocalizedText? =
+        if (asksForCode(s.factor) && !showsProof(s.factor, s.code)) error(s, CredentialField.PROOF) else null
+
     /** The proof field's label. */
     fun proofLabel(factor: CredentialFactor): LocalizedText = when (factor) {
         CredentialFactor.PASSWORD -> text("account.current_password")
