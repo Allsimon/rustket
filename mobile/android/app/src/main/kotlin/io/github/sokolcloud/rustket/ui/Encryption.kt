@@ -63,6 +63,7 @@ import androidx.compose.ui.semantics.contentType
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -83,6 +84,8 @@ import io.github.sokolcloud.rustket.app.EncryptionBannerKind
 import io.github.sokolcloud.rustket.app.EncryptionLine
 import io.github.sokolcloud.rustket.app.EncryptionModel
 import io.github.sokolcloud.rustket.app.EncryptionRules
+import io.github.sokolcloud.rustket.app.KeyRules
+import io.github.sokolcloud.rustket.app.KeysModel
 import io.github.sokolcloud.rustket.app.LeaveStep
 import io.github.sokolcloud.rustket.app.TimedSnapshot
 import io.github.sokolcloud.rustket.ffi.AccountPhase
@@ -173,14 +176,122 @@ fun EncryptionRow(core: AppCore, entry: AccountEntry, e: Encryption) {
     }
 }
 
-/** The passphrase sheet and the save screen of the account on screen, while they are open. */
+/**
+ * The account screen's own keys, under its encryption row, as [KeyRules.section] offers them for
+ * the account's state: "Change E2E password", or the desktop's line that the passphrase must be
+ * entered first.
+ */
+@Composable
+fun KeySectionRows(core: AppCore, entry: AccountEntry, e: Encryption, signedIn: Boolean) {
+    val section = KeyRules.section(e, signedIn)
+    if (section.change) {
+        TextButton(onClick = { core.openPassphraseChange(entry.serverId) }, modifier = Modifier.heightIn(min = 48.dp)) {
+            Text(str(R.string.e2e_account_change_title))
+        }
+    }
+    section.changeUnavailable?.let { Text(tr(it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+    if (section.reset) {
+        TextButton(onClick = { core.askKeyReset(entry.serverId) }, modifier = Modifier.heightIn(min = 48.dp)) {
+            Text(str(R.string.e2e_account_reset), color = MaterialTheme.colorScheme.error)
+        }
+    }
+}
+
+/** The passphrase sheet, the save screen and the change's sheet of the account on screen, while they are open. */
 @Composable
 fun EncryptionHost(core: AppCore, entry: AccountEntry, timed: TimedSnapshot?) {
     val insecure = timed?.snapshot?.insecure == true
     val unlock by entry.encryption.unlock.collectAsStateWithLifecycle()
     val save by entry.encryption.save.collectAsStateWithLifecycle()
-    if (unlock.open) UnlockSheet(entry.encryption, insecure)
+    val change by entry.keys.change.collectAsStateWithLifecycle()
+    // "Forgot your E2E password?" where the reset is offered.
+    val forgot = timed?.snapshot?.let { s -> KeyRules.section(s.encryption, KeyRules.signedIn(s.phase)).reset } == true
+    if (unlock.open) UnlockSheet(entry.encryption, insecure, onForgot = if (forgot) ({ core.askKeyReset(entry.serverId) }) else null)
     if (save.open) SaveScreen(core, entry.encryption, insecure)
+    if (change.open) ChangeSheet(entry.keys)
+}
+
+/**
+ * The passphrase change's sheet (`encryption_change_passphrase`): the desktop's title, the new
+ * passphrase and its confirmation in secure fields as the passphrase sheet's, the facade's six
+ * rules ticking as the first field changes (each read out as met or not), the mismatch line, and
+ * "Change password" only where [KeyRules.canChange]. A failure is the sheet's line (after a lost
+ * answer: that it may have been applied); success closes it with the desktop's sentence. A secure
+ * window; the values are held by the model only.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ChangeSheet(model: KeysModel) {
+    val s by model.change.collectAsStateWithLifecycle()
+    ModalBottomSheet(
+        onDismissRequest = model::closeChange,
+        sheetState = rememberSheetState(skipPartiallyExpanded = true),
+        properties = ModalBottomSheetProperties(securePolicy = SecureFlagPolicy.SecureOn),
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(
+                Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(str(R.string.e2e_account_change_title), style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+                PassphraseField(
+                    s.typed.value,
+                    held = { model.change.value.typed.value },
+                    take = model::typeNew,
+                    label = str(R.string.e2e_account_new_label),
+                    enabled = !s.busy,
+                    error = null,
+                    imeAction = ImeAction.Next,
+                    onDone = null,
+                )
+                val met = str(R.string.mobile_profile_rule_met)
+                val notMet = str(R.string.mobile_profile_rule_not_met)
+                for (line in KeyRules.ruleLines(s.rules)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().semantics(mergeDescendants = true) { stateDescription = if (line.met) met else notMet },
+                    ) {
+                        Icon(
+                            if (line.met) AppIcons.Check else AppIcons.Close,
+                            contentDescription = null,
+                            tint = if (line.met) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(tr(line.text), style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+                PassphraseField(
+                    s.confirm.value,
+                    held = { model.change.value.confirm.value },
+                    take = model::typeConfirm,
+                    label = str(R.string.e2e_account_confirm_label),
+                    enabled = !s.busy,
+                    error = KeyRules.mismatch(s)?.let { tr(it) },
+                    onDone = model::submitChange,
+                )
+                s.said?.let { ErrorLine(tr(it)) }
+                s.detail?.let { ErrorLine(tr(it)) }
+                if (s.busy) Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) { Progress(str(R.string.e2e_account_change)) }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(onClick = model::closeChange, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+                    Text(str(R.string.e2e_cancel))
+                }
+                Button(onClick = model::submitChange, enabled = KeyRules.canChange(s), modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+                    Text(str(R.string.e2e_account_change))
+                }
+            }
+        }
+    }
 }
 
 /** Whether a screen of [entry]'s encryption covers the room (the room is not visible to the facade then). */
@@ -189,7 +300,8 @@ fun encryptionCovers(entry: AccountEntry?): Boolean {
     entry ?: return false
     val unlock by entry.encryption.unlock.collectAsStateWithLifecycle()
     val save by entry.encryption.save.collectAsStateWithLifecycle()
-    return unlock.open || save.open
+    val change by entry.keys.change.collectAsStateWithLifecycle()
+    return unlock.open || save.open || change.open
 }
 
 /**
@@ -201,7 +313,7 @@ fun encryptionCovers(entry: AccountEntry?): Boolean {
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun UnlockSheet(model: EncryptionModel, insecure: Boolean) {
+private fun UnlockSheet(model: EncryptionModel, insecure: Boolean, onForgot: (() -> Unit)?) {
     val s by model.unlock.collectAsStateWithLifecycle()
     ModalBottomSheet(
         onDismissRequest = model::closeUnlock,
@@ -225,9 +337,20 @@ private fun UnlockSheet(model: EncryptionModel, insecure: Boolean) {
             ) {
                 Text(str(R.string.e2e_enter_password_title), style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
                 Text(str(R.string.e2e_enter_password_body), style = MaterialTheme.typography.bodyMedium)
-                PassphraseField(model, s.typed.value, enabled = !s.busy, error = s.said?.let { tr(it) }, onDone = model::submit)
+                PassphraseField(
+                    s.typed.value,
+                    held = { model.unlock.value.typed.value },
+                    take = model::type,
+                    label = str(R.string.e2e_password_label),
+                    enabled = !s.busy,
+                    error = s.said?.let { tr(it) },
+                    onDone = model::submit,
+                )
                 // After a wrong one: it cannot be recovered here, and what can be done.
                 EncryptionRules.lostHint(s)?.let { Text(tr(it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                if (onForgot != null) {
+                    TextButton(onClick = onForgot, enabled = !s.busy, modifier = Modifier.heightIn(min = 48.dp)) { Text(str(R.string.e2e_forgot_password)) }
+                }
                 s.detail?.let { ErrorLine(tr(it)) }
                 if (insecure) InsecureNote()
                 if (s.busy) Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) { Progress(str(R.string.e2e_enable_encryption)) }
@@ -252,21 +375,30 @@ private fun UnlockSheet(model: EncryptionModel, insecure: Boolean) {
  * fill, nothing to save.
  */
 @Composable
-private fun PassphraseField(model: EncryptionModel, value: String, enabled: Boolean, error: String?, onDone: () -> Unit) {
+private fun PassphraseField(
+    value: String,
+    held: () -> String,
+    take: (String) -> Boolean,
+    label: String,
+    enabled: Boolean,
+    error: String?,
+    imeAction: ImeAction = ImeAction.Done,
+    onDone: (() -> Unit)?,
+) {
     val state = remember { TextFieldState(value) }
     var shown by remember { mutableStateOf(false) }
     LaunchedEffect(state, value) {
-        val now = model.unlock.value.typed.value
+        val now = held()
         if (state.text.toString() != now) state.setTextAndPlaceCursorAtEnd(now)
     }
     val input = remember {
         InputTransformation {
             val typed = asCharSequence().toString()
-            if (!model.type(typed)) {
+            if (!take(typed)) {
                 revertAllChanges()
             } else {
-                val held = model.unlock.value.typed.value
-                if (held != typed) replace(0, length, held)
+                val now = held()
+                if (now != typed) replace(0, length, now)
             }
         }
     }
@@ -277,7 +409,7 @@ private fun PassphraseField(model: EncryptionModel, value: String, enabled: Bool
         // nothing typed here reaches a password manager.
         modifier = Modifier.fillMaxWidth().semantics { contentType = hint; contentDataType = ContentDataType.None },
         enabled = enabled,
-        label = { Text(str(R.string.e2e_password_label)) },
+        label = { Text(label) },
         trailingIcon = {
             IconToggleButton(checked = shown, onCheckedChange = { shown = it }) {
                 Icon(if (shown) AppIcons.Hide else AppIcons.Visibility, contentDescription = tr(EncryptionRules.toggleLabel(shown)))
@@ -291,9 +423,10 @@ private fun PassphraseField(model: EncryptionModel, value: String, enabled: Bool
             capitalization = KeyboardCapitalization.None,
             autoCorrectEnabled = false,
             keyboardType = KeyboardType.Password,
-            imeAction = ImeAction.Done,
+            imeAction = imeAction,
         ),
-        onKeyboardAction = { onDone() },
+        // Without [onDone] the keyboard's own action (Next: the following field).
+        onKeyboardAction = { default -> if (onDone != null) onDone() else default() },
     )
 }
 

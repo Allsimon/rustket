@@ -24,6 +24,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sokolcloud.rustket.R
 import io.github.sokolcloud.rustket.app.AccountEntry
 import io.github.sokolcloud.rustket.app.AppCore
+import io.github.sokolcloud.rustket.app.KeyRules
 import io.github.sokolcloud.rustket.app.ErrorText
 import io.github.sokolcloud.rustket.app.HomeText
 import io.github.sokolcloud.rustket.app.RestoreRules
@@ -89,6 +90,7 @@ fun AccountScreen(
         }
         // The account's end-to-end encryption: its state, and the sheet or the save screen where it has one.
         EncryptionRow(core, entry, snapshot.encryption)
+        KeySectionRows(core, entry, snapshot.encryption, signedIn = KeyRules.signedIn(snapshot.phase))
         val label = core.label(entry)
         Text(label, style = MaterialTheme.typography.titleMedium)
         // The label is the address itself when the name does not tell this workspace apart.

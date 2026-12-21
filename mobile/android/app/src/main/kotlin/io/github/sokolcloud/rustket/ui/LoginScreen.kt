@@ -42,6 +42,7 @@ import io.github.sokolcloud.rustket.app.AccountEntry
 import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.ClockRules
 import io.github.sokolcloud.rustket.app.ErrorText
+import io.github.sokolcloud.rustket.app.KeyRules
 import io.github.sokolcloud.rustket.app.LoginRules
 import io.github.sokolcloud.rustket.app.LoginText
 import io.github.sokolcloud.rustket.app.StatusText
@@ -73,8 +74,10 @@ fun LoginScreen(core: AppCore, entry: AccountEntry, snapshot: AccountSnapshot, p
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        (snapshot.phase as? AccountPhase.SignedOut)?.reason?.let { reason ->
-            StatusText.signedOut(reason)?.let { Notice(tr(it)) }
+        // After this account's own keys' reset: its words, whatever reason the server gave.
+        val keysReset by entry.keysReset.collectAsStateWithLifecycle()
+        (snapshot.phase as? AccountPhase.SignedOut)?.let { phase ->
+            KeyRules.signedOutLine(phase.reason, keysReset)?.let { Notice(tr(it)) }
         }
         error?.let { ErrorLine(tr(it)) }
         val prompt = login.twoFactor

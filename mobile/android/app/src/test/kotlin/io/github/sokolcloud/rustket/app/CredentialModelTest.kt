@@ -155,6 +155,10 @@ class CredentialModelTest {
 
         override suspend fun changeEmail(address: String, factor: CredentialFactor, proof: String?): OwnProfile =
             change(SentChange("email", address, factor, proof), current.copy(email = OwnEmail(address, false)))
+
+        override suspend fun resetKeys(factor: CredentialFactor, proof: String?) {
+            change(SentChange("reset", "", factor, proof), current)
+        }
     }
 
     @Volatile private var screenError: FfiException? = null
@@ -193,11 +197,21 @@ class CredentialModelTest {
     )
 
     /** The profile screen open and read, and the sheet's model over it. */
+    private val resets = AtomicInteger()
+
     private suspend fun models(): Pair<ProfileModel, CredentialModel> {
         val p = profileModel()
         p.open()
         p.state.await("profile read") { it.open && it.profile != null && !it.loading }
-        val c = CredentialModel(calls, p, CoroutineScope(scope.coroutineContext + SupervisorJob()), appScope, post = { posted += it }, log = { logs += it })
+        val c = CredentialModel(
+            calls,
+            p,
+            CoroutineScope(scope.coroutineContext + SupervisorJob()),
+            appScope,
+            post = { posted += it },
+            log = { logs += it },
+            keysReset = { resets.incrementAndGet() },
+        )
         return p to c
     }
 
@@ -568,11 +582,111 @@ class CredentialModelTest {
         assertNull(c.state.value.kind)
     }
 
+    // The own encryption keys' reset: the same second factor's turn.
+
+    @Test
+    fun theResetAsksEachFactorAsAChangeDoesAndSendsItsProof() = runBlocking<Unit> {
+        for (factor in CredentialFactor.entries) {
+            current = credProfile(factor, password = FieldState.LOCKED, email = FieldState.LOCKED)
+            val (_, c) = models()
+            val s = opened(c, CredentialKind.ENCRYPTION_RESET)
+            assertEquals(factor, s.factor)
+            // Nothing to type for `None`: its one tap after the warning; a proof otherwise.
+            assertEquals("$factor", factor == CredentialFactor.NONE, c.canSubmit())
+            if (factor == CredentialFactor.EMAIL) {
+                c.requestCode()
+                c.state.await("sent") { it.code == CodeStep.SENT }
+            }
+            if (factor != CredentialFactor.NONE) assertTrue(c.type(CredentialField.PROOF, " 123456 "))
+            assertTrue("$factor", c.canSubmit())
+            val before = sent.size
+            c.submit()
+            c.state.await("closed") { it.kind == null }
+            val last = sent.last()
+            assertEquals(before + 1, sent.size)
+            assertEquals("reset", last.call)
+            assertEquals(factor, last.factor)
+            same("proof", CredentialRules.proof(factor, " 123456 "), last.proof)
+        }
+        // Each success is the reset's end on the login screen: no notice of the sheet's.
+        waitUntil("every reset said") { resets.get() == CredentialFactor.entries.size }
+        assertTrue(posted.isEmpty())
+    }
+
+    @Test
+    fun aWrongCodeKeepsThePersonInTheTurn() = runBlocking<Unit> {
+        current = credProfile(CredentialFactor.TOTP)
+        val (p, c) = models()
+        opened(c, CredentialKind.ENCRYPTION_RESET)
+        c.type(CredentialField.PROOF, "000000")
+        changeAnswer = { throw FfiException.TwoFactorInvalid() }
+        c.submit()
+        val s = c.state.await("answered") { !it.sending && it.fieldError != null }
+        assertEquals(CredentialKind.ENCRYPTION_RESET, s.kind)
+        assertEquals("", s.form.proof)
+        assertEquals(CredentialField.PROOF to text("account.tfa_invalid"), s.fieldError!!.first to s.fieldError!!.second)
+        assertFalse(c.canSubmit())
+        // The slot is free again and nothing ended.
+        p.state.await("slot free") { it.busy == null }
+        assertEquals(0, resets.get())
+        // Too many attempts, another factor wanted: said, the turn kept.
+        c.type(CredentialField.PROOF, "111111")
+        changeAnswer = { throw FfiException.Unauthorized(AuthRejection.TWO_FACTOR_ATTEMPTS_EXCEEDED) }
+        c.submit()
+        c.state.await("attempts") { !it.sending && it.fieldError?.second == text("mobile.profile.too_many_attempts") }
+        c.type(CredentialField.PROOF, "222222")
+        changeAnswer = { throw FfiException.Refused(Refusal.SECOND_FACTOR_REQUIRED) }
+        c.submit()
+        c.state.await("asked again") { !it.sending && it.again && it.kind == CredentialKind.ENCRYPTION_RESET }
+        // Encryption off or a reset under way: the desktop's sentence.
+        c.state.await("read again") { !it.loading }
+        c.type(CredentialField.PROOF, "333333")
+        changeAnswer = { throw FfiException.Refused(Refusal.ENCRYPTION_NOT_WAITING) }
+        c.submit()
+        c.state.await("not ready") { !it.sending && it.said == text("e2e.reset_not_ready") }
+        // A lost answer: the reset may have happened.
+        changeAnswer = { throw FfiException.Network("x") }
+        c.submit()
+        c.state.await("maybe") { !it.sending && it.said == text("mobile.e2e.reset_maybe") }
+        // Refusals with no field in the reset's sheet: their line, said in the sheet.
+        for (r in listOf(Refusal.OTHER, Refusal.PASSWORD_REJECTED)) {
+            c.type(CredentialField.PROOF, "444444")
+            changeAnswer = { throw FfiException.Refused(r) }
+            c.submit()
+            val refused = c.state.await("refused $r") { !it.sending && it.said != text("mobile.e2e.reset_maybe") }
+            assertEquals(ErrorText.refusal(r, null), refused.said)
+            assertNull(refused.fieldError)
+            assertEquals(CredentialKind.ENCRYPTION_RESET, refused.kind)
+            assertEquals(
+                text("mobile.e2e.reset_failed_why", "why" to ErrorText.refusal(r, null)),
+                CredentialRules.notice(
+                    CredentialKind.ENCRYPTION_RESET,
+                    CredentialRules.outcome(CredentialKind.ENCRYPTION_RESET, CredentialFactor.TOTP, FfiException.Refused(r)),
+                ),
+            )
+        }
+        assertEquals(0, resets.get())
+        assertEquals(7, sent.size)
+        assertTrue(posted.isEmpty())
+        // Closed while it runs: a refusal is a notice in the reset's words.
+        val gate = CompletableDeferred<Unit>().also { changeGate = it }
+        changeAnswer = { throw FfiException.Refused(Refusal.NOT_ALLOWED) }
+        c.submit()
+        c.state.await("sending") { it.sending }
+        c.close()
+        gate.complete(Unit)
+        waitUntil("the notice") { posted.size == 1 }
+        assertEquals(text("mobile.e2e.reset_failed_why", "why" to text("admin.not_allowed")), posted[0])
+        for (k in listOf("mobile.e2e.reset_maybe", "e2e.reset_not_ready", "mobile.e2e.resetting", "e2e.account_reset", "e2e.account_reset_title")) assertResolvable(text(k))
+        assertResolvable(posted[0])
+    }
+
     @Test
     fun aLockedSheetSendsNothing() = runBlocking<Unit> {
         current = credProfile(password = FieldState.LOCKED, email = FieldState.LOCKED)
         val (_, c) = models()
-        for (kind in CredentialKind.entries) {
+        // The reset is not the password's or the address's: its offer is the encryption state's.
+        for (kind in listOf(CredentialKind.PASSWORD, CredentialKind.EMAIL)) {
             opened(c, kind)
             typePassword(c)
             c.type(CredentialField.ADDRESS, "new@example.org")

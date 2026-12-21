@@ -14,13 +14,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.InputTransformation
+import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconToggleButton
@@ -57,7 +58,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sokolcloud.rustket.R
-import io.github.sokolcloud.rustket.app.EncryptionRules
 import io.github.sokolcloud.rustket.app.AccountEntry
 import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.CodeStep
@@ -66,6 +66,7 @@ import io.github.sokolcloud.rustket.app.CredentialKind
 import io.github.sokolcloud.rustket.app.CredentialModel
 import io.github.sokolcloud.rustket.app.CredentialRules
 import io.github.sokolcloud.rustket.app.CredentialState
+import io.github.sokolcloud.rustket.app.EncryptionRules
 import io.github.sokolcloud.rustket.app.Keys
 import io.github.sokolcloud.rustket.app.ProfileState
 import io.github.sokolcloud.rustket.app.RuleLine
@@ -118,7 +119,13 @@ fun CredentialSheet(core: AppCore, entry: AccountEntry) {
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                str(if (kind == CredentialKind.PASSWORD) R.string.mobile_profile_change_password else R.string.mobile_profile_change_email),
+                str(
+                    when (kind) {
+                        CredentialKind.PASSWORD -> R.string.mobile_profile_change_password
+                        CredentialKind.EMAIL -> R.string.mobile_profile_change_email
+                        CredentialKind.ENCRYPTION_RESET -> R.string.e2e_account_reset_title
+                    },
+                ),
                 style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.semantics { heading() },
             )
@@ -158,6 +165,8 @@ private fun SheetBody(model: CredentialModel, s: CredentialState, kind: Credenti
             Input(model, s, CredentialField.ADDRESS, str(R.string.mobile_profile_new_email), enabled, ImeAction.Next, submit)
             Quiet(str(R.string.account_email_change_hint))
         }
+        // The warning was confirmed before: only its last sentence, above the second factor.
+        CredentialKind.ENCRYPTION_RESET -> Text(str(R.string.e2e_account_reset_confirm), style = MaterialTheme.typography.bodyMedium)
     }
     if (factor != null && factor != CredentialFactor.NONE) {
         CredentialRules.proofHelp(factor, s.code, profile.username)?.let { Quiet(tr(it)) }
@@ -184,15 +193,37 @@ private fun SheetBody(model: CredentialModel, s: CredentialState, kind: Credenti
     s.said?.let { ErrorLine(tr(it)) }
     s.maybe?.let { ErrorLine(tr(it)) }
     if (s.sending) {
-        Busy(str(if (kind == CredentialKind.PASSWORD) R.string.mobile_profile_changing_password else R.string.mobile_profile_changing_email))
+        Busy(
+            str(
+                when (kind) {
+                    CredentialKind.PASSWORD -> R.string.mobile_profile_changing_password
+                    CredentialKind.EMAIL -> R.string.mobile_profile_changing_email
+                    CredentialKind.ENCRYPTION_RESET -> R.string.mobile_e2e_resetting
+                },
+            ),
+        )
     }
     // Why the button is off though the form may be complete: never off without a reason on screen.
     // A failed read (the sheet's or the screen's) with "Retry"; any other reason as a quiet line.
     CredentialRules.heldBack(s, screen)?.let { why ->
         if (CredentialRules.retries(s, screen)) ReadFailure(why, s.loading || screen.loading, retry) else Quiet(tr(why))
     }
-    Button(onClick = submit, enabled = canSubmit, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-        Text(str(if (kind == CredentialKind.PASSWORD) R.string.mobile_profile_change_password else R.string.mobile_profile_change_email))
+    val reset = kind == CredentialKind.ENCRYPTION_RESET
+    Button(
+        onClick = submit,
+        enabled = canSubmit,
+        colors = if (reset) ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error, contentColor = MaterialTheme.colorScheme.onError) else ButtonDefaults.buttonColors(),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+    ) {
+        Text(
+            str(
+                when (kind) {
+                    CredentialKind.PASSWORD -> R.string.mobile_profile_change_password
+                    CredentialKind.EMAIL -> R.string.mobile_profile_change_email
+                    CredentialKind.ENCRYPTION_RESET -> R.string.e2e_account_reset
+                },
+            ),
+        )
     }
 }
 

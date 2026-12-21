@@ -539,7 +539,13 @@ place); the screen gives way to the open in one change, so a second tap opens no
 for an older text is ignored; a failed check says why, with Retry after a rate limit's wait),
 the topic, the members, and "Read-only" and "Broadcast" with the desktop's help sentences
 (broadcast turns read-only on and holds it; switched off it leaves read-only on, as the
-desktop's dialog). The name takes 256 characters and the topic 1,000 (the facade's limits).
+desktop's dialog). A private group's form also has "Encrypted" where the account's
+`Abilities.create_encrypted` offers it (`FormRules.encryptSwitch`; never on a channel's form,
+nor before the abilities are known): preset to `create_encrypted_default` until the person
+touches it, on and unchangeable with its own help line where `create_encrypted_forced`; the
+group is created with `NewRoom.encrypted` as the switch shows it, false where no switch is shown
+(the desktop's dialog has no such switch: the label is the room details' "Encrypted", the help
+lines are the app's). The name takes 256 characters and the topic 1,000 (the facade's limits).
 Create takes a tap only for a name checked `Ok` as it stands; it calls `create_room`, shows busy
 (no shorter timeout of the app's: the facade may take ten seconds) until the screen gives way,
 and opens the new room by its id once the facade answered, through `open_target(Room)` with the
@@ -797,7 +803,8 @@ an encrypted one not readable here (`FileRow.encrypted`, no name) is titled with
 opened here". A readable encrypted row shows
 its decrypted name with a quiet lock described "Encrypted file" (`FilesRules.encryptedMark`).
 
-Actions, shown only as `RoomDetails.actions` offers them: "Favorites" as a switch row (on or off
+Actions, shown only as `RoomDetails.actions` (and, for encryption, `RoomHeader.encryption`) offers
+them: "Favorites" as a switch row (on or off
 as the record says, read out with its state, and as busy while it runs), Hide and Leave (in the
 error colour), these two after a confirmation with the room's name in the desktop's sentences.
 Each runs once per tap, and one at a time per room whichever screen started it
@@ -809,7 +816,7 @@ later removal is). An action runs in the app's scope: it ends and does what foll
 closed, its sentence) also when the user left the screen meanwhile, but not once its account was
 signed out. A refusal is said in a notice (the last owner, not allowed); a network, time-out,
 server or rate-limit failure says the action may have happened and to look at the list. A long
-press on a room-list row opens a sheet with the same actions: it opens a handle of its own for
+press on a room-list row opens a sheet with the same actions but the encryption ones: it opens a handle of its own for
 that room (`Account.open_room`, `SheetHandle`: asked again by Retry when it could not be opened)
 and reads its `details()`, since a row cannot say whether leaving is allowed (the last owner, a
 DM, an omnichannel room); the handle is detached when the sheet closes (once an action on it has
@@ -817,6 +824,19 @@ ended). The sheet covers the notices: an action's failure is a line in the sheet
 actions, while it is open, and a notice once it was closed. The texts, names and addresses
 are never logged or saved. The room's administration (Edit, Archive or Unarchive, Delete) is on
 the details only, not in the sheet: Room settings below.
+
+The room's end-to-end encryption, on the details screen only (not in the room list's sheet), by
+the timeline header's `RoomHeader.encryption` (`DetailsRules.encryptionActions`; none before the
+header): "Enable encryption" or "Disable encryption" where `can_toggle` (by `encrypted`), and
+"Reset encryption keys" where `can_reset_key`. Each first asks with the desktop's dialog: title,
+body, and a button named for the action; Disable and the reset are in the error colour. The
+Disable question also offers the reset where `can_reset_key` (the desktop's hint, its button
+turning the question into the reset's). They run through `RoomActionGate` as the actions above
+(the row busy from the tap to the answer; a second tap does nothing). The answer says the
+desktop's sentence and the details are read again. A refusal says its line: `ENCRYPTION_NOT_WAITING`
+on the reset is "not ready on this device", `ENCRYPTION_ROOM_NO_KEY` "no key yet", `NOT_ALLOWED`
+"not allowed". A question restored after a process death shows only while its action is still
+offered.
 
 The members (`app/People` `Members`, a `Pager` of `Room.members`; `ui/People` `MembersScreen`), over
 the details: a search field (after the search's pause, at most 256 characters) and an "Online only"
@@ -1148,6 +1168,42 @@ its snapshots say and decides nothing of it (`app/Encryption.kt`: `EncryptionRul
   or a retry of ours runs), "disabled by the administrator" for `ReadOnly`; nothing otherwise.
   The account screen has the row "End-to-end encryption" with the state in words; a tap opens
   the sheet or the save screen where the state has one.
+- The account screen's own keys (`app/EncryptionKeys.kt`: `KeyRules`, `KeysModel`; under the
+  encryption row, where the account's state already is): "Change E2E password" where
+  `KeyRules.section` offers it (signed in, the state `Ready` or `PassphraseToSave`, as the facade
+  takes a change), and while the passphrase is needed the desktop's line that it must be entered
+  first. The change's sheet: a secure window, the new passphrase and its confirmation in fields as
+  the passphrase sheet's (hidden, no autofill, at most 1,024 UTF-16 units), the facade's six rules
+  (`encryption_passphrase_rules`, asked for every edit of the first field; each line read out as
+  met or not), the desktop's mismatch line once the confirmation differs, and "Change password"
+  only when the facade says every rule is met and both fields are the same (and the state is not
+  `Loading`). One `encryption_change_passphrase` per tap, in the app's scope; success closes the
+  sheet with the desktop's "E2E password changed"; `NotConnected`, `Network`, `Server`,
+  `NotSignedIn` or `AccountStopped` say that the change may have been applied (try the new
+  passphrase, or change it again) and the screens follow the state from there (a state that
+  closes the sheet keeps that line as a notice); a refusal says its sentence. Closed meanwhile,
+  the answer is a notice. The values live only in the model, in memory: emptied when the app goes to the
+  background (the sheet and a change under way stay), dropped when the sheet closes, when the
+  state settles where no change is taken, at a sign-out and when the account's screen is left.
+- The own keys' reset (`encryption_reset_keys`): "Reset E2E password" under the same row, and
+  "Forgot your E2E password?" on the passphrase sheet (which closes), each where
+  `KeyRules.section` offers the reset (signed in, any state but `Off`, `ReadOnly` and `Loading`).
+  Either opens the profile screen with the desktop's warning over it (`KeysModel.resetAsk`, in
+  memory only: never back after a process death): older encrypted messages stay unreadable until
+  members share the rooms' keys again, signed out, on every device, not undoable. Only its
+  confirmation (`AppCore.confirmKeyReset`, while the reset is still offered; off while the state is
+  `Loading`, and a tap the model takes in `Loading` keeps the warning) opens the credentials' sheet for the reset (`CredentialKind.ENCRYPTION_RESET`; `AppCore.openCredentials` refuses that kind): the
+  same second factor's turn as a password change (the factor from the profile read, the current
+  password, an authenticator code or an e-mailed code on the person's tap, the same refusals and
+  sentences, a refusal with no field of the reset's own said in its sheet), its own title and the warning's last sentence, and a "Reset E2E password" button in
+  the error colour; for the `None` factor that button is the one tap after the warning. A wrong
+  code empties the code and keeps the turn; a second factor wanted reads the profile again;
+  encryption off or a reset under way says the desktop's "not ready"; a lost answer says the keys
+  may have been reset. Success (the facade answers once the account is signed out, with or without
+  the server's reason) shows no notice: the login screen of the account says the desktop's "E2E
+  password reset. Log in again to create new encryption keys." in place of any sign-out reason,
+  until the account signs in again. The warning and the sheet stay through a trip to the
+  background.
 - The passphrase sheet (`encryption_unlock`): a secure window, one secure field (hidden, a show
   toggle whose description follows it, no autocorrect, Done submits, at most 1,024 UTF-16 units,
   an autofill hint that is no credential's, so nothing is filled or offered to save), "Enable

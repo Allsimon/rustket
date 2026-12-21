@@ -52,6 +52,7 @@ import io.github.sokolcloud.rustket.app.AccountEntry
 import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.CredentialKind
 import io.github.sokolcloud.rustket.app.CredentialRules
+import io.github.sokolcloud.rustket.app.KeyRules
 import io.github.sokolcloud.rustket.app.KindIcon
 import io.github.sokolcloud.rustket.app.ProfileInput
 import io.github.sokolcloud.rustket.app.ProfileModel
@@ -111,8 +112,37 @@ fun ProfileScreen(core: AppCore, entry: AccountEntry, me: Me?, padding: PaddingV
             },
         )
     }
-    // The sheet that changes the password or the e-mail (a secure window over this screen).
+    // The own keys' reset: its warning first (in memory only), then the sheet's second factor.
+    val askingReset by entry.keys.resetAsk.collectAsStateWithLifecycle()
+    if (askingReset) KeyResetWarning(core, entry)
+    // The sheet that changes the password or the e-mail, or resets the keys (a secure window over this screen).
     CredentialSheet(core, entry)
+}
+
+/**
+ * The reset's warning, in the desktop's words: older encrypted messages unreadable for this
+ * account until members share the rooms' keys again, signed out on every device, not undoable.
+ * "Reset E2E password" opens the second factor's turn; it is off while the state is not known.
+ */
+@Composable
+private fun KeyResetWarning(core: AppCore, entry: AccountEntry) {
+    val timed by entry.timed.collectAsStateWithLifecycle()
+    val offered = KeyRules.section(timed.snapshot.encryption, KeyRules.signedIn(timed.snapshot.phase)).reset
+    AlertDialog(
+        onDismissRequest = { core.cancelKeyReset(entry.serverId) },
+        title = { Text(str(R.string.e2e_account_reset_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (line in KeyRules.resetWarning()) Text(tr(line))
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { core.confirmKeyReset(entry.serverId) }, enabled = offered) {
+                Text(str(R.string.e2e_account_reset), color = if (offered) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        },
+        dismissButton = { TextButton(onClick = { core.cancelKeyReset(entry.serverId) }) { Text(str(R.string.e2e_cancel)) } },
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)

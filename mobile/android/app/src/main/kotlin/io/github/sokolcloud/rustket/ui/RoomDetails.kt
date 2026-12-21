@@ -113,6 +113,7 @@ import io.github.sokolcloud.rustket.app.Track
 import io.github.sokolcloud.rustket.ffi.FileKind
 import io.github.sokolcloud.rustket.ffi.FileRow
 import io.github.sokolcloud.rustket.ffi.FileShape
+import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.RoomDetails
 import io.github.sokolcloud.rustket.app.FileKind as CardKind
 
@@ -181,6 +182,8 @@ private fun DetailsScreen(core: AppCore, entry: AccountEntry, screen: Screen.Pan
     val header = session?.takeIf { it.key == screen.room }?.timeline?.collectAsStateWithLifecycle()?.value?.header
     val d = state.details
     var asking by rememberSaveable { mutableStateOf<RoomAction?>(null) }
+    // The room's encryption actions, by the header's flags (the timeline's, kept up to date).
+    val encryption = DetailsRules.encryptionActions(header?.encryption)
     // The place is kept by the model: Back from an entry returns to it as it was.
     val listState = remember(model) { LazyListState(model.position.first, model.position.second) }
     DisposableEffect(model, listState) { onDispose { model.position = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset } }
@@ -225,7 +228,7 @@ private fun DetailsScreen(core: AppCore, entry: AccountEntry, screen: Screen.Pan
                 }
             }
         }
-        val actions = DetailsRules.actions(d, admin = true)
+        val actions = DetailsRules.actions(d, admin = true) + encryption
         val edit = DetailsRules.edit(d)
         if (actions.isNotEmpty() || edit) item { HorizontalDivider(Modifier.padding(vertical = 8.dp)) }
         // The room's settings form, where the facade offers it.
@@ -234,8 +237,20 @@ private fun DetailsScreen(core: AppCore, entry: AccountEntry, screen: Screen.Pan
             item(key = a) { ActionRow(a, d, state.busy) { if (DetailsRules.confirms(a)) asking = a else model.run(a) } }
         }
     }
-    // A question restored after a process death waits for the details: it names the room.
-    if (d != null) asking?.let { a -> ConfirmAction(a, d.name, onConfirm = { asking = null; model.run(a) }, onDismiss = { asking = null }) }
+    // A question restored after a process death waits for the details: it names the room. It is
+    // asked only while its action is offered (an encryption flag may have turned meanwhile).
+    if (d != null) {
+        asking?.takeIf { it in DetailsRules.actions(d, admin = true) + encryption }?.let { a ->
+            ConfirmAction(
+                a,
+                d.name,
+                hint = DetailsRules.resetHint(a, header?.encryption),
+                onHint = { asking = RoomAction.RESET_ROOM_KEY },
+                onConfirm = { asking = null; model.run(a) },
+                onDismiss = { asking = null },
+            )
+        }
+    }
 }
 
 /** The avatar and the name large, the kind with its marks, the member count. */
@@ -343,6 +358,8 @@ private fun ActionRow(action: RoomAction, d: RoomDetails, busy: RoomAction?, onC
         RoomAction.LEAVE -> AppIcons.Leave
         RoomAction.ARCHIVE, RoomAction.UNARCHIVE -> AppIcons.Archive
         RoomAction.DELETE -> AppIcons.Delete
+        RoomAction.ENABLE_ENCRYPTION, RoomAction.DISABLE_ENCRYPTION -> AppIcons.Locked
+        RoomAction.RESET_ROOM_KEY -> AppIcons.EncryptionKey
     }
     val label = if (favourite) str(R.string.sidebar_favorites) else tr(DetailsRules.label(action))
     val busyText = str(R.string.mobile_details_busy)
@@ -371,13 +388,34 @@ private fun ActionRow(action: RoomAction, d: RoomDetails, busy: RoomAction?, onC
     }
 }
 
-/** The question before hiding, leaving, archiving, unarchiving or deleting, with the room's name; the button named for the action. */
+/**
+ * The question before hiding, leaving, archiving, unarchiving or deleting, with the room's name,
+ * or before an encryption action (the desktop's title and body); the button named for the
+ * action. [hint]: the disable question's offer to reset the keys instead ([onHint]).
+ */
 @Composable
-private fun ConfirmAction(action: RoomAction, name: String, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+private fun ConfirmAction(
+    action: RoomAction,
+    name: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+    hint: LocalizedText? = null,
+    onHint: () -> Unit = {},
+) {
     val question = DetailsRules.question(action, name) ?: return
     AlertDialog(
         onDismissRequest = onDismiss,
-        text = { Text(tr(question)) },
+        title = DetailsRules.title(action)?.let { t -> { Text(tr(t)) } },
+        text = {
+            Column {
+                Text(tr(question))
+                if (hint != null) {
+                    Spacer(Modifier.size(12.dp))
+                    Text(tr(hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    TextButton(onClick = onHint) { Text(str(R.string.e2e_reset_room_key)) }
+                }
+            }
+        },
         confirmButton = {
             TextButton(onClick = onConfirm) {
                 Text(

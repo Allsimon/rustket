@@ -509,6 +509,42 @@ mobile.room.sending:
   es: "Enviando…"
   th: "กำลังส่ง…"
   zh: "正在发送…"
+mobile.e2e.change_failed:
+  en: "The E2E password could not be changed"
+  ru: "Не удалось изменить пароль E2E"
+  es: "No se pudo cambiar la contraseña E2E"
+  th: "ไม่สามารถเปลี่ยนรหัสผ่าน E2E ได้"
+  zh: "无法更改 E2EE 密码"
+mobile.e2e.change_maybe_applied:
+  en: "The answer was lost: the change may have been applied. Try the new E2E password, or change it again."
+  ru: "Ответ не получен: пароль мог быть изменён. Попробуйте новый пароль E2E или измените его ещё раз."
+  es: "Se perdió la respuesta: puede que el cambio se haya aplicado. Prueba la nueva contraseña E2E o cámbiala de nuevo."
+  th: "ไม่ได้รับคำตอบ: การเปลี่ยนอาจมีผลแล้ว ลองใช้รหัสผ่าน E2E ใหม่ หรือเปลี่ยนอีกครั้ง"
+  zh: "未收到响应：更改可能已经生效。请尝试新的 E2EE 密码，或再次更改。"
+mobile.e2e.resetting:
+  en: "Resetting the encryption keys…"
+  ru: "Сброс ключей шифрования…"
+  es: "Restableciendo las claves de cifrado…"
+  th: "กำลังรีเซ็ตคีย์เข้ารหัส…"
+  zh: "正在重置加密密钥…"
+mobile.e2e.reset_maybe:
+  en: "The answer was lost: the encryption keys may have been reset. If they were, you are signed out shortly."
+  ru: "Ответ не получен: ключи шифрования могли быть сброшены. Если это так, вы скоро выйдете из аккаунта."
+  es: "Se perdió la respuesta: puede que las claves de cifrado se hayan restablecido. Si es así, se cerrará tu sesión en breve."
+  th: "ไม่ได้รับคำตอบ: คีย์เข้ารหัสอาจถูกรีเซ็ตแล้ว หากเป็นเช่นนั้น คุณจะถูกออกจากระบบในไม่ช้า"
+  zh: "未收到响应：加密密钥可能已被重置。如果是这样，你很快会被退出登录。"
+mobile.e2e.reset_failed_why:
+  en: "The encryption keys were not reset: %{why}"
+  ru: "Ключи шифрования не сброшены: %{why}"
+  es: "No se restablecieron las claves de cifrado: %{why}"
+  th: "ไม่ได้รีเซ็ตคีย์เข้ารหัส: %{why}"
+  zh: "加密密钥未重置：%{why}"
+mobile.e2e.reset_done:
+  en: "%{done}. %{then}"
+  ru: "%{done}. %{then}"
+  es: "%{done}. %{then}"
+  th: "%{done} %{then}"
+  zh: "%{done}。%{then}"
 mobile.e2e.composer_encrypted:
   en: "Messages you send here are encrypted"
   ru: "Сообщения, которые вы отправляете сюда, шифруются"
@@ -1091,6 +1127,18 @@ mobile.new.maybe_created:
   es: "Puede que la sala se haya creado de todos modos: búscala en tu lista de salas antes de volver a intentarlo."
   th: "ห้องอาจถูกสร้างขึ้นแล้ว: ดูในรายการห้องของคุณก่อนลองอีกครั้ง"
   zh: "聊天室可能已经创建：请先在聊天室列表中查找，再重试。"
+mobile.new.encrypted_help:
+  en: "Messages are end-to-end encrypted: only members whose devices hold the room's key can read them. Files too, where the server encrypts them."
+  ru: "Сообщения защищены сквозным шифрованием: прочитать их могут только участники, на устройствах которых есть ключ комнаты. Файлы тоже, если их шифрует сервер."
+  es: "Los mensajes se cifran de extremo a extremo: solo pueden leerlos los miembros cuyos dispositivos tienen la clave de la sala. También los archivos, si el servidor los cifra."
+  th: "ข้อความถูกเข้ารหัสแบบต้นทางถึงปลายทาง: อ่านได้เฉพาะสมาชิกที่อุปกรณ์มีคีย์ของห้อง ไฟล์ก็เช่นกัน หากเซิร์ฟเวอร์เข้ารหัสไฟล์"
+  zh: "消息经过端到端加密：只有设备上持有聊天室密钥的成员才能读取。文件也是如此，前提是服务器对文件加密。"
+mobile.new.encrypted_forced:
+  en: "This server encrypts every new private group end to end."
+  ru: "На этом сервере все новые приватные группы защищены сквозным шифрованием."
+  es: "Este servidor cifra de extremo a extremo todos los grupos privados nuevos."
+  th: "เซิร์ฟเวอร์นี้เข้ารหัสกลุ่มส่วนตัวใหม่ทุกกลุ่มแบบต้นทางถึงปลายทาง"
+  zh: "此服务器对所有新建的私人组进行端到端加密。"
 mobile.new.too_many:
   en: "Too many people for one direct message"
   ru: "Слишком много людей для одного личного сообщения"

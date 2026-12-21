@@ -440,6 +440,18 @@ class FakeRoom : RoomHandle {
         actionAnswer("archived:$archived")
     }
 
+    override suspend fun setEncrypted(on: Boolean) {
+        calls += "encrypted:$on"
+        check()
+        actionAnswer("encrypted:$on")
+    }
+
+    override suspend fun resetEncryptionKey() {
+        calls += "reset room key"
+        check()
+        actionAnswer("reset room key")
+    }
+
     override suspend fun delete() {
         calls += "delete room"
         check()

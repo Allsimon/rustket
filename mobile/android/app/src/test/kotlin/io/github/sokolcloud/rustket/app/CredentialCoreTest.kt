@@ -73,6 +73,10 @@ class CredentialCoreTest {
             sent.incrementAndGet()
             return current
         }
+
+        override suspend fun resetKeys(factor: CredentialFactor, proof: String?) {
+            sent.incrementAndGet()
+        }
     }
 
     @Before

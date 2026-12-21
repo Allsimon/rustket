@@ -1,0 +1,174 @@
+package io.github.sokolcloud.rustket.app
+
+import io.github.sokolcloud.rustket.ffi.CredentialFactor
+import io.github.sokolcloud.rustket.ffi.Encryption
+import io.github.sokolcloud.rustket.ffi.EncryptionFailure
+import io.github.sokolcloud.rustket.ffi.PassphraseRules
+import io.github.sokolcloud.rustket.ffi.SignedOutReason
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * The own keys' reset around the credentials' sheet: offered per state, the warning in the
+ * desktop's words and only it opens the second factor's turn (never one tap, never a restored
+ * state), the login screen's line after it whatever reason the server gave, and the wiring.
+ */
+class KeyResetTest {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    @After
+    fun stop() = scope.cancel()
+
+    private val calls = object : KeyCalls {
+        override fun rules(candidate: String) = PassphraseRules(emptyList(), false)
+
+        override suspend fun change(passphrase: String) = error("not here")
+
+        override suspend fun reset(factor: CredentialFactor, proof: String?) = error("never from this model")
+    }
+
+    private fun model() = KeysModel(calls, scope, post = {}, log = {})
+
+    private val states = listOf(
+        Encryption.Off,
+        Encryption.Loading,
+        Encryption.PassphraseNeeded(false),
+        Encryption.PassphraseToSave,
+        Encryption.Ready,
+        Encryption.ReadOnly,
+        Encryption.Failed(EncryptionFailure.KEYS_UNUSABLE, false),
+    )
+
+    @Test
+    fun theResetIsOfferedInEveryStateTheFacadeTakesIt() {
+        for (e in states) {
+            for (signedIn in listOf(false, true)) {
+                val expected = signedIn && e != Encryption.Off && e != Encryption.ReadOnly && e != Encryption.Loading
+                assertEquals("$e $signedIn", expected, KeyRules.section(e, signedIn).reset)
+            }
+        }
+    }
+
+    @Test
+    fun theWarningNamesEverythingInTheDesktopsWords() {
+        val lines = KeyRules.resetWarning()
+        assertEquals(listOf(text("e2e.account_reset_help"), text("e2e.account_reset_confirm")), lines)
+        for (l in lines) assertResolvable(l)
+        for (k in listOf("e2e.account_reset_title", "e2e.account_reset", "e2e.forgot_password", "e2e.cancel")) assertResolvable(text(k))
+    }
+
+    @Test
+    fun theLoginScreenSaysTheResetWhateverTheServerSaid() {
+        val done = text("mobile.e2e.reset_done", "done" to text("e2e.account_reset_done"), "then" to text("e2e.account_reset_done_body"))
+        assertResolvable(done)
+        for (reason in listOf(null) + SignedOutReason.entries) {
+            assertEquals("$reason", done, KeyRules.signedOutLine(reason, keysReset = true))
+            assertEquals("$reason", StatusText.signedOut(reason), KeyRules.signedOutLine(reason, keysReset = false))
+        }
+    }
+
+    @Test
+    fun onlyTheConfirmedWarningOpensTheTurn() {
+        val m = model()
+        // Nothing asked: no confirmation, no turn (one tap, a restored state).
+        assertFalse(m.confirmReset())
+        m.stateChanged(Encryption.Off, signedIn = true)
+        assertFalse(m.askReset())
+        assertFalse(m.resetAsk.value)
+        m.stateChanged(Encryption.PassphraseNeeded(false), signedIn = true)
+        assertTrue(m.askReset())
+        assertTrue(m.resetAsk.value)
+        // Cancel: gone, and a confirmation afterwards does nothing.
+        m.cancelReset()
+        assertFalse(m.confirmReset())
+        // Through `Loading` the warning stays, but its confirmation waits for the state.
+        assertTrue(m.askReset())
+        m.stateChanged(Encryption.Loading, signedIn = true)
+        assertTrue(m.resetAsk.value)
+        assertFalse(m.confirmReset())
+        // Not answered by a vanished warning: it stays until the state settles.
+        assertTrue(m.resetAsk.value)
+        m.stateChanged(Encryption.Ready, signedIn = true)
+        assertTrue(m.resetAsk.value)
+        assertTrue(m.confirmReset())
+        assertFalse(m.resetAsk.value)
+        assertTrue(m.askReset())
+        assertTrue(m.confirmReset())
+        assertFalse("once", m.confirmReset())
+        // A state without the reset, a sign-out, the screen left, the account gone: the warning goes.
+        assertTrue(m.askReset())
+        m.stateChanged(Encryption.ReadOnly, signedIn = true)
+        assertFalse(m.resetAsk.value)
+        m.stateChanged(Encryption.Ready, signedIn = true)
+        assertTrue(m.askReset())
+        m.stateChanged(Encryption.Ready, signedIn = false)
+        assertFalse(m.resetAsk.value)
+        m.stateChanged(Encryption.Ready, signedIn = true)
+        assertTrue(m.askReset())
+        m.cancelResetUnless { true }
+        assertTrue(m.resetAsk.value)
+        m.cancelResetUnless { false }
+        assertFalse(m.resetAsk.value)
+        assertTrue(m.askReset())
+        m.closeScreens()
+        assertFalse(m.resetAsk.value)
+    }
+
+    private fun source(path: String): String {
+        val p = "src/main/kotlin/io/github/sokolcloud/rustket/$path"
+        val file = listOf(java.io.File(p), java.io.File("app/$p")).firstOrNull { it.isFile } ?: error("$p not found")
+        return SourceGuard.stripComments(file.readText())
+    }
+
+    private fun function(code: String, start: String): String {
+        val at = code.indexOf(start)
+        assertTrue("$start not found", at >= 0)
+        return code.substring(at, code.indexOf("\n}\n", at))
+    }
+
+    /** No JVM test draws these screens: a guard that every way in goes through the warning. */
+    @Test
+    fun everyWayInGoesThroughTheWarning() {
+        val enc = source("ui/Encryption.kt")
+        val rows = function(enc, "fun KeySectionRows(")
+        assertTrue(rows.contains("if (section.reset) {"))
+        assertTrue(rows.contains("core.askKeyReset(entry.serverId)"))
+        val host = function(enc, "fun EncryptionHost(")
+        assertTrue(host.contains("val forgot = timed?.snapshot?.let { s -> KeyRules.section(s.encryption, KeyRules.signedIn(s.phase)).reset } == true"))
+        assertTrue(host.contains("onForgot = if (forgot) ({ core.askKeyReset(entry.serverId) }) else null"))
+        val profile = source("ui/ProfileScreen.kt")
+        assertTrue(profile.contains("if (askingReset) KeyResetWarning(core, entry)"))
+        val warning = function(profile, "private fun KeyResetWarning(")
+        assertTrue(warning.contains("for (line in KeyRules.resetWarning()) Text(tr(line))"))
+        assertTrue(warning.contains("onClick = { core.confirmKeyReset(entry.serverId) }, enabled = offered"))
+        assertFalse(warning.contains("rememberSaveable"))
+        val core = source("app/AppCore.kt")
+        val ask = function(core.replace("\n    }\n", "\n}\n"), "fun askKeyReset(")
+        assertTrue(ask.contains(".reset) return"))
+        assertTrue(ask.contains("entry.keys.askReset()"))
+        // The one place that opens the reset's turn, and only after the warning's confirmation.
+        assertEquals(1, Regex("""credentials\.open\(CredentialKind\.ENCRYPTION_RESET\)""").findAll(core).count())
+        assertTrue(core.contains("if (entry.keys.confirmReset() && ProfileRules.onScreen(navFlow.value, serverId)) entry.credentials.open(CredentialKind.ENCRYPTION_RESET)"))
+        // The general way into the credentials' turns refuses the reset's: only the warning opens it.
+        val open = function(core.replace("\n    }\n", "\n}\n"), "fun openCredentials(")
+        assertTrue(open.contains("if (kind == CredentialKind.ENCRYPTION_RESET) return"))
+        assertTrue(open.indexOf("if (kind == CredentialKind.ENCRYPTION_RESET) return") < open.indexOf("entry.credentials.open(kind)"))
+        assertTrue(core.contains("if (!ProfileRules.onScreen(nav, e.serverId)) e.keys.cancelResetUnless { ProfileRules.onScreen(navFlow.value, e.serverId) }"))
+        assertTrue(core.contains("keysReset = { if (account.state().phase is AccountPhase.SignedOut) entry.keysResetFlow.value = true },"))
+        // No screen opens it by itself: only the credentials' sheet names it, to draw it.
+        val dir = listOf(java.io.File("src/main/kotlin/io/github/sokolcloud/rustket/ui"), java.io.File("app/src/main/kotlin/io/github/sokolcloud/rustket/ui")).first { it.isDirectory }
+        for (f in dir.listFiles()!!.filter { it.name != "CredentialSheet.kt" }) {
+            assertFalse(f.name, SourceGuard.stripComments(f.readText()).contains("ENCRYPTION_RESET"))
+        }
+        assertFalse(source("ui/CredentialSheet.kt").contains("openCredentials("))
+        val login = source("ui/LoginScreen.kt")
+        assertTrue(login.contains("KeyRules.signedOutLine(phase.reason, keysReset)?.let { Notice(tr(it)) }"))
+    }
+}

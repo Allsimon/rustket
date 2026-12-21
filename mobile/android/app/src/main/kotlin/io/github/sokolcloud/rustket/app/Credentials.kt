@@ -36,6 +36,9 @@ interface CredentialCalls {
 
     suspend fun changeEmail(address: String, factor: CredentialFactor, proof: String?): OwnProfile
 
+    /** `encryption_reset_keys`: the own encryption keys reset, the account signed out. */
+    suspend fun resetKeys(factor: CredentialFactor, proof: String?)
+
     companion object {
         fun of(account: Account): CredentialCalls = object : CredentialCalls {
             override suspend fun profile(): OwnProfile = account.profile()
@@ -51,6 +54,8 @@ interface CredentialCalls {
 
             override suspend fun changeEmail(address: String, factor: CredentialFactor, proof: String?): OwnProfile =
                 account.changeEmail(address, factor, proof)
+
+            override suspend fun resetKeys(factor: CredentialFactor, proof: String?) = account.encryptionResetKeys(factor, proof)
         }
     }
 }
@@ -61,8 +66,11 @@ enum class InputKind { NEW_PASSWORD, CURRENT_PASSWORD, APP_CODE, EMAIL_CODE, ADD
 /** The keyboard of a field (mapped to Compose's `KeyboardType` by the sheet). */
 enum class Keys { PASSWORD, NUMBER, ASCII, EMAIL }
 
-/** What the sheet changes: one of the two per visit. */
-enum class CredentialKind { PASSWORD, EMAIL }
+/**
+ * What the sheet changes, one per visit: the password, the e-mail address, or the own encryption
+ * keys' reset ([ENCRYPTION_RESET]: nothing to type but the second factor, after the warning).
+ */
+enum class CredentialKind { PASSWORD, EMAIL, ENCRYPTION_RESET }
 
 /** A field of the sheet; [PROOF]: the current password or the code its factor asks for. */
 enum class CredentialField { NEW_PASSWORD, CONFIRM, ADDRESS, PROOF }
@@ -195,6 +203,7 @@ object CredentialRules {
             ProfileWrite.AVATAR, ProfileWrite.RESET -> text("mobile.profile.avatar_saving")
             ProfileWrite.PASSWORD -> if (s.sending) null else text("mobile.profile.changing_password")
             ProfileWrite.EMAIL -> if (s.sending) null else text("mobile.profile.changing_email")
+            ProfileWrite.KEYS -> if (s.sending) null else text("mobile.e2e.resetting")
             null -> null
         }
     }
@@ -203,6 +212,8 @@ object CredentialRules {
     fun rights(profile: OwnProfile, kind: CredentialKind): FieldState = when (kind) {
         CredentialKind.PASSWORD -> profile.credentials.password
         CredentialKind.EMAIL -> profile.credentials.email
+        // Offered by the encryption state ([KeyRules.section]); the facade decides at the call.
+        CredentialKind.ENCRYPTION_RESET -> FieldState.EDITABLE
     }
 
     /** The section's button opens the sheet only for an editable one; a locked one shows its line instead. */
@@ -212,12 +223,14 @@ object CredentialRules {
     fun lockedText(kind: CredentialKind): LocalizedText = when (kind) {
         CredentialKind.PASSWORD -> text("account.password_locked")
         CredentialKind.EMAIL -> text("account.locked")
+        CredentialKind.ENCRYPTION_RESET -> text("admin.not_allowed")
     }
 
     /** The write of the profile screen's one slot that [kind] takes. */
     fun write(kind: CredentialKind): ProfileWrite = when (kind) {
         CredentialKind.PASSWORD -> ProfileWrite.PASSWORD
         CredentialKind.EMAIL -> ProfileWrite.EMAIL
+        CredentialKind.ENCRYPTION_RESET -> ProfileWrite.KEYS
     }
 
     /** Whether the proof field shows: the current password, an authenticator code, or an e-mailed code once one was sent. */
@@ -319,6 +332,8 @@ object CredentialRules {
                 val a = s.form.address.trim()
                 a.isNotEmpty() && a != p.email?.address?.trim()
             }
+            // Nothing to type: the warning was confirmed before the sheet opened.
+            CredentialKind.ENCRYPTION_RESET -> true
         }
         if (!formOk) return false
         return factor == CredentialFactor.NONE || (showsProof(factor, s.code) && !proof(factor, s.form.proof).isNullOrEmpty())
@@ -328,11 +343,13 @@ object CredentialRules {
     fun done(kind: CredentialKind, address: String): LocalizedText = when (kind) {
         CredentialKind.PASSWORD -> text("mobile.profile.password_changed")
         CredentialKind.EMAIL -> text("mobile.profile.email_changed", "address" to address)
+        CredentialKind.ENCRYPTION_RESET -> text("e2e.account_reset_done")
     }
 
     private fun maybe(kind: CredentialKind): LocalizedText = when (kind) {
         CredentialKind.PASSWORD -> text("mobile.profile.password_maybe")
         CredentialKind.EMAIL -> text("mobile.profile.email_maybe")
+        CredentialKind.ENCRYPTION_RESET -> text("mobile.e2e.reset_maybe")
     }
 
     /**
@@ -370,9 +387,16 @@ object CredentialRules {
                     newCode = true,
                     reread = true,
                 )
-                Refusal.PASSWORD_REJECTED -> CredentialOutcome(CredentialField.NEW_PASSWORD, text("mobile.refusal.password_rejected"), policyAgain = true)
+                // The reset's sheet has no field for these: its line, in the sheet or the notice.
+                Refusal.PASSWORD_REJECTED -> if (kind == CredentialKind.ENCRYPTION_RESET) {
+                    CredentialOutcome(null, ErrorText.refusal(k.refusal, null))
+                } else {
+                    CredentialOutcome(CredentialField.NEW_PASSWORD, text("mobile.refusal.password_rejected"), policyAgain = true)
+                }
+                // A reset while encryption is off or another reset runs.
+                Refusal.ENCRYPTION_NOT_WAITING -> CredentialOutcome(null, text("e2e.reset_not_ready"))
                 Refusal.NOT_ALLOWED -> CredentialOutcome(null, lockedText(kind))
-                Refusal.OTHER -> if (password) {
+                Refusal.OTHER -> if (password || kind == CredentialKind.ENCRYPTION_RESET) {
                     CredentialOutcome(null, ErrorText.refusal(k.refusal, null))
                 } else {
                     CredentialOutcome(CredentialField.ADDRESS, text("mobile.profile.email_refused"))
@@ -383,6 +407,8 @@ object CredentialRules {
             // The proof over the facade's 1,024 bytes: at its own field.
             ErrorKind.InvalidArgument -> if (proofTooLong) {
                 CredentialOutcome(CredentialField.PROOF, text("mobile.profile.password_too_long"))
+            } else if (kind == CredentialKind.ENCRYPTION_RESET) {
+                CredentialOutcome(CredentialField.PROOF, text("account.tfa_invalid"), clearProof = true)
             } else if (password) {
                 CredentialOutcome(CredentialField.NEW_PASSWORD, text("account.err_password_policy"))
             } else {
@@ -406,6 +432,7 @@ object CredentialRules {
     fun notice(kind: CredentialKind, o: CredentialOutcome): LocalizedText = when {
         o.unsure -> maybe(kind)
         kind == CredentialKind.PASSWORD -> text("mobile.profile.password_failed_why", "why" to o.text)
+        kind == CredentialKind.ENCRYPTION_RESET -> text("mobile.e2e.reset_failed_why", "why" to o.text)
         else -> text("mobile.profile.email_failed_why", "why" to o.text)
     }
 
@@ -447,6 +474,7 @@ class CredentialModel(
     private val actionScope: CoroutineScope,
     private val post: (LocalizedText) -> Unit,
     private val log: (String) -> Unit,
+    private val keysReset: () -> Unit = {},
 ) {
     private val lock = Any()
     private var visits = 0L
@@ -571,19 +599,27 @@ class CredentialModel(
             kind = s.kind ?: return
             factor = s.factor ?: return
             if (!profile.beginCredential(CredentialRules.write(kind))) return
-            value = if (kind == CredentialKind.PASSWORD) s.form.newPassword else s.form.address.trim()
+            value = when (kind) {
+                CredentialKind.PASSWORD -> s.form.newPassword
+                CredentialKind.EMAIL -> s.form.address.trim()
+                CredentialKind.ENCRYPTION_RESET -> ""
+            }
             proof = CredentialRules.proof(factor, s.form.proof)
             visit = s.visit
             stateFlow.value = s.copy(sending = true, said = null, maybe = null, again = false, fieldError = null, codeSaid = null)
         }
         actionScope.launch {
-            var answer: Result<OwnProfile>? = null
+            var answer: Result<OwnProfile?>? = null
             try {
                 answer = try {
                     Result.success(
                         when (kind) {
                             CredentialKind.PASSWORD -> calls.changePassword(value, factor, proof)
                             CredentialKind.EMAIL -> calls.changeEmail(value, factor, proof)
+                            CredentialKind.ENCRYPTION_RESET -> {
+                                calls.resetKeys(factor, proof)
+                                null
+                            }
                         },
                     )
                 } catch (e: CancellationException) {
@@ -599,7 +635,7 @@ class CredentialModel(
         }
     }
 
-    private fun finish(kind: CredentialKind, factor: CredentialFactor, value: String, proof: String?, visit: Long, answer: Result<OwnProfile>) {
+    private fun finish(kind: CredentialKind, factor: CredentialFactor, value: String, proof: String?, visit: Long, answer: Result<OwnProfile?>) {
         val error = answer.exceptionOrNull()
         // Only the kind: never a value.
         if (error != null) log("own ${kind.name.lowercase()} change failed: ${error.javaClass.simpleName}")
@@ -614,6 +650,9 @@ class CredentialModel(
                     policyJob?.cancel()
                     stateFlow.value = CredentialState(visit = s.visit)
                 }
+                // The reset ended signed out: the login screen says it (also after the server's own
+                // end of the session came first), no notice.
+                if (kind == CredentialKind.ENCRYPTION_RESET) return@synchronized null
                 return@synchronized CredentialRules.done(kind, value)
             }
             val o = CredentialRules.outcome(kind, factor, error, proofTooLong = CredentialRules.proofTooLong(proof))
@@ -634,6 +673,7 @@ class CredentialModel(
             if (o.policyAgain) readPolicy(visit)
             null
         }
+        if (error == null && kind == CredentialKind.ENCRYPTION_RESET) keysReset()
         notice?.let(post)
     }
 

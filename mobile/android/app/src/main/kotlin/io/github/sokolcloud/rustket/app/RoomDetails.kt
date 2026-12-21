@@ -5,7 +5,9 @@ import io.github.sokolcloud.rustket.ffi.ErrorKind
 import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.MessageListKind
+import io.github.sokolcloud.rustket.ffi.Refusal
 import io.github.sokolcloud.rustket.ffi.RoomDetails
+import io.github.sokolcloud.rustket.ffi.RoomEncryption
 import io.github.sokolcloud.rustket.ffi.RoomKind
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -29,6 +31,11 @@ enum class RoomAction {
     ARCHIVE,
     UNARCHIVE,
     DELETE,
+
+    /** The room's end-to-end encryption on, off, and a new key for it (from `RoomHeader.encryption`). */
+    ENABLE_ENCRYPTION,
+    DISABLE_ENCRYPTION,
+    RESET_ROOM_KEY,
 }
 
 /** An entry of the details screen: a list over the details, or one of the room's own screens. */
@@ -129,6 +136,28 @@ object DetailsRules {
         if (d.actions.delete) add(RoomAction.DELETE)
     }
 
+    /**
+     * The encryption actions offered now, by the room header's flags only (the details screen,
+     * as the desktop's room menu): "Disable encryption" or "Enable encryption" where `can_toggle`
+     * (by `encrypted`), "Reset encryption keys" where `can_reset_key`; none before the header.
+     */
+    fun encryptionActions(e: RoomEncryption?): List<RoomAction> = buildList {
+        if (e == null) return@buildList
+        if (e.canToggle) add(if (e.encrypted) RoomAction.DISABLE_ENCRYPTION else RoomAction.ENABLE_ENCRYPTION)
+        if (e.canResetKey) add(RoomAction.RESET_ROOM_KEY)
+    }
+
+    /** Whether [action] is one of the room's encryption actions. */
+    fun encryption(action: RoomAction): Boolean =
+        action == RoomAction.ENABLE_ENCRYPTION || action == RoomAction.DISABLE_ENCRYPTION || action == RoomAction.RESET_ROOM_KEY
+
+    /**
+     * The disable question's hint to reset the keys instead, where [e] offers the reset (the
+     * desktop's dialog); null for any other question.
+     */
+    fun resetHint(action: RoomAction, e: RoomEncryption?): LocalizedText? =
+        if (action == RoomAction.DISABLE_ENCRYPTION && e?.canResetKey == true) text("e2e.disable_room_reset_hint") else null
+
     /** Whether the room's settings form is offered ("Edit"). */
     fun edit(d: RoomDetails): Boolean = d.actions.edit
 
@@ -136,7 +165,8 @@ object DetailsRules {
     fun confirms(action: RoomAction): Boolean = action != RoomAction.FAVORITE && action != RoomAction.UNFAVORITE
 
     /** Whether [action] is drawn in the error colour (it ends something for the user or for everyone). */
-    fun destructive(action: RoomAction): Boolean = action == RoomAction.LEAVE || action == RoomAction.DELETE
+    fun destructive(action: RoomAction): Boolean =
+        action == RoomAction.LEAVE || action == RoomAction.DELETE || action == RoomAction.DISABLE_ENCRYPTION || action == RoomAction.RESET_ROOM_KEY
 
     /** The action's label (on the row, the sheet and the dialog's button). */
     fun label(action: RoomAction): LocalizedText = when (action) {
@@ -147,10 +177,22 @@ object DetailsRules {
         RoomAction.ARCHIVE -> text("mobile.details.archive")
         RoomAction.UNARCHIVE -> text("mobile.details.unarchive")
         RoomAction.DELETE -> text("room_panel.delete")
+        RoomAction.ENABLE_ENCRYPTION -> text("e2e.enable_room")
+        RoomAction.DISABLE_ENCRYPTION -> text("e2e.disable_room")
+        RoomAction.RESET_ROOM_KEY -> text("e2e.reset_room_key")
     }
 
     /** The confirming button of [action]'s question: named for the action ("Delete", never "OK"). */
-    fun button(action: RoomAction): LocalizedText = if (action == RoomAction.DELETE) text("admin.delete") else label(action)
+    fun button(action: RoomAction): LocalizedText = when (action) {
+        RoomAction.DELETE -> text("admin.delete")
+        RoomAction.ENABLE_ENCRYPTION -> text("e2e.enable_room_confirm")
+        RoomAction.DISABLE_ENCRYPTION -> text("e2e.disable_room_confirm")
+        RoomAction.RESET_ROOM_KEY -> text("e2e.reset_room_key_confirm")
+        else -> label(action)
+    }
+
+    /** The title of [action]'s question, where it has one (the encryption actions', as the desktop's dialogs). */
+    fun title(action: RoomAction): LocalizedText? = if (encryption(action)) label(action) else null
 
     /** The question before [action], with the room's [name] (the desktop's sentences). */
     fun question(action: RoomAction, name: String): LocalizedText? = when (action) {
@@ -159,6 +201,9 @@ object DetailsRules {
         RoomAction.ARCHIVE -> text("mobile.details.confirm_archive", "room" to name)
         RoomAction.UNARCHIVE -> text("mobile.details.confirm_unarchive", "room" to name)
         RoomAction.DELETE -> text("mobile.details.confirm_delete", "room" to name)
+        RoomAction.ENABLE_ENCRYPTION -> text("e2e.enable_room_body")
+        RoomAction.DISABLE_ENCRYPTION -> text("e2e.disable_room_body")
+        RoomAction.RESET_ROOM_KEY -> text("e2e.reset_room_key_body")
         RoomAction.FAVORITE, RoomAction.UNFAVORITE -> null
     }
 
@@ -218,11 +263,16 @@ object DetailsRules {
      * an exception that is not the facade's, the action may have happened (the room list tells);
      * the rest as the room's errors.
      */
-    fun failure(e: Exception): LocalizedText {
+    fun failure(e: Exception, action: RoomAction? = null): LocalizedText {
         if (e !is FfiException) return text("mobile.details.unknown_outcome")
         val info = ErrorText.info(e)
         return when (val kind = info.kind) {
-            is ErrorKind.Refused -> ErrorText.refusal(kind.refusal, null)
+            // The room key's reset while the keys are not loaded: the desktop's sentence of it.
+            is ErrorKind.Refused -> if (action == RoomAction.RESET_ROOM_KEY && kind.refusal == Refusal.ENCRYPTION_NOT_WAITING) {
+                text("e2e.reset_not_ready")
+            } else {
+                ErrorText.refusal(kind.refusal, null)
+            }
             ErrorKind.NotConnected -> text("mobile.admin.not_connected")
             else -> if (unknownOutcome(e)) text("mobile.details.unknown_outcome") else ErrorText.room(info)
         }
@@ -258,6 +308,9 @@ object DetailsRules {
         RoomAction.ARCHIVE -> text("preview.system.room-archived")
         RoomAction.UNARCHIVE -> text("preview.system.room-unarchived")
         RoomAction.DELETE -> text("room_panel.deleted_ok")
+        RoomAction.ENABLE_ENCRYPTION -> text("e2e.enabled_for_room")
+        RoomAction.DISABLE_ENCRYPTION -> text("e2e.disabled_for_room")
+        RoomAction.RESET_ROOM_KEY -> text("e2e.room_key_reset")
         RoomAction.FAVORITE, RoomAction.UNFAVORITE -> null
     }
 }
@@ -363,11 +416,11 @@ class RoomDetailsModel(
             if (failed == null) {
                 DetailsRules.done(action)?.let(post)
                 // The marks and the actions follow the details read after it.
-                if (action == RoomAction.FAVORITE || action == RoomAction.UNFAVORITE || action == RoomAction.ARCHIVE || action == RoomAction.UNARCHIVE) reload()
+                if (action == RoomAction.FAVORITE || action == RoomAction.UNFAVORITE || action == RoomAction.ARCHIVE || action == RoomAction.UNARCHIVE || DetailsRules.encryption(action)) reload()
                 done(action)
             } else {
                 log("room action failed: ${failed.javaClass.simpleName}")
-                val sentence = DetailsRules.failure(failed)
+                val sentence = DetailsRules.failure(failed, action)
                 val shown = failureInPlace && synchronized(lock) {
                     if (!closed) stateFlow.update { it.copy(failure = sentence) }
                     !closed

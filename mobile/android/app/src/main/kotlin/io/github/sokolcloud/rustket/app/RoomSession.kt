@@ -200,6 +200,12 @@ interface RoomHandle {
     /** Deletes the room for everyone (`Room.delete`): its handles end with `Gone` first. */
     suspend fun delete()
 
+    /** Switches the room's end-to-end encryption on or off (`Room.set_encrypted`). */
+    suspend fun setEncrypted(on: Boolean)
+
+    /** Makes a new key for the room's encryption (`Room.reset_encryption_key`). */
+    suspend fun resetEncryptionKey()
+
     /** Ends the handle: no callback starts afterwards; releases the object. */
     fun detach()
 }
@@ -300,6 +306,10 @@ class FfiRoomHandle(private val room: Room) : RoomHandle {
     override suspend fun setArchived(archived: Boolean) = room.setArchived(archived)
 
     override suspend fun delete() = room.delete()
+
+    override suspend fun setEncrypted(on: Boolean) = room.setEncrypted(on)
+
+    override suspend fun resetEncryptionKey() = room.resetEncryptionKey()
 
     override fun detach() {
         room.detach()

@@ -240,6 +240,7 @@ class MainActivity : ComponentActivity() {
                 outState.putStringArray(KEY_NEW_MEMBER_TITLES, f.members.map { it.title }.toTypedArray())
                 outState.putBoolean(KEY_NEW_READ_ONLY, f.readOnly)
                 outState.putBoolean(KEY_NEW_BROADCAST, f.broadcast)
+                f.encrypted?.let { outState.putBoolean(KEY_NEW_ENCRYPTED, it) }
             }
         }
         // The room's settings form on top: the user's edits (the form's own field texts), nothing else of the room.
@@ -376,6 +377,7 @@ class MainActivity : ComponentActivity() {
             members = users.zip(titles).map { (u, t) -> Chosen(u, t) },
             readOnly = state.getBoolean(KEY_NEW_READ_ONLY),
             broadcast = state.getBoolean(KEY_NEW_BROADCAST),
+            encrypted = if (state.containsKey(KEY_NEW_ENCRYPTED)) state.getBoolean(KEY_NEW_ENCRYPTED) else null,
         )
     }
 
@@ -562,6 +564,7 @@ private const val KEY_NEW_MEMBERS = "nav.new.members"
 private const val KEY_NEW_MEMBER_TITLES = "nav.new.member_titles"
 private const val KEY_NEW_READ_ONLY = "nav.new.read_only"
 private const val KEY_NEW_BROADCAST = "nav.new.broadcast"
+private const val KEY_NEW_ENCRYPTED = "nav.new.encrypted"
 private const val KEY_EDIT_NAME = "nav.edit.name"
 private const val KEY_EDIT_TOPIC = "nav.edit.topic"
 private const val KEY_EDIT_ANNOUNCEMENT = "nav.edit.announcement"

@@ -201,6 +201,16 @@ fun NewRoomScreen(core: AppCore, serverId: String, screen: NewScreen.Room, paddi
             enabled = enabled,
             onChange = form::broadcast,
         )
+        // A private group's "Encrypted", where the facade offers it (on and locked where forced).
+        FormRules.encryptSwitch(form.isPrivate, state.abilities, state.encrypted)?.let { sw ->
+            SwitchWithHelp(
+                str(R.string.room_panel_encrypted),
+                tr(FormRules.encryptHelp(sw)),
+                sw.on,
+                enabled = enabled && !sw.locked,
+                onChange = form::encrypted,
+            )
+        }
         state.error?.let { ErrorLine(tr(it)) }
         val busyLabel = str(R.string.mobile_new_creating)
         Button(

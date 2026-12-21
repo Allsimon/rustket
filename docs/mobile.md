@@ -3756,10 +3756,7 @@ An encrypted upload (`e2e::files::upload`):
   `EncryptionRequired`, and nothing is sent plain; a retry encrypts it
   again with a new key, never sends it as it is.
 
-Not built yet: the room encryption
-switch, the room key reset, the key reset, a change of the passphrase,
-new direct messages encrypted by default, read receipts of encrypted rooms,
-search in encrypted rooms.
+Not built yet: read receipts of encrypted rooms, search in encrypted rooms.
 ### Changing the keys
 
 What a person does with the keys themselves (`account/e2e/keys.rs`; the
@@ -3846,9 +3843,13 @@ to its end when the caller stops waiting.
   direct message a server encrypts by default gets its first key from this
   device and is written and read encrypted like any encrypted room.
 
-Not built yet: encrypted files (sending and opening), read receipts of
-encrypted rooms, search in encrypted rooms; the Android screens of the
-key calls (the calls exist in the facade).
+Not built yet: read receipts of
+encrypted rooms, search in encrypted rooms. On Android the account
+screen offers the passphrase change and the own keys' reset (through the
+profile screen's second factor), the room details a room's switch and its
+key reset, and a new private group's form the "Encrypted" switch
+(`mobile/android/README.md`, End-to-end encryption, Room details and
+Finding and starting conversations).
 
 On Android (`mobile/android/README.md`, End-to-end encryption) the app
 shows what the snapshots say and decides nothing of it: a banner above the

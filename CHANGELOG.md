@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   send sheet: the files and the message sent with them are not encrypted.
   A received encrypted file carries a lock mark, also in the room's file
   list.
+- Android app: the keys of end-to-end encryption. The account screen has an
+  encryption section: change the passphrase (the server's rules tick as you
+  type), and reset the own key after a warning you confirm and the second
+  factor, which signs every session out; "Forgot your E2E password?" on the
+  passphrase sheet leads there too. A room's details offer its encryption
+  switch and the reset of the room's key where the server allows them, and
+  a new private room can be created encrypted.
 
 ### Fixed
 

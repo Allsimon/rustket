@@ -52,8 +52,8 @@ interface ProfileCalls {
 /** A field of the form. */
 enum class ProfileInput { NAME, NICKNAME, BIO }
 
-/** A write of the profile screen: what the user tapped (PASSWORD and EMAIL: the credentials' sheet, [CredentialModel]). */
-enum class ProfileWrite { SAVE, AVATAR, RESET, PASSWORD, EMAIL }
+/** A write of the profile screen: what the user tapped (PASSWORD, EMAIL and KEYS: the credentials' sheet, [CredentialModel]). */
+enum class ProfileWrite { SAVE, AVATAR, RESET, PASSWORD, EMAIL, KEYS }
 
 /** What the user typed into each field; null: untouched (the field shows the stored value). Never written out. */
 data class ProfileForm(val name: String? = null, val nickname: String? = null, val bio: String? = null) {
@@ -159,6 +159,7 @@ object ProfileRules {
             ProfileWrite.RESET -> text("account.avatar_reset_done")
             ProfileWrite.PASSWORD -> text("mobile.profile.password_changed")
             ProfileWrite.EMAIL -> text("account.verification_sent")
+            ProfileWrite.KEYS -> text("e2e.account_reset_done")
         },
         error = false,
     )

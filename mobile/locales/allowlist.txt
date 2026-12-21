@@ -410,6 +410,43 @@ e2e.remove_warning_body
 e2e.sign_out_warning_hint
 e2e.sign_out_anyway
 e2e.remove_anyway
+# The keys' own actions: a room's encryption switch and key reset (room details).
+e2e.enable_room
+e2e.enable_room_body
+e2e.enable_room_confirm
+e2e.disable_room
+e2e.disable_room_body
+e2e.disable_room_confirm
+e2e.disable_room_reset_hint
+e2e.reset_room_key
+e2e.reset_room_key_body
+e2e.reset_room_key_confirm
+e2e.room_key_reset
+e2e.reset_not_ready
+e2e.enabled_for_room
+e2e.disabled_for_room
+# The own passphrase's change (the account screen).
+e2e.account_change_title
+e2e.account_change_unavailable
+e2e.account_new_label
+e2e.account_confirm_label
+e2e.account_mismatch
+e2e.account_change
+e2e.account_changed
+e2e.account_rule_length
+e2e.account_rule_lower
+e2e.account_rule_upper
+e2e.account_rule_digit
+e2e.account_rule_special
+e2e.account_rule_ascii
+# The own keys' reset (its warning, the second factor's sheet, the login screen after it).
+e2e.account_reset_title
+e2e.account_reset_help
+e2e.account_reset_confirm
+e2e.account_reset
+e2e.account_reset_done
+e2e.account_reset_done_body
+e2e.forgot_password
 # Searching all rooms (search-all slice): the desktop's search view.
 search.placeholder
 search.progress

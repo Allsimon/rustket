@@ -145,6 +145,14 @@ class AccountEntry internal constructor(
     /** The account's end-to-end encryption screens ([EncryptionModel]): in memory only. */
     lateinit var encryption: EncryptionModel
         internal set
+
+    /** The own keys' sheets: the passphrase change, the reset's warning. */
+    lateinit var keys: KeysModel
+        internal set
+
+    /** This account's own keys were reset and it is signed out since: the login screen says so (in memory). */
+    internal val keysResetFlow = MutableStateFlow(false)
+    val keysReset: StateFlow<Boolean> get() = keysResetFlow
     internal lateinit var encryptionCalls: EncryptionCalls
     internal val jobs = mutableListOf<Job>()
 
@@ -265,6 +273,7 @@ class AppCore(
     private val credentialCalls: (Account) -> CredentialCalls = CredentialCalls::of,
     /** The facade's end-to-end encryption calls of an account (tests answer them). */
     private val encryptionCalls: (Account) -> EncryptionCalls = EncryptionCalls::of,
+    private val keyCalls: (Account) -> KeyCalls = KeyCalls::of,
     /** The device's time zone now (read at each use: it may change while the app runs). */
     private val zone: () -> ZoneId = ZoneId::systemDefault,
     /** Android's notifications and Firebase (decisions of docs/mobile.md, Push notifications); none in tests. */
@@ -1293,6 +1302,9 @@ class AppCore(
                     RoomAction.ARCHIVE -> h.setArchived(true)
                     RoomAction.UNARCHIVE -> h.setArchived(false)
                     RoomAction.DELETE -> h.delete()
+                    RoomAction.ENABLE_ENCRYPTION -> h.setEncrypted(true)
+                    RoomAction.DISABLE_ENCRYPTION -> h.setEncrypted(false)
+                    RoomAction.RESET_ROOM_KEY -> h.resetEncryptionKey()
                 }
             }
         } catch (e: Throwable) {
@@ -1614,6 +1626,7 @@ class AppCore(
             log = log,
             fields = start,
             members = picker,
+            abilities = entry.timedFlow.map { it.snapshot.abilities }.distinctUntilChanged(),
         )
         newFlow.value = NewScreen.Room(open, form)
         modelScope.launch {
@@ -1933,6 +1946,10 @@ class AppCore(
         // The encryption sheet and screen, and the ask before leaving, belong to the account on screen.
         for (e in accountsFlow.value) {
             if (nav.selected != e.serverId) e.encryption.closeScreensUnless { navFlow.value.selected == e.serverId }
+            // The own keys' sheets belong to the account's screen.
+            if (nav.accountScreen != e.serverId) e.keys.closeUnless { navFlow.value.accountScreen == e.serverId }
+            // The reset's warning belongs to the profile screen, where its second factor is asked.
+            if (!ProfileRules.onScreen(nav, e.serverId)) e.keys.cancelResetUnless { ProfileRules.onScreen(navFlow.value, e.serverId) }
         }
         if (leaveGuard.state.value.let { it != null && it.serverId != nav.selected }) leaveGuard.cancelUnless { id -> navFlow.value.selected == id }
         // The status sheet belongs to its account screen.
@@ -1963,6 +1980,8 @@ class AppCore(
 
     /** The sheet that changes the own password or e-mail of [serverId], over its profile screen. */
     fun openCredentials(serverId: String, kind: CredentialKind) {
+        // The reset's turn opens only through its confirmed warning (`confirmKeyReset`).
+        if (kind == CredentialKind.ENCRYPTION_RESET) return
         val entry = entry(serverId) ?: return
         if (ProfileRules.onScreen(navFlow.value, serverId)) entry.credentials.open(kind)
     }
@@ -2348,9 +2367,41 @@ class AppCore(
         entry(serverId)?.encryption?.open(open)
     }
 
+    /** "Change passphrase" on the account screen of [serverId]. */
+    fun openPassphraseChange(serverId: String) {
+        entry(serverId)?.keys?.openChange()
+    }
+
+    /**
+     * "Reset E2E password" (the account screen) or "Forgot your E2E password?" (the passphrase
+     * sheet, which closes): the profile screen of [serverId], where the second factor is asked,
+     * with the reset's warning over it, where the reset is offered.
+     */
+    fun askKeyReset(serverId: String) {
+        val entry = entry(serverId) ?: return
+        if (!KeyRules.section(entry.timedFlow.value.snapshot.encryption, KeyRules.signedIn(entry.timedFlow.value.snapshot.phase)).reset) return
+        entry.encryption.closeUnlock()
+        dropRoomRequest()
+        updateNav { it.copy(selected = serverId, accountScreen = serverId, profile = serverId, notices = null, appSettings = null) }
+        entry.keys.askReset()
+    }
+
+    /** The warning confirmed: the second factor's turn of the credentials' sheet, for the reset (never without the warning). */
+    fun confirmKeyReset(serverId: String) {
+        val entry = entry(serverId) ?: return
+        if (entry.keys.confirmReset() && ProfileRules.onScreen(navFlow.value, serverId)) entry.credentials.open(CredentialKind.ENCRYPTION_RESET)
+    }
+
+    fun cancelKeyReset(serverId: String) {
+        entry(serverId)?.keys?.cancelReset()
+    }
+
     /** The app's screens went to the background: the encryption screens drop their passphrases. */
     fun appHidden() {
-        accountsFlow.value.forEach { it.encryption.background() }
+        accountsFlow.value.forEach {
+            it.encryption.background()
+            it.keys.background()
+        }
     }
 
     /** The app's screens are in front again: an open save screen asks for its passphrase again. */
@@ -2423,9 +2474,13 @@ class AppCore(
             actionScope = scope,
             post = ::post,
             log = log,
+            // Only while it is signed out (the facade's state as the answer left it, not the
+            // flow's, which may lag): a sign-in since the reset is a new session.
+            keysReset = { if (account.state().phase is AccountPhase.SignedOut) entry.keysResetFlow.value = true },
         )
         entry.encryptionCalls = encryptionCalls(account)
         entry.encryption = EncryptionModel(entry.encryptionCalls, scope, actionScope = scope, log = log)
+        entry.keys = KeysModel(keyCalls(account), actionScope = scope, post = ::post, log = log)
         // The search starts closed: a filter the facade kept (a search open when the process
         // ended) is cleared.
         entry.filter.now("")
@@ -2434,6 +2489,14 @@ class AppCore(
         // The encryption screens follow the account's state, never ahead of it.
         entry.jobs += scope.launch {
             entry.timedFlow.map { it.snapshot.encryption }.distinctUntilChanged().collect { entry.encryption.stateChanged(it) }
+        }
+        entry.jobs += scope.launch {
+            entry.timedFlow.map { it.snapshot.encryption to KeyRules.signedIn(it.snapshot.phase) }.distinctUntilChanged()
+                .collect { (e, signedIn) -> entry.keys.stateChanged(e, signedIn) }
+        }
+        // The reset's words on the login screen last until the account is signed in again.
+        entry.jobs += scope.launch {
+            entry.timedFlow.map { it.snapshot.phase == AccountPhase.SignedIn }.distinctUntilChanged().collect { if (it) entry.keysResetFlow.value = false }
         }
         // The own-account screens write only while the account is connected; they follow it.
         entry.jobs += scope.launch {
@@ -2473,6 +2536,7 @@ class AppCore(
         entry.status.close()
         entry.credentials.close()
         entry.encryption.closeScreens()
+        entry.keys.closeScreens()
         entry.profile.close()
         entry.downloads.drop()
         entry.staged.dropAll()

@@ -15,9 +15,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -231,6 +233,9 @@ sealed interface NameState {
     data class Failed(val text: String, val why: LocalizedText, val canRetry: Boolean) : NameState
 }
 
+/** The "Encrypted" switch of a new private group: its value, and [locked] on (the server encrypts every new group). */
+data class EncryptSwitch(val on: Boolean, val locked: Boolean)
+
 /** The form's fields: what survives a rotation and a process death. */
 data class FormFields(
     val name: String = "",
@@ -238,6 +243,8 @@ data class FormFields(
     val members: List<Chosen> = emptyList(),
     val readOnly: Boolean = false,
     val broadcast: Boolean = false,
+    /** The person's setting of the "Encrypted" switch; null: untouched (the facade's default). */
+    val encrypted: Boolean? = null,
 )
 
 /**
@@ -250,6 +257,9 @@ data class FormState(
     val topic: String = "",
     val readOnly: Boolean = false,
     val broadcast: Boolean = false,
+    val encrypted: Boolean? = null,
+    /** The account's abilities as last published (the "Encrypted" switch's offer); null before the first. */
+    val abilities: Abilities? = null,
     val nameState: NameState = NameState.Blank,
     val busy: Boolean = false,
     val error: LocalizedText? = null,
@@ -286,6 +296,22 @@ object FormRules {
         }
     }
 
+    /**
+     * The "Encrypted" switch of a private group's form, from the facade's abilities only: none
+     * for a channel, before the abilities are known or where `create_encrypted` does not offer
+     * it; on and [EncryptSwitch.locked] where `create_encrypted_forced`; otherwise the person's
+     * [choice], or `create_encrypted_default` while they have not touched it.
+     */
+    fun encryptSwitch(isPrivate: Boolean, a: Abilities?, choice: Boolean?): EncryptSwitch? = when {
+        !isPrivate || a == null || !a.createEncrypted -> null
+        a.createEncryptedForced -> EncryptSwitch(on = true, locked = true)
+        else -> EncryptSwitch(on = choice ?: a.createEncryptedDefault, locked = false)
+    }
+
+    /** The switch's help line: the forced one says that every new private group is encrypted. */
+    fun encryptHelp(sw: EncryptSwitch): LocalizedText =
+        if (sw.locked) text("mobile.new.encrypted_forced") else text("mobile.new.encrypted_help")
+
     /** Whether [nameLine] is an error. */
     fun nameBad(n: NameState): Boolean = n is NameState.Failed || n is NameState.Checked && n.check != NameCheck.OK
 
@@ -312,13 +338,14 @@ class NewRoomForm(
     private val log: (String) -> Unit,
     fields: FormFields,
     val members: PeoplePicker,
+    abilities: Flow<Abilities?> = flowOf(null),
 ) {
     private val lock = Any()
     private var seq = 0L
     private var checkJob: Job? = null
     private var waitJob: Job? = null
     private val stateFlow = MutableStateFlow(
-        FormRules.bounded(fields).let { f -> FormState(f.name, f.topic, f.readOnly || f.broadcast, f.broadcast) },
+        FormRules.bounded(fields).let { f -> FormState(f.name, f.topic, f.readOnly || f.broadcast, f.broadcast, f.encrypted) },
     )
 
     val state: StateFlow<FormState> = stateFlow.asStateFlow()
@@ -326,6 +353,7 @@ class NewRoomForm(
     init {
         // A restored name is checked again at once.
         synchronized(lock) { recheck(pause = false) }
+        scope.launch { abilities.collect { a -> stateFlow.update { it.copy(abilities = a) } } }
     }
 
     /** The name field holds [input], kept within [FormRules.MAX_NAME] ([TextLimits.fit]). */
@@ -350,6 +378,12 @@ class NewRoomForm(
     /** Broadcast turns read-only on; switched off, it leaves read-only as it is (the desktop's dialog does the same). */
     fun broadcast(on: Boolean) = stateFlow.update { it.copy(broadcast = on, readOnly = if (on) true else it.readOnly) }
 
+    /** The "Encrypted" switch, only while it is offered and not locked ([FormRules.encryptSwitch]). */
+    fun encrypted(on: Boolean) = stateFlow.update {
+        val sw = FormRules.encryptSwitch(isPrivate, it.abilities, it.encrypted)
+        if (sw == null || sw.locked) it else it.copy(encrypted = on)
+    }
+
     /** Asks the name check again now (its Retry). */
     fun retryCheck() = synchronized(lock) {
         val n = stateFlow.value.nameState
@@ -359,7 +393,7 @@ class NewRoomForm(
     /** The fields for the activity's saved state. */
     fun fields(): FormFields {
         val s = stateFlow.value
-        return FormFields(s.name, s.topic, members.chosen.value, s.readOnly, s.broadcast)
+        return FormFields(s.name, s.topic, members.chosen.value, s.readOnly, s.broadcast, s.encrypted)
     }
 
     fun create(): Unit = synchronized(lock) {
@@ -373,6 +407,8 @@ class NewRoomForm(
             members.chosen.value.map { it.username },
             s.readOnly,
             s.broadcast,
+            // As the switch shows it: false where it is not offered (the facade refuses it there).
+            encrypted = FormRules.encryptSwitch(isPrivate, s.abilities, s.encrypted)?.on == true,
         )
         scope.launch {
             val answer = try {

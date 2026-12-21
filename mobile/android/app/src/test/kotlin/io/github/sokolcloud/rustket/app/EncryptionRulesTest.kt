@@ -311,8 +311,8 @@ class EncryptionRulesTest {
         val (saving, target) = SourceGuard.savingFunctions(java.io.File(file.path.substringBefore("io${java.io.File.separator}github")))
         val calls = Regex("""\b(\w+)\s*[({]""").findAll(code).map { target(file, it.groupValues[1]) }.toSet()
         assertTrue("the screens call functions that save: ${calls intersect saving}", (calls intersect saving).isEmpty())
-        // Both the sheet and the screen are secure windows.
-        assertEquals(2, Regex("""securePolicy = SecureFlagPolicy\.SecureOn""").findAll(code).count())
+        // The passphrase sheet, the save screen and the change's sheet are secure windows.
+        assertEquals(3, Regex("""securePolicy = SecureFlagPolicy\.SecureOn""").findAll(code).count())
         // One clipboard write, behind the model's copyText (the person's tap), with the sensitive extras.
         assertEquals(1, Regex("""setClipEntry""").findAll(code).count())
         assertTrue(code.contains("val text = model.copyText() ?: return@OutlinedButton"))
