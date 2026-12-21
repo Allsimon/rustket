@@ -37,15 +37,15 @@ CI runs formatting, clippy and the tests on Linux, Windows x64, Windows ARM64
 and macOS for every push and pull request; the release workflow builds and publishes the packages
 of every tag (badges above).
 
-Results for 0.5.2 on Linux (x86_64), on the release commit:
+Results for 0.5.3 on Linux (x86_64), on the release commit:
 
 | Check | Result |
 |---|---|
 | `cargo fmt --all -- --check` | clean |
 | `cargo clippy --workspace --all-targets -- -D warnings` | no warnings |
-| `cargo test --workspace` (unit, fixture, mock-server and packaging tests) | 5106 passed, 0 failed, 26 ignored |
-| Live tests against Rocket.Chat 8.9.1 in Docker (`dev/`; `RUSTKET_TEST_SERVER=… cargo test -p rocketchat -- --test-threads=1`, then `-p rustket-core`) | 71 live tests passed, 0 failed (1944 tests of the two crates in that run) |
-| `cargo build --release -p rustket` | builds, `rustket --version` prints `rustket 0.5.2` |
+| `cargo test --workspace` (unit, fixture, mock-server and packaging tests) | 5330 passed, 0 failed, 26 ignored |
+| Live tests against Rocket.Chat 8.9.1 in Docker (`dev/`; `RUSTKET_TEST_SERVER=… cargo test -p rocketchat -- --test-threads=1`, then `-p rustket-core`) | 71 live tests passed, 0 failed (1960 tests of the two crates in that run) |
+| `cargo build --release -p rustket` | builds, `rustket --version` prints `rustket 0.5.3` |
 | Release packages (deb, rpm, AppImage, Windows x64/ARM64 installer and zip, macOS universal dmg) | built by the release workflow, see the [release page](https://github.com/sokolcloud/rustket/releases/latest) |
 
 ## Install

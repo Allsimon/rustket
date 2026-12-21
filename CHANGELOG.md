@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-21
+
+### Added
+
+- Android app (released separately, tags `android-v<version>-<build>`): push
+  notifications (in the Android builds since 0.5.2+2; the server's
+  administrator points its push gateway at `rustket-push-gateway`,
+  `docs/push-setup.md`); files in end-to-end encrypted rooms: received files
+  and pictures are decrypted on the device, files sent from it are encrypted
+  before they leave it; and the app tells the server that the user is away
+  when it goes to the background, so the server does not hold back the
+  notifications of the next minutes. On a server whose administrator
+  switched file encryption off, files of an encrypted room go out
+  unencrypted, as in the other clients; the app does not warn about it yet.
+  The screens for changing the passphrase, resetting keys and a room's
+  encryption switch are not built there yet.
+
+### Changed
+
+- The rules of files in end-to-end encrypted rooms, of a new encryption
+  passphrase and of a room's encryption menu moved into the shared core that
+  the mobile apps use. The desktop app is meant to behave as before.
+
+### Fixed
+
+- End-to-end encryption: after a passphrase change that the server took but
+  whose answer was lost, a generated passphrase that had not been confirmed
+  as saved was still offered "to save", although it no longer opened the key
+  backup on the server. The app now checks it against the backup when it
+  starts and stops offering it.
+
 ## [0.5.2] - 2026-12-18
 
 ### Added
@@ -1077,7 +1108,8 @@ First public release.
 - Auth tokens and end-to-end encryption keys are kept in the desktop keyring,
   with a warned-about private file fallback when no keyring is available.
 
-[Unreleased]: https://github.com/sokolcloud/rustket/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/sokolcloud/rustket/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/sokolcloud/rustket/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/sokolcloud/rustket/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/sokolcloud/rustket/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/sokolcloud/rustket/compare/v0.4.1...v0.5.0
