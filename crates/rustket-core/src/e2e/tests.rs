@@ -82,6 +82,8 @@ struct MockState {
     waiting_calls: usize,
     /// `fetch_my_keys` waits for this before answering.
     fetch_gate: Option<Arc<tokio::sync::Notify>>,
+    /// `set_user_keys` waits for this before answering.
+    upload_gate: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[derive(Clone, Default)]
@@ -118,6 +120,11 @@ impl E2eApi for MockApi {
         private_key: &str,
         force: bool,
     ) -> rocketchat::Result<()> {
+        let gate = self.st().upload_gate.clone();
+        if let Some(g) = gate {
+            self.st().calls.push("set_user_keys:held".into());
+            g.notified().await;
+        }
         let mut s = self.st();
         s.calls.push("set_user_keys".into());
         if s.keys_already_set && !force {
@@ -1270,6 +1277,58 @@ async fn room_encryption_turned_off_stops_encrypting() {
     );
     m.update_room(&room(Some(&key.kid))).await;
     assert!(m.can_encrypt(RID));
+}
+
+/// A change whose upload the server took while the manager stopped still
+/// forgets the generated passphrase waiting to be saved: it no longer opens
+/// the server's backup, and the next start would offer it again.
+#[tokio::test]
+async fn a_change_that_outlives_a_stop_forgets_the_pending_passphrase() {
+    let k = keys();
+    let api = MockApi::default();
+    api.st().my_keys = MyKeys {
+        public_key: Some(k.my_public.clone()),
+        private_key: Some(k.my_envelope.clone()),
+    };
+    let store = Arc::new(MemoryStore::new());
+    let server = ServerId("srv".into());
+    store
+        .set(&private_key_secret(&server, ME), &k.my_private)
+        .unwrap();
+    store
+        .set(
+            &pending_passphrase_secret(&server, ME),
+            "old generated words",
+        )
+        .unwrap();
+    let m = manager(&api, &store);
+    m.start().await.unwrap();
+    assert_eq!(m.account_state(), AccountE2eState::SavePassword);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    api.st().upload_gate = Some(gate.clone());
+    let task = tokio::spawn({
+        let m = m.clone();
+        async move {
+            m.change_passphrase("Correct-Horse-Battery-Staple-2026!")
+                .await
+        }
+    });
+    while !api.called("set_user_keys:held") {
+        tokio::task::yield_now().await;
+    }
+    m.stop();
+    gate.notify_one();
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(E2eManagerError::Cancelled)
+    ));
+    assert!(api.called("set_user_keys"));
+    assert!(
+        store
+            .get(&pending_passphrase_secret(&server, ME))
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

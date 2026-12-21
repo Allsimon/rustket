@@ -49,6 +49,35 @@ pub fn extra_data(topic: Option<String>, broadcast: bool) -> Value {
     Value::Object(m)
 }
 
+/// The "encrypted" switch of a new private group (the web's
+/// `CreateChannelModal`, `docs/e2e.md` §7.5; the server's
+/// `beforeCreateRoom`). Public channels are never encrypted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PrivateEncryption {
+    /// `E2E_Enable` is on (known): the switch applies. Off or not known, a
+    /// new group is not encrypted.
+    pub available: bool,
+    /// The switch's initial value: `E2E_Enabled_Default_PrivateRooms`, or
+    /// forced.
+    pub default_on: bool,
+    /// `E2E_Force_Encryption_For_Private_Rooms`: every new group is
+    /// encrypted; the server refuses `encrypted: false`. The switch is shown
+    /// on and cannot be turned off.
+    pub forced: bool,
+}
+
+/// The switch of a new private group by the server's settings.
+pub fn private_encryption(ws: &Workspace) -> PrivateEncryption {
+    let s = ws.settings();
+    let available = crate::e2e::outgoing::settings_loaded(ws) && s.bool_or("E2E_Enable", false);
+    let forced = available && s.bool_or("E2E_Force_Encryption_For_Private_Rooms", false);
+    PrivateEncryption {
+        available,
+        default_on: forced || (available && s.bool_or("E2E_Enabled_Default_PrivateRooms", false)),
+        forced,
+    }
+}
+
 /// A creation request (pure data; see [`create`]).
 #[derive(Debug, Clone)]
 pub enum Request {
@@ -113,6 +142,59 @@ pub async fn create(rest: RestClient, req: Request) -> rocketchat::Result<Opened
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn private_encryption_follows_the_settings() {
+        use crate::workspace::Change;
+        let ws = |pairs: &[(&str, bool)]| {
+            let mut w = Workspace::new();
+            for (id, v) in pairs {
+                w.apply_setting(
+                    Change::Updated,
+                    rocketchat::models::Setting {
+                        id: (*id).into(),
+                        value: json!(v),
+                        ..Default::default()
+                    },
+                );
+            }
+            w
+        };
+        let off = PrivateEncryption::default();
+        // Not known, off, or the other settings without E2E: nothing.
+        assert_eq!(private_encryption(&ws(&[])), off);
+        assert_eq!(
+            private_encryption(&ws(&[
+                ("E2E_Enable", false),
+                ("E2E_Enabled_Default_PrivateRooms", true),
+                ("E2E_Force_Encryption_For_Private_Rooms", true),
+            ])),
+            off
+        );
+        let on = |default_on, forced| PrivateEncryption {
+            available: true,
+            default_on,
+            forced,
+        };
+        assert_eq!(
+            private_encryption(&ws(&[("E2E_Enable", true)])),
+            on(false, false)
+        );
+        assert_eq!(
+            private_encryption(&ws(&[
+                ("E2E_Enable", true),
+                ("E2E_Enabled_Default_PrivateRooms", true)
+            ])),
+            on(true, false)
+        );
+        assert_eq!(
+            private_encryption(&ws(&[
+                ("E2E_Enable", true),
+                ("E2E_Force_Encryption_For_Private_Rooms", true)
+            ])),
+            on(true, true)
+        );
+    }
 
     #[test]
     fn extra_data_carries_topic_and_broadcast() {

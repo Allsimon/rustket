@@ -9,6 +9,7 @@ use iced::{Alignment, Element, Length};
 use rocketchat::e2e::Zeroizing;
 use rust_i18n::t;
 use rustket_core::e2e::AccountE2eState;
+use rustket_core::e2e::passphrase::{PassphraseRule, passphrase_rules};
 use rustket_ui::icon::{self, Icon};
 use rustket_ui::style;
 use rustket_ui::theme::{
@@ -54,34 +55,20 @@ impl std::fmt::Debug for E2eSection {
     }
 }
 
-/// The web passphrase policy, item by item (§3.3.4).
+/// The web passphrase policy, item by item (§3.3.4): the core's rules
+/// with their texts.
 pub fn policy(p: &str) -> [(&'static str, bool); 6] {
-    [
-        (
-            "e2e.account_rule_length",
-            p.encode_utf16().count() >= rocketchat::e2e::PASSPHRASE_MIN_LENGTH,
-        ),
-        (
-            "e2e.account_rule_lower",
-            p.chars().any(|c| c.is_ascii_lowercase()),
-        ),
-        (
-            "e2e.account_rule_upper",
-            p.chars().any(|c| c.is_ascii_uppercase()),
-        ),
-        (
-            "e2e.account_rule_digit",
-            p.chars().any(|c| c.is_ascii_digit()),
-        ),
-        (
-            "e2e.account_rule_special",
-            p.chars().any(|c| !c.is_ascii_alphanumeric() && c != ' '),
-        ),
-        (
-            "e2e.account_rule_ascii",
-            !p.is_empty() && p.chars().all(|c| (' '..='~').contains(&c)),
-        ),
-    ]
+    passphrase_rules(p).map(|(rule, met)| {
+        let key = match rule {
+            PassphraseRule::Length => "e2e.account_rule_length",
+            PassphraseRule::Lowercase => "e2e.account_rule_lower",
+            PassphraseRule::Uppercase => "e2e.account_rule_upper",
+            PassphraseRule::Digit => "e2e.account_rule_digit",
+            PassphraseRule::Special => "e2e.account_rule_special",
+            PassphraseRule::Ascii => "e2e.account_rule_ascii",
+        };
+        (key, met)
+    })
 }
 
 fn wrap(m: Msg) -> Message {

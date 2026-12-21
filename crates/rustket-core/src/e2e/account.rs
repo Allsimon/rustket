@@ -362,8 +362,11 @@ impl<A: E2eApi> E2eManager<A> {
             .api
             .set_user_keys(&public.to_jwk_string(), &envelope, true)
             .await?;
-        self.check(t)?;
+        // The server holds the new backup: a generated passphrase waiting to
+        // be saved no longer opens it, also when the manager stopped while
+        // the request ran (it would be offered again at the next start).
         let _ = self.inner.secrets.delete_pending_passphrase().await;
+        self.check(t)?;
         {
             let mut acc = lock(&self.inner.account);
             acc.server_envelope = Some(envelope);
