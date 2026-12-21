@@ -1396,3 +1396,129 @@ fn a_failed_delete_of_the_old_passphrase_is_retried() {
     assert!(store.entries().contains_key(&token_entry(&s.sid)));
     assert!(stored(&store, &private_entry(&s.sid)).is_some());
 }
+
+/// The server's key backup as the uploads leave it: `e2e.fetchMyKeys` serves
+/// the last upload it took. A forced upload (a change) is taken with its
+/// answer lost (the connection closes) when `taken`, refused with a 400
+/// otherwise.
+fn backup_kept_by_server(mock: &MockRc, taken: bool) {
+    let held: Arc<std::sync::Mutex<Option<Value>>> = Arc::default();
+    let h = held.clone();
+    mock.route_fn("GET", "/api/v1/e2e.fetchMyKeys", move |_| {
+        match &*h.lock().unwrap() {
+            Some(up) => Reply::json(
+                200,
+                json!({
+                    "public_key": up["public_key"],
+                    "private_key": up["private_key"],
+                    "success": true,
+                }),
+            ),
+            None => Reply::json(200, json!({"success": true})),
+        }
+    });
+    mock.route_fn(
+        "POST",
+        "/api/v1/e2e.setUserPublicAndPrivateKeys",
+        move |r| {
+            let up = r.json();
+            if up["force"] != json!(true) {
+                *held.lock().unwrap() = Some(up);
+                return ok();
+            }
+            if taken {
+                *held.lock().unwrap() = Some(up);
+                Reply::cut()
+            } else {
+                Reply::json(400, json!({"success": false, "error": "refused"}))
+            }
+        },
+    );
+}
+
+/// Waits until a state after the first `from` was `Loading` (the keys
+/// started again) and the latest is `e`.
+fn started_again(rec: &Recorder, from: usize, what: &str, e: Encryption) {
+    let deadline = std::time::Instant::now() + KEYS_WAIT;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let seen = rec.seen.lock().unwrap();
+        let after = seen.states.get(from..).unwrap_or_default();
+        if after.iter().any(|s| s.encryption == Encryption::Loading)
+            && after.last().is_some_and(|s| s.encryption == e)
+        {
+            return;
+        }
+        assert!(!left.is_zero(), "timed out waiting for {what}");
+        let _ = rec
+            .changed
+            .wait_timeout(seen, left.min(Duration::from_millis(200)))
+            .unwrap();
+    }
+}
+
+/// A change from `PassphraseToSave` whose upload the server takes but whose
+/// answer is lost: the caller gets `Network`, then the keys start again and
+/// no longer offer the generated passphrase (it does not open the backup
+/// the server holds now): `Ready`, nothing pending. Seen red: without the
+/// facade's start after the change, and without the core's check of the
+/// pending passphrase (each: timed out at `PassphraseToSave`).
+#[test]
+fn a_change_whose_answer_was_lost_offers_no_stale_passphrase() {
+    if proxied() {
+        return;
+    }
+    let (mock, _rooms) = mock(false);
+    backup_kept_by_server(&mock, true);
+    let store = Arc::new(HostStore::default());
+    let s = signed_in_with(&mock, "keys-change-lost", &store, |_| {});
+    wait_encryption(&s.rec, "the new keys", Encryption::PassphraseToSave);
+    let r = change(&s.account, NEW);
+    assert!(matches!(r, Err(FfiError::Network { .. })), "{r:?}");
+    wait_encryption(
+        &s.rec,
+        "the keys without a passphrase to save",
+        Encryption::Ready,
+    );
+    assert!(stored(&store, &pending_entry(&s.sid)).is_none());
+    let a = s.account.clone();
+    assert_eq!(
+        block_on_foreign(async move { a.encryption_pending_passphrase().await }),
+        Ok(false)
+    );
+}
+
+/// The same change with the upload refused: the caller gets `Server`, the
+/// keys start again and still offer the generated passphrase (it still
+/// opens the server's backup), the same one, kept in the store. Seen red
+/// with the core deleting every pending passphrase on a start with the
+/// cached key (`Ready`, nothing pending).
+#[test]
+fn a_refused_change_keeps_offering_the_generated_passphrase() {
+    if proxied() {
+        return;
+    }
+    let (mock, _rooms) = mock(false);
+    backup_kept_by_server(&mock, false);
+    let store = Arc::new(HostStore::default());
+    let s = signed_in_with(&mock, "keys-change-refused", &store, |_| {});
+    wait_encryption(&s.rec, "the new keys", Encryption::PassphraseToSave);
+    let a = s.account.clone();
+    let before = block_on_foreign(async move { a.encryption_passphrase().await }).unwrap();
+    let from = s.rec.seen.lock().unwrap().states.len();
+    let r = change(&s.account, NEW);
+    assert!(matches!(r, Err(FfiError::Server { .. })), "{r:?}");
+    started_again(
+        &s.rec,
+        from,
+        "the keys started again with the passphrase to save",
+        Encryption::PassphraseToSave,
+    );
+    assert_eq!(
+        stored(&store, &pending_entry(&s.sid)).as_ref(),
+        Some(&before)
+    );
+    let a = s.account.clone();
+    let after = block_on_foreign(async move { a.encryption_passphrase().await }).unwrap();
+    assert_eq!(after, before);
+}

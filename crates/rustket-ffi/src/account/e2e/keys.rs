@@ -226,7 +226,10 @@ fn change(actor: &mut Actor, passphrase: Zeroizing<String>, reply: Reply<()>) {
 /// manager stopped meanwhile answers as an unlock does (`NotConnected`, or
 /// `NotSignedIn`), and a manager that started since starts again: it may
 /// have read the pending passphrase before the change deleted it and would
-/// offer one that no longer opens the backup.
+/// offer one that no longer opens the backup. A change that failed with its
+/// outcome unknown (`Network`, `Server`) while a passphrase waits to be saved
+/// starts the manager again too: the upload may have reached the server, and
+/// the start offers the passphrase only while it opens the backup there.
 fn changed(actor: &mut Actor, generation: u64, result: Result<(), KeyError>, reply: Reply<()>) {
     actor.e2e.keys.changing = false;
     actor.e2e.rev += 1;
@@ -234,6 +237,15 @@ fn changed(actor: &mut Actor, generation: u64, result: Result<(), KeyError>, rep
         let _ = super::queue_start(actor);
         Err(super::gone(actor))
     } else {
+        if matches!(
+            result,
+            Err(KeyError::Failed(
+                E2eFailureKind::Network | E2eFailureKind::Server
+            ))
+        ) && super::encryption(actor) == Encryption::PassphraseToSave
+        {
+            let _ = super::queue_start(actor);
+        }
         super::key_result(result)
     };
     if r.is_ok()
@@ -553,9 +565,11 @@ impl Account {
     /// (suspension, sign-out) answers `NotConnected` (`NotSignedIn`);
     /// `Network`, `Server` or `Internal` (fixed texts) when it failed
     /// otherwise. After `NotConnected`, `Network` or `Server` the server may
-    /// hold the new backup all the same (its answer was lost): a generated
-    /// passphrase that was still pending is then offered again although it
-    /// no longer opens that backup, until a change succeeds. Runs to its end
+    /// hold the new backup all the same (its answer was lost): with a
+    /// generated passphrase pending the keys start again (`Loading`), and
+    /// it is offered afterwards only if it still opens the server's backup
+    /// (`PassphraseToSave`), otherwise deleted (`Ready`); until that start
+    /// ends (normally under a second) it is still offered. Runs to its end
     /// when the caller stops waiting. The passphrase is never stored, logged
     /// or shown.
     pub async fn encryption_change_passphrase(

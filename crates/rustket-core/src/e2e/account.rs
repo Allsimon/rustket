@@ -107,6 +107,20 @@ impl<A: E2eApi> E2eManager<A> {
             let usable = cached_key.filter(|k| server_public.as_ref() == Some(&k.public_key()));
             self.check(t)?;
             if let Some(key) = usable {
+                // A generated passphrase is offered only while it opens the
+                // server's backup (a change whose answer was lost replaced
+                // it); kept whenever that cannot be told.
+                let mut pending = pending;
+                if let Some(pw) = &pending
+                    && self.opens_envelope(&envelope, pw).await == Some(false)
+                {
+                    self.check(t)?;
+                    if let Err(e) = self.inner.secrets.delete_pending_passphrase().await {
+                        tracing::warn!(error = %e, "cannot delete the stale E2E passphrase");
+                    }
+                    self.check(t)?;
+                    pending = None;
+                }
                 {
                     let mut acc = lock(&self.inner.account);
                     acc.public_key = Some(key.public_key());
@@ -271,6 +285,25 @@ impl<A: E2eApi> E2eManager<A> {
             Ok(_) | Err(E2eManagerError::Crypto(_)) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// Whether `password` opens the key backup `envelope`: `Some(false)` only
+    /// for a wrong passphrase, `None` when it cannot be told (a backup that
+    /// does not parse or has an unusable format, a failed task).
+    async fn opens_envelope(&self, envelope: &str, password: &str) -> Option<bool> {
+        let (envelope, uid) = (envelope.to_owned(), self.inner.user_id.clone());
+        let pw = Zeroizing::new(password.to_owned());
+        blocking(move || {
+            let env = PrivateKeyEnvelope::parse(&envelope, &uid).ok()?;
+            match env.decrypt(&pw) {
+                Ok(_) => Some(true),
+                Err(E2eError::WrongPassword) => Some(false),
+                Err(_) => None,
+            }
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Unlocks the key backup with the E2E passphrase (state `EnterPassword`).

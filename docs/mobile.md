@@ -3666,13 +3666,18 @@ to its end when the caller stops waiting.
   answers `NotConnected`; a manager that started meanwhile starts again when
   the change ends and reads the store again. After a change that ended well
   the pending passphrase's entry is also marked for deletion (a failed
-  delete is retried by the purge). Not closed: when the server took the new
-  backup and its answer was lost (`NotConnected`, `Network`, `Server`), a
-  generated passphrase that was still pending stays pending and is offered
-  "to save" although it no longer opens the server's backup, until a change
-  succeeds; the person still knows the passphrase they typed. The core's
-  start does not check a pending passphrase against the server's backup
-  when the private key is cached.
+  delete is retried by the purge). A change that ends `Network` or `Server`
+  while a generated passphrase waits to be saved starts the keys again too
+  (`Loading`, then the state the start finds): the server may have taken
+  the new backup although its answer was lost. A start with the cached key
+  offers a pending passphrase only while it opens the server's backup and
+  deletes it when it definitely does not (a wrong passphrase); a backup that
+  cannot be fetched or read keeps it. So after a lost answer the host sees
+  `Ready` with nothing pending when the change reached the server, and
+  `PassphraseToSave` with the same passphrase when it did not. Open: until
+  that start has ended (one request and one key derivation, normally under
+  a second) the old passphrase is still offered; if the start fails
+  (`Failed`), the retry's start decides.
 - `Account.encryption_reset_keys(factor, proof)`: for a forgotten
   passphrase (`users.resetE2EKey`); offered in any encryption state but
   `Off` and `ReadOnly`, `PassphraseNeeded` included. Warn first: every

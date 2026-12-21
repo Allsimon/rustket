@@ -1296,10 +1296,7 @@ async fn a_change_that_outlives_a_stop_forgets_the_pending_passphrase() {
         .set(&private_key_secret(&server, ME), &k.my_private)
         .unwrap();
     store
-        .set(
-            &pending_passphrase_secret(&server, ME),
-            "old generated words",
-        )
+        .set(&pending_passphrase_secret(&server, ME), &k.my_passphrase)
         .unwrap();
     let m = manager(&api, &store);
     m.start().await.unwrap();
@@ -1329,6 +1326,65 @@ async fn a_change_that_outlives_a_stop_forgets_the_pending_passphrase() {
             .unwrap()
             .is_none()
     );
+}
+
+/// A start with the cached key and a generated passphrase pending keeps and
+/// offers it while it opens the server's backup, deletes it when it
+/// definitely does not (a change whose answer was lost replaced the backup),
+/// and keeps it when that cannot be told: a backup that does not parse, one
+/// whose format the decryption refuses, one that cannot be fetched.
+#[tokio::test]
+async fn a_cached_key_start_offers_a_pending_passphrase_only_while_it_opens_the_backup() {
+    let k = keys();
+    let server = ServerId("srv".into());
+    let old = "old generated words";
+    let bad_iv = r#"{"iv":"AAAA","ciphertext":"AAAA","iterations":1000}"#;
+    // (case, pending, served backup, fetch fails, kept)
+    let (mine, backup) = (k.my_passphrase.as_str(), k.my_envelope.as_str());
+    let cases = [
+        ("opens", mine, backup, false, true),
+        ("wrong", old, backup, false, false),
+        ("unparsable", old, "not a backup", false, true),
+        ("unusable format", old, bad_iv, false, true),
+        ("not fetched", old, backup, true, true),
+    ];
+    for (case, pending, envelope, fail_fetch, kept) in cases {
+        let api = MockApi::default();
+        api.st().my_keys = MyKeys {
+            public_key: Some(k.my_public.clone()),
+            private_key: Some(envelope.to_owned()),
+        };
+        api.st().fail_fetch = fail_fetch;
+        let store = Arc::new(MemoryStore::new());
+        store
+            .set(&private_key_secret(&server, ME), &k.my_private)
+            .unwrap();
+        store
+            .set(&pending_passphrase_secret(&server, ME), pending)
+            .unwrap();
+        let m = manager(&api, &store);
+        let started = m.start().await;
+        let stored = store.get(&pending_passphrase_secret(&server, ME)).unwrap();
+        assert_eq!(stored.is_some(), kept, "{case}");
+        if fail_fetch {
+            assert!(started.is_err(), "{case}");
+            assert!(matches!(m.account_state(), AccountE2eState::Error(_)));
+            continue;
+        }
+        started.unwrap();
+        let (state, offered) = if kept {
+            (AccountE2eState::SavePassword, Some(pending))
+        } else {
+            (AccountE2eState::Ready, None)
+        };
+        assert_eq!(m.account_state(), state, "{case}");
+        assert_eq!(
+            m.pending_passphrase().as_deref().map(String::as_str),
+            offered,
+            "{case}"
+        );
+        assert!(!api.called("set_user_keys"), "{case}");
+    }
 }
 
 #[tokio::test]
@@ -1638,7 +1694,7 @@ async fn secret_store_read_errors_delete_nothing() {
             .unwrap();
         store
             .inner
-            .set(&pending_passphrase_secret(&server, ME), "unsaved words")
+            .set(&pending_passphrase_secret(&server, ME), &k.my_passphrase)
             .unwrap();
         let m = E2eManager::new(api.clone(), store.clone(), &server, ME, enabled(), config());
         assert!(m.start().await.is_err(), "{failing}");
@@ -1661,10 +1717,7 @@ async fn secret_store_read_errors_delete_nothing() {
         store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
         m.start().await.unwrap();
         assert_eq!(m.account_state(), AccountE2eState::SavePassword);
-        assert_eq!(
-            m.pending_passphrase().as_deref().map(String::as_str),
-            Some("unsaved words")
-        );
+        assert_eq!(m.pending_passphrase().as_deref(), Some(&k.my_passphrase));
     }
 }
 
