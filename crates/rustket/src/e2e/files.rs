@@ -2,7 +2,8 @@
 //!
 //! When a message is decrypted, the URLs of its encrypted attachments are
 //! rewritten to `<absolute url>#rustket-e2e-<token>` and the file key is
-//! recorded here under the token. The token is derived from the server, the
+//! recorded in the desktop's one `FileRegistry` (the core's) under the
+//! token. The token is derived from the server, the
 //! room, the message and the attachment slot, so one message can never
 //! replace the key another message registered for the same upload. The image
 //! loader and the download path recognise the marker, fetch the ciphertext,
@@ -12,117 +13,28 @@
 //! (the latter in a private directory that is purged, see
 //! `room::timeline::viewer`).
 
-use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use rocketchat::ServerUrl;
-use rocketchat::bound::text;
-use rocketchat::e2e::{FileCipher, FileKey, Sha256Hasher};
 use rocketchat::models::MessageAttachment;
 use rust_i18n::t;
 use rustket_core::Workspace;
+use rustket_core::e2e::files::{FileItemState, FileRegistry};
 
-/// Starts the marker appended to the URLs of encrypted files.
-pub const FRAGMENT: &str = "#rustket-e2e-";
+pub use rustket_core::e2e::files::{FRAGMENT, is_marked, strip};
 
-/// Most files remembered (oldest dropped first).
-const MAX_FILES: usize = 4096;
+#[cfg(test)]
+use rocketchat::bound::text;
+#[cfg(test)]
+use rocketchat::e2e::Sha256Hasher;
+#[cfg(test)]
+use rustket_core::e2e::files::FILE_NAME_BYTES;
 
-/// A decrypted file name is cut to this many bytes, as the gate cuts a
-/// file name the server sends (`FILE_INFO`, `FILE_ITEM`).
-const FILE_NAME_BYTES: usize = 1024;
-
-#[derive(Clone)]
-struct Entry {
-    /// The file URL without the marker.
-    url: String,
-    attachment: MessageAttachment,
-    seq: u64,
-}
-
-#[derive(Default)]
-struct Registry {
-    files: HashMap<String, Entry>,
-    seq: u64,
-    /// Entries were dropped since the shown messages were last re-marked.
-    evicted: bool,
-}
-
-fn registry() -> &'static Mutex<Registry> {
-    static R: OnceLock<Mutex<Registry>> = OnceLock::new();
-    R.get_or_init(Default::default)
-}
-
-fn lock() -> std::sync::MutexGuard<'static, Registry> {
-    registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// The URL without the marker, if `url` is an encrypted file URL.
-pub fn strip(url: &str) -> Option<&str> {
-    url.rsplit_once(FRAGMENT).map(|(base, _)| base)
-}
-
-/// Whether `url` carries the encrypted-file marker.
-pub fn is_marked(url: &str) -> bool {
-    strip(url).is_some()
-}
-
-/// The key material of an encrypted file URL (with the marker).
-fn lookup(url: &str) -> Option<MessageAttachment> {
-    let (base, token) = url.rsplit_once(FRAGMENT)?;
-    let reg = lock();
-    let e = reg.files.get(token)?;
-    (e.url == base).then(|| e.attachment.clone())
-}
-
-fn token(server: &ServerUrl, rid: &str, owner: &str, slot: usize) -> String {
-    let mut h = Sha256Hasher::new();
-    for part in [server.as_str(), rid, owner, &slot.to_string()] {
-        h.update(part.as_bytes());
-        h.update(&[0]);
-    }
-    let mut hex = h.finish_hex();
-    hex.truncate(32);
-    hex
-}
-
-/// Records `keys` for `url` (any fragment dropped) in the slot `slot` of
-/// `owner` (a message or upload id) and returns the marked absolute URL.
-fn register(
-    server: &ServerUrl,
-    rid: &str,
-    owner: &str,
-    slot: usize,
-    url: &str,
-    keys: &MessageAttachment,
-) -> String {
-    let abs = server.absolute(url);
-    let abs = abs.split('#').next().unwrap_or_default().to_owned();
-    let token = token(server, rid, owner, slot);
-    let mut reg = lock();
-    reg.seq += 1;
-    let seq = reg.seq;
-    reg.files.insert(
-        token.clone(),
-        Entry {
-            url: abs.clone(),
-            attachment: keys.clone(),
-            seq,
-        },
-    );
-    if reg.files.len() > MAX_FILES {
-        let mut by_age: Vec<(u64, String)> =
-            reg.files.iter().map(|(k, e)| (e.seq, k.clone())).collect();
-        by_age.sort();
-        let excess = reg.files.len() - MAX_FILES;
-        for (_, k) in by_age.into_iter().take(excess) {
-            reg.files.remove(&k);
-        }
-        reg.evicted = true;
-    }
-    format!("{abs}{FRAGMENT}{token}")
+/// The desktop's one registry (all its accounts, as before the move into
+/// the core).
+fn registry() -> &'static FileRegistry {
+    static R: OnceLock<FileRegistry> = OnceLock::new();
+    R.get_or_init(FileRegistry::new)
 }
 
 /// Records the key of `a` (attachment `index` of the decrypted message `mid`
@@ -136,39 +48,13 @@ pub fn mark_attachment(
     mid: &str,
     index: usize,
 ) {
-    if a.e2e_encryption().is_none() {
-        return;
-    }
-    if a.e2e_sha256().is_none() {
-        tracing::warn!("encrypted attachment without hashes.sha256: not verified");
-    }
-    let keys = MessageAttachment {
-        encryption: a.encryption.clone(),
-        hashes: a.hashes.clone(),
-        ..Default::default()
-    };
-    for (n, field) in [
-        &mut a.title_link,
-        &mut a.image_url,
-        &mut a.audio_url,
-        &mut a.video_url,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let Some(u) = field.as_deref() else {
-            continue;
-        };
-        let base = strip(u).unwrap_or(u);
-        *field = Some(register(server, rid, mid, index * 4 + n, base, &keys));
-    }
+    registry().mark_attachment(a, server, rid, mid, index);
 }
 
 /// An encrypted URL could not be resolved: when entries were evicted, the
 /// shown messages are marked again (their keys come back).
 fn missing_key() {
-    let evicted = std::mem::take(&mut lock().evicted);
-    if evicted {
+    if registry().missing_key() {
         super::shown::forget_files();
     }
 }
@@ -185,50 +71,10 @@ pub fn process_file_items(
     rid: &str,
     items: &mut [rocketchat::models::FileItem],
 ) {
-    let mgr = ws.e2e();
-    for f in items.iter_mut() {
-        let content = f.content.take();
-        if content.is_none() && !f.content_dropped {
-            continue;
-        }
-        let meta = content.and_then(|c| mgr.and_then(|m| m.decrypt_file_metadata(rid, &c).ok()));
-        let url = f.download_path().map(str::to_owned);
-        match (meta, url) {
-            (Some(meta), Some(url)) if meta.encryption.is_some() => {
-                let keys = MessageAttachment {
-                    encryption: meta
-                        .encryption
-                        .as_ref()
-                        .and_then(|e| serde_json::to_value(e).ok()),
-                    hashes: meta
-                        .hashes
-                        .as_ref()
-                        .and_then(|h| serde_json::to_value(h).ok()),
-                    ..Default::default()
-                };
-                f.path = Some(register(
-                    server,
-                    rid,
-                    &format!("upload:{}", f.id),
-                    0,
-                    &url,
-                    &keys,
-                ));
-                f.url = None;
-                f.name = meta.name;
-                if let Some(at) = text::label_cut_bytes(&f.name, FILE_NAME_BYTES) {
-                    text::cut_owned(&mut f.name, at, Some(text::ELLIPSIS));
-                }
-                f.mime = Some(meta.type_).filter(|t| !t.is_empty());
-                f.type_group = Some(meta.type_group).filter(|t| !t.is_empty());
-            }
-            _ => {
-                f.name = t!("e2e.encrypted_file").into_owned();
-                f.mime = None;
-                f.type_group = None;
-                f.path = None;
-                f.url = None;
-            }
+    let states = registry().process_file_items(ws, server, rid, items);
+    for (f, state) in items.iter_mut().zip(states) {
+        if state == FileItemState::Undecryptable {
+            f.name = t!("e2e.encrypted_file").into_owned();
         }
     }
 }
@@ -298,44 +144,28 @@ pub fn delete_later(path: std::path::PathBuf) {
 
 /// Streaming decryption of a download (§3.8): feed the chunks in order, then
 /// [`Decryptor::finish`] checks the plaintext hash.
-pub struct Decryptor {
-    cipher: FileCipher,
-    hasher: Sha256Hasher,
-    expected: Option<String>,
-}
+pub struct Decryptor(rustket_core::e2e::files::Decryptor);
 
 impl Decryptor {
     /// A decryptor for `url` if it is a known encrypted file URL.
     pub fn for_url(url: &str) -> Option<Self> {
-        let Some(a) = lookup(url) else {
+        let Some(d) = registry().decryptor(url) else {
             if is_marked(url) {
                 missing_key();
             }
             return None;
         };
-        let enc = a.e2e_encryption()?;
-        let key = FileKey::from_attachment(&enc).ok()?;
-        Some(Self {
-            cipher: key.cipher(),
-            hasher: Sha256Hasher::new(),
-            expected: a.e2e_sha256().map(str::to_owned),
-        })
+        Some(Self(d))
     }
 
     pub fn apply(&mut self, chunk: &[u8]) -> Vec<u8> {
-        let mut out = chunk.to_vec();
-        self.cipher.apply(&mut out);
-        self.hasher.update(&out);
-        out
+        self.0.apply(chunk)
     }
 
     /// Whether the decrypted bytes match `hashes.sha256` (true when the
     /// sender gave no hash).
     pub fn finish(self) -> bool {
-        match self.expected {
-            Some(e) => self.hasher.finish_hex().eq_ignore_ascii_case(&e),
-            None => true,
-        }
+        self.0.finish()
     }
 }
 

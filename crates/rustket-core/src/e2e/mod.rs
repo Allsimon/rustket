@@ -19,7 +19,7 @@ mod api;
 mod cache;
 mod crypt;
 mod distribution;
-mod files;
+pub mod files;
 pub mod outgoing;
 mod room;
 mod room_keys;

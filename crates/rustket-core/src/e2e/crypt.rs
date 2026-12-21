@@ -34,7 +34,7 @@ fn kept_by_the_gate(content: Value) -> Result<Value> {
 impl<A: E2eApi> E2eManager<A> {
     // ----- encryption -----------------------------------------------------------
 
-    fn current_key(&self, rid: &str) -> Result<RoomKey> {
+    pub(super) fn current_key(&self, rid: &str) -> Result<RoomKey> {
         if !self.settings().enabled {
             return Err(E2eManagerError::Disabled);
         }
