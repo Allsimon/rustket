@@ -1055,8 +1055,7 @@ fn an_encrypted_upload_sends_only_ciphertext() {
     let path = host_file("upload.txt", &plain);
     let id = send_file(&r.room, &path, "secret-name.txt", "hedgewick").unwrap();
     let confirm = mock.wait_request(|q| q.is("POST", &confirm_path()));
-    r.obs
-        .wait_uploads("the row gone", |u| u.iter().all(|u| u.id != id));
+    wait_gone(&r, &id);
     let media = mock.wait_request(|q| q.is("POST", &media_path()));
 
     let p = parts(&media);
@@ -1225,8 +1224,7 @@ fn the_start_sweeps_a_left_temporary_file() {
         .wait_timeline("files encrypted", |t| t.header.encryption.files_encrypted);
     let path = host_file("s.bin", b"hedgewick-sweep");
     let id = send_file(&r.room, &path, "s.bin", "hedgewick").unwrap();
-    r.obs
-        .wait_uploads("posted", |u| u.iter().all(|u| u.id != id));
+    wait_gone(&r, &id);
     let root = r.downloads();
     let account_dir = std::fs::read_dir(&root)
         .unwrap()
@@ -1737,6 +1735,16 @@ fn files_go(h: &RoomHeader) -> FilesGo {
     }
 }
 
+/// Waits until upload `id`, just accepted, is no longer among the room's
+/// uploads (posted and confirmed), by the published state: the observer's
+/// last list may still be the one from before the file was accepted, and
+/// that list does not hold the id either.
+fn wait_gone(r: &Reader, id: &str) {
+    wait_until("the upload posted", || {
+        r.room.uploads().iter().all(|u| u.id != id)
+    });
+}
+
 /// What `send_file` did with a file of `word`: refused with nothing sent,
 /// sent encrypted, or sent as it is.
 fn sent_how(mock: &MockRc, r: &Reader, word: &str) -> FilesGo {
@@ -1750,8 +1758,7 @@ fn sent_how(mock: &MockRc, r: &Reader, word: &str) -> FilesGo {
             FilesGo::Refused
         }
         Ok(id) => {
-            r.obs
-                .wait_uploads("posted", |u| u.iter().all(|u| u.id != id));
+            wait_gone(r, &id);
             let media = mock.requests_to("POST", &media_path());
             assert_eq!(media.len(), before + 1);
             if traffic(mock).contains(word) {
