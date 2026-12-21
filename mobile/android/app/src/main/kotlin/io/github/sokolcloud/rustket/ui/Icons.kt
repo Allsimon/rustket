@@ -231,6 +231,7 @@ object AppIcons {
         "delete",
         "M6,19c0,1.1 0.9,2 2,2h8c1.1,0 2,-0.9 2,-2V7H6v12zM19,4h-3.5l-1,-1h-5l-1,1H5v2h14V4z",
     )
+    val Flag = filled("flag", "M14.4,6L14,4H5v17h2v-7h5.6l0.4,2h7V6z")
     val Play = filled("play", "M8,5v14l11,-7z")
     val Pause = filled("pause", "M6,19h4V5H6v14zM14,5v14h4V5h-4z")
     val More = filled(

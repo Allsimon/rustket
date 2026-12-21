@@ -393,6 +393,21 @@ class FakeRoom : RoomHandle {
         calls += "member answered:$action"
     }
 
+    /** What a report answers (each call; may throw or wait); recorded as "report:<message id>" or "report author:<message id>", never the description. */
+    var reportAnswer: suspend (String) -> Unit = {}
+
+    override suspend fun reportMessage(id: String, description: String) {
+        calls += "report:$id"
+        check()
+        reportAnswer(id)
+    }
+
+    override suspend fun reportAuthor(id: String, description: String) {
+        calls += "report author:$id"
+        check()
+        reportAnswer(id)
+    }
+
     /** What `invite` answers (each call; may throw or wait); recorded as "invite:<names>". */
     var inviteAnswer: suspend (List<String>) -> InviteOutcome = { InviteOutcome(it, emptyList(), null) }
 

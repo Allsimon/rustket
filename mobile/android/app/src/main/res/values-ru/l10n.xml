@@ -563,6 +563,14 @@
     <string name="mobile_refusal_unknown_emoji">Этот эмодзи недоступен на этом сервере.</string>
     <string name="mobile_refusal_unknown_user">Пользователь не найден.</string>
     <string name="mobile_refusal_wrong_join_code">Неверный код для входа</string>
+    <string name="mobile_report_failed_why">%1$s: %2$s</string>
+    <string name="mobile_report_in_flight">Жалоба ещё отправляется. Дождитесь ответа.</string>
+    <string name="mobile_report_left">Осталось символов: %1$s</string>
+    <string name="mobile_report_maybe_sent">Ответ не пришёл: возможно, жалоба отправлена. Если отправить ещё раз, жалоба может уйти дважды.</string>
+    <string name="mobile_report_not_connected">Нет соединения с сервером: жалоба не отправлена. Ваш текст сохранён.</string>
+    <string name="mobile_report_not_sent_offline">Нет соединения с сервером: жалоба не отправлена.</string>
+    <string name="mobile_report_sending">Отправка жалобы…</string>
+    <string name="mobile_report_write_first">Сначала опишите, что произошло.</string>
     <string name="mobile_room_add_this_reaction">Поставить эту реакцию</string>
     <string name="mobile_room_closed_gone">Комната недоступна: её удалили или вас в ней больше нет.</string>
     <string name="mobile_room_closed_signed_out">Комната закрыта: выполнен выход из аккаунта.</string>
@@ -577,6 +585,7 @@
     <string name="mobile_room_reaction_mine">%2$s: %1$s, в том числе вы</string>
     <string name="mobile_room_remove_reaction">Убрать реакцию</string>
     <string name="mobile_room_sending">Отправляется…</string>
+    <string name="mobile_room_show_message">Показать сообщение</string>
     <string name="mobile_room_spoiler">Спойлер — нажмите, чтобы показать</string>
     <string name="mobile_room_kind_group_direct">Групповая переписка</string>
     <string name="mobile_room_kind_private_team">Приватная команда</string>
@@ -691,6 +700,17 @@
     <string name="mobile_viewer_not_a_picture">Этот файл нельзя показать здесь.</string>
     <string name="mobile_viewer_toggle_bar">Показать или скрыть панель</string>
     <string name="mobile_viewer_zoom">Увеличить или уменьшить</string>
+    <string name="moderation_act_report_user">Пожаловаться на пользователя</string>
+    <string name="moderation_block">Заблокировать</string>
+    <string name="moderation_confirm_block">Заблокировать %1$s? Никто из вас не сможет писать в этих личных сообщениях, а сообщения пользователя будут скрыты.</string>
+    <string name="moderation_done_blocked">%1$s заблокирован</string>
+    <string name="moderation_done_unblocked">%1$s разблокирован</string>
+    <string name="moderation_message_blocked">Сообщение заблокированного пользователя</string>
+    <string name="moderation_report_user_body">Расскажите модераторам рабочего пространства, что сделал этот пользователь. Дальнейшее решают они.</string>
+    <string name="moderation_report_user_failed">Не удалось пожаловаться на пользователя</string>
+    <string name="moderation_report_user_title">Пожаловаться на %1$s</string>
+    <string name="moderation_unblock">Разблокировать</string>
+    <string name="moderation_user_reported">Жалоба отправлена модераторам</string>
     <string name="preview_attachment">Вложение</string>
     <string name="preview_audio">Аудио</string>
     <string name="preview_author">%1$s: %2$s</string>
@@ -1036,6 +1056,7 @@
     <string name="room_timeline_act_react">Добавить реакцию</string>
     <string name="room_timeline_act_reactions">Кто отреагировал</string>
     <string name="room_timeline_act_reply_thread">Ответить в треде</string>
+    <string name="room_timeline_act_report">Пожаловаться</string>
     <string name="room_timeline_act_unfollow">Не следить за тредом</string>
     <string name="room_timeline_cancel">Отмена</string>
     <string name="room_timeline_close">Закрыть</string>
@@ -1062,6 +1083,7 @@
     <string name="room_timeline_loading">Загрузка сообщений…</string>
     <string name="room_timeline_loading_older">Загрузка более ранних сообщений…</string>
     <string name="room_timeline_mark_read">Отметить прочитанным</string>
+    <string name="room_timeline_message_ignored">Это сообщение было проигнорировано</string>
     <string name="room_timeline_more">Ещё</string>
     <string name="room_timeline_new_messages">Новых сообщений: %1$s</string>
     <string name="room_timeline_not_a_member">Вы не участник этой комнаты</string>
@@ -1079,6 +1101,12 @@
         <item quantity="many">%1$d ответов</item>
         <item quantity="other">%1$d ответов</item>
     </plurals>
+    <string name="room_timeline_report_body">Расскажите модераторам, что не так с этим сообщением.</string>
+    <string name="room_timeline_report_failed">Не удалось отправить жалобу</string>
+    <string name="room_timeline_report_placeholder">Причина жалобы</string>
+    <string name="room_timeline_report_send">Отправить жалобу</string>
+    <string name="room_timeline_report_title">Пожаловаться на сообщение</string>
+    <string name="room_timeline_reported">Жалоба отправлена</string>
     <string name="room_timeline_retry">Повторить</string>
     <string name="room_timeline_start_of_conversation">Это начало беседы</string>
     <string name="room_timeline_today">Сегодня</string>

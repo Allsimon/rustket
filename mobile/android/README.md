@@ -189,7 +189,14 @@ directory, i.e. `sdk.dir` or `ANDROID_HOME` and `ndkVersion`, unless it is alrea
   sentence), `MessageActionsTest` (the menu from an action list, its wait and
   `MessageGone`, a chip's tap, the quick row and the picker, who reacted, the editing state and each
   outcome of a save, the draft and reply kept aside, the leave question, delete, the link and the
-  clipboard's confirmation), `FindTest` (the search's sections and lines, which answer belongs
+  clipboard's confirmation, "Report" and "Report user" in the facade's order and the target each
+  names), `ReportsTest` (the report sheet: the text counted and trimmed as the facade does, the
+  field's bound and its "characters left", "Report" enabled and sent once, each end and its
+  sentence, what is kept and what goes, a sheet closed while its report runs; source guards: the
+  sheet opened only from the menu's two entries and the card's row, the description in no log
+  line, saved state or file), `CollapsedRowsTest` (the line of an ignored or blocked author's row
+  and what a tap does, what such a row draws and what not, a shown row kept with the timeline's
+  memory; a source guard over the row composable), `FindTest` (the search's sections and lines, which answer belongs
   to which text, a `Cancelled` answer, a partial answer and its Retry, the text's limit),
   `TargetsTest` (a target's session: the room id from the handle, the handle taken once or
   detached, each failure's sentence; the room session over a target's handle, a preview; the
@@ -283,7 +290,10 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   card closed by any change of the navigation and by another card, its call cancelled; a direct
   room's partner on its details, "Message" showing that room, the card ended with the details; a
   directory person's card without a room and Back to the directory), `MemberActionsTest` (each
-  action `member` offers shown and no other, the confirmations before mute and remove only, one
+  action `member` offers shown and no other, Block or Unblock after them where `block` offers it
+  (blocking only on a direct message's details), "Report user" where `can_report`, the
+  confirmations before mute, remove and block only (in a `DialogText`), a block said and the card
+  read again offering Unblock, one
   action at a time, the card read again after each outcome, each outcome's sentence, a call not
   stopped by closing the card, nothing sent again by a card opened anew, no name in the state),
   `AddPeopleTest` (the picker's limit of 50 and its stale answers, Add sent once, each part of the
@@ -626,6 +636,20 @@ death the stack's rooms are restored by id (`SavedNav.below`, `layers`), never a
 preview: a preview on screen gives way to the room under it (bringing its search and screens).
 The saved state keeps kinds and ids only, and a search's text.
 
+A row the facade marks `MessageRow.collapsed` (`IgnoredAuthor`: someone the user ignores in the
+room; `BlockedAuthor`: the blocked partner of a direct room), in a room and in a thread, keeps its
+author's avatar, name and time, as on the desktop, and shows one quiet line in place of all of the
+message: "This message was ignored" or "Message from a blocked user" (`CollapseRules`,
+`ui/MessageRow` `CollapsedLine`). Nothing else of it is drawn, read out by TalkBack, copied or
+loaded: no text, picture or preview, no reactions, no thread bar or "in thread" line. A tap on the
+line (48 dp, "Show message" to TalkBack) shows the message, as the desktop's click does; there is
+no way back but a new timeline: the shown rows are kept with the list's memory of the timeline
+(`ListMemory.shown`: a rotation and scrolling away keep them, leaving the room or a new timeline
+forgets them). The long press on a collapsed row is its menu as on any row (that is where "Report"
+is), without "Copy text". Elsewhere (thread list previews, pinned, starred and mentions lists,
+search, quotes, the room list's preview, notifications) the app draws what the facade gives and
+adds nothing: those show such messages as before, as the desktop does.
+
 The room's list asks for older messages when its top is reached, once per oldest row
 (`PagingTrigger`). The facade may answer `load_older` `true` with nothing older shown (it stops a
 long run of pages that show nothing): then, while older messages remain and no page loads, the
@@ -873,7 +897,11 @@ direct room on screen itself shows in front of its details). A failure says why 
 without Retry. A card is a snapshot too: reopen it for the current presence. No name, bio, status
 text or search text is logged or saved.
 
-Not there yet: a room's notification preferences, reporting a user.
+"Report user" where the card's `can_report` says (any card but one's own, with or without a room)
+closes the card's sheet (the card on a direct message's details stays) and opens the report sheet
+(Reports and blocks below).
+
+Not there yet: a room's notification preferences.
 
 ## Managing a room's people
 
@@ -891,8 +919,13 @@ A member's card opened from a room (the members, a message's author; not from th
 the room list's search, which have no room) lists what `member` offers in the desktop's order
 (`MemberRules.offered`): the three roles ("Set as owner" / "Remove as owner", moderator, leader),
 "Mute" or "Unmute" (both for `Either`), "Remove from room" ("from team" in a team's main room, in
-the error colour), "Ignore" or "Unignore". Muting and removing ask first, naming the person and the
-room. One action at a time on a card: its row shows a busy mark (read out as busy), the others are
+the error colour), "Ignore" or "Unignore", then "Block" (in the error colour) or "Unblock" where
+`UserCard.block` offers it (the partner of the one-to-one direct room the card was opened from,
+once the room's record lists its members; a block the card would not offer is refused `NotAllowed`;
+`Room.member_action` with `Block`/`Unblock` on that room's handle; a direct message's details show
+the partner's card with this row only). Muting and removing ask first, naming the person and the
+room; blocking asks with the desktop's question naming the person, unblocking does not (as the
+desktop); the question's text scrolls (`DialogText`). One action at a time on a card: its row shows a busy mark (read out as busy), the others are
 disabled, and every row stays disabled until the card has been read again after it (a second tap
 in between would send the action twice). When the call returns the card is read again and shows
 the change; the outcome is a line inside the sheet (a notice would be drawn under it), right above
@@ -927,6 +960,48 @@ the sheet only through Copy and Share), and the sheet is a secure window
 (`SecureFlagPolicy.SecureOn`): it cannot be captured by a screenshot or a screen recording, and the
 system's Recents thumbnail does not keep the link. A second tap on "Invite link" while the sheet is
 open or asking does nothing.
+
+## Reports and blocks
+
+What a person does about others' content and about other people (docs/mobile.md, "Reports and
+blocks"; `app/Moderation`, `ui/ReportSheet`). The report sheet (`ReportModel`, one per account
+on `AccountEntry`, in memory only) is opened only by the message menu's "Report" and "Report user"
+and by the card's "Report user" (`AppCore.openReport`, `reportFromCard`), over the screen on
+display; a change of the navigation closes it, and so do the account's sign-out and its removal (the
+text goes with it). It shows the desktop's title and explanation
+("Report message" and "Tell the moderators what is wrong with this message."; "Report bob" (the account's user name, from the menu and the card alike; "Report user" without one) and
+"Tell the workspace's moderators what this user did. …"), a field of several lines, "Report" and
+Cancel. The field never holds more than the facade's bound (`report_max_chars`, 2000 characters
+counted as code points, as the facade counts: an emoji is one; a paste is cut where it was put
+in) and says "Characters left: N" from 100 left. "Report" takes a tap when the text, trimmed as
+Rust trims it (`ReportRules.trimmed`), is not empty. The call (`Room.report_message`,
+`Room.report_author` on the handle of the timeline the row was shown in, `Account.report_user`)
+is sent once per tap in the app's scope; meanwhile the sheet says "Sending the report…", takes no
+tap and does not close (a drag and Back are refused; a change of the navigation still closes it,
+the report goes on). Sent: the sheet closes and a notice says the desktop's "Report sent" (a
+message) or "Report sent to the moderators" (a user). A refusal (`NotAllowed`, `MessageGone`,
+`UnknownUser`, `NotSignedIn`, the cleartext rule, a room no longer open, a rate limit) keeps the
+sheet and the text and says the desktop's "Couldn't send the report" or "Couldn't report the
+user" with the reason; `NotConnected` says that nothing was sent and the text is kept; a report of
+the same target still being sent (after a sheet closed under it) says so. `Network`, `Timeout`,
+`Server`, `Internal`: "No answer came: the report may have been sent. Sending it again may report
+it twice.", the sheet kept with "Report" enabled: the person decides. A sheet closed while its
+report runs says how it ended by a notice (`ReportRules.notice`), which never says the text is
+kept: not connected is "the report was not sent", and `NotSignedIn` (the facade's answer at a
+sign-out, when the request may still reach the server) is "the report may have been sent". Every line is announced (a polite live region).
+
+The description is what a person writes about another person: it lives only in the model's state
+while the sheet is open (a rotation keeps it there) and in the call while it runs; it goes when
+the sheet closes, and it is never logged, never in a notice or an error text, never in the
+activity's saved state or on disk (`ReportsTest` guards the sources). Who is reported (a name, an
+id) is not written out either.
+
+Blocking is a row of the card (Managing a room's people): "Block" asks with the desktop's question
+("Block Bob? Neither of you can send messages in this direct message, and their messages are
+hidden from you."), "Unblock" does not; the outcome is the card's line ("Bob is blocked", "Bob is
+unblocked", or a refusal's), and the card read again offers the other one. The room's composer
+says the blocked line it already has (`RoomHeader.send` `YouBlocked`), and the partner's messages
+are collapsed (Showing a message).
 
 ## Room settings
 
@@ -1536,7 +1611,9 @@ text in notifications (only the system's lock-screen setting does).
   saves, and the bar's cancel waits for the save too); a changed edit left another way (a link, a
   notification) waits in the room until it is opened again.
   "Delete" asks with the desktop's words and shows busy until the answer; a refusal stays in the
-  dialog. "Copy link" copies `message_link`, "Copy text" the row's whole text; below Android 13 the
+  dialog. "Report" and "Report user" (the facade's `Report`, `ReportUser`, after following and
+  before "Delete") open the report sheet for the message or its author, on the handle of the
+  timeline the row was shown in (the room's or the thread's; Reports and blocks below). "Copy link" copies `message_link`, "Copy text" the row's whole text; below Android 13 the
   app confirms a copy, from 13 on the system does. Every action runs in the room's session: an answer
   after the room was left says nothing. "Quote" (the facade's `Quote`): the composer shows each quote's author and the start of its text with a
   cancel button (at most 20 per reply, the bars scroll in a bounded place), the quotes go with the

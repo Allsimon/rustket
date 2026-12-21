@@ -107,17 +107,19 @@ internal fun CardSaid(line: CardLine) {
 }
 
 /**
- * The actions the card offers on the member ([UserCardModel.actions]), one row each: while one
- * runs its row shows a busy mark and every row is disabled, also while the card is read again
- * after it. Muting and removing ask first,
- * naming the person and the room.
+ * The actions the card offers on the member ([UserCardModel.actions]), one row each, then "Report
+ * user" where the card offers it ([UserCardModel.canReport]: the report sheet, the card closing):
+ * while one runs its row shows a busy mark and every row is disabled, also while the card is read
+ * again after it. Muting, removing and blocking ask first, naming the person (and the room for
+ * the first two), in a dialog whose text scrolls.
  */
 @Composable
 internal fun MemberActionRows(core: AppCore, model: UserCardModel, card: UserCard) {
     val state by model.state.collectAsStateWithLifecycle()
     val actions = model.actions(state)
+    val report = model.canReport(state)
     var asking by rememberSaveable(model) { mutableStateOf<MemberAction?>(null) }
-    if (actions.isEmpty()) return
+    if (actions.isEmpty() && !report) return
     val room = model.rid?.let { core.roomHeader(OpenRoom(model.serverId, it)) }
     val team = room?.kind is RoomKind.Team
     val busyText = str(R.string.mobile_details_busy)
@@ -137,6 +139,18 @@ internal fun MemberActionRows(core: AppCore, model: UserCardModel, card: UserCar
                 if (state.busy == a) CircularProgressIndicator(Modifier.size(24.dp))
             }
         }
+        if (report) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = model.takesATap(state), role = Role.Button) { core.reportFromCard(model) }
+                    .heightIn(min = 48.dp)
+                    .padding(horizontal = 16.dp),
+            ) {
+                Text(str(R.string.moderation_act_report_user), style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+            }
+        }
     }
     asking?.let { a ->
         val user = card.name.ifEmpty { card.username }
@@ -144,7 +158,7 @@ internal fun MemberActionRows(core: AppCore, model: UserCardModel, card: UserCar
         val question = MemberRules.question(a, user, roomName ?: tr(MemberRules.thisRoom(a))) ?: return
         AlertDialog(
             onDismissRequest = { asking = null },
-            text = { Text(tr(question)) },
+            text = { DialogText { Text(tr(question)) } },
             confirmButton = {
                 TextButton(onClick = {
                     asking = null

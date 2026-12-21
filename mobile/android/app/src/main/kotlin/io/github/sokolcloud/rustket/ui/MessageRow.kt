@@ -85,6 +85,9 @@ import io.github.sokolcloud.rustket.app.EncryptionRules
 import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.CardRules
 import io.github.sokolcloud.rustket.app.ClockRules
+import io.github.sokolcloud.rustket.app.CollapseRules
+import io.github.sokolcloud.rustket.app.RowPart
+import io.github.sokolcloud.rustket.ffi.Collapsed
 import io.github.sokolcloud.rustket.app.MediaPlace
 import io.github.sokolcloud.rustket.app.RowRules
 import io.github.sokolcloud.rustket.app.ThreadFocus
@@ -213,6 +216,10 @@ fun MessageLine(
     onUnlock: (() -> Unit)? = null,
     /** The room's encrypted body above the rows says why they are not shown: locked and waiting rows are short. */
     encryptedExplained: Boolean = false,
+    /** The user showed this row, collapsed by the facade (an ignored or blocked author). */
+    shown: Boolean = false,
+    /** A tap on the collapsed line: the row is shown (kept with the timeline's memory). */
+    onShow: () -> Unit = {},
 ) {
     val row = item.row
     val model = item.model
@@ -220,8 +227,12 @@ fun MessageLine(
     // Per row and per epoch: a new timeline forgets what was revealed.
     var revealed by remember(epoch, row.id) { mutableStateOf(false) }
     val resolver = LocalTexts.current
+    // An ignored or blocked author's message: one line in place of all of it until it is shown.
+    val collapsed = CollapseRules.collapsed(row, shown)
+    val parts = CollapseRules.parts(row, shown, item.grouped, inRoom = session.thread == null)
     val hasText = when (row.body) {
-        is MessageBody.Rich -> model.body.orEmpty().any { b -> b.runs.any { it.text.isNotEmpty() } }
+        // Nothing of a collapsed message is copied: it was not shown.
+        is MessageBody.Rich -> collapsed == null && model.body.orEmpty().any { b -> b.runs.any { it.text.isNotEmpty() } }
         is MessageBody.System -> true
         is MessageBody.Encrypted, MessageBody.Removed -> false
     }
@@ -233,7 +244,8 @@ fun MessageLine(
         Modifier
     } else {
         Modifier
-            .pointerInput(row.id, row.revision) { detectTapGestures(onLongPress = { openMenu() }) }
+            // Keyed also by what the menu reads beside the row (`hasText` changes when a collapsed row is shown).
+            .pointerInput(row.id, row.revision, hasText) { detectTapGestures(onLongPress = { openMenu() }) }
             // TalkBack reaches the menu as the row's long-press action.
             .semantics {
                 onLongClick(label = menuLabel) {
@@ -252,7 +264,8 @@ fun MessageLine(
         if (highlighted && session.takeAnnouncement(row.id)) {
             val said = when (val body = row.body) {
                 is MessageBody.System -> resolver.resolve(body.text)
-                else -> model.body.orEmpty().joinToString(" ") { b -> b.runs.joinToString("") { it.text } }
+                else -> collapsed?.let { resolver.resolve(CollapseRules.line(it)) }
+                    ?: model.body.orEmpty().joinToString(" ") { b -> b.runs.joinToString("") { it.text } }
             }
             @Suppress("DEPRECATION")
             view.announceForAccessibility(listOf(authorName(row), said).filter { it.isNotBlank() }.joinToString(": "))
@@ -278,13 +291,19 @@ fun MessageLine(
                 }
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     // A room's reply also sent to it: a tap opens its thread there.
-                    if (session.thread == null) row.inThread?.let {
+                    if (RowPart.IN_THREAD in parts) row.inThread?.let {
                         InThreadLine(it) {
                             val open = ThreadRules.opening(row)
                             session.openThread(open.id, open.tmid, ThreadFocus.Row(row.id))
                         }
                     }
-                    if (!item.grouped) Header(row, formats, Modifier.authorTap(core, serverId, session, row, openMenu, menuLabel))
+                    if (RowPart.HEADER in parts) Header(row, formats, Modifier.authorTap(core, serverId, session, row, openMenu, menuLabel))
+                    if (collapsed != null) {
+                        // Nothing of the message is drawn, read out or loaded: no text, picture, reaction or thread bar.
+                        CollapsedLine(collapsed, onShow, openMenu, menuLabel)
+                        if (RowPart.FAILED in parts) Failed(session, row)
+                        return@Column
+                    }
                     // A mention opens its room over this one: Back returns here.
                     // A person's mention opens their card; a room's opens the room over this one (Back returns here).
                     // A grouped row has no header: its lock sits at the end of its text, never on a line of its own.
@@ -322,13 +341,13 @@ fun MessageLine(
                         )
                     }
                     RowTexts.hidden(row).forEach { Note(tr(it)) }
-                    if (row.reactions.isNotEmpty() || row.moreReactions > 0u) {
+                    if (RowPart.REACTIONS in parts) {
                         Reactions(serverId, row, canReact, busy, actions)
                     }
-                    if (session.thread == null) {
+                    if (RowPart.THREAD in parts) {
                         row.thread?.let { ThreadLine(serverId, it, formats, core.clock) { session.openThread(row.id, row.id, ThreadFocus.None) } }
                     }
-                    if (row.delivery is Delivery.Failed) Failed(session, row)
+                    if (RowPart.FAILED in parts) Failed(session, row)
                 }
             }
         }
@@ -385,6 +404,37 @@ private fun Modifier.authorTap(core: AppCore, serverId: String, session: RoomSes
         onLongClick = openMenu,
         onClick = { core.openCard(serverId, who, session.key.rid) },
     )
+}
+
+/**
+ * The line of a collapsed row (the desktop's "This message was ignored" or "Message from a blocked
+ * user"), quiet, with its icon: a tap shows the message ("Show message" to TalkBack), a long press
+ * opens its menu as on the rest of the row (where "Report" is).
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun CollapsedLine(why: Collapsed, onShow: () -> Unit, openMenu: (() -> Unit)?, menuLabel: String) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .combinedClickable(
+                role = Role.Button,
+                onClickLabel = tr(CollapseRules.action()),
+                onLongClickLabel = menuLabel.takeIf { openMenu != null },
+                onLongClick = openMenu,
+                onClick = onShow,
+            ),
+    ) {
+        Icon(AppIcons.Folded, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(4.dp))
+        Text(
+            tr(CollapseRules.line(why)),
+            style = MaterialTheme.typography.bodySmall,
+            fontStyle = FontStyle.Italic,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
 }
 
 private fun authorName(row: MessageRow): String = row.author.name.ifBlank { row.author.username.orEmpty() }

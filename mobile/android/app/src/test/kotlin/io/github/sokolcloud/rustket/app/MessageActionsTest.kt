@@ -73,9 +73,30 @@ class MessageActionsTest {
         assertEquals(
             listOf(
                 MenuItem.REPLY_THREAD, MenuItem.QUOTE, MenuItem.REACTIONS, MenuItem.COPY_TEXT, MenuItem.COPY_LINK, MenuItem.EDIT,
-                MenuItem.DELETE, MenuItem.FOLLOW, MenuItem.UNFOLLOW,
+                MenuItem.DELETE, MenuItem.FOLLOW, MenuItem.UNFOLLOW, MenuItem.REPORT, MenuItem.REPORT_USER,
             ),
             MenuRules.entries(all, hasText = true),
+        )
+        // Someone else's message as the facade lists it: the reports after following, before a delete.
+        assertEquals(
+            listOf(
+                MenuItem.REPLY_THREAD, MenuItem.QUOTE, MenuItem.COPY_TEXT, MenuItem.COPY_LINK, MenuItem.FOLLOW, MenuItem.REPORT,
+                MenuItem.REPORT_USER, MenuItem.DELETE,
+            ),
+            MenuRules.entries(
+                listOf(
+                    MessageAction.REACT, MessageAction.REPLY_IN_THREAD, MessageAction.QUOTE, MessageAction.COPY_LINK, MessageAction.FOLLOW,
+                    MessageAction.REPORT, MessageAction.REPORT_USER, MessageAction.DELETE,
+                ),
+                hasText = true,
+            ),
+        )
+        assertEquals(listOf(MenuItem.REPORT), MenuRules.entries(listOf(MessageAction.REPORT), hasText = false))
+        assertEquals(listOf(MenuItem.REPORT_USER), MenuRules.entries(listOf(MessageAction.REPORT_USER), hasText = false))
+        // A read-only room's message: no Copy text before the reports' group.
+        assertEquals(
+            listOf(MenuItem.COPY_TEXT, MenuItem.COPY_LINK, MenuItem.FOLLOW, MenuItem.REPORT, MenuItem.REPORT_USER),
+            MenuRules.entries(listOf(MessageAction.COPY_LINK, MessageAction.FOLLOW, MessageAction.REPORT, MessageAction.REPORT_USER), hasText = true),
         )
         assertTrue(MenuRules.quick(all))
         // Each action alone.
@@ -97,6 +118,46 @@ class MessageActionsTest {
             MenuRules.entries(listOf(MessageAction.DELETE, MessageAction.QUOTE), hasText = false),
         )
         for (item in MenuItem.entries) assertResolvable(text(item.key))
+    }
+
+    @Test
+    fun theReportEntriesCloseTheMenuAndNameTheMessageOrItsAuthorOnTheirTimeline() = runBlocking<Unit> {
+        room.actionsAnswer = { listOf(MessageAction.REPORT, MessageAction.REPORT_USER) }
+        val a = actions()
+        val row = message("m", 1, author = author("u-bob", name = "Bob"))
+        a.openMenu(row, model(row), hasText = true)
+        open(a)
+        now.addAndGet(MenuRules.ARM_MS)
+        val chosen = a.choose(MenuItem.REPORT_USER)!!
+        assertEquals(MenuState.Closed, a.menu.value)
+        // Nothing is sent by the menu itself: the sheet sends.
+        assertTrue(room.calls.none { it.startsWith("report") })
+        assertNull(a.delete.value)
+        assertNull(a.who.value.takeIf { it != WhoState.Closed })
+        val key = OpenRoom("srv", "R")
+        val thread = OpenThread("srv", "R", "t1")
+        assertEquals(ReportTarget.Message(key, null, "m"), ReportRules.ofMenu(MenuItem.REPORT, key, null, chosen.row))
+        // The account reported is named by its user name, as the desktop names it (a display name or an alias can be anyone's).
+        val named = ReportRules.ofMenu(MenuItem.REPORT_USER, key, thread, chosen.row) as ReportTarget.Author
+        assertEquals(ReportTarget.Author(key, thread, "m", "u-bob"), named)
+        assertEquals(text("moderation.report_user_title", "user" to "u-bob"), ReportRules.title(named))
+        // An alias over the author's name: still the account's user name.
+        val alias = message("a", 3, author = author("u-dan", name = "Not Dan"))
+        assertEquals("u-dan", (ReportRules.ofMenu(MenuItem.REPORT_USER, key, null, alias) as ReportTarget.Author).name)
+        // Without a user name: the display name.
+        val noUser = message("n", 2, author = author("u-carol", name = "Carol").copy(username = null))
+        assertEquals("Carol", (ReportRules.ofMenu(MenuItem.REPORT_USER, key, null, noUser) as ReportTarget.Author).name)
+        // Without either: the plain title, no "Report " with an empty name.
+        val none = message("z", 4, author = author("u-z", name = "").copy(username = null))
+        val nameless = ReportRules.ofMenu(MenuItem.REPORT_USER, key, null, none) as ReportTarget.Author
+        assertEquals("", nameless.name)
+        assertEquals(text("moderation.act_report_user"), ReportRules.title(nameless))
+        assertEquals(text("moderation.act_report_user"), ReportRules.title(ReportTarget.User("u-z", " ")))
+        // The card's "Report user" names the account the same way: its user name, else its name, else the plain title.
+        assertEquals(text("moderation.report_user_title", "user" to "bob"), ReportRules.title(ReportRules.ofCard(userCard(userId = "u-bob", username = "bob", name = "Bob"))))
+        assertEquals(ReportTarget.User("u-c", "Carol"), ReportRules.ofCard(userCard(userId = "u-c", username = "", name = "Carol")))
+        assertEquals(text("moderation.act_report_user"), ReportRules.title(ReportRules.ofCard(userCard(userId = "u-z", username = "", name = ""))))
+        for (item in MenuItem.entries - listOf(MenuItem.REPORT, MenuItem.REPORT_USER)) assertNull("$item", ReportRules.ofMenu(item, key, null, row))
     }
 
     @Test

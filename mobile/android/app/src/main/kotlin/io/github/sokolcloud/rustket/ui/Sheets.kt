@@ -22,7 +22,7 @@ import androidx.compose.ui.unit.dp
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun rememberSheetState(skipPartiallyExpanded: Boolean = false): SheetState {
+fun rememberSheetState(skipPartiallyExpanded: Boolean = false, confirmValueChange: (SheetValue) -> Boolean = { true }): SheetState {
     val density = LocalDensity.current
     return remember(skipPartiallyExpanded, density) {
         // Material's own thresholds (`BottomSheetDefaults`: 56 dp, 125 dp per second).
@@ -31,7 +31,7 @@ fun rememberSheetState(skipPartiallyExpanded: Boolean = false): SheetState {
             positionalThreshold = { with(density) { 56.dp.toPx() } },
             velocityThreshold = { with(density) { 125.dp.toPx() } },
             initialValue = SheetValue.Hidden,
-            confirmValueChange = { true },
+            confirmValueChange = confirmValueChange,
             skipHiddenState = false,
         )
     }

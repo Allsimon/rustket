@@ -323,6 +323,15 @@ class ListMemory(val epoch: ULong) {
     val follow = ListFollow()
     private var key: String? = null
     private var offset = 0
+    private val shownFlow = kotlinx.coroutines.flow.MutableStateFlow<Set<String>>(emptySet())
+
+    /** The collapsed rows (ignored or blocked authors, by message id) the user showed: forgotten with the timeline. */
+    val shown: kotlinx.coroutines.flow.StateFlow<Set<String>> = shownFlow
+
+    /** A tap on the collapsed line of row [id]: it is shown, as on the desktop, until the timeline is new. */
+    fun show(id: String) {
+        shownFlow.value = shownFlow.value + id
+    }
     private var atBottom = true
 
     /** The list shows line [key] (list index [index]) at the bottom, scrolled by [offset] (pixels). */

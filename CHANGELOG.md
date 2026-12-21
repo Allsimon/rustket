@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Android app: report a message, its author or a user to the workspace's
+  moderators (the message's menu and the user's card), block and unblock the
+  other person of a direct message from their card, and the messages of
+  people you ignore or blocked are collapsed to one line until you tap it.
 - Android app: in an end-to-end encrypted room whose files go out
   unencrypted (the server allows unencrypted messages, and its administrator
   switched file encryption off or the room's key cannot be used on this

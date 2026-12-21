@@ -663,3 +663,25 @@ account.tfa_rate_limited_soon
 settings.notifications
 desktop.hidden_body
 desktop.encrypted_body
+
+# Reports and blocks: the message menu's entries, the report sheet, the card's Block and Unblock,
+# collapsed rows of ignored and blocked authors (mobile.report.* for the rest).
+room_timeline.act_report
+room_timeline.report_title
+room_timeline.report_body
+room_timeline.report_placeholder
+room_timeline.report_send
+room_timeline.reported
+room_timeline.report_failed
+room_timeline.message_ignored
+moderation.act_report_user
+moderation.report_user_title
+moderation.report_user_body
+moderation.user_reported
+moderation.report_user_failed
+moderation.block
+moderation.unblock
+moderation.confirm_block
+moderation.done_blocked
+moderation.done_unblocked
+moderation.message_blocked

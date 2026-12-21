@@ -1,5 +1,6 @@
 package io.github.sokolcloud.rustket.app
 
+import io.github.sokolcloud.rustket.ffi.BlockAction
 import io.github.sokolcloud.rustket.ffi.ErrorInfo
 import io.github.sokolcloud.rustket.ffi.ErrorKind
 import io.github.sokolcloud.rustket.ffi.FfiException
@@ -72,11 +73,22 @@ object MemberRules {
         RoleAction.NOT_OFFERED -> null
     }
 
-    /** Whether [action] asks first, as the desktop: muting and removing a member. */
-    fun confirms(action: MemberAction): Boolean = action == MemberAction.MUTE || action == MemberAction.REMOVE
+    /**
+     * The card's block action for its offer [block] (`UserCard.block`: the partner of a one-to-one
+     * direct room the card was opened from), after the member's actions as on the desktop.
+     */
+    fun blockOffered(block: BlockAction): MemberAction? = when (block) {
+        BlockAction.BLOCK -> MemberAction.BLOCK
+        BlockAction.UNBLOCK -> MemberAction.UNBLOCK
+        BlockAction.NOT_OFFERED -> null
+    }
 
-    /** Whether [action] is drawn in the error colour: removing a member. */
-    fun destructive(action: MemberAction): Boolean = action == MemberAction.REMOVE
+    /** Whether [action] asks first, as the desktop: muting and removing a member, blocking (not unblocking). */
+    fun confirms(action: MemberAction): Boolean =
+        action == MemberAction.MUTE || action == MemberAction.REMOVE || action == MemberAction.BLOCK
+
+    /** Whether [action] is drawn in the error colour: removing a member, blocking. */
+    fun destructive(action: MemberAction): Boolean = action == MemberAction.REMOVE || action == MemberAction.BLOCK
 
     /** The action's label (the desktop's user panel); removing from a team's main room removes from the team ([team]). */
     fun label(action: MemberAction, team: Boolean = false): LocalizedText = when (action) {
@@ -91,8 +103,8 @@ object MemberRules {
         MemberAction.REMOVE -> if (team) text("room_panel.remove_from_team") else text("room_panel.remove_from_room")
         MemberAction.IGNORE -> text("room_panel.ignore")
         MemberAction.UNIGNORE -> text("room_panel.unignore")
-        // Not offered yet: blocking has no screen on Android and no member list offers it (brief s3-report).
-        MemberAction.BLOCK, MemberAction.UNBLOCK -> error("blocking is not offered on Android yet")
+        MemberAction.BLOCK -> text("moderation.block")
+        MemberAction.UNBLOCK -> text("moderation.unblock")
     }
 
     /**
@@ -106,6 +118,8 @@ object MemberRules {
     fun question(action: MemberAction, user: String, room: String): LocalizedText? = when (action) {
         MemberAction.MUTE -> text("room_panel.confirm_mute", "user" to user, "room" to room)
         MemberAction.REMOVE -> text("room_panel.confirm_remove", "user" to user, "room" to room)
+        // The direct room is the person's: it is not named.
+        MemberAction.BLOCK -> text("moderation.confirm_block", "user" to user)
         else -> null
     }
 
@@ -122,8 +136,8 @@ object MemberRules {
         MemberAction.REMOVE -> text("room_panel.done_removed", "user" to user)
         MemberAction.IGNORE -> text("room_panel.done_ignored", "user" to user)
         MemberAction.UNIGNORE -> text("room_panel.done_unignored", "user" to user)
-        // Not offered yet (brief s3-report), as in [label].
-        MemberAction.BLOCK, MemberAction.UNBLOCK -> error("blocking is not offered on Android yet")
+        MemberAction.BLOCK -> text("moderation.done_blocked", "user" to user)
+        MemberAction.UNBLOCK -> text("moderation.done_unblocked", "user" to user)
     }
 
     /**

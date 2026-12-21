@@ -196,6 +196,10 @@ interface StartCalls {
     /** Opens a handle of room [rid] of the account's list (`Account.open_room`), for the room list's sheet. */
     suspend fun openRoom(account: Account, rid: String, observer: RoomObserver): RoomHandle = FfiRoomHandle(account.openRoom(rid, observer))
 
+    /** Opens a handle of thread [tmid] of room [rid] (`Account.open_thread`), for the thread's screen. */
+    suspend fun openThread(account: Account, rid: String, tmid: String, observer: RoomObserver): RoomHandle =
+        FfiRoomHandle(account.openThread(rid, tmid, observer))
+
     /** A user's card (`Account.user_card`). */
     suspend fun userCard(account: Account, who: UserRef, rid: String?): UserCard = account.userCard(who, rid)
 

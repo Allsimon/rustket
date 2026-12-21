@@ -553,6 +553,14 @@
     <string name="mobile_refusal_unknown_emoji">This emoji is not available on this server.</string>
     <string name="mobile_refusal_unknown_user">This user was not found.</string>
     <string name="mobile_refusal_wrong_join_code">Wrong join code</string>
+    <string name="mobile_report_failed_why">%1$s: %2$s</string>
+    <string name="mobile_report_in_flight">A report about this is still being sent. Wait for its answer.</string>
+    <string name="mobile_report_left">Characters left: %1$s</string>
+    <string name="mobile_report_maybe_sent">No answer came: the report may have been sent. Sending it again may report it twice.</string>
+    <string name="mobile_report_not_connected">Not connected to the server: the report was not sent. Your text is kept.</string>
+    <string name="mobile_report_not_sent_offline">Not connected to the server: the report was not sent.</string>
+    <string name="mobile_report_sending">Sending the report…</string>
+    <string name="mobile_report_write_first">Write what happened first.</string>
     <string name="mobile_room_add_this_reaction">Add this reaction</string>
     <string name="mobile_room_closed_gone">The room is no longer available: it was deleted, or you are no longer a member.</string>
     <string name="mobile_room_closed_signed_out">The room was closed because you were signed out.</string>
@@ -567,6 +575,7 @@
     <string name="mobile_room_reaction_mine">%2$s: %1$s, including you</string>
     <string name="mobile_room_remove_reaction">Remove reaction</string>
     <string name="mobile_room_sending">Sending…</string>
+    <string name="mobile_room_show_message">Show message</string>
     <string name="mobile_room_spoiler">Spoiler — tap to reveal</string>
     <string name="mobile_room_kind_group_direct">Group direct message</string>
     <string name="mobile_room_kind_private_team">Private team</string>
@@ -667,6 +676,17 @@
     <string name="mobile_viewer_not_a_picture">This file cannot be shown here.</string>
     <string name="mobile_viewer_toggle_bar">Show or hide the controls</string>
     <string name="mobile_viewer_zoom">Zoom in or out</string>
+    <string name="moderation_act_report_user">Report user</string>
+    <string name="moderation_block">Block</string>
+    <string name="moderation_confirm_block">Block %1$s? Neither of you can send messages in this direct message, and their messages are hidden from you.</string>
+    <string name="moderation_done_blocked">%1$s is blocked</string>
+    <string name="moderation_done_unblocked">%1$s is unblocked</string>
+    <string name="moderation_message_blocked">Message from a blocked user</string>
+    <string name="moderation_report_user_body">Tell the workspace\'s moderators what this user did. They decide what happens next.</string>
+    <string name="moderation_report_user_failed">Couldn\'t report the user</string>
+    <string name="moderation_report_user_title">Report %1$s</string>
+    <string name="moderation_unblock">Unblock</string>
+    <string name="moderation_user_reported">Report sent to the moderators</string>
     <string name="preview_attachment">Attachment</string>
     <string name="preview_audio">Audio</string>
     <string name="preview_author">%1$s: %2$s</string>
@@ -1000,6 +1020,7 @@
     <string name="room_timeline_act_react">Add reaction</string>
     <string name="room_timeline_act_reactions">Who reacted</string>
     <string name="room_timeline_act_reply_thread">Reply in thread</string>
+    <string name="room_timeline_act_report">Report</string>
     <string name="room_timeline_act_unfollow">Unfollow thread</string>
     <string name="room_timeline_cancel">Cancel</string>
     <string name="room_timeline_close">Close</string>
@@ -1026,6 +1047,7 @@
     <string name="room_timeline_loading">Loading messages…</string>
     <string name="room_timeline_loading_older">Loading older messages…</string>
     <string name="room_timeline_mark_read">Mark as read</string>
+    <string name="room_timeline_message_ignored">This message was ignored</string>
     <string name="room_timeline_more">More</string>
     <string name="room_timeline_new_messages">New messages: %1$s</string>
     <string name="room_timeline_not_a_member">You are not a member of this room</string>
@@ -1041,6 +1063,12 @@
         <item quantity="one">%1$d reply</item>
         <item quantity="other">%1$d replies</item>
     </plurals>
+    <string name="room_timeline_report_body">Tell the moderators what is wrong with this message.</string>
+    <string name="room_timeline_report_failed">Couldn\'t send the report</string>
+    <string name="room_timeline_report_placeholder">Why are you reporting it?</string>
+    <string name="room_timeline_report_send">Report</string>
+    <string name="room_timeline_report_title">Report message</string>
+    <string name="room_timeline_reported">Report sent</string>
     <string name="room_timeline_retry">Retry</string>
     <string name="room_timeline_start_of_conversation">This is the start of the conversation</string>
     <string name="room_timeline_today">Today</string>

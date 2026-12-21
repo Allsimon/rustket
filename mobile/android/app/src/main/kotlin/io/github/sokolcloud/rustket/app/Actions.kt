@@ -29,6 +29,8 @@ enum class MenuItem(val key: String, val group: Int) {
     EDIT("room_timeline.act_edit", 2),
     FOLLOW("room_timeline.act_follow", 2),
     UNFOLLOW("room_timeline.act_unfollow", 2),
+    REPORT("room_timeline.act_report", 3),
+    REPORT_USER("moderation.act_report_user", 3),
     DELETE("room_timeline.act_delete", 3),
 }
 
@@ -62,8 +64,8 @@ object MenuRules {
                 MessageAction.DELETE -> MenuItem.DELETE
                 MessageAction.FOLLOW -> MenuItem.FOLLOW
                 MessageAction.UNFOLLOW -> MenuItem.UNFOLLOW
-                // Not offered yet: reporting has no screen on Android (brief s3-report).
-                MessageAction.REPORT, MessageAction.REPORT_USER -> null
+                MessageAction.REPORT -> MenuItem.REPORT
+                MessageAction.REPORT_USER -> MenuItem.REPORT_USER
             } ?: continue
             if (!copied && item.group >= MenuItem.COPY_TEXT.group) {
                 out += MenuItem.COPY_TEXT
@@ -379,7 +381,8 @@ class MessageActions(
             MenuItem.EDIT -> beginEdit(m.id)
             MenuItem.DELETE -> askDelete(m.id)
             MenuItem.FOLLOW, MenuItem.UNFOLLOW -> follow(m.row.tmid ?: m.id, m.id, item == MenuItem.FOLLOW)
-            MenuItem.QUOTE, MenuItem.COPY_TEXT, MenuItem.COPY_LINK, MenuItem.REPLY_THREAD -> Unit
+            // The report sheet is the account's: the screen opens it ([ReportTarget]).
+            MenuItem.QUOTE, MenuItem.COPY_TEXT, MenuItem.COPY_LINK, MenuItem.REPLY_THREAD, MenuItem.REPORT, MenuItem.REPORT_USER -> Unit
         }
         return m
     }

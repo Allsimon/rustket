@@ -134,6 +134,10 @@ class AccountEntry internal constructor(
     lateinit var status: OwnStatusModel
         internal set
 
+    /** The report sheet ([ReportModel]): in memory only, its text gone when it closes. */
+    lateinit var report: ReportModel
+        internal set
+
     /** The own profile's screen ([ProfileModel]): in memory for the life of the process. */
     lateinit var profile: ProfileModel
         internal set
@@ -274,6 +278,10 @@ class AppCore(
     /** The facade's end-to-end encryption calls of an account (tests answer them). */
     private val encryptionCalls: (Account) -> EncryptionCalls = EncryptionCalls::of,
     private val keyCalls: (Account) -> KeyCalls = KeyCalls::of,
+    /** `Account.report_user` (tests answer it). */
+    private val reportUser: suspend (Account, String, String) -> Unit = { account, userId, description -> account.reportUser(userId, description) },
+    /** The facade's bound of a report's description (`report_max_chars`), read when first needed. */
+    private val reportMax: () -> Int = { io.github.sokolcloud.rustket.ffi.reportMaxChars().toInt() },
     /** The device's time zone now (read at each use: it may change while the app runs). */
     private val zone: () -> ZoneId = ZoneId::systemDefault,
     /** Android's notifications and Firebase (decisions of docs/mobile.md, Push notifications); none in tests. */
@@ -580,6 +588,8 @@ class AppCore(
             // A card belongs to the screen it was opened over: any change of the navigation closes it.
             navFlow.collect { nav ->
                 cardFlow.value?.let { c -> if (c.over != nav && navFlow.value != c.over) closeCard(c) }
+                // So does the report sheet (its text goes with it; a report under way goes on).
+                for (e in accountsFlow.value) e.report.closeUnless { over -> over == nav || navFlow.value == over }
                 // Each model below is closed only if its screen is not on screen now: decided under the
                 // model's lock against the navigation as it is then (`closeUnless`), so that this pass,
                 // if it runs late for an older state, cannot close a model opened since.
@@ -1440,6 +1450,48 @@ class AppCore(
         cardFlow.getAndUpdate { model }?.close()
     }
 
+    /**
+     * Opens the report sheet of [serverId] for [target] over the screen on display (a change of
+     * the navigation closes it). Called only by the message menu's "Report" and "Report user" and
+     * by the card's "Report user" ([reportFromCard]).
+     */
+    fun openReport(serverId: String, target: ReportTarget) {
+        entry(serverId)?.report?.open(target, navFlow.value)
+    }
+
+    /** "Report user" on card [model]: the card's sheet closes (the report's outcome is said over the screen) and the report sheet opens. */
+    fun reportFromCard(model: UserCardModel) {
+        val s = model.state.value
+        val card = s.card ?: return
+        if (!model.canReport(s)) return
+        if (cardFlow.value === model) closeCard(model)
+        openReport(model.serverId, ReportRules.ofCard(card))
+    }
+
+    /** The report calls of [entry]: a message's on the handle of the timeline it was shown in, a user's on the account. */
+    private fun reportCalls(entry: AccountEntry) = ReportCalls { target, description ->
+        when (target) {
+            is ReportTarget.Message -> reportHandle(target.room, target.thread).reportMessage(target.messageId, description)
+            is ReportTarget.Author -> reportHandle(target.room, target.thread).reportAuthor(target.messageId, description)
+            is ReportTarget.User -> reportUser(entry.account, target.userId, description)
+        }
+    }
+
+    /** The handle of [room]'s timeline, or of its thread [thread], as it is now; `UnknownRoom` when it is not open. */
+    private fun reportHandle(room: OpenRoom, thread: OpenThread?): RoomHandle {
+        val session = if (thread != null) {
+            threadSessionFlow.value?.takeIf { it.key == room && it.thread == thread }
+        } else {
+            sessionFlow.value?.takeIf { it.key == room } ?: synchronized(keptSessions) { keptSessions[room] }
+        }
+        return session?.liveHandle() ?: throw FfiException.UnknownRoom()
+    }
+
+    /** The facade's bound of a report's description, asked once (any thread: the facade's answer is fixed). */
+    private fun reportBound(): Int = reportBoundCache ?: reportMax().also { reportBoundCache = it }
+
+    @Volatile private var reportBoundCache: Int? = null
+
     /** Closes the card's sheet (its call cancelled). */
     fun closeCard() {
         cardFlow.value?.let(::closeCard)
@@ -1470,7 +1522,19 @@ class AppCore(
             val kept = partnerCards[room]
             if (kept != null && (kept.who as? UserRef.Username)?.username == username) return kept
             val modelScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
-            val m = UserCardModel(room.serverId, CardRules.ofPartner(username), room.rid, modelScope, { w, r -> startCalls.userCard(entry.account, w, r) }, log)
+            // Blocking only (`block`): the details offer no member's actions.
+            val m = UserCardModel(
+                room.serverId,
+                CardRules.ofPartner(username),
+                room.rid,
+                modelScope,
+                { w, r -> startCalls.userCard(entry.account, w, r) },
+                log,
+                act = { action, userId, name -> (liveHandle(room) ?: throw FfiException.UnknownRoom()).memberAction(userId, name, action) },
+                actionScope = scope,
+                post = { t -> postFor(room, t) },
+                members = false,
+            )
             partnerCards[room] = m
             m to kept
         }
@@ -1744,7 +1808,7 @@ class AppCore(
             thread = thread,
             scope = sessionScope,
             appScope = scope,
-            open = { observer -> FfiRoomHandle(roomAccount(room).openThread(room.rid, thread.id, observer)) },
+            open = { observer -> startCalls.openThread(roomAccount(room), room.rid, thread.id, observer) },
             zone = ZoneId::systemDefault,
             post = ::post,
             postAction = { t, action, label -> post(t, action, label) },
@@ -2459,6 +2523,13 @@ class AppCore(
             post = ::post,
             log = log,
         )
+        entry.report = ReportModel(
+            reportCalls(entry),
+            actionScope = scope,
+            max = ::reportBound,
+            post = ::post,
+            log = log,
+        )
         entry.profile = ProfileModel(
             profileCalls(account),
             scope,
@@ -2535,6 +2606,7 @@ class AppCore(
         entry.jobs.forEach { it.cancel() }
         pushCancels.account(entry.serverId)
         entry.status.close()
+        entry.report.close()
         entry.credentials.close()
         entry.encryption.closeScreens()
         entry.keys.closeScreens()
@@ -2612,6 +2684,9 @@ class AppCore(
     private fun signedOut(entry: AccountEntry) {
         pushCancels.account(entry.serverId)
         closeSearch(entry)
+        // A report being written is about this account's people: it goes with the sign-out (a
+        // report already sent runs on and says how it ended by a notice).
+        entry.report.close()
         entry.openRowFlow.value = null
         updateNav {
             it.copy(

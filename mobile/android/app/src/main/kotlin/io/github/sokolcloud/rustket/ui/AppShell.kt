@@ -281,6 +281,8 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
         }
         // A user's card, over the screen it was opened from (a change of the navigation closes it).
         UserCardHost(core)
+        // The report sheet of the account on screen, over the screen it was opened from (a change of the navigation closes it).
+        if (entry != null) key(entry) { ReportSheetHost(entry) }
         // The invite link over a room's members (a change of the navigation closes it, the link with it).
         InviteLinkHost(core)
         if (prefsOpen && shownPrefs != null && screen is Screen.Home) {

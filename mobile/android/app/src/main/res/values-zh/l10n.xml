@@ -548,6 +548,14 @@
     <string name="mobile_refusal_unknown_emoji">此服务器上没有这个表情符号。</string>
     <string name="mobile_refusal_unknown_user">未找到此用户。</string>
     <string name="mobile_refusal_wrong_join_code">加入码错误</string>
+    <string name="mobile_report_failed_why">%1$s：%2$s</string>
+    <string name="mobile_report_in_flight">关于此内容的举报仍在发送中，请等待结果。</string>
+    <string name="mobile_report_left">还可输入 %1$s 个字符</string>
+    <string name="mobile_report_maybe_sent">未收到回复：举报可能已发送。再次发送可能会重复举报。</string>
+    <string name="mobile_report_not_connected">未连接到服务器：举报未发送。你的文字已保留。</string>
+    <string name="mobile_report_not_sent_offline">未连接到服务器：举报未发送。</string>
+    <string name="mobile_report_sending">正在发送举报…</string>
+    <string name="mobile_report_write_first">请先写下发生了什么。</string>
     <string name="mobile_room_add_this_reaction">添加此回应</string>
     <string name="mobile_room_closed_gone">该聊天室已不可用：它已被删除，或你已不再是成员。</string>
     <string name="mobile_room_closed_signed_out">由于你已退出登录，聊天室已关闭。</string>
@@ -562,6 +570,7 @@
     <string name="mobile_room_reaction_mine">%2$s：%1$s，包括你</string>
     <string name="mobile_room_remove_reaction">移除回应</string>
     <string name="mobile_room_sending">正在发送…</string>
+    <string name="mobile_room_show_message">显示消息</string>
     <string name="mobile_room_spoiler">剧透 — 轻触以显示</string>
     <string name="mobile_room_kind_group_direct">群组私信</string>
     <string name="mobile_room_kind_private_team">私人团队</string>
@@ -655,6 +664,17 @@
     <string name="mobile_viewer_not_a_picture">此处无法显示此文件。</string>
     <string name="mobile_viewer_toggle_bar">显示或隐藏控件</string>
     <string name="mobile_viewer_zoom">放大或缩小</string>
+    <string name="moderation_act_report_user">举报用户</string>
+    <string name="moderation_block">屏蔽</string>
+    <string name="moderation_confirm_block">屏蔽 %1$s？你们双方都无法在此私信中发送消息，对方的消息将对你隐藏。</string>
+    <string name="moderation_done_blocked">已屏蔽 %1$s</string>
+    <string name="moderation_done_unblocked">已取消屏蔽 %1$s</string>
+    <string name="moderation_message_blocked">来自已屏蔽用户的消息</string>
+    <string name="moderation_report_user_body">请告诉工作区的版主该用户做了什么，由他们决定如何处理。</string>
+    <string name="moderation_report_user_failed">无法举报该用户</string>
+    <string name="moderation_report_user_title">举报 %1$s</string>
+    <string name="moderation_unblock">取消屏蔽</string>
+    <string name="moderation_user_reported">举报已发送给版主</string>
     <string name="preview_attachment">附件</string>
     <string name="preview_audio">音频</string>
     <string name="preview_author">%1$s：%2$s</string>
@@ -982,6 +1002,7 @@
     <string name="room_timeline_act_react">添加回应</string>
     <string name="room_timeline_act_reactions">谁做出了回应</string>
     <string name="room_timeline_act_reply_thread">在讨论串中回复</string>
+    <string name="room_timeline_act_report">举报</string>
     <string name="room_timeline_act_unfollow">取消关注讨论串</string>
     <string name="room_timeline_cancel">取消</string>
     <string name="room_timeline_close">关闭</string>
@@ -1008,6 +1029,7 @@
     <string name="room_timeline_loading">正在加载消息…</string>
     <string name="room_timeline_loading_older">正在加载更早的消息…</string>
     <string name="room_timeline_mark_read">标记为已读</string>
+    <string name="room_timeline_message_ignored">此消息已被忽略</string>
     <string name="room_timeline_more">更多</string>
     <string name="room_timeline_new_messages">新消息：%1$s</string>
     <string name="room_timeline_not_a_member">你不是该聊天室的成员</string>
@@ -1022,6 +1044,12 @@
     <plurals name="room_timeline_replies">
         <item quantity="other">%1$d 条回复</item>
     </plurals>
+    <string name="room_timeline_report_body">请告诉版主这条消息有什么问题。</string>
+    <string name="room_timeline_report_failed">无法发送举报</string>
+    <string name="room_timeline_report_placeholder">举报原因是什么？</string>
+    <string name="room_timeline_report_send">举报</string>
+    <string name="room_timeline_report_title">举报消息</string>
+    <string name="room_timeline_reported">举报已发送</string>
     <string name="room_timeline_retry">重试</string>
     <string name="room_timeline_start_of_conversation">这是会话的开始</string>
     <string name="room_timeline_today">今天</string>

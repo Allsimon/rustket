@@ -1,6 +1,7 @@
 package io.github.sokolcloud.rustket.app
 
 import io.github.sokolcloud.rustket.await
+import io.github.sokolcloud.rustket.ffi.BlockAction
 import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.IgnoreAction
 import io.github.sokolcloud.rustket.ffi.LocalizedText
@@ -67,7 +68,7 @@ class MemberActionsTest {
 
     private fun everything() = memberActions(RoleAction.SET, RoleAction.REMOVE, RoleAction.SET, MuteAction.MUTE, true, IgnoreAction.IGNORE)
 
-    private fun card(withRoom: Boolean = true): UserCardModel = UserCardModel(
+    private fun card(withRoom: Boolean = true, members: Boolean = true): UserCardModel = UserCardModel(
         "srv",
         UserRef.Id("u-bob"),
         "R",
@@ -91,6 +92,7 @@ class MemberActionsTest {
         actionScope = appScope,
         post = { posted += it },
         membersChanged = { membersRead.incrementAndGet() },
+        members = members,
     )
 
     private suspend fun shown(m: UserCardModel) = m.state.await("shown") { it.card != null && !it.loading }
@@ -149,17 +151,24 @@ class MemberActionsTest {
     }
 
     @Test
-    fun onlyMutingAndRemovingAskFirstNamingThePersonAndTheRoom() {
-        // Blocking is not offered on Android yet (brief s3-report).
-        for (a in MemberAction.entries - listOf(MemberAction.BLOCK, MemberAction.UNBLOCK)) {
-            val asks = a == MemberAction.MUTE || a == MemberAction.REMOVE
+    fun onlyMutingRemovingAndBlockingAskFirstNamingThePersonAndTheRoom() {
+        for (a in MemberAction.entries) {
+            val asks = a == MemberAction.MUTE || a == MemberAction.REMOVE || a == MemberAction.BLOCK
             assertEquals("$a", asks, MemberRules.confirms(a))
             val q = MemberRules.question(a, "Bob", "general")
             assertEquals("$a", asks, q != null)
             q?.let(::assertResolvable)
             assertResolvable(MemberRules.label(a))
             assertResolvable(MemberRules.done(a, "Bob"))
+            assertEquals("$a", a == MemberAction.REMOVE || a == MemberAction.BLOCK, MemberRules.destructive(a))
         }
+        // Blocking: the desktop's question, naming the person only (the direct room is theirs); Unblock does not ask.
+        assertEquals(text("moderation.confirm_block", "user" to "Bob"), MemberRules.question(MemberAction.BLOCK, "Bob", "general"))
+        assertNull(MemberRules.question(MemberAction.UNBLOCK, "Bob", "general"))
+        assertEquals(text("moderation.block"), MemberRules.label(MemberAction.BLOCK))
+        assertEquals(text("moderation.unblock"), MemberRules.label(MemberAction.UNBLOCK))
+        assertEquals(text("moderation.done_blocked", "user" to "Bob"), MemberRules.done(MemberAction.BLOCK, "Bob"))
+        assertEquals(text("moderation.done_unblocked", "user" to "Bob"), MemberRules.done(MemberAction.UNBLOCK, "Bob"))
         assertEquals(text("room_panel.confirm_remove", "user" to "Bob", "room" to "general"), MemberRules.question(MemberAction.REMOVE, "Bob", "general"))
         assertEquals(text("room_panel.confirm_mute", "user" to "Bob", "room" to "general"), MemberRules.question(MemberAction.MUTE, "Bob", "general"))
         // A team's main room removes from the team.
@@ -170,6 +179,76 @@ class MemberActionsTest {
         assertEquals(text("mobile.member.this_room_from"), MemberRules.thisRoom(MemberAction.REMOVE))
         assertEquals(text("mobile.member.this_room"), MemberRules.thisRoom(MemberAction.MUTE))
         assertResolvable(MemberRules.thisRoom(MemberAction.REMOVE))
+    }
+
+    @Test
+    fun blockOrUnblockFollowsTheMembersActionsWhereTheCardOffersIt() = runBlocking<Unit> {
+        assertEquals(MemberAction.BLOCK, MemberRules.blockOffered(BlockAction.BLOCK))
+        assertEquals(MemberAction.UNBLOCK, MemberRules.blockOffered(BlockAction.UNBLOCK))
+        assertNull(MemberRules.blockOffered(BlockAction.NOT_OFFERED))
+        cardAnswer = { userCard(member = memberActions(ignore = IgnoreAction.IGNORE), block = BlockAction.BLOCK) }
+        val m = card()
+        assertEquals(listOf(MemberAction.IGNORE, MemberAction.BLOCK), m.actions(shown(m)))
+        cardAnswer = { userCard(member = null, block = BlockAction.UNBLOCK) }
+        val blocked = card()
+        assertEquals(listOf(MemberAction.UNBLOCK), blocked.actions(shown(blocked)))
+        // Not offered: no row; without a room's handle: none.
+        cardAnswer = { userCard(member = null) }
+        val none = card()
+        assertTrue(none.actions(shown(none)).isEmpty())
+        cardAnswer = { userCard(member = null, block = BlockAction.BLOCK) }
+        val noRoom = card(withRoom = false)
+        assertTrue(noRoom.actions(shown(noRoom)).isEmpty())
+        // A direct message's details: blocking only, never the member's actions.
+        cardAnswer = { userCard(member = everything(), block = BlockAction.BLOCK) }
+        val details = card(members = false)
+        assertEquals(listOf(MemberAction.BLOCK), details.actions(shown(details)))
+    }
+
+    @Test
+    fun aBlockRunsOnTheRoomSaysItAndTheCardReadAgainOffersUnblock() = runBlocking<Unit> {
+        cardAnswer = { userCard(member = null, block = BlockAction.BLOCK) }
+        val m = card()
+        shown(m)
+        // The card's answer after the block shows it.
+        cardAnswer = { userCard(member = null, block = BlockAction.UNBLOCK) }
+        m.run(MemberAction.BLOCK)
+        val after = m.readAgain("blocked")
+        assertEquals(listOf("BLOCK|u-bob|bob"), acts.toList())
+        assertEquals(CardLine(text("moderation.done_blocked", "user" to "Bob"), error = false), after.said)
+        assertEquals(listOf(MemberAction.UNBLOCK), m.actions(after))
+        // A refused unblock: its sentence, the card read again.
+        actAnswer = { throw FfiException.Refused(Refusal.NOT_ALLOWED) }
+        m.run(MemberAction.UNBLOCK)
+        m.state.await("refused") { it.said?.error == true && !it.loading }
+        assertEquals(listOf("BLOCK|u-bob|bob", "UNBLOCK|u-bob|bob"), acts.toList())
+        // Blocking where the card does not offer it sends nothing.
+        m.run(MemberAction.BLOCK)
+        Thread.sleep(50)
+        assertEquals(2, acts.size)
+    }
+
+    @Test
+    fun reportUserIsOfferedWhereTheCardSaysWithOrWithoutARoom() = runBlocking<Unit> {
+        cardAnswer = { userCard(canReport = true) }
+        val m = card(withRoom = false)
+        assertTrue(m.canReport(shown(m)))
+        cardAnswer = { userCard(isMe = true) }
+        val mine = card()
+        assertFalse(mine.canReport(shown(mine)))
+        assertResolvable(text("moderation.act_report_user"))
+    }
+
+    /** The confirmation's text scrolls (`DialogText`): a long name at a large font still shows its buttons. */
+    @Test
+    fun theQuestionSitsInAScrollingDialogText() {
+        val rel = "src/main/kotlin/io/github/sokolcloud/rustket/ui/Admin.kt"
+        val file = listOf(java.io.File(rel), java.io.File("app/$rel")).firstOrNull { it.isFile } ?: error("$rel not found")
+        val code = SourceGuard.stripComments(file.readText())
+        val rows = code.substringAfter("internal fun MemberActionRows(").substringBefore("\n}\n")
+        assertTrue(rows.contains("val question = MemberRules.question(a, user, roomName ?: tr(MemberRules.thisRoom(a))) ?: return"))
+        assertTrue(rows.contains("text = { DialogText { Text(tr(question)) } },"))
+        assertTrue(rows.contains("if (MemberRules.confirms(a)) asking = a else model.run(a)"))
     }
 
     // Running one

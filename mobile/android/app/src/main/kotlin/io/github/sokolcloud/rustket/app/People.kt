@@ -218,6 +218,8 @@ class UserCardModel(
     private val actionScope: CoroutineScope = scope,
     private val post: (LocalizedText) -> Unit = {},
     private val membersChanged: () -> Unit = {},
+    /** Whether the card offers the member's actions of `member`; false: only blocking (a direct message's details). */
+    private val members: Boolean = true,
 ) : PanelModel {
     private val lock = Any()
     private var asks = 0L
@@ -242,9 +244,20 @@ class UserCardModel(
     /** Whether the card's actions take a tap: none runs and the card is not being read (again). */
     fun takesATap(s: CardState = stateFlow.value): Boolean = s.busy == null && !s.loading
 
-    /** The member actions the card offers now: what `member` offers, none once they left the room or without a room's handle. */
-    fun actions(s: CardState = stateFlow.value): List<MemberAction> =
-        if (act == null || s.actionsGone) emptyList() else MemberRules.offered(s.card?.member)
+    /**
+     * The member actions the card offers now: what `member` offers, then Block or Unblock where
+     * `block` offers it (the partner of the direct room it was opened from); none once they left
+     * the room or without a room's handle.
+     */
+    fun actions(s: CardState = stateFlow.value): List<MemberAction> {
+        if (act == null || s.actionsGone) return emptyList()
+        val card = s.card ?: return emptyList()
+        val member = if (members) MemberRules.offered(card.member) else emptyList()
+        return member + listOfNotNull(MemberRules.blockOffered(card.block))
+    }
+
+    /** Whether the card offers "Report user" (`can_report`): with or without a room. */
+    fun canReport(s: CardState = stateFlow.value): Boolean = s.card?.canReport == true
 
     /**
      * Carries out [action] on the card's person (confirmed already where it asks first): nothing

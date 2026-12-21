@@ -382,6 +382,8 @@ private fun Messages(
         LazyListState(index, offset)
     }
     val follow = memory.follow
+    // The collapsed rows the user showed: with the timeline's memory (a rotation, scrolling away).
+    val shownRows by memory.shown.collectAsStateWithLifecycle()
     LaunchedEffect(memory, listState) {
         snapshotFlow {
             val index = listState.firstVisibleItemIndex
@@ -505,6 +507,8 @@ private fun Messages(
                         busy = if (busy.isEmpty()) emptySet() else busy.filterTo(HashSet()) { it.id == item.row.id },
                         onUnlock = onUnlock,
                         encryptedExplained = explained,
+                        shown = item.row.id in shownRows,
+                        onShow = { memory.show(item.row.id) },
                     )
                     is TimelineItem.Day -> DaySeparator(item, formats)
                     is TimelineItem.Divider -> UnreadDivider()

@@ -182,6 +182,12 @@ interface RoomHandle {
     /** [action] on the member [userId] ([username]: the card's) of the room (`Room.member_action`). */
     suspend fun memberAction(userId: String, username: String, action: MemberAction)
 
+    /** Reports message [id] to the moderators with [description] (`Room.report_message`). */
+    suspend fun reportMessage(id: String, description: String)
+
+    /** Reports the author of message [id] to the moderators with [description] (`Room.report_author`). */
+    suspend fun reportAuthor(id: String, description: String)
+
     /** Adds the people [usernames] (1 to 50) to the room, one at a time (`Room.invite`). */
     suspend fun invite(usernames: List<String>): InviteOutcome
 
@@ -294,6 +300,10 @@ class FfiRoomHandle(private val room: Room) : RoomHandle {
     override suspend fun runCommand(text: String) = room.runCommand(text)
 
     override suspend fun memberAction(userId: String, username: String, action: MemberAction) = room.memberAction(userId, username, action)
+
+    override suspend fun reportMessage(id: String, description: String) = room.reportMessage(id, description)
+
+    override suspend fun reportAuthor(id: String, description: String) = room.reportAuthor(id, description)
 
     override suspend fun invite(usernames: List<String>): InviteOutcome = room.invite(usernames)
 

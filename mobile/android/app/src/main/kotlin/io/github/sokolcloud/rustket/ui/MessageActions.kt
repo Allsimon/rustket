@@ -63,6 +63,7 @@ import io.github.sokolcloud.rustket.app.MenuState
 import io.github.sokolcloud.rustket.app.PickerEmoji
 import io.github.sokolcloud.rustket.app.QuickReaction
 import io.github.sokolcloud.rustket.app.QuickRules
+import io.github.sokolcloud.rustket.app.ReportRules
 import io.github.sokolcloud.rustket.app.QuoteDraft
 import io.github.sokolcloud.rustket.app.ReplyRules
 import io.github.sokolcloud.rustket.app.RichRules
@@ -231,6 +232,9 @@ private fun MenuSheet(
                             clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("link", link)))
                             ClipboardRules.confirmation(Build.VERSION.SDK_INT, link = true)?.let(core::post)
                         }
+                        // The report sheet, for the message or its author, on the handle of this timeline.
+                        MenuItem.REPORT, MenuItem.REPORT_USER ->
+                            ReportRules.ofMenu(item, session.key, session.thread, open.row)?.let { core.openReport(session.key.serverId, it) }
                         MenuItem.REACTIONS, MenuItem.EDIT, MenuItem.DELETE, MenuItem.FOLLOW, MenuItem.UNFOLLOW -> Unit
                     }
                 }
@@ -249,6 +253,7 @@ private fun MenuItem.icon(): ImageVector = when (this) {
     MenuItem.DELETE -> AppIcons.Delete
     MenuItem.FOLLOW -> AppIcons.Bell
     MenuItem.UNFOLLOW -> AppIcons.BellSilent
+    MenuItem.REPORT, MenuItem.REPORT_USER -> AppIcons.Flag
 }
 
 @Composable

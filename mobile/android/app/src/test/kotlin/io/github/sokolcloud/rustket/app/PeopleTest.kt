@@ -49,9 +49,11 @@ fun userCard(
     canMessage: Boolean = true,
     statusText: String? = null,
     member: MemberActions? = null,
+    block: BlockAction = BlockAction.NOT_OFFERED,
+    canReport: Boolean = !isMe,
 ) = UserCard(
     userId, username, name, "https://chat.example.com/avatar/$username", PresenceStatus.AWAY, statusText, roles, roomRoles, bio,
-    utcOffsetMin, member, isMe, directRid, canMessage, BlockAction.NOT_OFFERED, !isMe,
+    utcOffsetMin, member, isMe, directRid, canMessage, block, canReport,
 )
 
 /**
