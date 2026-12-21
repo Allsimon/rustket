@@ -353,6 +353,52 @@ fn live_suspend_post_resume_delta() {
     assert_eq!(logout(&alice2), Ok(()));
 }
 
+/// Proves that a suspension tells the real server "away" before it closes
+/// the session: Rocket.Chat keeps a connection closed without a DDP
+/// `disconnect` for 15 s and meanwhile holds a push for 120 s while the
+/// user's connections say online (`statusConnection`), but not while they
+/// say away. The resumed session is online again by itself. A throwaway
+/// user, so that no other device of the user keeps the status online.
+#[test]
+fn live_suspend_says_away() {
+    let Some(server) = server() else { return };
+    let password = format!("Away-{}-pw#7a", rocketchat::ids::random_id_len(6));
+    let user = UserGuard::create(&server, &unique("away").to_lowercase(), &password);
+    let admin = Rest::login(&server, "admin");
+    let connection = || {
+        let (c, id) = (admin.0.clone(), user.id.clone());
+        block("users.info", async move {
+            c.users_info(rocketchat::rest::UserLookup::Id(&id)).await
+        })
+        .unwrap()
+        .status_connection
+    };
+    let device = Device::new(&server, "live-away");
+    let (account, rec) = device.add();
+    assert_eq!(
+        login(&account, &user.username, &password),
+        Ok(LoginOutcome::SignedIn)
+    );
+    wait_state(&rec, "online", online);
+    poll_until("online on the server", || {
+        connection().as_deref() == Some("online")
+    });
+
+    let rk = device.rk.clone();
+    call("suspend", async move { rk.suspend().await }).unwrap();
+    // Without the away the server says online here for 15 s.
+    poll_until("away on the server", || {
+        connection().as_deref() == Some("away")
+    });
+
+    device.rk.resume();
+    wait_state(&rec, "online again", online);
+    poll_until("online on the server again", || {
+        connection().as_deref() == Some("online")
+    });
+    assert_eq!(logout(&account), Ok(()));
+}
+
 /// Proves that `logout(false)` revokes the token on the real server and
 /// deletes it from the host store, and that `remove_server` empties the
 /// account list.

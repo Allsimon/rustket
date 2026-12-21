@@ -713,3 +713,251 @@ fn shutdown_while_suspended_ends_cleanly() {
     assert_eq!(mock.ddp_connections(), 1);
     mock.kill();
 }
+
+const AWAY: &str = "UserPresence:away";
+
+/// `/me` of the fixture with `status` as the status the person chose
+/// (`"online"`: none chosen). The fixture's own is `offline` (invisible).
+fn me_status(mock: &MockRc, status: &str) {
+    let mut me: serde_json::Value =
+        serde_json::from_str(&support::mock_rc::fixture("me.json")).unwrap();
+    me["status"] = json!(status);
+    me["statusDefault"] = json!(status);
+    mock.route("GET", "/api/v1/me", Reply::json(200, me));
+}
+
+/// The DDP sockets of `mock` that sent `UserPresence:away`.
+fn away_sockets(mock: &MockRc) -> Vec<usize> {
+    mock.ddp_frames()
+        .into_iter()
+        .filter(|(_, f)| f["msg"] == "method" && f["method"] == AWAY)
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+/// Waits until DDP socket `idx` of `mock` has ended; whether it sent
+/// `UserPresence:away` before its end.
+fn away_before_end(mock: &MockRc, idx: usize) -> bool {
+    mock.wait_ddp_end(idx);
+    let frames = mock.ddp_frames();
+    let of = |pred: &dyn Fn(&serde_json::Value) -> bool| {
+        frames.iter().position(|(i, f)| *i == idx && pred(f))
+    };
+    let away = of(&|f| f["msg"] == "method" && f["method"] == AWAY);
+    let end = of(&|f| f["msg"] == "closed");
+    matches!((away, end), (Some(a), Some(e)) if a < e)
+}
+
+/// The app tells the server "away" before it closes the session of a
+/// suspension (the server holds a push for 120 s while a connection says
+/// online, and keeps a closed one for 15 s); the new session of the resume
+/// says nothing (it starts online).
+#[test]
+fn suspend_says_away_before_the_close() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    me_status(&mock, "online");
+    let (rk, _account, rec) = signed_in(&mock, "life-away");
+    assert_eq!(suspend(&rk), Ok(()));
+    assert!(away_before_end(&mock, 0), "{:?}", mock.ddp_frames());
+    let from = seen(&rec);
+    rk.resume();
+    wait_after(&rec, from, "online again", online);
+    assert_eq!(away_sockets(&mock), [0]);
+}
+
+/// A status the person chose (busy, away, invisible) is never touched.
+#[test]
+fn suspend_leaves_a_chosen_status_alone() {
+    if proxied() {
+        return;
+    }
+    for status in ["busy", "away", "offline"] {
+        let mock = MockRc::start();
+        me_status(&mock, status);
+        let (rk, _account, _rec) = signed_in(&mock, &format!("life-away-{status}"));
+        assert_eq!(suspend(&rk), Ok(()));
+        mock.wait_ddp_end(0);
+        assert_eq!(away_sockets(&mock), Vec::<usize>::new(), "{status}");
+    }
+}
+
+/// No away without a ready session: a session whose subscriptions the
+/// server has not confirmed yet, a signed-out account.
+#[test]
+fn suspend_says_nothing_without_a_ready_session() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    me_status(&mock, "online");
+    let gate = Gate::new();
+    mock.hold_ready(|_| true, &gate);
+    let (rk, account, _dirs) = account_on(&mock, "life-away-starting");
+    assert_eq!(login(&account, "alice", "pw"), Ok(LoginOutcome::SignedIn));
+    mock.wait_ddp(|_, f| f["msg"] == "sub");
+    assert_eq!(suspend(&rk), Ok(()));
+    mock.wait_ddp_end(0);
+    gate.open();
+    assert_eq!(away_sockets(&mock), Vec::<usize>::new());
+
+    let signed_out = MockRc::start();
+    me_status(&signed_out, "online");
+    let (rk, _account, _dirs) = account_on(&signed_out, "life-away-signed-out");
+    assert_eq!(suspend(&rk), Ok(()));
+    assert_eq!(signed_out.ddp_connections(), 0);
+}
+
+/// A session whose connection is being re-established when the app is
+/// suspended says nothing, also once the server answers the reconnect: an
+/// away queued for the next connection would be sent by a session that
+/// connected again while the app is suspended. (Whether the old session gets
+/// as far as its resume login before its close runs is the scheduler's.)
+#[test]
+fn suspend_while_reconnecting_says_nothing() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    me_status(&mock, "online");
+    let (rk, _account, rec) = signed_in(&mock, "life-away-reconnecting");
+    let gate = Gate::new();
+    mock.hold_connected(&gate);
+    let from = seen(&rec);
+    mock.kill();
+    mock.wait_ddp(|idx, f| idx == 1 && f["msg"] == "connect");
+    wait_after(&rec, from, "not online", |s| {
+        s.connection != Connection::Online
+    });
+    let rk2 = rk.clone();
+    let suspending = std::thread::spawn(move || suspend(&rk2));
+    // The decision is taken before the suspension is published.
+    seen_suspended(&rec);
+    gate.open();
+    assert_eq!(join_within(suspending), Ok(()));
+    mock.wait_ddp_end(1);
+    assert_eq!(
+        away_sockets(&mock),
+        Vec::<usize>::new(),
+        "{:?}",
+        mock.ddp_frames()
+    );
+}
+
+/// A reconnect asked just before the suspension: the account still shows
+/// the old connection, the socket has left it. Its own state decides, so the
+/// away is not queued for the new connection.
+#[test]
+fn suspend_right_after_a_reconnect_says_nothing() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    me_status(&mock, "online");
+    let (rk, account, rec) = signed_in(&mock, "life-away-reconnect-now");
+    let gate = Gate::new();
+    mock.hold_connected(&gate);
+    // Taken by the actor in this order: the reconnect, then the suspension,
+    // sent at once so that it comes before the socket's news.
+    account.reconnect();
+    let rk2 = rk.clone();
+    let suspending = begun(async move { rk2.suspend().await });
+    seen_suspended(&rec);
+    gate.open();
+    assert_eq!(join_within(suspending), Ok(()));
+    mock.wait_ddp_end(0);
+    for idx in 1..mock.ddp_connections() {
+        mock.wait_ddp_end(idx);
+    }
+    assert_eq!(
+        away_sockets(&mock),
+        Vec::<usize>::new(),
+        "{:?}",
+        mock.ddp_frames()
+    );
+}
+
+/// The away's line when its bound ran out (`session::say_away`).
+const AWAY_TIMED_OUT: &str = "away before the close timed out";
+/// The line of a close given up at its own bound (`session::stop`).
+const CLOSE_TIMED_OUT: &str = "closing a dropped session timed out";
+
+/// A server that never answers the away: the close goes on after the
+/// away's own bound, inside the close's (whose bound is not reached).
+#[test]
+fn an_unanswered_away_delays_the_close_by_its_bound_only() {
+    if proxied() {
+        return;
+    }
+    let logs = logs();
+    let mock = MockRc::start();
+    me_status(&mock, "online");
+    mock.never_answer(AWAY);
+    let (rk, account, _rec) = signed_in(&mock, "life-away-unanswered");
+    let sid = account.server_id();
+    assert_eq!(suspend(&rk), Ok(()));
+    assert!(away_before_end(&mock, 0), "{:?}", mock.ddp_frames());
+    // The socket ended: the close task logged whichever bound ran out
+    // before (a close given up drops the session, which ends the socket).
+    wait_log(&logs, &sid, AWAY_TIMED_OUT);
+    assert_eq!(log_count(&logs, &sid, CLOSE_TIMED_OUT), 0);
+}
+
+/// A reconnect, a sign-out and the end of the `Rustket` close a session
+/// without a word (only `session::stop_for_suspend` says away).
+#[test]
+fn reconnect_sign_out_and_shutdown_say_no_away() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    me_status(&mock, "online");
+    let (_rk, account, rec) = signed_in(&mock, "life-away-reconnect");
+    let from = seen(&rec);
+    account.reconnect();
+    mock.wait_ddp_end(0);
+    wait_after(&rec, from, "online again", online);
+    assert_eq!(logout(&account), Ok(()));
+    let last = mock.ddp_connections() - 1;
+    mock.wait_ddp_end(last);
+    assert_eq!(away_sockets(&mock), Vec::<usize>::new());
+
+    // The actor's end closes the session through `session::stop`.
+    let mock = MockRc::start();
+    me_status(&mock, "online");
+    let (rk, _account, _rec) = signed_in(&mock, "life-away-shutdown");
+    drop(rk);
+    mock.wait_ddp_end(0);
+    assert_eq!(away_sockets(&mock), Vec::<usize>::new());
+}
+
+/// Several accounts: each decides by its own status, on its own session.
+#[test]
+fn two_accounts_each_say_their_own_away() {
+    if proxied() {
+        return;
+    }
+    let (online_mock, busy_mock) = (MockRc::start(), MockRc::start());
+    me_status(&online_mock, "online");
+    me_status(&busy_mock, "busy");
+    let (rk, _first, _rec) = signed_in(&online_mock, "life-away-two");
+    let second = rk.add_server(probe(&rk, busy_mock.url()).unwrap()).unwrap();
+    let rec2 = Recorder::new();
+    second.set_observer(Some(rec2.clone()));
+    sign_in(&second, &rec2);
+    let third_mock = MockRc::start();
+    me_status(&third_mock, "online");
+    let third = rk
+        .add_server(probe(&rk, third_mock.url()).unwrap())
+        .unwrap();
+    let rec3 = Recorder::new();
+    third.set_observer(Some(rec3.clone()));
+    sign_in(&third, &rec3);
+    assert_eq!(suspend(&rk), Ok(()));
+    assert!(away_before_end(&online_mock, 0));
+    assert!(away_before_end(&third_mock, 0));
+    busy_mock.wait_ddp_end(0);
+    assert_eq!(away_sockets(&busy_mock), Vec::<usize>::new());
+}

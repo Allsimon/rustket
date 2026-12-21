@@ -398,7 +398,8 @@ pub(super) fn phase(actor: &Actor) -> AccountPhase {
 /// Design 4.1. The session generation grows and the sync driver restarts
 /// (`session::stop`), timers stop, the poll of a pending browser login stops
 /// (the login stays pending), room watches go, the runner goes and the
-/// session closes in the background; requests on the account's REST client
+/// session closes in the background, an online one after saying away
+/// (`session::stop_for_suspend`); requests on the account's REST client
 /// go on (a client of a cleartext server the host no longer allows goes,
 /// `crate::cleartext`). Returns the close still running. Again while suspended: nothing
 /// more. A suspension not caught up yet (`resumed_from`) is kept. A message
@@ -414,7 +415,7 @@ fn suspend(actor: &mut Actor) -> Option<Closing> {
         browser::suspend(actor);
         super::find::suspended(actor);
         rooms::drop_watches(actor);
-        if let Some(closing) = session::stop(actor) {
+        if let Some(closing) = session::stop_for_suspend(actor) {
             actor.life.closing = Some(closing);
         }
         // No session runs now: a client made while cleartext was allowed
@@ -1190,6 +1191,10 @@ mod tests {
         assert!(SUSPEND_LIMIT.max(FLUSH_LIMIT) <= Duration::from_secs(3));
         // A close given up by itself ends before `suspend` stops waiting.
         assert!(session::CLOSE_TIMEOUT < SUSPEND_LIMIT);
+        // The away before a suspension's close is inside the close's bound
+        // and leaves the close itself more than a second of it.
+        assert!(session::AWAY_TIMEOUT < session::CLOSE_TIMEOUT);
+        assert!(session::CLOSE_TIMEOUT - session::AWAY_TIMEOUT >= Duration::from_secs(1));
         assert!(FLUSH_LIMIT <= SUSPEND_LIMIT);
     }
 

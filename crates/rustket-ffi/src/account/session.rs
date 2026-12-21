@@ -5,7 +5,8 @@
 
 use std::time::Duration;
 
-use rocketchat::session::{ConnectionState as RcConn, log_safe};
+use rocketchat::models::UserStatus;
+use rocketchat::session::{ConnectionPresence, ConnectionState as RcConn, log_safe};
 use rocketchat::tls::Fingerprint;
 use rocketchat::{RestClient, SessionEvent};
 use rustket_core::ServerId;
@@ -29,6 +30,11 @@ use crate::{Account, FfiError};
 /// How long closing a dropped session may take before it is abandoned (a
 /// close can block on a full socket for the 60 s write timeout).
 pub(super) const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a suspension's close waits for the answer to its
+/// `UserPresence:away` before it closes all the same: one round trip with
+/// room for a slow mobile network, and the close keeps at least 1.3 s of
+/// [`CLOSE_TIMEOUT`], which bounds both.
+pub(super) const AWAY_TIMEOUT: Duration = Duration::from_millis(700);
 
 pub(super) type Runner = (RunnerHandle, mpsc::Receiver<RunnerEvent>);
 
@@ -216,8 +222,29 @@ pub(super) fn start(actor: &mut Actor) {
 /// Drops the runner and the session; the session closes in the background
 /// within [`CLOSE_TIMEOUT`] (the returned [`Closing`]). A session that was
 /// ready but whose `Ready` is still queued closes the same way. Sync results
-/// of the old session are dropped.
+/// of the old session are dropped. Nothing is said to the server before the
+/// close (a reconnect, a sign-out, the actor's end).
 pub(super) fn stop(actor: &mut Actor) -> Option<Closing> {
+    stop_with(actor, false)
+}
+
+/// [`stop`] for a suspension: a ready session whose own status is `online`
+/// (none the person chose: busy, away and invisible stay as they are, as on
+/// the desktop's idle away) first says `UserPresence:away`, within
+/// [`AWAY_TIMEOUT`], and only while its own connection is still up
+/// ([`say_away`]). Rocket.Chat 8.9.1 keeps a closed connection's status for
+/// about 15 s (measured, not read in its sources); by default its push queue
+/// holds a push for 120 s while the user's connections say online (by
+/// `statusConnection`) and none while they say away or offline. An
+/// administrator can change those delays.
+pub(super) fn stop_for_suspend(actor: &mut Actor) -> Option<Closing> {
+    let away = actor.is_signed_in()
+        && *actor.ws.connection() == ConnectionState::Connected
+        && actor.ws.my_status() == UserStatus::Online;
+    stop_with(actor, away)
+}
+
+fn stop_with(actor: &mut Actor, away: bool) -> Option<Closing> {
     // The encryption keys' manager goes with the session (`e2e`).
     super::e2e::stop(actor);
     let sid = actor.sid.clone();
@@ -235,9 +262,43 @@ pub(super) fn stop(actor: &mut Actor) -> Option<Closing> {
     s.generation += 1;
     s.driver.restart();
     let handle = s.handle.take().or(queued)?;
-    Some(close_in_background(sid, async move {
+    Some(close_in_background(sid.clone(), async move {
+        if away {
+            say_away(&sid, &handle).await;
+        }
         handle.session().close().await;
     }))
+}
+
+/// Says `UserPresence:away` on the connection `handle`'s session has now,
+/// waiting for the answer within [`AWAY_TIMEOUT`]. The actor's view of the
+/// connection can lag the socket (a `reconnect_now` just before the
+/// suspension), so the socket's own state decides: nothing is said unless it
+/// is connected, and the wait ends as soon as it leaves that connection. A
+/// call made while the socket is down would wait for the next connection and
+/// keep the old session reconnecting (resume login, subscriptions) while the
+/// app is suspended; a dropped call is never sent.
+async fn say_away(sid: &ServerId, handle: &SessionHandle) {
+    let session = handle.session();
+    let mut socket = session.watch_connection();
+    let live = socket.borrow_and_update().clone();
+    if !(RcConn::from(&live).is_connected() && session.connection_state().is_connected()) {
+        tracing::debug!(server = %sid, "no away before the close: not connected");
+        return;
+    }
+    let call = session.set_connection_presence(ConnectionPresence::Away);
+    tokio::select! {
+        answer = tokio::time::timeout(AWAY_TIMEOUT, call) => match answer {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::debug!(server = %sid, error = %log_safe(&e), "away before the close failed");
+            }
+            Err(_) => tracing::debug!(server = %sid, "away before the close timed out"),
+        },
+        _ = socket.wait_for(|now| *now != live) => {
+            tracing::debug!(server = %sid, "connection left before the away was answered");
+        }
+    }
 }
 
 /// Runs `close` in a task of its own, given up after [`CLOSE_TIMEOUT`].

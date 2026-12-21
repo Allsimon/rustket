@@ -35,8 +35,10 @@
 //! - **DDP**: `connect` → `connected`; the resume `login` → user [`UID`] (see
 //!   Credentials);
 //!   `sub` → `ready` (held until a gate opens for the subs that
-//!   [`MockRc::hold_ready`] names); `ping` → `pong`; other methods →
-//!   [`MockRc::method_result`] or `null`. [`MockRc::push`] and
+//!   [`MockRc::hold_ready`] names; `connected` too, for the `connect`
+//!   frames after [`MockRc::hold_connected`]); `ping` → `pong`; other methods →
+//!   [`MockRc::method_result`] or `null` (none for those of
+//!   [`MockRc::never_answer`]). [`MockRc::push`] and
 //!   [`MockRc::stream`] send frames to every live DDP socket.
 //! - **Faults**: [`MockRc::kill`] drops the live DDP sockets;
 //!   [`MockRc::close`] closes the listening port (no new connection can be
@@ -295,6 +297,8 @@ struct State {
     logins: VecDeque<Reply>,
     settings: BTreeMap<String, Value>,
     methods: HashMap<String, MethodHandler>,
+    /// DDP methods that are logged and never answered.
+    unanswered: Vec<String>,
     refuse: bool,
     /// WebSocket upgrades are answered as REST (a 404): a proxy that passes
     /// only REST.
@@ -316,6 +320,8 @@ struct State {
     freeze_after: Option<FramePred>,
     /// `sub` frames matching a predicate get their `ready` once its gate opens.
     held_ready: Vec<(FramePred, Gate)>,
+    /// `connect` frames get their `connected` once this gate opens.
+    held_connected: Option<Gate>,
     ddp_connections: usize,
     /// When each DDP socket was accepted and when it ended, by index.
     spans: Vec<(Instant, Option<Instant>)>,
@@ -379,6 +385,7 @@ impl MockRc {
                 logins: VecDeque::new(),
                 settings: default_settings(),
                 methods: HashMap::new(),
+                unanswered: Vec::new(),
                 refuse: false,
                 no_websocket: false,
                 stall: false,
@@ -390,6 +397,7 @@ impl MockRc {
                 conns: Vec::new(),
                 freeze_after: None,
                 held_ready: Vec::new(),
+                held_connected: None,
                 ddp_connections: 0,
                 spans: Vec::new(),
                 unread: HashMap::new(),
@@ -575,6 +583,11 @@ impl MockRc {
             .insert(name.to_owned(), Arc::new(f));
     }
 
+    /// The DDP method `name` is logged and never answered.
+    pub fn never_answer(&self, name: &str) {
+        self.shared.lock().unanswered.push(name.to_owned());
+    }
+
     /// Sends `frame` on every live DDP socket.
     pub fn push(&self, frame: Value) {
         for c in &self.shared.lock().conns {
@@ -638,6 +651,13 @@ impl MockRc {
             .lock()
             .held_ready
             .push((Box::new(pred), gate.clone()));
+    }
+
+    /// Every later `connect` frame is answered with `connected` only once
+    /// `gate` opens (a reconnect that waits for the server); the frame is
+    /// logged at once.
+    pub fn hold_connected(&self, gate: &Gate) {
+        self.shared.lock().held_connected = Some(gate.clone());
     }
 
     /// The live DDP sockets go on reading but drop every frame and answer
@@ -1061,12 +1081,12 @@ async fn serve_ddp_socket(
                     Some(Ok(_)) => continue,
                 };
                 let v: Value = serde_json::from_str(&t).unwrap_or_default();
-                if let Some(gate) = held_ready(server, idx, &v) {
+                if let Some((gate, answer)) = held_answer(server, idx, &v) {
                     server.changed.notify_all();
-                    let (own, id) = (own.clone(), v["id"].clone());
+                    let own = own.clone();
                     tokio::spawn(async move {
                         gate.wait().await;
-                        let _ = own.send(Ctl::Frame(json!({"msg": "ready", "subs": [id]})));
+                        let _ = own.send(Ctl::Frame(answer));
                     });
                     continue;
                 }
@@ -1149,20 +1169,27 @@ async fn muted(s: &mut TcpStream, rx: &mut mpsc::UnboundedReceiver<Ctl>) {
     }
 }
 
-/// The gate of a `sub` frame whose `ready` is held ([`MockRc::hold_ready`]);
-/// the frame is logged then.
-fn held_ready(server: &Shared, idx: usize, v: &Value) -> Option<Gate> {
-    if v["msg"] != "sub" {
-        return None;
-    }
+/// The gate and the answer of a `sub` frame whose `ready` is held
+/// ([`MockRc::hold_ready`]) or a `connect` frame whose `connected` is
+/// ([`MockRc::hold_connected`]); the frame is logged then.
+fn held_answer(server: &Shared, idx: usize, v: &Value) -> Option<(Gate, Value)> {
     let mut st = server.lock();
-    let gate = st
-        .held_ready
-        .iter()
-        .find(|(pred, _)| pred(v))
-        .map(|(_, gate)| gate.clone())?;
+    let held = match v["msg"].as_str() {
+        Some("sub") => st
+            .held_ready
+            .iter()
+            .find(|(pred, _)| pred(v))
+            .map(|(_, gate)| (gate.clone(), json!({"msg": "ready", "subs": [v["id"]]}))),
+        Some("connect") => st.held_connected.clone().map(|gate| {
+            (
+                gate,
+                json!({"msg": "connected", "session": format!("s{idx}")}),
+            )
+        }),
+        _ => None,
+    }?;
     st.frames.push((idx, v.clone()));
-    Some(gate)
+    Some(held)
 }
 
 fn reply_to(server: &Shared, idx: usize, v: &Value) -> Option<Value> {
@@ -1189,6 +1216,9 @@ fn reply_to(server: &Shared, idx: usize, v: &Value) -> Option<Value> {
         }
         "method" => {
             let name = v["method"].as_str().unwrap_or_default();
+            if st.unanswered.iter().any(|m| m == name) {
+                return None;
+            }
             let result = st.methods.get(name).map_or(Value::Null, |f| f(v));
             Some(json!({"msg": "result", "id": id, "result": result}))
         }
