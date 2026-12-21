@@ -152,6 +152,10 @@ pub(crate) struct AccountShared {
     /// The account's downloads (`download`): their limit, the gate a
     /// removal of their directory takes, and what stops them.
     pub(crate) downloads: download::Downloads,
+    /// The file keys of this account's decrypted messages and files lists,
+    /// by the token of their marked addresses (`e2e::files`). A leaf lock,
+    /// held only inside its own methods.
+    pub(crate) e2e_files: rustket_core::e2e::files::FileRegistry,
     /// The last actor ended with a browser login pending (its destructor
     /// ended it silently); the supervisor raises `BrowserLoginEnded` for it
     /// after a panic, or a restart that came before the supervisor does.
@@ -189,6 +193,7 @@ impl AccountShared {
             e2e_room_visits: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             downloads: download::Downloads::new(),
+            e2e_files: rustket_core::e2e::files::FileRegistry::new(),
             browser_dropped: AtomicBool::new(false),
             actor: Mutex::default(),
             #[cfg(test)]

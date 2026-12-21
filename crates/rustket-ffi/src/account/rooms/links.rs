@@ -96,6 +96,7 @@ pub(super) fn quote_target(
             url: &actor.url,
             real_names: false,
         },
+        decrypted: false,
     };
     let Some(link) = attachment::quote_link(m, &cx, quoted) else {
         return Ok(None);

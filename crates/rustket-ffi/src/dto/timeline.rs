@@ -12,7 +12,7 @@ use rocketchat::ServerUrl;
 use rocketchat::models::Message;
 use rocketchat::models::RoomType;
 use rustket_core::Workspace;
-use rustket_core::e2e::outgoing::{self, Mode};
+use rustket_core::e2e::outgoing::{Mode, UploadMode, UploadRefusal};
 use rustket_core::e2e::shown::Shown;
 use rustket_core::emoji::ResolvedEmoji;
 use rustket_core::indicators::{self, IndicatorScheme, ThreadMarks};
@@ -216,10 +216,14 @@ pub enum UploadAvailability {
     OffInDirectMessages,
     /// The room takes no messages from the user: `send` says why.
     Blocked,
-    /// An end-to-end encrypted room: this version sends no files into one
-    /// (`send_file` answers `EncryptionRequired`), also where texts go out
-    /// unencrypted. Sentence: "Files cannot be sent here." or a line of its
-    /// own.
+    /// An end-to-end encrypted room where files may not go unencrypted and
+    /// this device cannot encrypt them now: the server keeps files
+    /// unencrypted (`E2E_Enable_Encrypt_Files` off), or the room's key is
+    /// not usable here while texts go out unencrypted. `send_file` answers
+    /// `Refused { FilesMustBeEncrypted }`. Where a file goes out encrypted,
+    /// the room is `Allowed` and `RoomEncryption.files_encrypted` says so.
+    /// Sentence: "Files cannot be sent unencrypted in an encrypted room"
+    /// (`e2e.files_unencrypted_refused`).
     Encrypted,
 }
 
@@ -973,8 +977,11 @@ pub(crate) fn header(
     let (threads, threads_unread, unread_threads) = thread_header(ws, rid, scheme);
     let upload = if send != SendAvailability::Allowed {
         UploadAvailability::Blocked
-    } else if !matches!(outgoing::mode(ws, rid), Mode::Plain) {
-        UploadAvailability::Encrypted
+    } else if let UploadMode::Refused(r) = encryption::upload_mode(ws, rid) {
+        match r {
+            UploadRefusal::FilesMustBeEncrypted => UploadAvailability::Encrypted,
+            UploadRefusal::Blocked(_) => UploadAvailability::Blocked,
+        }
     } else if !ws.settings().file_upload_enabled() {
         UploadAvailability::Off
     } else if rustket_core::files::direct_uploads_off(ws, rid) {
@@ -1158,10 +1165,11 @@ fn row_of(
     pool: &Cell<usize>,
 ) -> MessageRow {
     let limit = MAX_ROW_WEIGHT.min(ROW_ALLOWANCE.saturating_add(pool.get()));
-    let actx = cx.attachment_context();
+    let mut actx = cx.attachment_context();
     // A system or removed message shows none; an undecrypted one may carry
     // plaintext next to its envelope that must not be shown.
     let shows = shows_text(cx.shown, m);
+    actx.decrypted = shows && m.is_encrypted();
     let (shells, fixed, left_out) = if shows {
         attachment::shells(m, &actx, limit / 2)
     } else {
@@ -1235,6 +1243,7 @@ impl RowContext<'_> {
             url: self.url,
             site: self.ws.settings().str("Site_Url"),
             rich: self.rich(),
+            decrypted: false,
         }
     }
 }
@@ -1915,7 +1924,11 @@ mod tests {
             media,
             caption: None,
         };
-        let top = |content| Attachment { depth: 0, content };
+        let top = |content| Attachment {
+            depth: 0,
+            content,
+            encrypted: false,
+        };
         assert_eq!(
             row(&s, "att").attachments,
             vec![
@@ -3043,7 +3056,8 @@ mod tests {
             &r.attachments[..],
             [Attachment {
                 depth: 0,
-                content: AttachmentContent::Image { name: Some(n), .. }
+                content: AttachmentContent::Image { name: Some(n), .. },
+                ..
             }] if n == "cat.png"
         ));
         assert!(above_allowance(&s) <= PUBLISH_POOL);

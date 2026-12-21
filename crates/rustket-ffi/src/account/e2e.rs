@@ -62,6 +62,8 @@ use rustket_core::secrets::{SecretBackend, SecretError, SecretStore, SwitchableS
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
+pub(in crate::account) mod files;
+
 use super::Account;
 use super::actor::{Actor, Cmd, Done, Reply};
 use super::lifecycle;
@@ -87,6 +89,8 @@ pub(crate) enum E2eCmd {
     Retry { reply: Reply<()> },
     /// `Account.encryption_pending_passphrase`.
     Pending { reply: Reply<bool> },
+    /// A marked file address had no key in the registry (`files`).
+    FileKeyMissing,
 }
 
 /// Results of the manager's tasks, tagged with its generation.
@@ -477,14 +481,19 @@ fn decrypt(actor: &mut Actor) {
         .shared
         .e2e_room_visits
         .fetch_add(rooms.len() as u64, Ordering::Relaxed);
-    let st = &actor.e2e;
-    let (_, wanted) = st.shown.process_rooms(
-        &mut actor.ws,
-        &actor.url,
-        &st.quotes.cache,
-        crate::dto::encryption::hooks(),
-        &rooms,
-    );
+    let wanted = {
+        let st = &actor.e2e;
+        let mark = crate::dto::encryption::marker(&actor.shared.e2e_files);
+        st.shown
+            .process_rooms(
+                &mut actor.ws,
+                &actor.url,
+                &st.quotes.cache,
+                crate::dto::encryption::hooks(&mark),
+                &rooms,
+            )
+            .1
+    };
     fetch_quotes(actor, wanted);
     if all {
         super::rooms::lists_reread(actor, None);
@@ -935,6 +944,7 @@ pub(super) fn handle(actor: &mut Actor, cmd: E2eCmd) {
             }
         }
         E2eCmd::Pending { reply } => pending(actor, reply),
+        E2eCmd::FileKeyMissing => files::key_missing(actor),
     }
 }
 

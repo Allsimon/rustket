@@ -187,7 +187,11 @@
     <string name="e2e_err_internal">เกิดข้อผิดพลาดกับการเข้ารหัสแบบต้นทางถึงปลายทาง</string>
     <string name="e2e_err_not_ready">ยังไม่ได้โหลดคีย์เข้ารหัสของคุณ</string>
     <string name="e2e_err_secret">ไม่สามารถใช้ที่เก็บข้อมูลลับได้</string>
+    <string name="e2e_file_hash_mismatch">ไฟล์ที่ถอดรหัสแล้วไม่ตรงกับเช็กซัม</string>
+    <string name="e2e_file_key_missing">ไม่มีคีย์ของไฟล์ที่เข้ารหัสนี้</string>
+    <string name="e2e_files_unencrypted_refused">ไม่สามารถส่งไฟล์แบบไม่เข้ารหัสในห้องที่เข้ารหัสได้</string>
     <string name="e2e_i_saved">ฉันบันทึกรหัสผ่านแล้ว</string>
+    <string name="e2e_image_too_large">รูปภาพใหญ่เกินไป</string>
     <string name="e2e_insecure_server">เซิร์ฟเวอร์นี้ไม่ได้ใช้ HTTPS: คีย์เข้ารหัสจะถูกส่งผ่านการเชื่อมต่อที่ไม่มีการป้องกัน</string>
     <string name="e2e_later">ไว้ทีหลัง</string>
     <string name="e2e_msg_key_error">ไม่สามารถถอดรหัสข้อความนี้ด้วยคีย์ของห้องได้</string>

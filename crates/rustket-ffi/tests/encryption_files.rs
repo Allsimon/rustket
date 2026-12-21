@@ -1,0 +1,1888 @@
+//! End-to-end encrypted files (`docs/mobile.md`, "Encrypted files") against
+//! the mock server: a received file's row and its opaque address, its
+//! download decrypted into the cache with its hash checked (and every way
+//! out that keeps nothing), the in-memory preview of a picture, the files
+//! list, the addresses of one account closed to another, and the encrypted
+//! upload: only ciphertext and encrypted fields leave the device, its
+//! temporary file goes on every end, refusals send nothing, a suspension
+//! never lets plain bytes out. Files are encrypted here with the same
+//! primitives the core uses (`rocketchat::e2e`).
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rocketchat::e2e::{AttachmentEncryption, EncryptedContent, FileKey, RoomKey, Sha256Hasher};
+use rustket_ffi::{
+    Account, AttachmentContent, DownloadedFile, EncryptedMark, Encryption, ErrorKind, FfiError,
+    FileKind, FileOptions, FileToSend, FilesQuery, HostDirs, MessageRow, Refusal, Room, RoomHeader,
+    Rustket, SendEncryption, TimelineSnapshot, UploadAvailability, UploadRow, UploadState,
+};
+use serde_json::{Value, json};
+use support::account::*;
+use support::mock_rc::{Gate, MockRc, Reply, Request, UID, fixture};
+use support::rooms::{BOB, ENC, RoomRec, RoomsMock, T0, call, iso, message, open};
+use support::{block_on_foreign, proxied};
+
+/// Key loading runs unoptimised in the test build.
+const KEYS_WAIT: Duration = Duration::from_secs(120);
+
+/// How long something that must not happen is waited for.
+const WINDOW: Duration = Duration::from_millis(300);
+
+/// The marker of an encrypted file's address.
+const MARK: &str = "#rustket-e2e-";
+
+// --- the account ----------------------------------------------------------------
+
+fn interop() -> Value {
+    serde_json::from_str(&fixture("e2e/webcrypto_interop.json")).unwrap()
+}
+
+fn field(name: &str) -> String {
+    interop()[name].as_str().unwrap().to_owned()
+}
+
+/// The interop room key, which the subscription holds wrapped.
+fn room_key() -> RoomKey {
+    RoomKey::from_jwk_str(field("room_kid"), &field("room_key")).unwrap()
+}
+
+fn ok() -> Reply {
+    Reply::json(200, json!({"success": true}))
+}
+
+/// The mock with the test rooms, E2E on, the interop keys on the server and
+/// `ENC` keyed (its key wrapped in the subscription).
+fn mock() -> (MockRc, Arc<RoomsMock>) {
+    let mock = MockRc::start();
+    let rooms = RoomsMock::install(&mock);
+    mock.set_setting("E2E_Enable", json!(true));
+    mock.route(
+        "GET",
+        "/api/v1/e2e.fetchMyKeys",
+        Reply::json(
+            200,
+            json!({"public_key": field("public_key"), "private_key": field("node_backup"),
+                   "success": true}),
+        ),
+    );
+    mock.route("POST", "/api/v1/e2e.setUserPublicAndPrivateKeys", ok());
+    mock.route("POST", "/api/v1/e2e.requestSubscriptionKeys", ok());
+    let mut sub = support::rooms::subscription(ENC);
+    sub["E2EKey"] = json!(field("node_wrapped"));
+    let subs = support::rooms::subscriptions_with(sub);
+    let rooms_list: Vec<Value> = support::rooms::rooms()
+        .into_iter()
+        .map(|mut r| {
+            if r["_id"] == ENC {
+                r["e2eKeyId"] = json!(field("room_kid"));
+            }
+            r
+        })
+        .collect();
+    mock.route(
+        "GET",
+        "/api/v1/subscriptions.get",
+        Reply::json(200, json!({"update": subs, "remove": [], "success": true})),
+    );
+    mock.route(
+        "GET",
+        "/api/v1/rooms.get",
+        Reply::json(
+            200,
+            json!({"update": rooms_list, "remove": [], "success": true}),
+        ),
+    );
+    (mock, rooms)
+}
+
+/// `ENC`'s history: `messages` with their `ts`.
+fn history(rooms: &RoomsMock, messages: Vec<Value>) {
+    let h = messages
+        .into_iter()
+        .map(|m| {
+            let ts = rocketchat::RcDate::parse_iso(m["ts"].as_str().unwrap())
+                .unwrap()
+                .timestamp_millis();
+            (ts, m)
+        })
+        .collect();
+    rooms.history.lock().unwrap().insert(ENC.to_owned(), h);
+}
+
+fn wait_encryption(rec: &Recorder, e: Encryption) {
+    let deadline = std::time::Instant::now() + KEYS_WAIT;
+    loop {
+        let seen = rec.seen.lock().unwrap();
+        if seen.states.last().is_some_and(|s| s.encryption == e) {
+            return;
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!left.is_zero(), "timed out waiting for {e:?}");
+        let _ = rec
+            .changed
+            .wait_timeout(seen, left.min(Duration::from_millis(200)))
+            .unwrap();
+    }
+}
+
+/// A signed-in account on `mock` whose keys are ready (`cached`: the
+/// private key in the store) or locked, with `ENC` open.
+struct Reader {
+    rk: Arc<Rustket>,
+    account: Arc<Account>,
+    rec: Arc<Recorder>,
+    dirs: HostDirs,
+    room: Arc<Room>,
+    obs: Arc<RoomRec>,
+}
+
+fn reader(mock: &MockRc, name: &str, cached: bool) -> Reader {
+    let store = Arc::new(HostStore::default());
+    let (rk, account, dirs) = account_with_store(mock, name, &store);
+    if cached {
+        let sid = rustket_core::ServerId(account.server_id());
+        store.map.lock().unwrap().insert(
+            (
+                rustket_core::secrets::SERVICE.to_owned(),
+                rustket_core::e2e::private_key_secret(&sid, UID),
+            ),
+            field("private_key").into_bytes(),
+        );
+    }
+    let rec = Recorder::new();
+    account.set_observer(Some(rec.clone()));
+    sign_in(&account, &rec);
+    wait_encryption(
+        &rec,
+        if cached {
+            Encryption::Ready
+        } else {
+            Encryption::PassphraseNeeded { last_wrong: false }
+        },
+    );
+    let obs = RoomRec::new();
+    let room = open(&account, ENC, &obs).unwrap();
+    Reader {
+        rk,
+        account,
+        rec,
+        dirs,
+        room,
+        obs,
+    }
+}
+
+impl Reader {
+    fn downloads(&self) -> PathBuf {
+        Path::new(&self.dirs.cache_dir).join("downloads")
+    }
+
+    fn row(&self, id: &str) -> MessageRow {
+        let t = self
+            .obs
+            .wait_timeline("the decrypted row", |t| decrypted(t, id));
+        support::rooms::row(&t, id).unwrap().clone()
+    }
+}
+
+fn decrypted(t: &TimelineSnapshot, id: &str) -> bool {
+    support::rooms::row(t, id).is_some_and(|r| r.encrypted == Some(EncryptedMark::Decrypted))
+}
+
+// --- the files ------------------------------------------------------------------
+
+/// A file encrypted as the web does: its ciphertext and the key fields of
+/// its attachment (`encryption`, `hashes`).
+struct Sealed {
+    cipher: Vec<u8>,
+    keys: Value,
+}
+
+fn seal(plain: &[u8]) -> Sealed {
+    let key = FileKey::generate();
+    let mut cipher = plain.to_vec();
+    key.apply(&mut cipher);
+    let mut h = Sha256Hasher::new();
+    h.update(plain);
+    Sealed {
+        cipher,
+        keys: json!({
+            "encryption": serde_json::to_value(key.to_attachment()).unwrap(),
+            "hashes": {"sha256": h.finish_hex()},
+        }),
+    }
+}
+
+/// Some bytes over several chunks, with a word to look for.
+fn content(word: &str, len: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+    v[..word.len()].copy_from_slice(word.as_bytes());
+    v
+}
+
+/// The server's copy of an encrypted upload (the captured
+/// `chat.getMessage`), as bob's message `id` of `ENC`, its envelope holding
+/// `payload` under `key`; with its upload's address.
+fn upload_message(id: &str, ts: i64, key: &RoomKey, payload: &Value) -> Value {
+    let captured: Value =
+        serde_json::from_str(&fixture("e2e/chat_get_message_e2e_upload.json")).unwrap();
+    let mut m = captured["message"].clone();
+    m["_id"] = json!(id);
+    m["rid"] = json!(ENC);
+    m["ts"] = json!(iso(ts));
+    m["_updatedAt"] = json!(iso(ts));
+    m["u"] = json!({"_id": BOB, "username": "bob", "name": "Bob"});
+    m["content"] = key.encrypt_json(payload).unwrap().to_json();
+    m
+}
+
+/// The captured upload's address on the server.
+fn captured_link() -> String {
+    let captured: Value =
+        serde_json::from_str(&fixture("e2e/chat_get_message_e2e_upload.json")).unwrap();
+    captured["message"]["attachments"][0]["title_link"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// The decrypted payload of an upload (the web's shape) at `link`.
+fn payload(link: &str, name: &str, mime: &str, size: usize, s: &Sealed) -> Value {
+    let mut a = json!({
+        "title": name, "type": "file", "title_link": link, "title_link_download": true,
+        "fileId": "f-1", "encryption": s.keys["encryption"], "hashes": s.keys["hashes"],
+    });
+    if mime.starts_with("image/") {
+        a["image_url"] = json!(link);
+        a["image_type"] = json!(mime);
+        a["image_size"] = json!(size);
+    } else {
+        a["size"] = json!(size);
+        a["format"] = json!("PDF");
+    }
+    let file = json!({"_id": "f-1", "name": name, "type": mime, "size": size});
+    json!({"msg": "the report", "attachments": [a], "files": [file], "file": file})
+}
+
+/// The address of the first file of `row`.
+fn file_url(row: &MessageRow) -> String {
+    match &row.attachments[0].content {
+        AttachmentContent::File { url, .. } | AttachmentContent::Image { url, .. } => url.clone(),
+        other => panic!("not a file: {other:?}"),
+    }
+}
+
+fn download(
+    account: &Arc<Account>,
+    url: &str,
+    name: Option<&str>,
+) -> Result<DownloadedFile, FfiError> {
+    let (a, url, name) = (account.clone(), url.to_owned(), name.map(str::to_owned));
+    call("download", async move {
+        a.download(url, name, None, None).await
+    })
+}
+
+fn fetch_asset(account: &Arc<Account>, url: &str) -> Result<rustket_ffi::Asset, FfiError> {
+    let (a, url) = (account.clone(), url.to_owned());
+    call("fetch_asset", async move { a.fetch_asset(url).await })
+}
+
+/// A download on a foreign executor of its own; sending on the returned
+/// channel drops its future (a Kotlin cancellation).
+fn started(
+    account: &Arc<Account>,
+    url: &str,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    std::thread::JoinHandle<Option<Result<DownloadedFile, FfiError>>>,
+) {
+    let (a, url) = (account.clone(), url.to_owned());
+    let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+    let thread = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                tokio::select! {
+                    r = a.download(url, Some("f.bin".into()), None, None) => Some(r),
+                    Ok(()) = cancelled => None,
+                }
+            })
+    });
+    (cancel, thread)
+}
+
+/// Every file under `dir` (paths relative to it).
+fn files(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in read.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if e.file_type().unwrap().is_dir() {
+            out.extend(files(&e.path()).into_iter().map(|f| format!("{name}/{f}")));
+        } else {
+            out.push(name);
+        }
+    }
+    out.sort();
+    out
+}
+
+fn part_files(dir: &Path) -> Vec<String> {
+    files(dir)
+        .into_iter()
+        .filter(|f| f.rsplit('/').next().unwrap().starts_with(".part-"))
+        .collect()
+}
+
+/// Whether some file under `dir` holds `needle`.
+fn any_file_holds(dir: &Path, needle: &[u8]) -> bool {
+    files(dir).iter().any(|f| {
+        std::fs::read(dir.join(f)).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle))
+    })
+}
+
+fn refusal(r: Result<impl std::fmt::Debug, FfiError>) -> Refusal {
+    match r {
+        Err(FfiError::Refused { refusal }) => refusal,
+        other => panic!("not a refusal: {other:?}"),
+    }
+}
+
+fn gets(mock: &MockRc, path: &str) -> usize {
+    mock.requests_to("GET", path).len()
+}
+
+// --- received files ---------------------------------------------------------------
+
+/// A received encrypted file: its row names it from the decrypted message
+/// (name, type, size), marks it encrypted and gives an opaque address that
+/// shows nothing of its key; its download fetches the ciphertext (the
+/// address without the marker), decrypts it into the cache with the
+/// decrypted type, and a second call answers from the disk without a
+/// request; no file under the cache holds ciphertext. Seen red with the
+/// download writing what it fetched (the bytes are the ciphertext) and with
+/// the rows built without the marked addresses (no file row).
+#[test]
+fn a_received_file_shows_and_downloads_decrypted() {
+    if proxied() {
+        return;
+    }
+    let (mock, rooms) = mock();
+    let link = captured_link();
+    let plain = content("hedgewick-plain", 150_000);
+    let s = seal(&plain);
+    let m = upload_message(
+        "file-1",
+        T0 + 1_000,
+        &room_key(),
+        &payload(&link, "report.pdf", "application/pdf", plain.len(), &s),
+    );
+    history(&rooms, vec![m]);
+    mock.route(
+        "GET",
+        &link,
+        Reply::bytes(200, "application/octet-stream", s.cipher.clone()),
+    );
+    let r = reader(&mock, "e2e-files-read", true);
+    let row = r.row("file-1");
+    let [a] = &row.attachments[..] else {
+        panic!("{:?}", row.attachments)
+    };
+    assert!(a.encrypted);
+    let AttachmentContent::File {
+        url,
+        name,
+        mime,
+        size,
+        ..
+    } = &a.content
+    else {
+        panic!("{a:?}")
+    };
+    assert_eq!(name.as_deref(), Some("report.pdf"));
+    assert_eq!(mime.as_deref(), Some("application/pdf"));
+    assert_eq!(*size, Some(plain.len() as u64));
+    assert!(
+        url.starts_with(&format!("{}{link}{MARK}", mock.url())),
+        "{url}"
+    );
+    let shown = format!("{row:?}");
+    let enc = &s.keys["encryption"];
+    for secret in [
+        enc["key"]["k"].as_str().unwrap(),
+        enc["iv"].as_str().unwrap(),
+        s.keys["hashes"]["sha256"].as_str().unwrap(),
+    ] {
+        assert!(!shown.contains(secret), "the key in the row's Debug");
+    }
+
+    let got = download(&r.account, url, name.as_deref()).unwrap();
+    assert_eq!(std::fs::read(&got.path).unwrap(), plain);
+    assert_eq!(got.content_type.as_deref(), Some("application/pdf"));
+    assert_eq!(got.size, plain.len() as u64);
+    let req = mock.wait_request(|q| q.is("GET", &link));
+    assert!(!req.query.contains("rustket"), "{}", req.query);
+    let again = download(&r.account, url, name.as_deref()).unwrap();
+    assert_eq!(again, got);
+    assert_eq!(gets(&mock, &link), 1, "a second request");
+    assert!(!any_file_holds(
+        Path::new(&r.dirs.cache_dir),
+        &s.cipher[..64]
+    ));
+    r.room.detach();
+}
+
+/// A file that does not match its hash, a body cut short (by the server's
+/// close, and against its promised length) and a refused transfer keep
+/// nothing: no file, no part file, no plaintext under the cache. Seen red
+/// with the hash check skipped (the file was kept).
+#[test]
+fn damaged_files_keep_nothing() {
+    if proxied() {
+        return;
+    }
+    let (mock, rooms) = mock();
+    let link = captured_link();
+    let plain = content("hedgewick-damaged", 100_000);
+    let s = seal(&plain);
+    let mut wrong = seal(&plain);
+    wrong.keys["encryption"] = s.keys["encryption"].clone();
+    wrong.keys["hashes"]["sha256"] = json!(seal(b"other").keys["hashes"]["sha256"].clone());
+    let m = upload_message(
+        "bad-hash",
+        T0 + 1_000,
+        &room_key(),
+        &payload(
+            &link,
+            "a.bin",
+            "application/octet-stream",
+            plain.len(),
+            &wrong,
+        ),
+    );
+    history(&rooms, vec![m]);
+    mock.route(
+        "GET",
+        &link,
+        Reply::bytes(200, "application/octet-stream", s.cipher.clone()),
+    );
+    let r = reader(&mock, "e2e-files-damaged", true);
+    let url = file_url(&r.row("bad-hash"));
+    assert_eq!(
+        refusal(download(&r.account, &url, Some("a.bin"))),
+        Refusal::FileHashMismatch
+    );
+    assert!(
+        files(&r.downloads()).is_empty(),
+        "{:?}",
+        files(&r.downloads())
+    );
+
+    // Cut by the server: the body ends early, without a length.
+    mock.route(
+        "GET",
+        &link,
+        Reply::bytes(200, "application/octet-stream", s.cipher[..40_000].to_vec()).without_length(),
+    );
+    assert_eq!(
+        refusal(download(&r.account, &url, Some("b.bin"))),
+        Refusal::FileHashMismatch
+    );
+    // Shorter than its promised length.
+    mock.route(
+        "GET",
+        &link,
+        Reply::bytes(200, "application/octet-stream", s.cipher[..40_000].to_vec())
+            .without_length()
+            .header("content-length", &s.cipher.len().to_string()),
+    );
+    let e = download(&r.account, &url, Some("c.bin")).unwrap_err();
+    assert!(
+        matches!(e, FfiError::Network { .. } | FfiError::Internal { .. }),
+        "{e:?}"
+    );
+    assert!(
+        files(&r.downloads()).is_empty(),
+        "{:?}",
+        files(&r.downloads())
+    );
+    assert!(!any_file_holds(Path::new(&r.dirs.cache_dir), &plain[..64]));
+    r.room.detach();
+}
+
+/// A marked address whose key the account does not hold is refused before
+/// any request: a token changed, and the address of one account given to
+/// another account of the same server (each holds only its own keys).
+/// Seen red with one registry for the process (the second account opened
+/// the first one's file).
+#[test]
+fn a_missing_key_is_refused_without_a_request() {
+    if proxied() {
+        return;
+    }
+    let (mock, rooms) = mock();
+    let link = captured_link();
+    let s = seal(b"hedgewick-key");
+    let m = upload_message(
+        "file-1",
+        T0 + 1_000,
+        &room_key(),
+        &payload(&link, "k.bin", "application/octet-stream", 13, &s),
+    );
+    history(&rooms, vec![m]);
+    mock.route(
+        "GET",
+        &link,
+        Reply::bytes(200, "application/octet-stream", s.cipher.clone()),
+    );
+    let r = reader(&mock, "e2e-files-key", true);
+    let url = file_url(&r.row("file-1"));
+    let mut changed = url.clone();
+    let last = changed.pop().unwrap();
+    changed.push(if last == '0' { '1' } else { '0' });
+    assert_eq!(
+        refusal(download(&r.account, &changed, Some("k.bin"))),
+        Refusal::FileKeyMissing
+    );
+    assert_eq!(
+        refusal(fetch_asset(&r.account, &changed)),
+        Refusal::FileKeyMissing
+    );
+    // Another account of the same server and user, no keys loaded.
+    let (_rk2, other, _dirs2) = account_on(&mock, "e2e-files-key-other");
+    let rec2 = Recorder::new();
+    other.set_observer(Some(rec2.clone()));
+    sign_in(&other, &rec2);
+    assert_eq!(
+        refusal(download(&other, &url, Some("k.bin"))),
+        Refusal::FileKeyMissing
+    );
+    assert_eq!(refusal(fetch_asset(&other, &url)), Refusal::FileKeyMissing);
+    assert_eq!(gets(&mock, &link), 0, "a request");
+    // Its own account opens it.
+    let got = download(&r.account, &url, Some("k.bin")).unwrap();
+    assert_eq!(std::fs::read(&got.path).unwrap(), b"hedgewick-key");
+    r.room.detach();
+}
+
+/// A Kotlin cancellation and a sign-out while the ciphertext arrives leave
+/// no file and no part file. Seen red with the part file's guard dropped
+/// (a part file stayed).
+#[test]
+fn cancelled_and_signed_out_downloads_keep_nothing() {
+    if proxied() {
+        return;
+    }
+    let (mock, rooms) = mock();
+    let link = captured_link();
+    let plain = content("hedgewick-cancel", 100_000);
+    let s = seal(&plain);
+    let m = upload_message(
+        "file-1",
+        T0 + 1_000,
+        &room_key(),
+        &payload(&link, "c.bin", "application/octet-stream", plain.len(), &s),
+    );
+    history(&rooms, vec![m]);
+    let gate = Gate::new();
+    mock.route(
+        "GET",
+        &link,
+        Reply::bytes(200, "application/octet-stream", s.cipher.clone()).body_held(30_000, &gate),
+    );
+    let r = reader(&mock, "e2e-files-cancel", true);
+    let url = file_url(&r.row("file-1"));
+    let root = r.downloads();
+    let (cancel, thread) = started(&r.account, &url);
+    wait_until("the part file", || !part_files(&root).is_empty());
+    cancel.send(()).unwrap();
+    assert!(join_within(thread).is_none());
+    wait_until("the part file removed", || files(&root).is_empty());
+
+    let (_cancel, thread) = started(&r.account, &url);
+    wait_until("the part file", || !part_files(&root).is_empty());
+    let a = r.account.clone();
+    assert_eq!(call("logout", async move { a.logout(false).await }), Ok(()));
+    assert_eq!(join_within(thread).unwrap(), Err(FfiError::NotSignedIn));
+    assert!(files(&root).is_empty(), "{:?}", files(&root));
+    gate.open();
+    r.room.detach();
+}
+
+/// A message that is not decrypted offers no file, and a plain message that
+/// names a marked address (anyone can post one) gets no file, no address
+/// and no link from it. Seen red with the marked addresses accepted in any
+/// message (the plain one showed the decrypted file).
+#[test]
+fn only_decrypted_messages_offer_files() {
+    use support::rooms::BOB as BOB_ID;
+
+    if proxied() {
+        return;
+    }
+    let (mock, rooms) = mock();
+    let link = captured_link();
+    let s = seal(b"hedgewick-only");
+    let good = upload_message(
+        "file-1",
+        T0 + 1_000,
+        &room_key(),
+        &payload(&link, "o.bin", "application/octet-stream", 14, &s),
+    );
+    let lost = upload_message(
+        "file-lost",
+        T0 + 2_000,
+        &RoomKey::generate(),
+        &payload(&link, "o.bin", "application/octet-stream", 14, &s),
+    );
+    history(&rooms, vec![good, lost]);
+    let r = reader(&mock, "e2e-files-only", true);
+    let url = file_url(&r.row("file-1"));
+    let t = r.obs.wait_timeline("the lost row", |t| {
+        support::rooms::row(t, "file-lost").is_some()
+    });
+    let lost = support::rooms::row(&t, "file-lost").unwrap();
+    assert!(lost.attachments.is_empty(), "{:?}", lost.attachments);
+    assert!(!format!("{lost:?}").contains("file-upload"));
+
+    let mut forged = message(ENC, "plain-1", T0 + 3_000, (BOB_ID, "bob"), "look");
+    forged["attachments"] = json!([
+        {"type": "file", "title": "forged", "title_link": url},
+        {"type": "file", "title": "forged image", "title_link": url, "image_url": url},
+    ]);
+    support::rooms::push_message(&mock, forged);
+    let t = r.obs.wait_timeline("the plain row", |t| {
+        support::rooms::row(t, "plain-1").is_some()
+    });
+    let plain = support::rooms::row(&t, "plain-1").unwrap();
+    assert!(
+        !format!("{plain:?}").contains(MARK),
+        "{:?}",
+        plain.attachments
+    );
+    assert!(plain.attachments.iter().all(|a| !a.encrypted));
+    r.room.detach();
+}
+
+/// An encrypted picture is previewed through `fetch_asset`: decrypted in
+/// memory with its decrypted type, nothing written to the disk; one larger
+/// than the bound is `Refused { ImageTooLarge }`, one whose bytes do not
+/// match its hash `Refused { FileHashMismatch }`. Seen red with the preview
+/// answering the fetched bytes (the ciphertext), and with the preview's hash
+/// check ignored (the tampered picture was answered).
+#[test]
+fn encrypted_pictures_preview_in_memory() {
+    if proxied() {
+        return;
+    }
+    let (mock, rooms) = mock();
+    let small = content("hedgewick-png", 20_000);
+    let big = vec![7u8; 9 * 1024 * 1024];
+    let (s_small, s_big) = (seal(&small), seal(&big));
+    // The key of `small`, the hash of other bytes.
+    let mut tampered = seal(&small);
+    tampered.keys["encryption"] = s_small.keys["encryption"].clone();
+    tampered.keys["hashes"] = seal(b"other").keys["hashes"].clone();
+    history(
+        &rooms,
+        vec![
+            upload_message(
+                "img-3",
+                T0 + 3_000,
+                &room_key(),
+                &payload(
+                    "/file-upload/i3/cc",
+                    "t.png",
+                    "image/png",
+                    small.len(),
+                    &tampered,
+                ),
+            ),
+            upload_message(
+                "img-1",
+                T0 + 1_000,
+                &room_key(),
+                &payload(
+                    "/file-upload/i1/aa",
+                    "p.png",
+                    "image/png",
+                    small.len(),
+                    &s_small,
+                ),
+            ),
+            upload_message(
+                "img-2",
+                T0 + 2_000,
+                &room_key(),
+                &payload(
+                    "/file-upload/i2/bb",
+                    "q.png",
+                    "image/png",
+                    big.len(),
+                    &s_big,
+                ),
+            ),
+        ],
+    );
+    mock.route(
+        "GET",
+        "/file-upload/i1/aa",
+        Reply::bytes(200, "application/octet-stream", s_small.cipher.clone()),
+    );
+    mock.route(
+        "GET",
+        "/file-upload/i2/bb",
+        Reply::bytes(200, "application/octet-stream", s_big.cipher.clone()),
+    );
+    mock.route(
+        "GET",
+        "/file-upload/i3/cc",
+        Reply::bytes(200, "application/octet-stream", s_small.cipher.clone()),
+    );
+    let r = reader(&mock, "e2e-files-preview", true);
+    let row = r.row("img-1");
+    let AttachmentContent::Image {
+        url,
+        full_url,
+        mime,
+        ..
+    } = &row.attachments[0].content
+    else {
+        panic!("{:?}", row.attachments)
+    };
+    assert!(row.attachments[0].encrypted);
+    assert!(url.contains(MARK) && full_url.contains(MARK));
+    assert_eq!(mime.as_deref(), Some("image/png"));
+    let asset = fetch_asset(&r.account, url).unwrap();
+    assert_eq!(asset.bytes, small);
+    assert_eq!(asset.content_type.as_deref(), Some("image/png"));
+    let big_url = file_url(&r.row("img-2"));
+    assert_eq!(
+        refusal(fetch_asset(&r.account, &big_url)),
+        Refusal::ImageTooLarge
+    );
+    // A picture whose bytes do not match its hash is not shown.
+    let tampered_url = file_url(&r.row("img-3"));
+    assert_eq!(
+        refusal(fetch_asset(&r.account, &tampered_url)),
+        Refusal::FileHashMismatch
+    );
+    assert!(
+        files(&r.downloads()).is_empty(),
+        "{:?}",
+        files(&r.downloads())
+    );
+    r.room.detach();
+}
+
+/// The files list: an encrypted upload whose metadata decrypts gets its
+/// name, type and an address that downloads it decrypted; one under a key
+/// this device lacks keeps the mark with no name and no address; a plain
+/// one is as before. Seen red with the list built from the server's fields
+/// (the hashed name, no address).
+#[test]
+fn the_files_list_decrypts_what_it_can() {
+    use support::details::{GROUP_FILES_PATH, page};
+
+    if proxied() {
+        return;
+    }
+    let (mock, _rooms) = mock();
+    let plain = content("hedgewick-listed", 30_000);
+    let s = seal(&plain);
+    let meta = |name: &str, mime: &str, s: &Sealed| {
+        json!({"name": name, "type": mime, "typeGroup": "application",
+               "encryption": s.keys["encryption"], "hashes": s.keys["hashes"]})
+    };
+    let item = |id: &str, path: &str, content: Option<Value>| {
+        let mut v = json!({
+            "_id": id, "name": "e39538e7f27a7bf5", "size": 30_000,
+            "type": "application/octet-stream", "typeGroup": "application",
+            "path": path, "uploadedAt": iso(T0),
+            "user": {"_id": BOB, "username": "bob"},
+        });
+        if let Some(c) = content {
+            v["content"] = c;
+        }
+        v
+    };
+    let readable = room_key()
+        .encrypt_json(&meta("plan.pdf", "application/pdf", &s))
+        .unwrap()
+        .to_json();
+    let unreadable = RoomKey::generate()
+        .encrypt_json(&meta("hidden.pdf", "application/pdf", &s))
+        .unwrap()
+        .to_json();
+    mock.route(
+        "GET",
+        GROUP_FILES_PATH,
+        page(
+            "files",
+            vec![
+                item("f-a", "/file-upload/f-a/x1", Some(readable)),
+                item("f-b", "/file-upload/f-b/x2", Some(unreadable)),
+                item("f-c", "/file-upload/f-c/plain.txt", None),
+            ],
+        ),
+    );
+    mock.route(
+        "GET",
+        "/file-upload/f-a/x1",
+        Reply::bytes(200, "application/octet-stream", s.cipher.clone()),
+    );
+    let r = reader(&mock, "e2e-files-list", true);
+    // The room's key is loaded (files are encrypted with it).
+    r.obs
+        .wait_timeline("the room key", |t| t.header.encryption.files_encrypted);
+    let room = r.room.clone();
+    let page = call("files", async move {
+        room.files(FilesQuery {
+            kind: FileKind::All,
+            text: String::new(),
+            offset: 0,
+        })
+        .await
+    })
+    .unwrap();
+    let [a, b, c] = &page.rows[..] else {
+        panic!("{:?}", page.rows)
+    };
+    assert!(
+        a.encrypted && a.name == "plan.pdf" && a.url.contains(MARK),
+        "{a:?}"
+    );
+    assert_eq!(a.mime.as_deref(), Some("application/pdf"));
+    assert!(
+        b.encrypted && b.name.is_empty() && b.url.is_empty(),
+        "{b:?}"
+    );
+    assert!(b.mime.is_none());
+    assert!(
+        !c.encrypted && !c.url.is_empty() && !c.url.contains(MARK),
+        "{c:?}"
+    );
+    let got = download(&r.account, &a.url, Some(&a.name)).unwrap();
+    assert_eq!(std::fs::read(&got.path).unwrap(), plain);
+    assert_eq!(got.content_type.as_deref(), Some("application/pdf"));
+    r.room.detach();
+}
+
+// --- sending ----------------------------------------------------------------------
+
+fn media_path() -> String {
+    format!("/api/v1/rooms.media/{ENC}")
+}
+
+fn confirm_path() -> String {
+    format!("/api/v1/rooms.mediaConfirm/{ENC}/f-up")
+}
+
+/// The upload routes: `rooms.media` answers the file `f-up` (or `media`
+/// when given), `rooms.mediaConfirm` the message the server makes of it.
+fn upload_routes(mock: &MockRc, media: Option<Reply>) {
+    let media = media.unwrap_or_else(|| {
+        Reply::json(
+            200,
+            json!({"file": {"_id": "f-up", "url": "/file-upload/f-up/x"}, "success": true}),
+        )
+    });
+    mock.route("POST", &media_path(), media);
+    mock.route_fn("POST", &confirm_path(), |req| {
+        let b = req.json();
+        let n = req.at.elapsed().as_nanos();
+        let now = rocketchat::RcDate::now().timestamp_millis();
+        Reply::json(
+            200,
+            json!({"message": {
+                "_id": format!("m-up-{n}"), "rid": ENC, "t": "e2e", "msg": "",
+                "content": b["content"], "ts": iso(now), "_updatedAt": iso(now),
+                "u": {"_id": UID, "username": "alice", "name": "Alice"},
+            }, "success": true}),
+        )
+    });
+}
+
+/// One part of a `multipart/form-data` body: its headers and its bytes.
+struct Part {
+    head: String,
+    body: Vec<u8>,
+}
+
+fn parts(req: &Request) -> Vec<Part> {
+    let ct = req.header("content-type").unwrap();
+    let boundary = ct.split("boundary=").nth(1).unwrap().trim_matches('"');
+    let sep = format!("--{boundary}");
+    let raw = &req.raw;
+    let mut at: Vec<usize> = raw
+        .windows(sep.len())
+        .enumerate()
+        .filter(|(_, w)| *w == sep.as_bytes())
+        .map(|(i, _)| i)
+        .collect();
+    at.dedup();
+    at.windows(2)
+        .map(|w| {
+            let chunk = &raw[w[0] + sep.len() + 2..w[1] - 2];
+            let split = chunk.windows(4).position(|x| x == b"\r\n\r\n").unwrap();
+            Part {
+                head: String::from_utf8_lossy(&chunk[..split]).into_owned(),
+                body: chunk[split + 4..].to_vec(),
+            }
+        })
+        .collect()
+}
+
+fn part<'a>(parts: &'a [Part], name: &str) -> &'a Part {
+    parts
+        .iter()
+        .find(|p| p.head.contains(&format!("name=\"{name}\"")))
+        .unwrap_or_else(|| panic!("no part {name}"))
+}
+
+/// Every request as text: method, path, query, headers and body (bytes
+/// read lossily).
+fn traffic(mock: &MockRc) -> String {
+    let mut out = String::new();
+    for r in mock.requests() {
+        out.push_str(&format!(
+            "{} {}?{} {:?} ",
+            r.method, r.path, r.query, r.headers
+        ));
+        out.push_str(&String::from_utf8_lossy(&r.raw));
+        out.push('\n');
+    }
+    for (_, f) in mock.ddp_frames() {
+        out.push_str(&f.to_string());
+        out.push('\n');
+    }
+    out
+}
+
+fn send_file(room: &Arc<Room>, path: &Path, name: &str, word: &str) -> Result<String, FfiError> {
+    let f = FileToSend {
+        path: path.to_string_lossy().into_owned(),
+        name: name.to_owned(),
+        mime: None,
+    };
+    let options = FileOptions {
+        text: Some(format!("{word} text")),
+        description: Some(format!("{word} caption")),
+    };
+    let r = room.clone();
+    call("send_file", async move { r.send_file(f, options).await })
+}
+
+fn upload_op(room: &Arc<Room>, id: &str, retry: bool) -> Result<(), FfiError> {
+    let (r, id) = (room.clone(), id.to_owned());
+    if retry {
+        call("retry_upload", async move { r.retry_upload(id).await })
+    } else {
+        call("cancel_upload", async move { r.cancel_upload(id).await })
+    }
+}
+
+/// A file of the host in a directory of its own.
+fn host_file(name: &str, bytes: &[u8]) -> PathBuf {
+    let dir = PathBuf::from(support::dirs("e2e-up-files").cache_dir);
+    let p = dir.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+fn failed(rows: &[UploadRow]) -> Option<&UploadRow> {
+    rows.iter()
+        .find(|u| matches!(u.state, UploadState::Failed { .. }))
+}
+
+/// The file metadata of a `rooms.media` request, decrypted with the room key.
+fn metadata(req: &Request) -> Value {
+    let p = parts(req);
+    let content: Value = serde_json::from_slice(&part(&p, "content").body).unwrap();
+    room_key()
+        .decrypt_json(&EncryptedContent::from_value(&content).unwrap())
+        .unwrap()
+}
+
+/// The plaintext of the file a `rooms.media` request carries, decrypted with
+/// the key in its encrypted metadata.
+fn uploaded_plain(req: &Request) -> Vec<u8> {
+    let meta = metadata(req);
+    let enc: AttachmentEncryption = serde_json::from_value(meta["encryption"].clone()).unwrap();
+    let mut bytes = part(&parts(req), "file").body.clone();
+    FileKey::from_attachment(&enc).unwrap().apply(&mut bytes);
+    let mut h = Sha256Hasher::new();
+    h.update(&bytes);
+    assert_eq!(meta["hashes"]["sha256"], h.finish_hex());
+    bytes
+}
+
+/// An encrypted upload (§7.8): the file goes out as ciphertext under a
+/// random name, typed `application/octet-stream`, with its metadata (name,
+/// type, key, hash, description) only encrypted; the confirm carries `t:
+/// 'e2e'`, the encrypted message (the text inside) and `fileContent`, no
+/// `description`, no `fileName`. Neither the name, the text, the
+/// description nor a byte of the file is in any request (path, query,
+/// headers, body), the log or the account's files; the temporary file is
+/// gone, and the posted message shows decrypted. Seen red with the plain
+/// upload kept for encrypted rooms (the name and the words in the request).
+#[test]
+fn an_encrypted_upload_sends_only_ciphertext() {
+    if proxied() {
+        return;
+    }
+    let logs = logs();
+    let (mock, _rooms) = mock();
+    upload_routes(&mock, None);
+    let r = reader(&mock, "e2e-files-up", true);
+    let t = r
+        .obs
+        .wait_timeline("files encrypted", |t| t.header.encryption.files_encrypted);
+    assert_eq!(t.header.upload, UploadAvailability::Allowed);
+    let plain = content("hedgewick-bytes", 200_000);
+    let path = host_file("upload.txt", &plain);
+    let id = send_file(&r.room, &path, "secret-name.txt", "hedgewick").unwrap();
+    let confirm = mock.wait_request(|q| q.is("POST", &confirm_path()));
+    r.obs
+        .wait_uploads("the row gone", |u| u.iter().all(|u| u.id != id));
+    let media = mock.wait_request(|q| q.is("POST", &media_path()));
+
+    let p = parts(&media);
+    let file = part(&p, "file");
+    assert!(
+        file.head.contains("application/octet-stream"),
+        "{}",
+        file.head
+    );
+    let filename = file
+        .head
+        .split("filename=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    assert!(
+        filename.len() == 64 && filename.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{filename}"
+    );
+    assert_eq!(p.len(), 2, "fields besides the file and its metadata");
+    let meta = metadata(&media);
+    assert_eq!(meta["name"], "secret-name.txt");
+    assert_eq!(meta["type"], "text/plain");
+    assert_eq!(meta["altText"], "hedgewick caption");
+    assert_eq!(uploaded_plain(&media), plain);
+
+    let body = confirm.json();
+    assert_eq!(body["t"], "e2e");
+    assert_eq!(body["msg"], "");
+    assert!(body["content"]["ciphertext"].is_string(), "{body}");
+    let sent_meta: Value = serde_json::from_slice(&part(&p, "content").body).unwrap();
+    assert_eq!(body["fileContent"], sent_meta);
+    for k in ["description", "fileName", "e2eMentions", "tmid"] {
+        assert!(body.get(k).is_none(), "{k} in {body}");
+    }
+    let payload = room_key()
+        .decrypt_json(&EncryptedContent::from_value(&body["content"]).unwrap())
+        .unwrap();
+    assert_eq!(payload["msg"], "hedgewick text");
+    assert_eq!(payload["attachments"][0]["title"], "secret-name.txt");
+    assert_eq!(
+        payload["attachments"][0]["title_link"],
+        "/file-upload/f-up/x"
+    );
+
+    let all = traffic(&mock);
+    for word in ["hedgewick", "secret-name", "upload.txt"] {
+        assert!(!all.contains(word), "{word} in the traffic");
+    }
+    assert!(!all.as_bytes().windows(64).any(|w| w == &plain[1000..1064]));
+    assert!(
+        files(&r.downloads()).is_empty(),
+        "{:?}",
+        files(&r.downloads())
+    );
+    assert!(!any_file_holds(
+        Path::new(&r.dirs.cache_dir),
+        &plain[1000..1064]
+    ));
+    r.obs.wait_timeline("the posted file decrypted", |t| {
+        t.rows.iter().any(|row| {
+            row.id.starts_with("m-up-")
+                && row.encrypted == Some(EncryptedMark::Decrypted)
+                && row.attachments.iter().any(|a| a.encrypted)
+        })
+    });
+    let lines = flushed_log(&logs, "e2e-files-up-marker");
+    for word in ["hedgewick", "secret-name"] {
+        assert!(!lines.iter().any(|l| l.contains(word)), "{word} in the log");
+    }
+    r.room.detach();
+}
+
+/// The log, flushed up to a marker line.
+fn flushed_log(logs: &Logs, marker: &str) -> Vec<String> {
+    tracing::info!("{marker}");
+    let deadline = std::time::Instant::now() + support::mock_rc::WAIT;
+    loop {
+        let lines = logs.flushed_since_start();
+        if lines.iter().any(|l| l.contains(marker)) {
+            return lines;
+        }
+        assert!(std::time::Instant::now() < deadline, "the marker line");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The temporary file of ciphertext is removed when the upload fails, when
+/// it is cancelled while the server holds it, and after the retry that
+/// posts it; the retry encrypts again (another key, other bytes). Seen red
+/// with the temporary file left to the next start's sweep.
+#[test]
+fn the_temporary_file_goes_on_every_end() {
+    if proxied() {
+        return;
+    }
+    let (mock, _rooms) = mock();
+    upload_routes(
+        &mock,
+        Some(Reply::json(500, json!({"success": false, "error": "boom"}))),
+    );
+    let r = reader(&mock, "e2e-files-temp", true);
+    r.obs
+        .wait_timeline("files encrypted", |t| t.header.encryption.files_encrypted);
+    let root = r.downloads();
+    let path = host_file("t.bin", &content("hedgewick-temp", 100_000));
+    let id = send_file(&r.room, &path, "t.bin", "hedgewick").unwrap();
+    r.obs
+        .wait_uploads("failed", |u| failed(u).is_some_and(|f| f.id == id));
+    assert!(files(&root).is_empty(), "{:?}", files(&root));
+
+    upload_routes(&mock, None);
+    assert_eq!(upload_op(&r.room, &id, true), Ok(()));
+    r.obs
+        .wait_uploads("posted", |u| u.iter().all(|u| u.id != id));
+    let media = mock.requests_to("POST", &media_path());
+    assert_eq!(media.len(), 2);
+    assert_ne!(
+        part(&parts(&media[0]), "file").body,
+        part(&parts(&media[1]), "file").body,
+        "the same key twice"
+    );
+    assert_eq!(
+        uploaded_plain(&media[1]),
+        content("hedgewick-temp", 100_000)
+    );
+    assert!(files(&root).is_empty(), "{:?}", files(&root));
+
+    // Cancelled while the server holds the request.
+    let gate = Gate::new();
+    upload_routes(
+        &mock,
+        Some(
+            Reply::json(
+                200,
+                json!({"file": {"_id": "f-up", "url": "/file-upload/f-up/x"}, "success": true}),
+            )
+            .held(&gate),
+        ),
+    );
+    let id = send_file(&r.room, &path, "t.bin", "hedgewick").unwrap();
+    wait_until("the third request", || {
+        mock.requests_to("POST", &media_path()).len() == 3
+    });
+    assert_eq!(part_files(&root).len(), 1, "{:?}", files(&root));
+    assert_eq!(upload_op(&r.room, &id, false), Ok(()));
+    wait_until("the temporary file removed", || files(&root).is_empty());
+    gate.open();
+    r.room.detach();
+}
+
+/// A temporary file a crash left in the account's download directory is
+/// removed by the next start's sweep. Seen red with the sweep keeping the
+/// files of the account directory.
+#[test]
+fn the_start_sweeps_a_left_temporary_file() {
+    if proxied() {
+        return;
+    }
+    let (mock, _rooms) = mock();
+    upload_routes(&mock, None);
+    let r = reader(&mock, "e2e-files-sweep", true);
+    r.obs
+        .wait_timeline("files encrypted", |t| t.header.encryption.files_encrypted);
+    let path = host_file("s.bin", b"hedgewick-sweep");
+    let id = send_file(&r.room, &path, "s.bin", "hedgewick").unwrap();
+    r.obs
+        .wait_uploads("posted", |u| u.iter().all(|u| u.id != id));
+    let root = r.downloads();
+    let account_dir = std::fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_type().unwrap().is_dir())
+        .unwrap()
+        .path();
+    let left = account_dir.join(".part-00000000deadbeef");
+    std::fs::write(&left, b"ciphertext").unwrap();
+    let dirs = r.dirs.clone();
+    r.room.detach();
+    let Reader {
+        rk, account, rec, ..
+    } = r;
+    drop((rk, account, rec));
+    let (_rk, _account) = restart(&dirs);
+    wait_until("the sweep", || !left.exists());
+}
+
+/// Refusals send nothing: a server that keeps files unencrypted
+/// (`E2E_Enable_Encrypt_Files` off) refuses files in the keyed room
+/// (`upload: Encrypted`, `FilesMustBeEncrypted`); locked keys refuse with
+/// `EncryptionRequired`; where the server also allows unencrypted messages
+/// files go as they are (`files_encrypted` false, `Allowed`). Seen red with
+/// the header's rule left to the text rule.
+#[test]
+fn refused_uploads_send_nothing() {
+    if proxied() {
+        return;
+    }
+    let (srv, _rooms) = mock();
+    srv.set_setting("E2E_Enable_Encrypt_Files", json!(false));
+    upload_routes(&srv, None);
+    let r = reader(&srv, "e2e-files-refused", true);
+    let t = r.obs.wait_timeline("files refused", |t| {
+        t.header.upload == UploadAvailability::Encrypted
+    });
+    assert!(!t.header.encryption.files_encrypted);
+    let path = host_file("r.bin", b"hedgewick-refused");
+    assert_eq!(
+        refusal(send_file(&r.room, &path, "r.bin", "hedgewick")),
+        Refusal::FilesMustBeEncrypted
+    );
+    r.room.detach();
+
+    let locked = reader(&srv, "e2e-files-locked", false);
+    let t = locked.obs.wait_timeline("blocked", |t| {
+        t.header.upload == UploadAvailability::Blocked
+    });
+    assert!(!t.header.encryption.files_encrypted);
+    assert_eq!(
+        send_file(&locked.room, &path, "r.bin", "hedgewick"),
+        Err(FfiError::EncryptionRequired)
+    );
+    std::thread::sleep(WINDOW);
+    assert!(srv.requests_to("POST", &media_path()).is_empty());
+    assert!(!traffic(&srv).contains("hedgewick"));
+    locked.room.detach();
+
+    let (open_srv, _rooms) = mock();
+    open_srv.set_setting("E2E_Enable_Encrypt_Files", json!(false));
+    open_srv.set_setting("E2E_Allow_Unencrypted_Messages", json!(true));
+    let r = reader(&open_srv, "e2e-files-unencrypted", true);
+    let t = r.obs.wait_timeline("files allowed", |t| {
+        t.header.upload == UploadAvailability::Allowed
+    });
+    assert!(!t.header.encryption.files_encrypted);
+    r.room.detach();
+}
+
+/// The app suspended while the encrypted file is at the server: the manager
+/// stops, the confirm is never sent (nothing plain either) and the upload
+/// fails; a retry while suspended is refused; after the resume the retry
+/// encrypts the file again and posts it encrypted. Seen red with the
+/// confirm sent without its encrypted message.
+#[test]
+fn a_suspension_during_an_upload_never_sends_plain() {
+    if proxied() {
+        return;
+    }
+    let (mock, _rooms) = mock();
+    let gate = Gate::new();
+    upload_routes(
+        &mock,
+        Some(
+            Reply::json(
+                200,
+                json!({"file": {"_id": "f-up", "url": "/file-upload/f-up/x"}, "success": true}),
+            )
+            .held(&gate),
+        ),
+    );
+    let r = reader(&mock, "e2e-files-suspend", true);
+    r.obs
+        .wait_timeline("files encrypted", |t| t.header.encryption.files_encrypted);
+    let plain = content("hedgewick-suspend", 50_000);
+    let path = host_file("u.bin", &plain);
+    let id = send_file(&r.room, &path, "u.bin", "hedgewick").unwrap();
+    mock.wait_request(|q| q.is("POST", &media_path()));
+    let rk = r.rk.clone();
+    block_on_foreign(async move { rk.suspend().await }).unwrap();
+    gate.open();
+    r.obs
+        .wait_uploads("failed", |u| failed(u).is_some_and(|f| f.id == id));
+    assert!(mock.requests_to("POST", &confirm_path()).is_empty());
+    assert_eq!(
+        upload_op(&r.room, &id, true),
+        Err(FfiError::EncryptionRequired)
+    );
+    r.rk.resume();
+    wait_encryption(&r.rec, Encryption::Ready);
+    r.obs.wait_timeline("files encrypted again", |t| {
+        t.header.encryption.files_encrypted
+    });
+    upload_routes(&mock, None);
+    assert_eq!(upload_op(&r.room, &id, true), Ok(()));
+    r.obs
+        .wait_uploads("posted", |u| u.iter().all(|u| u.id != id));
+    let confirms = mock.requests_to("POST", &confirm_path());
+    assert_eq!(confirms.len(), 1);
+    assert_eq!(confirms[0].json()["t"], "e2e");
+    let media = mock.requests_to("POST", &media_path());
+    assert_eq!(media.len(), 2);
+    assert_eq!(uploaded_plain(&media[1]), plain);
+    assert!(!traffic(&mock).contains("hedgewick"));
+    assert!(
+        files(&r.downloads()).is_empty(),
+        "{:?}",
+        files(&r.downloads())
+    );
+    r.room.detach();
+}
+
+/// A public setting changed live, as the server announces it (and as later
+/// reads find it).
+fn live_setting(mock: &MockRc, id: &str, value: bool) {
+    mock.set_setting(id, json!(value));
+    mock.stream(
+        "stream-notify-all",
+        "public-settings-changed",
+        json!(["updated", {"_id": id, "value": value}]),
+    );
+}
+
+/// `rooms.media` answering the file `f-up`, held by `gate`.
+fn held_media(gate: &Gate) -> Reply {
+    Reply::json(
+        200,
+        json!({"file": {"_id": "f-up", "url": "/file-upload/f-up/x"}, "success": true}),
+    )
+    .held(gate)
+}
+
+/// Whether `rows` show upload `id` failed with `kind`.
+fn failed_with(rows: &[UploadRow], id: &str, kind: &ErrorKind) -> bool {
+    rows.iter().any(|u| {
+        u.id == id && matches!(&u.state, UploadState::Failed { error } if &error.kind == kind)
+    })
+}
+
+/// A file accepted while files go encrypted waits behind two running
+/// uploads; the server then keeps files unencrypted while it allows
+/// unencrypted messages. When its turn comes it fails `EncryptionRequired`
+/// and nothing of it (bytes, name, text, description) leaves the device; a
+/// retry is refused the same way; the two running ones post encrypted. Seen
+/// red with the entry registered unsealed (the third file went out as it is,
+/// its name and words in the request).
+#[test]
+fn a_file_accepted_encrypted_never_goes_out_plain() {
+    if proxied() {
+        return;
+    }
+    let (mock, _rooms) = mock();
+    mock.set_setting("E2E_Allow_Unencrypted_Messages", json!(true));
+    let gate = Gate::new();
+    upload_routes(&mock, Some(held_media(&gate)));
+    let r = reader(&mock, "e2e-files-queued", true);
+    r.obs
+        .wait_timeline("files encrypted", |t| t.header.encryption.files_encrypted);
+    let p1 = host_file("q1.bin", &content("hedgewick-one", 5000));
+    let p2 = host_file("q2.bin", &content("hedgewick-two", 5000));
+    let p3 = host_file("q3-secret.bin", &content("hedgewick-three", 5000));
+    send_file(&r.room, &p1, "q1.bin", "hedgewick-one").unwrap();
+    send_file(&r.room, &p2, "q2.bin", "hedgewick-two").unwrap();
+    let id3 = send_file(&r.room, &p3, "q3-secret.bin", "hedgewick-three").unwrap();
+    r.obs.wait_uploads("the third waits", |u| {
+        u.iter()
+            .any(|x| x.id == id3 && matches!(x.state, UploadState::Waiting))
+    });
+    live_setting(&mock, "E2E_Enable_Encrypt_Files", false);
+    r.obs.wait_timeline("files plain", |t| {
+        !t.header.encryption.files_encrypted && t.header.upload == UploadAvailability::Allowed
+    });
+    gate.open();
+    r.obs
+        .wait_uploads("the others posted, the third failed", |u| {
+            u.len() == 1 && failed_with(u, &id3, &ErrorKind::EncryptionRequired)
+        });
+    assert_eq!(
+        upload_op(&r.room, &id3, true),
+        Err(FfiError::EncryptionRequired)
+    );
+    let media = mock.requests_to("POST", &media_path());
+    assert_eq!(media.len(), 2);
+    for m in &media {
+        assert_eq!(parts(m).len(), 2, "a plain upload");
+        uploaded_plain(m);
+    }
+    let all = traffic(&mock);
+    for word in ["hedgewick", "q3-secret", "q1.bin", "q2.bin"] {
+        assert!(!all.contains(word), "{word} in the traffic");
+    }
+    r.room.detach();
+}
+
+/// The stricter decision wins the other way too: a file accepted while
+/// files go plain (the server keeps them unencrypted and allows unencrypted
+/// messages) waits; files go encrypted again before its start, and it goes
+/// out encrypted. The two that started plain go plain.
+#[test]
+fn a_file_accepted_plain_goes_encrypted_when_the_room_asks_at_its_start() {
+    if proxied() {
+        return;
+    }
+    let (mock, _rooms) = mock();
+    mock.set_setting("E2E_Allow_Unencrypted_Messages", json!(true));
+    mock.set_setting("E2E_Enable_Encrypt_Files", json!(false));
+    let gate = Gate::new();
+    upload_routes(&mock, Some(held_media(&gate)));
+    let r = reader(&mock, "e2e-files-stricter", true);
+    r.obs.wait_timeline("files plain", |t| {
+        t.header.encryption.sending == SendEncryption::Encrypted
+            && !t.header.encryption.files_encrypted
+            && t.header.upload == UploadAvailability::Allowed
+    });
+    let p1 = host_file("w1.bin", &content("plainword-one", 5000));
+    let p2 = host_file("w2.bin", &content("plainword-two", 5000));
+    let p3 = host_file("w3.bin", &content("hedgewick-late", 5000));
+    send_file(&r.room, &p1, "w1.bin", "plainword-one").unwrap();
+    send_file(&r.room, &p2, "w2.bin", "plainword-two").unwrap();
+    let id3 = send_file(&r.room, &p3, "w3-secret.bin", "hedgewick-late").unwrap();
+    r.obs.wait_uploads("the third waits", |u| {
+        u.iter()
+            .any(|x| x.id == id3 && matches!(x.state, UploadState::Waiting))
+    });
+    live_setting(&mock, "E2E_Enable_Encrypt_Files", true);
+    r.obs
+        .wait_timeline("files encrypted", |t| t.header.encryption.files_encrypted);
+    gate.open();
+    r.obs.wait_uploads("all posted", <[UploadRow]>::is_empty);
+    let media = mock.requests_to("POST", &media_path());
+    assert_eq!(media.len(), 3);
+    assert_eq!(uploaded_plain(&media[2]), content("hedgewick-late", 5000));
+    let all = traffic(&mock);
+    assert!(all.contains("plainword-one") && all.contains("w2.bin"));
+    for word in ["hedgewick", "w3-secret"] {
+        assert!(!all.contains(word), "{word} in the traffic");
+    }
+    r.room.detach();
+}
+
+/// An upload that failed encrypted, retried after the server came to keep
+/// files unencrypted (unencrypted messages allowed): the retry is refused
+/// `EncryptionRequired`, the row stays failed, nothing plain goes out.
+/// Seen red with the entry's seal ignored (the retry sent the file as it
+/// is) and with the retry answering `Ok` before the row failed again.
+#[test]
+fn a_sealed_retry_is_refused_and_sends_nothing() {
+    if proxied() {
+        return;
+    }
+    let (mock, _rooms) = mock();
+    mock.set_setting("E2E_Allow_Unencrypted_Messages", json!(true));
+    upload_routes(&mock, Some(Reply::json(500, json!({"success": false}))));
+    let r = reader(&mock, "e2e-files-sealed", true);
+    r.obs
+        .wait_timeline("files encrypted", |t| t.header.encryption.files_encrypted);
+    let path = host_file("pa.bin", &content("hedgewick-sealed", 5000));
+    let id = send_file(&r.room, &path, "pa-secret.bin", "hedgewick").unwrap();
+    r.obs
+        .wait_uploads("failed", |u| failed(u).is_some_and(|f| f.id == id));
+    live_setting(&mock, "E2E_Enable_Encrypt_Files", false);
+    r.obs.wait_timeline("files plain", |t| {
+        !t.header.encryption.files_encrypted && t.header.upload == UploadAvailability::Allowed
+    });
+    upload_routes(&mock, None);
+    assert_eq!(
+        upload_op(&r.room, &id, true),
+        Err(FfiError::EncryptionRequired)
+    );
+    let rows = r
+        .obs
+        .wait_uploads("still failed", |u| failed(u).is_some_and(|f| f.id == id));
+    assert_eq!(rows.len(), 1);
+    std::thread::sleep(WINDOW);
+    assert_eq!(mock.requests_to("POST", &media_path()).len(), 1);
+    let all = traffic(&mock);
+    for word in ["hedgewick", "pa-secret"] {
+        assert!(!all.contains(word), "{word} in the traffic");
+    }
+    r.room.detach();
+}
+
+/// A marked address reaches the host only where the decrypt pass put it: an
+/// `Image` or `File` at the top of a message shown decrypted. Not as a
+/// plain message's quote avatar (anyone may post one naming another
+/// message's picture), not nested in a decrypted message's quote, not from
+/// an unencrypted attachment of a decrypted payload (its marker removed:
+/// the address as it is), and an encrypted attachment whose key does not
+/// read keeps no address at all (its ciphertext is never offered as a plain
+/// file). Seen red with `own_asset` keeping marked addresses (the quote's
+/// avatar), with the nested attachments given marked addresses, with the
+/// markers of an unencrypted payload attachment kept, and with an address
+/// the registry did not mark kept.
+#[test]
+fn marked_addresses_only_where_the_pass_put_them() {
+    if proxied() {
+        return;
+    }
+    let (mock, rooms) = mock();
+    let small = content("hedgewick-png", 20_000);
+    let s_small = seal(&small);
+    let picture = upload_message(
+        "img-1",
+        T0 + 1_000,
+        &room_key(),
+        &payload(
+            "/file-upload/i1/aa",
+            "p.png",
+            "image/png",
+            small.len(),
+            &s_small,
+        ),
+    );
+    history(&rooms, vec![picture]);
+    mock.route(
+        "GET",
+        "/file-upload/i1/aa",
+        Reply::bytes(200, "application/octet-stream", s_small.cipher.clone()),
+    );
+    let r = reader(&mock, "e2e-files-marked", true);
+    let url = file_url(&r.row("img-1"));
+    assert!(url.contains(MARK));
+
+    // A plain message quoting with the picture's marked address as avatar.
+    let mut forged = message(ENC, "plain-icon", T0 + 3_000, (BOB, "bob"), "look");
+    forged["attachments"] = json!([
+        {"text": "a quote", "author_name": "carol", "author_icon": url,
+         "message_link": "https://elsewhere.example/group/x?msg=y"},
+    ]);
+    support::rooms::push_message(&mock, forged);
+    let t = r.obs.wait_timeline("the plain row", |t| {
+        support::rooms::row(t, "plain-icon").is_some()
+    });
+    let plain = support::rooms::row(&t, "plain-icon").unwrap();
+    let [quote] = &plain.attachments[..] else {
+        panic!("{:?}", plain.attachments)
+    };
+    let AttachmentContent::Quote { avatar_url, .. } = &quote.content else {
+        panic!("{quote:?}")
+    };
+    assert!(avatar_url.is_none(), "{avatar_url:?}");
+    assert!(!format!("{plain:?}").contains(MARK));
+
+    // A decrypted message whose payload names the marked address itself.
+    let payload = json!({"msg": "see", "attachments": [
+        {"type": "file", "title": "unsealed.bin", "title_link": url},
+        {"text": "quoted", "author_name": "carol", "author_icon": url,
+         "message_link": "https://elsewhere.example/group/x?msg=z",
+         "attachments": [
+            {"type": "file", "title": "nested.bin", "title_link": url},
+            {"type": "file", "title": "nested.png", "title_link": url, "image_url": url},
+         ]},
+        {"type": "file", "title": "badkey.bin", "title_link": "/file-upload/b1/bb",
+         "encryption": "not a key", "hashes": s_small.keys["hashes"]},
+    ]});
+    support::rooms::push_message(
+        &mock,
+        upload_message("enc-2", T0 + 4_000, &room_key(), &payload),
+    );
+    let row = r.row("enc-2");
+    let shown = format!("{row:?}");
+    assert!(!shown.contains(MARK), "{:?}", row.attachments);
+    assert!(
+        !shown.contains("/file-upload/b1/bb"),
+        "{:?}",
+        row.attachments
+    );
+    assert!(row.attachments.iter().all(|a| !a.encrypted));
+    // The unencrypted attachment keeps its address without the marker.
+    assert!(
+        row.attachments.iter().any(|a| matches!(&a.content,
+            AttachmentContent::File { url: u, .. } if u.ends_with("/file-upload/i1/aa"))),
+        "{:?}",
+        row.attachments
+    );
+    r.room.detach();
+}
+
+/// A sign-out forgets the account's file keys: signed in again with the keys
+/// locked (the message not decrypted), the address of before is `Refused {
+/// FileKeyMissing }` without a request. Seen red with the registry kept
+/// over the sign-out (the old address downloaded the file).
+#[test]
+fn a_sign_out_forgets_the_file_keys() {
+    if proxied() {
+        return;
+    }
+    let (mock, rooms) = mock();
+    let link = captured_link();
+    let s = seal(b"hedgewick-forget");
+    history(
+        &rooms,
+        vec![upload_message(
+            "file-1",
+            T0 + 1_000,
+            &room_key(),
+            &payload(&link, "f.bin", "application/octet-stream", 16, &s),
+        )],
+    );
+    mock.route(
+        "GET",
+        &link,
+        Reply::bytes(200, "application/octet-stream", s.cipher.clone()),
+    );
+    let r = reader(&mock, "e2e-files-forget", true);
+    let url = file_url(&r.row("file-1"));
+    r.room.detach();
+    let a = r.account.clone();
+    assert_eq!(call("logout", async move { a.logout(false).await }), Ok(()));
+    sign_in(&r.account, &r.rec);
+    wait_encryption(&r.rec, Encryption::PassphraseNeeded { last_wrong: false });
+    assert_eq!(
+        refusal(download(&r.account, &url, Some("f.bin"))),
+        Refusal::FileKeyMissing
+    );
+    assert_eq!(
+        refusal(fetch_asset(&r.account, &url)),
+        Refusal::FileKeyMissing
+    );
+    assert_eq!(gets(&mock, &link), 0, "a request");
+}
+
+/// What a file sent now does, as the host reads it from the header (the
+/// rule `docs/mobile.md` gives the screens, Encrypted files): refused where
+/// `upload` is not `Allowed`; encrypted where `files_encrypted`; otherwise
+/// as it is, which in an encrypted room the host shows as a warning before
+/// a file is picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilesGo {
+    Encrypted,
+    Plain,
+    Refused,
+}
+
+fn files_go(h: &RoomHeader) -> FilesGo {
+    if h.upload != UploadAvailability::Allowed {
+        FilesGo::Refused
+    } else if h.encryption.files_encrypted {
+        FilesGo::Encrypted
+    } else {
+        FilesGo::Plain
+    }
+}
+
+/// What `send_file` did with a file of `word`: refused with nothing sent,
+/// sent encrypted, or sent as it is.
+fn sent_how(mock: &MockRc, r: &Reader, word: &str) -> FilesGo {
+    let before = mock.requests_to("POST", &media_path()).len();
+    let path = host_file(&format!("{word}.bin"), &content(word, 3000));
+    match send_file(&r.room, &path, &format!("{word}.bin"), word) {
+        Err(_) => {
+            std::thread::sleep(WINDOW);
+            assert_eq!(mock.requests_to("POST", &media_path()).len(), before);
+            assert!(!traffic(mock).contains(word));
+            FilesGo::Refused
+        }
+        Ok(id) => {
+            r.obs
+                .wait_uploads("posted", |u| u.iter().all(|u| u.id != id));
+            let media = mock.requests_to("POST", &media_path());
+            assert_eq!(media.len(), before + 1);
+            if traffic(mock).contains(word) {
+                FilesGo::Plain
+            } else {
+                assert_eq!(uploaded_plain(&media[before]), content(word, 3000));
+                FilesGo::Encrypted
+            }
+        }
+    }
+}
+
+/// The header tells the three cases of an encrypted room apart without
+/// guessing, and each is what `send_file` does: over the cells of the upload
+/// table (room encrypted; `E2E_Enable`, the key, `E2E_Enable_Encrypt_Files`,
+/// `E2E_Allow_Unencrypted_Messages`), each header's `files_go` equals what a
+/// file sent then does (refused with nothing sent, encrypted, plain).
+#[test]
+fn the_header_tells_how_files_go() {
+    if proxied() {
+        return;
+    }
+    let (mock, _rooms) = mock();
+    upload_routes(&mock, None);
+    let r = reader(&mock, "e2e-files-table", true);
+    let locked = reader(&mock, "e2e-files-table-locked", false);
+    // (who, setting changed, expected header: sending, upload, files_encrypted, outcome)
+    type Cell = (
+        &'static str,
+        bool,
+        Option<(&'static str, bool)>,
+        SendEncryption,
+        UploadAvailability,
+        bool,
+        FilesGo,
+    );
+    use SendEncryption as S;
+    use UploadAvailability as U;
+    let cells: [Cell; 8] = [
+        (
+            "cella",
+            true,
+            None,
+            S::Encrypted,
+            U::Allowed,
+            true,
+            FilesGo::Encrypted,
+        ),
+        (
+            "cellf",
+            true,
+            Some(("E2E_Enable_Encrypt_Files", false)),
+            S::Encrypted,
+            U::Encrypted,
+            false,
+            FilesGo::Refused,
+        ),
+        (
+            "cellb",
+            true,
+            Some(("E2E_Allow_Unencrypted_Messages", true)),
+            S::Encrypted,
+            U::Allowed,
+            false,
+            FilesGo::Plain,
+        ),
+        (
+            "cellc",
+            false,
+            None,
+            S::NotEncrypted,
+            U::Allowed,
+            false,
+            FilesGo::Plain,
+        ),
+        (
+            "celll",
+            false,
+            Some(("E2E_Allow_Unencrypted_Messages", false)),
+            S::Off,
+            U::Blocked,
+            false,
+            FilesGo::Refused,
+        ),
+        (
+            "celle",
+            true,
+            Some(("E2E_Enable", false)),
+            S::Off,
+            U::Encrypted,
+            false,
+            FilesGo::Refused,
+        ),
+        (
+            "cellu",
+            true,
+            Some(("E2E_Allow_Unencrypted_Messages", true)),
+            S::Off,
+            U::Allowed,
+            false,
+            FilesGo::Plain,
+        ),
+        (
+            "cellg",
+            true,
+            Some(("E2E_Enable_Encrypt_Files", true)),
+            S::Off,
+            U::Allowed,
+            false,
+            FilesGo::Plain,
+        ),
+    ];
+    for (word, ready, change, sending, upload, files_encrypted, outcome) in cells {
+        if let Some((id, value)) = change {
+            live_setting(&mock, id, value);
+        }
+        let who = if ready { &r } else { &locked };
+        let t = who.obs.wait_timeline(word, |t| {
+            let e = &t.header.encryption;
+            e.encrypted
+                && e.sending == sending
+                && t.header.upload == upload
+                && e.files_encrypted == files_encrypted
+        });
+        assert_eq!(files_go(&t.header), outcome, "{word}");
+        assert_eq!(sent_how(&mock, who, word), outcome, "{word}");
+    }
+    r.room.detach();
+    locked.room.detach();
+}
+
+/// An unencrypted attachment of a decrypted payload that brings another
+/// message's marked address under a second marker: one marker removed would
+/// leave the first, and the row would open that other file.
+#[test]
+fn a_marker_under_a_marker_gives_no_address() {
+    if proxied() {
+        return;
+    }
+    let (mock, rooms) = mock();
+    let small = content("hedgewick-png", 20_000);
+    let s_small = seal(&small);
+    history(
+        &rooms,
+        vec![upload_message(
+            "img-1",
+            T0 + 1_000,
+            &room_key(),
+            &payload(
+                "/file-upload/i1/aa",
+                "p.png",
+                "image/png",
+                small.len(),
+                &s_small,
+            ),
+        )],
+    );
+    mock.route(
+        "GET",
+        "/file-upload/i1/aa",
+        Reply::bytes(200, "application/octet-stream", s_small.cipher.clone()),
+    );
+    let r = reader(&mock, "e2e-files-double-marker", true);
+    let url = file_url(&r.row("img-1"));
+    let doubled = format!("{url}{MARK}junk");
+    let payload = json!({"msg": "see", "attachments": [
+        {"type": "file", "title": "other.bin", "title_link": doubled},
+    ]});
+    support::rooms::push_message(
+        &mock,
+        upload_message("enc-d", T0 + 4_000, &room_key(), &payload),
+    );
+    let row = r.row("enc-d");
+    assert!(
+        !format!("{row:?}").contains(MARK),
+        "an unencrypted attachment offers a marked address"
+    );
+    assert!(row.attachments.iter().all(|a| !a.encrypted));
+    r.room.detach();
+}

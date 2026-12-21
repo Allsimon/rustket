@@ -159,6 +159,10 @@ object ErrorText {
         Refusal.EDIT_UNREADABLE -> text("e2e.edit_unreadable")
         Refusal.EDIT_UNAVAILABLE -> text("e2e.edit_unavailable")
         Refusal.EDIT_PLAINTEXT_REFUSED -> text("e2e.edit_plaintext_refused")
+        Refusal.FILE_HASH_MISMATCH -> text("e2e.file_hash_mismatch")
+        Refusal.FILE_KEY_MISSING -> text("e2e.file_key_missing")
+        Refusal.IMAGE_TOO_LARGE -> text("e2e.image_too_large")
+        Refusal.FILES_MUST_BE_ENCRYPTED -> text("e2e.files_unencrypted_refused")
         Refusal.OTHER -> text("mobile.refusal.other")
     }
 

@@ -12,8 +12,9 @@
 use rocketchat::ServerUrl;
 use rocketchat::models::{Message, MessageAttachment};
 use rustket_core::Workspace;
-use rustket_core::e2e::outgoing::{self, Mode};
-use rustket_core::e2e::shown::{self, Hooks, Shown, State};
+use rustket_core::e2e::files::{self as e2e_files, FileRegistry};
+use rustket_core::e2e::outgoing::{self, Mode, UploadMode};
+use rustket_core::e2e::shown::{self, Hooks, MarkAttachment, Shown, State};
 use rustket_core::e2e::status::{self, BodyState};
 use rustket_core::e2e::{AccountE2eState, RoomE2eState};
 use rustket_core::permissions;
@@ -86,6 +87,16 @@ pub struct RoomEncryption {
     /// the room's key is not usable and the server allows unencrypted
     /// messages; the desktop's hint above the composer).
     pub sending: SendEncryption,
+    /// A file sent here now (`Room.send_file`) goes out encrypted on this
+    /// device: its bytes, name, type and description only inside the
+    /// ciphertext. False when files are refused (`RoomHeader.upload`) or go
+    /// out as they are (not an encrypted room, or the server keeps files
+    /// unencrypted and allows unencrypted messages). In an encrypted room
+    /// whose `RoomHeader.upload` is `Allowed`, false means a file goes out
+    /// unencrypted (also while texts go encrypted): warn before a file is
+    /// picked (`docs/mobile.md`, Encrypted files).
+    #[uniffi(default = false)]
+    pub files_encrypted: bool,
 }
 
 impl RoomEncryption {
@@ -95,6 +106,7 @@ impl RoomEncryption {
         key: RoomKeyState::Off,
         body: None,
         sending: SendEncryption::Off,
+        files_encrypted: false,
     };
 }
 
@@ -215,6 +227,13 @@ pub(crate) fn send_mode(ws: &Workspace, rid: &str) -> Mode {
     }
 }
 
+/// The upload mode of `rid` (`outgoing::upload_mode`) under the send mode
+/// [`send_mode`]: the one decision of `send_file`, `retry_upload` and the
+/// header's `upload`.
+pub(crate) fn upload_mode(ws: &Workspace, rid: &str) -> UploadMode {
+    outgoing::upload_mode_with(ws, rid, send_mode(ws, rid))
+}
+
 /// The account's manager runs (the facade sets it in the workspace only
 /// while it runs) and knows that it cannot encrypt in `rid`: its keys are
 /// locked (`EnterPassword`), or they are loaded (`Ready`, `SavePassword`)
@@ -270,10 +289,13 @@ pub(crate) fn room(ws: &Workspace, rid: &str) -> RoomEncryption {
         Mode::Unencrypted => SendEncryption::NotEncrypted,
         Mode::Plain | Mode::Blocked => SendEncryption::Off,
     };
+    let files_encrypted = permissions::post_block(ws, rid).is_none()
+        && matches!(upload_mode(ws, rid), UploadMode::Encrypt(_));
     RoomEncryption {
         encrypted: true,
         key,
         sending,
+        files_encrypted,
         body: status::body_state(ws, rid).map(|b| match b {
             BodyState::EnterPassword => EncryptedBody::EnterPassphrase,
             BodyState::SavePassword => EncryptedBody::SavePassphrase,
@@ -282,38 +304,90 @@ pub(crate) fn room(ws: &Workspace, rid: &str) -> RoomEncryption {
     }
 }
 
-/// An encrypted file of a decrypted message: shown without an address
-/// until files are decrypted here (as an encrypted upload is), and its file
-/// key is not kept.
-fn without_file_address(a: &mut MessageAttachment, _: &ServerUrl, _: &str, _: &str, _: usize) {
+/// An attachment of a decrypted payload (`Hooks::mark_attachment`): an
+/// encrypted file's key goes into the account's registry `files` and its
+/// addresses are marked (`rustket_core::e2e::files`); the shown copy keeps
+/// no key and no thumbnail. An address the registry could not mark (a key
+/// it cannot read) is dropped, never shown as the ciphertext's; a marker an
+/// unencrypted attachment of the payload brings is removed, and an address
+/// that brings more than one is dropped.
+fn mark_file(
+    files: &FileRegistry,
+    a: &mut MessageAttachment,
+    server: &ServerUrl,
+    rid: &str,
+    mid: &str,
+    index: usize,
+) {
     if a.encryption.is_none() {
+        for f in [
+            &mut a.title_link,
+            &mut a.image_url,
+            &mut a.audio_url,
+            &mut a.video_url,
+        ] {
+            if let Some(base) = f.as_deref().and_then(e2e_files::strip) {
+                // A marker under the marker would still open another
+                // message's file: no address then.
+                *f = (!e2e_files::is_marked(base)).then(|| base.to_owned());
+            }
+        }
         return;
     }
+    // Normalised first, as the rows give them (`own_asset`): the address a
+    // host passes back is the one the key was recorded for. Another
+    // server's address is dropped (it could not be fetched with the key).
+    for f in [
+        &mut a.title_link,
+        &mut a.image_url,
+        &mut a.audio_url,
+        &mut a.video_url,
+    ] {
+        *f = f
+            .as_deref()
+            .map(|u| e2e_files::strip(u).unwrap_or(u))
+            .and_then(|u| crate::dto::attachment::own_asset(server, u));
+    }
+    files.mark_attachment(a, server, rid, mid, index);
+    for f in [
+        &mut a.title_link,
+        &mut a.image_url,
+        &mut a.audio_url,
+        &mut a.video_url,
+    ] {
+        if !f.as_deref().is_some_and(e2e_files::is_marked) {
+            *f = None;
+        }
+    }
     a.encryption = None;
-    a.title_link = None;
-    a.image_url = None;
+    a.hashes = None;
     a.thumb_url = None;
-    a.audio_url = None;
-    a.video_url = None;
 }
 
-/// The hooks of every pass of the facade: no placeholder text (a host
-/// tells an undecrypted pinned message by its kind), encrypted files
-/// without addresses.
-pub(crate) fn hooks() -> Hooks<'static> {
+/// The hook of the passes that decrypt shown messages, bound to the
+/// account's file registry.
+pub(crate) fn marker(
+    files: &FileRegistry,
+) -> impl Fn(&mut MessageAttachment, &ServerUrl, &str, &str, usize) + '_ {
+    move |a, server, rid, mid, index| mark_file(files, a, server, rid, mid, index)
+}
+
+pub(crate) fn hooks<'a>(mark: &'a MarkAttachment<'a>) -> Hooks<'a> {
     Hooks {
-        mark_attachment: Some(&without_file_address),
+        mark_attachment: Some(mark),
         pinned_text: None,
     }
 }
 
-/// Processes `list` (a page that arrives outside the workspace) with the
-/// account's `shown`, before its rows are built.
+/// Decrypts `list` (messages outside the workspace) as the account's passes
+/// do, the keys of their files going into `files`.
 pub(crate) fn process_list(
     shown: &Shown,
     ws: &Workspace,
     server: &ServerUrl,
+    files: &FileRegistry,
     list: &mut [Message],
 ) {
-    shown.process_list(ws, server, list, hooks());
+    let mark = marker(files);
+    shown.process_list(ws, server, list, hooks(&mark));
 }

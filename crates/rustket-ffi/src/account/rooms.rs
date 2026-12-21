@@ -3338,19 +3338,45 @@ impl Account {
     /// account's credentials, which never leave Rust. Any other URL is
     /// `InvalidArgument`; the `rc_uid`, `rc_token`, `rc_rid` and
     /// `rc_room_type` parameters are removed first. At most 8 MiB: a larger
-    /// file is `Unsupported`. `NotSignedIn` when signed out. `Timeout` when
+    /// file is `Unsupported`. An encrypted file's address (an attachment of
+    /// a message shown decrypted, `Attachment.encrypted`) is fetched and
+    /// decrypted in memory, its hash checked (`Refused { FileHashMismatch }`),
+    /// with its decrypted type; larger than 8 MiB is `Refused {
+    /// ImageTooLarge }`, an address whose key this account does not hold
+    /// `Refused { FileKeyMissing }` (no request). `NotSignedIn` when signed
+    /// out. `Timeout` when
     /// the download takes longer than 120 s in all (besides the limit on a
     /// server that stops sending). Cancelling the call (Kotlin) stops the
     /// download.
     pub async fn fetch_asset(&self, url: String) -> Result<Asset, FfiError> {
         let (reply, rx) = oneshot::channel();
         self.send(Cmd::Room(RoomCmd::Rest { reply }))?;
+        let shared = self.shared.clone();
         runtime::run(async move {
             let rest = rx.await.map_err(|_| FfiError::AccountStopped)??;
             let url = asset_url(rest.server(), &url)?;
-            tokio::time::timeout(ASSET_DEADLINE, download(&rest, &url))
+            let Some(d) = super::e2e::files::decryptor(&shared, &url)? else {
+                return tokio::time::timeout(ASSET_DEADLINE, download(&rest, &url))
+                    .await
+                    .map_err(|_| FfiError::Timeout)?;
+            };
+            // An encrypted picture: decrypted in memory, never on the disk.
+            let request = super::e2e::files::request_url(&url);
+            let fetched = tokio::time::timeout(ASSET_DEADLINE, download(&rest, request))
                 .await
-                .map_err(|_| FfiError::Timeout)?
+                .map_err(|_| FfiError::Timeout)?;
+            let asset = match fetched {
+                Err(FfiError::Unsupported { .. }) => {
+                    return Err(FfiError::Refused {
+                        refusal: Refusal::ImageTooLarge,
+                    });
+                }
+                other => other?,
+            };
+            Ok(Asset {
+                bytes: super::e2e::files::decrypt_asset(d, asset.bytes)?,
+                content_type: super::e2e::files::decrypted_type(&shared, &url, None),
+            })
         })
         .await
     }

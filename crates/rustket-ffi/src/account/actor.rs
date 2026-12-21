@@ -448,6 +448,7 @@ impl Actor {
         search::workspace_replaced(self);
         own::workspace_replaced(self);
         push::workspace_replaced(self);
+        e2e::files::workspace_replaced(self);
         self.epoch += 1;
         self.ws = Workspace::new();
         self.timers.abort_all();

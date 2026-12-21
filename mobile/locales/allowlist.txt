@@ -344,6 +344,12 @@ room_composer.cannot_send_too_long
 e2e.edit_unreadable
 e2e.edit_unavailable
 e2e.edit_plaintext_refused
+# Refusals of encrypted files (Refusal.FILE_HASH_MISMATCH, FILE_KEY_MISSING, IMAGE_TOO_LARGE,
+# FILES_MUST_BE_ENCRYPTED).
+e2e.file_hash_mismatch
+e2e.file_key_missing
+e2e.image_too_large
+e2e.files_unencrypted_refused
 # End-to-end encryption's screens (docs/mobile.md, "End-to-end encryption"): the banner, the
 # passphrase sheet, the save screen, the room's body, the rows, the composer and the warnings.
 e2e.account_title

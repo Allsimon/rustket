@@ -288,6 +288,27 @@ pub enum Refusal {
     /// "This message was sent unencrypted and cannot be edited in an
     /// encrypted room" (`e2e.edit_plaintext_refused`).
     EditPlaintextRefused,
+    /// `Account.download`: the decrypted encrypted file does not match the
+    /// hash its message names (a damaged or replaced file). Nothing is kept.
+    /// Sentence: "The decrypted file does not match its checksum"
+    /// (`e2e.file_hash_mismatch`).
+    FileHashMismatch,
+    /// `Account.download`, `fetch_asset`: an encrypted file's address whose
+    /// key this account does not hold (now): another account's address, or
+    /// one from before a sign-out. Ask again from the message's current
+    /// row. Sentence: "The key of this encrypted file is not available"
+    /// (`e2e.file_key_missing`).
+    FileKeyMissing,
+    /// `Account.fetch_asset` of an encrypted picture larger than it
+    /// decrypts in memory (8 MiB): use `Account.download`. Sentence: "The
+    /// image is too large" (`e2e.image_too_large`).
+    ImageTooLarge,
+    /// `Room.send_file`, `retry_upload`: files may not go unencrypted into
+    /// this encrypted room and this device cannot encrypt them now (the
+    /// server keeps files unencrypted, or the room's key is not usable).
+    /// Nothing was sent. Sentence: "Files cannot be sent unencrypted in an
+    /// encrypted room" (`e2e.files_unencrypted_refused`).
+    FilesMustBeEncrypted,
     /// Another refusal of the server, without a kind of its own.
     Other,
 }

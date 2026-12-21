@@ -245,6 +245,7 @@ fn captured_attachments_over_rest() {
                         media,
                         caption,
                     },
+                ..
             },
         ] => (
             url.clone(),
@@ -339,7 +340,8 @@ fn captured_attachments_over_rest() {
         qi[1],
         Attachment {
             depth: 1,
-            content: AttachmentContent::Image { .. }
+            content: AttachmentContent::Image { .. },
+            ..
         }
     ));
     assert_eq!(qi.len(), 2);
@@ -352,7 +354,8 @@ fn captured_attachments_over_rest() {
         two[2],
         Attachment {
             depth: 1,
-            content: AttachmentContent::File { .. }
+            content: AttachmentContent::File { .. },
+            ..
         }
     ));
     // A link preview.
@@ -365,7 +368,8 @@ fn captured_attachments_over_rest() {
                 title: Some("Example Domain".into()),
                 description: None,
                 site: Some("example.com".into()),
-            }
+            },
+            encrypted: false,
         }]
     );
     // A removed file.
@@ -373,7 +377,8 @@ fn captured_attachments_over_rest() {
         row_of("removed").attachments,
         vec![Attachment {
             depth: 0,
-            content: AttachmentContent::Removed
+            content: AttachmentContent::Removed,
+            encrypted: false,
         }]
     );
 
