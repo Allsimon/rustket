@@ -90,20 +90,7 @@ impl AwayPrefs {
 }
 
 /// What to tell a server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PresenceCall {
-    Away,
-    Online,
-}
-
-impl PresenceCall {
-    pub fn method(self) -> &'static str {
-        match self {
-            Self::Away => "UserPresence:away",
-            Self::Online => "UserPresence:online",
-        }
-    }
-}
+pub type PresenceCall = rocketchat::session::ConnectionPresence;
 
 #[derive(Debug, Default)]
 pub struct Idle {

@@ -874,7 +874,7 @@ impl App {
             .filter_map(|(sid, call)| {
                 let handle = self.servers.get(&sid)?.session.clone()?;
                 Some(Task::perform(
-                    async move { handle.session().call(call.method(), Vec::new()).await },
+                    async move { handle.session().set_connection_presence(call).await },
                     move |r| {
                         if let Err(e) = r {
                             tracing::debug!(error = %e, method = call.method(), "presence call failed");

@@ -293,7 +293,6 @@ crates/rustket-core/src/create_room.rs: create  1  SELF  teams.create: reads onl
 crates/rustket-core/src/room_admin.rs: run_call  1  SERVER  the answer of a room action is discarded (`let _: Value`)
 crates/rustket-core/src/room_admin.rs: invite_users  1  GAP  channels.invite / groups.invite answer a whole room record (member-set name, topic, announcement and its last message) read whole into a Value, then dropped
 crates/rustket-core/src/room_admin.rs: find_or_create_invite  1  SERVER  findOrCreateInvite: the invite's id, URL, counts and dates the server makes
-crates/rustket/src/app/components.rs: App::idle_presence  1  SERVER  the DDP method UserPresence:away / :online (Session::call): its answer, a flag or nothing, is dropped; only an error is logged
 crates/rustket/src/omnichannel/glue.rs: AgentSignOut::revoke  1  SERVER  the DDP method logout (Session::call): it answers nothing; only whether it failed is kept
 crates/rustket/src/screens/account/api.rs: totp_enable  2  SELF  users.enableTotp / 2fa:enable: the user's own TOTP secret and URL
 crates/rustket/src/screens/account/api.rs: totp_validate  2  SELF  users.validateTotp / 2fa:validateTempToken: the user's own backup codes

@@ -657,6 +657,26 @@ impl Core {
     }
 }
 
+/// The status of one connection of the user, as the official clients set it
+/// (idle, background). The server reads only the connections' statuses for
+/// it (`statusConnection`, which also picks the push delay: 120 s while
+/// online, none while away or offline); a status the user chose stays shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionPresence {
+    Away,
+    Online,
+}
+
+impl ConnectionPresence {
+    /// The DDP method that sets it.
+    pub fn method(self) -> &'static str {
+        match self {
+            Self::Away => "UserPresence:away",
+            Self::Online => "UserPresence:online",
+        }
+    }
+}
+
 /// A logged-in account on one server. Dropping it closes the connection.
 pub struct Session {
     core: Arc<Core>,
@@ -916,6 +936,11 @@ impl Session {
     /// Calls a DDP method on the session's connection.
     pub async fn call(&self, method: &str, params: Vec<Value>) -> Result<Value> {
         self.ddp.call(method, params).await.map_err(map_call_error)
+    }
+
+    /// Sets this connection's own status ([`ConnectionPresence`]).
+    pub async fn set_connection_presence(&self, presence: ConnectionPresence) -> Result<()> {
+        self.call(presence.method(), Vec::new()).await.map(drop)
     }
 
     /// DDP `readMessages`: marks room `rid` read like `subscriptions.read`
