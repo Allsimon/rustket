@@ -50,6 +50,7 @@ use tokio::task::AbortHandle;
 
 use super::super::Account;
 use super::super::actor::{Actor, Cmd, Done, Reply};
+use super::super::e2e::keys;
 use super::super::lifecycle;
 use super::settings::{self, Before, Sent};
 use super::{RoomCmd, RoomDone, answer, handle_of, people};
@@ -79,6 +80,8 @@ pub(crate) enum Job {
     },
     /// `Room.set_archived`.
     Archive { archived: bool, reply: Reply<()> },
+    /// `Room.set_encrypted` (its rules: `e2e::keys`).
+    Encrypted { on: bool, reply: Reply<()> },
 }
 
 /// A room run's call, without its caller.
@@ -86,6 +89,7 @@ enum Call {
     Room(RoomAction),
     Settings(RoomSettingsChanges),
     Archive(bool),
+    Encrypted(bool),
     /// A member action whose change the account's state shows (mute and
     /// ignore: `people::shown_by_state`).
     Member {
@@ -102,6 +106,7 @@ impl Job {
             Self::Room { action, reply } => Ok((Call::Room(action), reply)),
             Self::Settings { changes, reply } => Ok((Call::Settings(changes), reply)),
             Self::Archive { archived, reply } => Ok((Call::Archive(archived), reply)),
+            Self::Encrypted { on, reply } => Ok((Call::Encrypted(on), reply)),
             Self::People(people::Job::Member {
                 user_id,
                 username,
@@ -127,6 +132,8 @@ enum Act {
     Core(RoomAction),
     Settings(Sent),
     Archive(bool),
+    /// The room's encryption switched on or off.
+    Encrypted(bool),
     Member {
         user_id: String,
         username: String,
@@ -150,6 +157,7 @@ impl Act {
         match (self, job) {
             (Self::Core(a), Job::Room { action, .. }) => a == action,
             (Self::Archive(a), Job::Archive { archived, .. }) => a == archived,
+            (Self::Encrypted(a), Job::Encrypted { on, .. }) => a == on,
             _ => false,
         }
     }
@@ -266,6 +274,7 @@ fn shown(actor: &Actor, rid: &str, action: &Act) -> Option<Result<(), FfiError>>
         Act::Core(a) => *a,
         Act::Settings(sent) => return settings::shows(&actor.ws, rid, sent),
         Act::Archive(a) => return settings::archive_shows(&actor.ws, rid, *a),
+        Act::Encrypted(on) => return keys::encrypted_shows(&actor.ws, rid, *on),
         Act::Member {
             user_id,
             username,
@@ -312,6 +321,7 @@ fn settle(actor: &mut Actor, rid: &str) {
                     settings::settle(&mut actor.ws, rid, Some(sent), false, before)
                 }
                 Act::Archive(a) => settings::settle(&mut actor.ws, rid, None, *a, before),
+                Act::Encrypted(on) => keys::encrypted_settle(&mut actor.ws, rid, *on, before.room),
                 Act::Member {
                     user_id,
                     username,
@@ -393,6 +403,12 @@ fn step(actor: &Actor, handle: u64, call: Call) -> Result<Option<(RestClient, Ac
             }
             Act::Archive(archived)
         }
+        Call::Encrypted(on) => {
+            if let Some(e) = keys::toggle_refusal(actor, rid) {
+                return Err(e);
+            }
+            Act::Encrypted(on)
+        }
         Call::Member {
             user_id,
             username,
@@ -457,7 +473,10 @@ pub(super) fn start(actor: &mut Actor, handle: u64, job: Job) {
         match (&mut run.work, job) {
             (
                 Work::Room(r),
-                Job::Room { reply, .. } | Job::Archive { reply, .. } | Job::Settings { reply, .. },
+                Job::Room { reply, .. }
+                | Job::Archive { reply, .. }
+                | Job::Settings { reply, .. }
+                | Job::Encrypted { reply, .. },
             ) if joins => r.waiters.push(reply),
             (_, job) => run.queued.push_back(Asked { handle, job }),
         }
@@ -508,6 +527,7 @@ enum Request {
     Core(RoomAction),
     Settings(Box<admin::RoomSettings>, Box<admin::RoomSettings>),
     Archive(bool),
+    Encrypted(bool),
     Member(admin::Call),
 }
 
@@ -525,6 +545,7 @@ fn run(
         Act::Core(a) => Request::Core(*a),
         Act::Settings(sent) => Request::Settings(sent.want.clone(), sent.before.clone()),
         Act::Archive(a) => Request::Archive(*a),
+        Act::Encrypted(on) => Request::Encrypted(*on),
         Act::Member { call, .. } => Request::Member(call.clone()),
     };
     let a = &mut actor.rooms.actions;
@@ -551,6 +572,8 @@ fn run(
             Request::Core(a) => a.run(rest, rid.clone()).await,
             Request::Settings(want, before) => Sent::send(rest, rid.clone(), want, before).await,
             Request::Archive(a) => admin::set_archived(rest, rid.clone(), a).await,
+            // What the core's `E2eManager::toggle_room` sends.
+            Request::Encrypted(on) => rest.e2e_set_room_encrypted(&rid, on).await,
             Request::Member(call) => admin::run_call(rest, call).await,
         };
         let _ = tx.send(Done::Room(RoomDone::Action(ActionDone::Ended {

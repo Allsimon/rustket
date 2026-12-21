@@ -397,7 +397,7 @@ pub enum RoomTarget {
 pub struct NewRoom {
     /// A private group (`groups.create`, needs `Abilities.create_private`)
     /// instead of a public channel (`channels.create`, needs
-    /// `Abilities.create_channel`). Never end-to-end encrypted.
+    /// `Abilities.create_channel`).
     pub private: bool,
     /// The room's name; the ends' white space is ignored. At most 256
     /// characters.
@@ -411,6 +411,12 @@ pub struct NewRoom {
     pub read_only: bool,
     /// A broadcast room: replies go to direct messages.
     pub broadcast: bool,
+    /// A private group end-to-end encrypted (where
+    /// `Abilities.create_encrypted` offers it; preset it from
+    /// `create_encrypted_default`). Set for a public channel, or where it
+    /// is not offered: `InvalidArgument`, nothing sent.
+    #[uniffi(default = false)]
+    pub encrypted: bool,
 }
 
 /// The most members `NewRoom.members` and users `RoomTarget::Users` may

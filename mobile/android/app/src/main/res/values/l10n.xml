@@ -199,6 +199,7 @@
     <string name="e2e_password_label">E2E password</string>
     <string name="e2e_remove_anyway">Remove anyway</string>
     <string name="e2e_remove_warning_body">You have not saved your end-to-end encryption password yet. It is deleted from this device when you remove this server, and without it encrypted messages cannot be read after you add the server and sign in again.</string>
+    <string name="e2e_reset_no_key">The room has no encryption key yet</string>
     <string name="e2e_retry">Retry</string>
     <string name="e2e_save_failed">Could not finish saving the password</string>
     <string name="e2e_save_password_body">This is your end-to-end encryption password. You need it to read encrypted messages on other devices and after logging in again. It is not stored on the server.</string>
@@ -484,6 +485,7 @@
     <string name="mobile_refusal_app_command">This command cannot be run in this app yet.</string>
     <string name="mobile_refusal_command_not_sent">Commands cannot be sent as a message.</string>
     <string name="mobile_refusal_encrypted">Not available for encrypted messages.</string>
+    <string name="mobile_refusal_encryption_passphrase_weak">The encryption password does not meet the rules.</string>
     <string name="mobile_refusal_file_too_large">This file is too large.</string>
     <string name="mobile_refusal_file_type_not_allowed">Files of this type cannot be sent here.</string>
     <string name="mobile_refusal_last_owner">You are the last owner of this room. Name another owner before leaving it.</string>

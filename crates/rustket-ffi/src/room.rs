@@ -1383,6 +1383,45 @@ impl Room {
             .await
     }
 
+    /// Switches the room's end-to-end encryption on or off
+    /// (`rooms.saveRoomSettings {encrypted}`), where
+    /// `RoomHeader.encryption.can_toggle` offers it. Ask the person to
+    /// confirm (the desktop's `e2e.enable_room_body`,
+    /// `e2e.disable_room_body`). When this returns `Ok`, the header shows the
+    /// room `encrypted` (or not). Switched on while the keys are ready, this
+    /// device makes the room's first key when the room has none (its
+    /// `key` passes `Establishing` to `Ready`); switched off, messages
+    /// encrypted before stay encrypted and readable here. Asking for the
+    /// state the room has already does nothing. Refused with nothing sent:
+    /// `Refused { NotAllowed }` where it is not offered (a federated room
+    /// included); `NotConnected` while no session runs. The room's queue, the wait for the change,
+    /// cancellation and the server's errors as for `set_archived`.
+    pub async fn set_encrypted(&self, on: bool) -> Result<(), FfiError> {
+        self.room_job(|reply| QueueJob::Encrypted { on, reply })
+            .await
+    }
+
+    /// Makes a new key for the room's end-to-end encryption (the core's
+    /// `reset_room_key`, `e2e.resetRoomKey`), where
+    /// `RoomHeader.encryption.can_reset_key` offers it: when members cannot
+    /// read the room because its key is lost. Ask the person to confirm
+    /// (the desktop's `e2e.reset_room_key_body`). Returns once the header
+    /// shows the new key `Ready`; members get it from online members who
+    /// hold it, and messages encrypted before stay readable where the old
+    /// key is. Refused with nothing sent: `NotSignedIn`; `UnknownRoom`;
+    /// `NotConnected` while no session runs; `Refused
+    /// { EncryptionNotWaiting }` while the account's keys are not loaded or
+    /// another reset of this room's key runs;
+    /// `Refused { EncryptionRoomNoKey }` when the room has no key yet;
+    /// `Refused { NotAllowed }` where it is not offered otherwise. The same
+    /// two refusals when the manager finds them at its turn; the server's
+    /// errors by kind. Runs to its end when the caller stops waiting.
+    pub async fn reset_encryption_key(&self) -> Result<(), FfiError> {
+        let handle = self.handle;
+        self.ask(|reply| RoomCmd::ResetEncryptionKey { handle, reply })
+            .await
+    }
+
     /// Deletes the room with all its messages and files (`rooms.delete`),
     /// when `RoomDetails.actions.delete` offers it. It cannot be undone:
     /// ask the user to confirm, naming the room. When this returns `Ok`,

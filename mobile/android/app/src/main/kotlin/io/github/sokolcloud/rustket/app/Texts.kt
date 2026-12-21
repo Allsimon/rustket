@@ -159,6 +159,8 @@ object ErrorText {
         Refusal.EDIT_UNREADABLE -> text("e2e.edit_unreadable")
         Refusal.EDIT_UNAVAILABLE -> text("e2e.edit_unavailable")
         Refusal.EDIT_PLAINTEXT_REFUSED -> text("e2e.edit_plaintext_refused")
+        Refusal.ENCRYPTION_PASSPHRASE_WEAK -> text("mobile.refusal.encryption_passphrase_weak")
+        Refusal.ENCRYPTION_ROOM_NO_KEY -> text("e2e.reset_no_key")
         Refusal.OTHER -> text("mobile.refusal.other")
     }
 

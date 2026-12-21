@@ -52,7 +52,7 @@ pub(super) fn handle(actor: &mut Actor, cmd: SignOutCmd) -> ControlFlow<()> {
     match cmd {
         SignOutCmd::Logout { everywhere, reply } => {
             if has_user(actor) {
-                logout(actor, everywhere, reply, false);
+                logout(actor, everywhere, reply, false, false);
             } else {
                 let _ = reply.send(Err(FfiError::NotSignedIn));
             }
@@ -69,7 +69,7 @@ pub(super) fn handle(actor: &mut Actor, cmd: SignOutCmd) -> ControlFlow<()> {
 /// later is revoked (`login::revoke_queued`, `login::send_login`).
 fn remove(actor: &mut Actor, reply: Reply<()>) -> ControlFlow<()> {
     if has_user(actor) {
-        logout(actor, false, reply, true);
+        logout(actor, false, reply, true, false);
     } else {
         let ended = actor.login.end_for_sign_in();
         // Leftovers of an earlier run: `remove_server` waits for them.
@@ -213,6 +213,40 @@ pub(super) fn logged_out(actor: &mut Actor, raw_reason: &str) {
     cache::purge(actor);
 }
 
+/// The server reset `uid`'s encryption keys (`e2e::keys`) and revoked every
+/// login token of the user; `signouts`: the account's sign-out count when
+/// the reset started. Still in that session: signs out as `logout(false)`
+/// does (the token, the private key and a pending passphrase marked and
+/// purged), only closing the session (no request with the dead token);
+/// `reply` gets `Ok` once that is published. Signed out meanwhile (the
+/// server's end of the session keeps a pending passphrase, and lists it as
+/// kept): `uid`'s pending passphrase is marked, no longer kept and purged.
+/// Signed in as `uid` again since: that session's token is new and its keys
+/// are its own, nothing is touched. `reply` is answered after the next
+/// publish in both.
+pub(super) fn keys_reset(actor: &mut Actor, uid: &str, signouts: u64, reply: Reply<()>) {
+    let same_session = actor.shared.signouts.load(Ordering::SeqCst) == signouts;
+    let signed_in_as_uid = actor.credentials.as_ref().is_some_and(|c| c.user_id == uid);
+    if same_session && signed_in_as_uid {
+        return logout(actor, false, reply, false, true);
+    }
+    if !signed_in_as_uid {
+        let sid = actor.sid.clone();
+        let key = account_e2e_pending_key(&sid, uid);
+        let edited = actor.with_app(|app| {
+            app.config.edit(|c| {
+                c.mark_secret_deletion(&key);
+                unkeep_passphrase(c, &sid, uid);
+            })
+        });
+        if let Some(Err(e)) = edited {
+            tracing::warn!(server = %sid, error = %e, "the passphrase was not marked for deletion");
+        }
+        actor.with_app(|app| request_purge(app, Some((&actor.shared, vec![key]))));
+    }
+    super::rooms::answer(actor, reply, Ok(()));
+}
+
 /// What the server part of a sign-out does.
 enum ServerPart {
     /// Revoke the token through the live session.
@@ -236,8 +270,9 @@ enum ServerPart {
 /// `Ok` at once when `removing` (`remove_server` waits for the saved data
 /// itself).
 /// Once the `Rustket` is gone the account goes with it: nothing changes and
-/// `reply` gets `AccountStopped`.
-fn logout(actor: &mut Actor, everywhere: bool, reply: Reply<()>, removing: bool) {
+/// `reply` gets `AccountStopped`. `token_dead`: the server revoked the token
+/// already (the own keys' reset), nothing is asked with it.
+fn logout(actor: &mut Actor, everywhere: bool, reply: Reply<()>, removing: bool, token_dead: bool) {
     // Held for the whole local part, so that the marks reach the config.
     let Some(app) = actor.app.upgrade() else {
         let _ = reply.send(Err(FfiError::AccountStopped));
@@ -284,7 +319,7 @@ fn logout(actor: &mut Actor, everywhere: bool, reply: Reply<()>, removing: bool)
     let saved = cache::purge(actor);
     let offline = actor.offline.clone();
 
-    let revoke = everywhere || kind == Some(TokenKind::Login);
+    let revoke = !token_dead && (everywhere || kind == Some(TokenKind::Login));
     let part = match (revoke, handle, credentials) {
         (true, Some(h), _) => ServerPart::Revoke(h),
         (true, None, Some(creds)) => match rest_with(actor, rest, creds) {

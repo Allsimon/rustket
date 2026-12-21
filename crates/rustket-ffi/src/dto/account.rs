@@ -485,6 +485,20 @@ pub struct Abilities {
     /// Browse the directory's people (`view-outside-room` and
     /// `view-d-room`).
     pub directory_people: bool,
+    /// A new private group may be end-to-end encrypted (`NewRoom.encrypted`):
+    /// `create_private` and encryption on on the server. Show the switch
+    /// only then.
+    #[uniffi(default = false)]
+    pub create_encrypted: bool,
+    /// The switch's initial value (the server's
+    /// `E2E_Enabled_Default_PrivateRooms`, or `create_encrypted_forced`).
+    #[uniffi(default = false)]
+    pub create_encrypted_default: bool,
+    /// Every new private group is encrypted (the server's
+    /// `E2E_Force_Encryption_For_Private_Rooms`): show the switch on and
+    /// unchangeable; `create_room` refuses a private group without it.
+    #[uniffi(default = false)]
+    pub create_encrypted_forced: bool,
 }
 
 impl Abilities {
@@ -492,9 +506,15 @@ impl Abilities {
     /// loaded: a permission the workspace does not know is not granted).
     pub(crate) fn of(ws: &rustket_core::Workspace) -> Self {
         use rustket_core::permissions::{self as p, has_permission};
+        let private = p::can_create_group(ws);
+        let enc = rustket_core::create_room::private_encryption(ws);
+        let enc_offered = private && enc.available;
         Self {
+            create_encrypted: enc_offered,
+            create_encrypted_default: enc_offered && enc.default_on,
+            create_encrypted_forced: enc_offered && enc.forced,
             create_channel: p::can_create_channel(ws),
-            create_private: p::can_create_group(ws),
+            create_private: private,
             create_direct: p::can_create_dm(ws),
             directory_rooms: has_permission(ws, p::ids::VIEW_C_ROOM, None),
             directory_people: has_permission(ws, VIEW_OUTSIDE_ROOM, None)

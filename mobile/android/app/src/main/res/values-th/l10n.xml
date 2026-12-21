@@ -199,6 +199,7 @@
     <string name="e2e_password_label">รหัสผ่าน E2E</string>
     <string name="e2e_remove_anyway">นำออกเลย</string>
     <string name="e2e_remove_warning_body">คุณยังไม่ได้บันทึกรหัสผ่านการเข้ารหัสแบบต้นทางถึงปลายทาง รหัสผ่านจะถูกลบออกจากอุปกรณ์นี้เมื่อคุณนำเซิร์ฟเวอร์นี้ออก และหากไม่มีรหัสผ่านนี้ คุณจะอ่านข้อความที่เข้ารหัสไม่ได้หลังจากเพิ่มเซิร์ฟเวอร์และลงชื่อเข้าใช้อีกครั้ง</string>
+    <string name="e2e_reset_no_key">ห้องนี้ยังไม่มีคีย์เข้ารหัส</string>
     <string name="e2e_retry">ลองอีกครั้ง</string>
     <string name="e2e_save_failed">ไม่สามารถบันทึกรหัสผ่านให้เสร็จสิ้นได้</string>
     <string name="e2e_save_password_body">นี่คือรหัสผ่านการเข้ารหัสแบบต้นทางถึงปลายทาง ของคุณ คุณต้องใช้รหัสผ่านนี้เพื่ออ่านข้อความที่เข้ารหัสบนอุปกรณ์อื่นและหลังจากเข้าสู่ระบบอีกครั้ง รหัสผ่านนี้ไม่ได้เก็บไว้บนเซิร์ฟเวอร์</string>
@@ -479,6 +480,7 @@
     <string name="mobile_refusal_app_command">ยังเรียกใช้คำสั่งนี้ในแอปนี้ไม่ได้</string>
     <string name="mobile_refusal_command_not_sent">ไม่สามารถส่งคำสั่งเป็นข้อความได้</string>
     <string name="mobile_refusal_encrypted">ใช้ไม่ได้กับข้อความที่เข้ารหัส</string>
+    <string name="mobile_refusal_encryption_passphrase_weak">รหัสผ่านการเข้ารหัสไม่ตรงตามข้อกำหนด</string>
     <string name="mobile_refusal_file_too_large">ไฟล์นี้ใหญ่เกินไป</string>
     <string name="mobile_refusal_file_type_not_allowed">ไม่สามารถส่งไฟล์ประเภทนี้ที่นี่ได้</string>
     <string name="mobile_refusal_last_owner">คุณเป็นเจ้าของคนสุดท้ายของห้องนี้ โปรดแต่งตั้งเจ้าของคนอื่นก่อนออกจากห้อง</string>

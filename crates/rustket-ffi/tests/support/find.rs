@@ -433,6 +433,7 @@ pub fn new_room(name: &str) -> NewRoom {
         members: Vec::new(),
         read_only: false,
         broadcast: false,
+        encrypted: false,
     }
 }
 

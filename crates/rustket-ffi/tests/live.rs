@@ -2509,6 +2509,9 @@ fn live_find_and_directory() {
             create_direct: true,
             directory_rooms: true,
             directory_people: true,
+            create_encrypted: false,
+            create_encrypted_default: false,
+            create_encrypted_forced: false,
         }
     );
     let find = |text: &str| {
@@ -2614,6 +2617,7 @@ fn live_open_create_join() {
         members,
         read_only: false,
         broadcast: false,
+        encrypted: false,
     };
     let made = call("create_room", async move {
         b.create_room(new(n, false, Vec::new())).await
@@ -4098,7 +4102,11 @@ impl Drop for E2eLive {
 /// encrypted group another fresh user made with the core's manager over
 /// REST, and reads that user's encrypted message as text marked decrypted;
 /// then sends an encrypted answer the other user decrypts, and shows that
-/// user's encrypted edit decrypted.
+/// user's encrypted edit decrypted. Then the reader's key calls: an
+/// encrypted group of its own (its first key made here, the switch off and
+/// on), a new passphrase a second device unlocks with (the old one
+/// refused), and the reset of its keys (signed out, no keys left on the
+/// server).
 #[test]
 fn live_e2e_reads_an_encrypted_message() {
     use rocketchat::models::RoomType;
@@ -4300,7 +4308,114 @@ fn live_e2e_reads_an_encrypted_message() {
     }
     r.detach();
     mgr.stop();
-    assert_eq!(logout(&account), Ok(()));
+
+    // The reader makes an encrypted group of its own: this device makes its
+    // first key; the switch turns it off and on again.
+    assert!(account.state().abilities.create_encrypted);
+    let a = account.clone();
+    let group_name = unique("e2e-own");
+    let own = call("create_room", async move {
+        a.create_room(rustket_ffi::NewRoom {
+            private: true,
+            name: group_name,
+            topic: None,
+            members: Vec::new(),
+            read_only: false,
+            broadcast: false,
+            encrypted: true,
+        })
+        .await
+    })
+    .unwrap();
+    live.rooms.push(own.clone());
+    let (g, gobs) = open(&account, &own);
+    wait_timeline(&gobs, "the own group's key", |t| {
+        t.header.encryption.encrypted
+            && t.header.encryption.key == rustket_ffi::RoomKeyState::Ready
+            && t.header.encryption.can_toggle
+    });
+    for on in [false, true] {
+        let gg = g.clone();
+        call("set_encrypted", async move { gg.set_encrypted(on).await }).unwrap();
+        assert_eq!(g.snapshot().header.encryption.encrypted, on);
+    }
+    g.detach();
+
+    // A new passphrase: a second device of the reader unlocks with it.
+    let new_passphrase = "Live-Quillmore-Harbour-7731-Fig!x".to_owned();
+    let a = account.clone();
+    let p = new_passphrase.clone();
+    call("encryption_change_passphrase", async move {
+        a.encryption_change_passphrase(p).await
+    })
+    .unwrap();
+    assert_eq!(account.state().encryption, Encryption::Ready);
+    let device2 = Device::new(&server, "live-e2e-2");
+    let (account2, rec2) = device2.add();
+    assert_eq!(
+        login(&account2, &b_name, &b_pass),
+        Ok(LoginOutcome::SignedIn)
+    );
+    wait_loaded(&rec2);
+    let deadline = std::time::Instant::now() + E2E_WAIT;
+    while !matches!(
+        account2.state().encryption,
+        Encryption::PassphraseNeeded { .. }
+    ) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no passphrase prompt: {:?}",
+            account2.state().encryption
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let a2 = account2.clone();
+    let words2 = words.clone();
+    assert_eq!(
+        call("unlock with the old", async move {
+            a2.encryption_unlock(words2).await
+        }),
+        Err(rustket_ffi::FfiError::Refused {
+            refusal: rustket_ffi::Refusal::EncryptionPassphraseWrong
+        })
+    );
+    let a2 = account2.clone();
+    let p = new_passphrase.clone();
+    call("unlock with the new", async move {
+        a2.encryption_unlock(p).await
+    })
+    .unwrap();
+    assert_eq!(logout(&account2), Ok(()));
+    drop((account2, rec2, device2));
+
+    // The reset of the own keys (a fresh user: the server asks no factor,
+    // or the password where it does): signed out, no keys on the server.
+    let a = account.clone();
+    let mut reset = call("encryption_reset_keys", async move {
+        a.encryption_reset_keys(rustket_ffi::CredentialFactor::None, None)
+            .await
+    });
+    if reset
+        == Err(rustket_ffi::FfiError::Refused {
+            refusal: rustket_ffi::Refusal::SecondFactorRequired,
+        })
+    {
+        let (a, pw) = (account.clone(), b_pass.clone());
+        reset = call("encryption_reset_keys", async move {
+            a.encryption_reset_keys(rustket_ffi::CredentialFactor::Password, Some(pw))
+                .await
+        });
+    }
+    assert_eq!(reset, Ok(()));
+    assert!(matches!(
+        account.state().phase,
+        rustket_ffi::AccountPhase::SignedOut { .. }
+    ));
+    let again = client(&server);
+    block("reader login", again.login_password(&b_name, &b_pass, None)).unwrap();
+    let keys = block("fetchMyKeys", again.e2e_fetch_my_keys()).unwrap();
+    assert!(keys.public_key.is_none() && keys.private_key.is_none());
+    let _ = block("reader logout", again.logout());
     drop((account, rec, device));
     let previous = live.previous.clone();
     let after = live.finish();

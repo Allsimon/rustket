@@ -199,6 +199,7 @@
     <string name="e2e_password_label">E2EE 密码</string>
     <string name="e2e_remove_anyway">仍然移除</string>
     <string name="e2e_remove_warning_body">你尚未保存端到端加密密码。移除此服务器时它将从此设备上删除，没有它，重新添加服务器并登录后将无法读取加密消息。</string>
+    <string name="e2e_reset_no_key">该聊天室还没有加密密钥</string>
     <string name="e2e_retry">重试</string>
     <string name="e2e_save_failed">无法完成密码保存</string>
     <string name="e2e_save_password_body">这是你的端到端加密密码。在其他设备上或重新登录后读取加密消息都需要它。它不会存储在服务器上。</string>
@@ -479,6 +480,7 @@
     <string name="mobile_refusal_app_command">暂时无法在本应用中执行此命令。</string>
     <string name="mobile_refusal_command_not_sent">命令不能作为消息发送。</string>
     <string name="mobile_refusal_encrypted">不适用于加密消息。</string>
+    <string name="mobile_refusal_encryption_passphrase_weak">加密密码不符合要求。</string>
     <string name="mobile_refusal_file_too_large">此文件太大。</string>
     <string name="mobile_refusal_file_type_not_allowed">此处不能发送此类型的文件。</string>
     <string name="mobile_refusal_last_owner">你是此聊天室的最后一位所有者。请先指定其他所有者再离开。</string>

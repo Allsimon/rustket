@@ -344,6 +344,8 @@ room_composer.cannot_send_too_long
 e2e.edit_unreadable
 e2e.edit_unavailable
 e2e.edit_plaintext_refused
+# Refusals of the key calls (Refusal.ENCRYPTION_ROOM_NO_KEY).
+e2e.reset_no_key
 # End-to-end encryption's screens (docs/mobile.md, "End-to-end encryption"): the banner, the
 # passphrase sheet, the save screen, the room's body, the rows, the composer and the warnings.
 e2e.account_title
