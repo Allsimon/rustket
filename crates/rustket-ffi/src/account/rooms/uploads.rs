@@ -462,10 +462,13 @@ fn run_op(
             if !actor.is_signed_in() {
                 return Err(FfiError::NotSignedIn);
             }
-            let how = room_checks(actor, rid, tmid)?;
+            let how = match room_checks(actor, rid, tmid) {
+                Ok(how) => how,
+                Err(e) => return Err(refuse_retry(actor, i, e)),
+            };
             if matches!(how, UploadHow::Plain) && actor.rooms.uploads.entries[i].sealed {
                 // As `retry_send`: sealed, and the room would take it plain.
-                return Err(FfiError::EncryptionRequired);
+                return Err(refuse_retry(actor, i, FfiError::EncryptionRequired));
             }
             asset_client(actor)?;
             let mut e = actor.rooms.uploads.entries.remove(i);
@@ -710,6 +713,16 @@ fn fail(actor: &mut Actor, i: usize, error: ErrorInfo) {
             .shared
             .notice(AccountNotice::UploadFailed { rid, tmid });
     }
+}
+
+/// The room refused a retry of failed upload `i`: the row says that refusal
+/// instead of its old failure (published before the caller's answer). No
+/// `UploadFailed` again: the row was failed already.
+fn refuse_retry(actor: &mut Actor, i: usize, error: FfiError) -> FfiError {
+    let info = ErrorInfo::from(&error);
+    tracing::debug!(server = %actor.sid, kind = ?info.kind, "a retry of an upload was refused");
+    actor.rooms.uploads.entries[i].state = State::Failed(info);
+    error
 }
 
 /// Whether a handle of room `rid` (of its thread `tmid`) is open.

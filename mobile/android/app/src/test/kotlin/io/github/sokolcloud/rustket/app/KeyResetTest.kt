@@ -164,6 +164,35 @@ class KeyResetTest {
         return code.substring(at, code.indexOf("\n}\n", at))
     }
 
+    /**
+     * The warnings of the encryption screens scroll where they do not fit (landscape at a large
+     * font cut the reset's warning short with "Confirm" on screen): the reset's, a room's
+     * encryption actions and key reset (`ConfirmAction`), "I saved it" and the sign-out's; also the
+     * "Sign in as …?" confirmation and the link's warning (`ui/Dialogs.kt`).
+     */
+    @Test
+    fun theWarningsScrollInsideTheirDialogs() {
+        val dialogs = source("ui/Dialogs.kt")
+        val shared = function(dialogs, "fun DialogText(")
+        assertTrue(shared.contains("Column(Modifier.verticalScroll(rememberScrollState())"))
+        val warning = function(source("ui/ProfileScreen.kt"), "private fun KeyResetWarning(")
+        assertTrue(warning.contains("text = {\n            DialogText {\n                for (line in KeyRules.resetWarning()) Text(tr(line))"))
+        val confirm = function(source("ui/RoomDetails.kt"), "private fun ConfirmAction(")
+        assertTrue(confirm.contains("text = {\n            DialogText(spacing = 0.dp) {\n                Text(tr(question))"))
+        val enc = source("ui/Encryption.kt")
+        assertTrue(enc.contains("text = { DialogText { Text(tr(EncryptionRules.savedConfirmBody())"))
+        val leave = function(enc, "fun LeaveDialogs(")
+        assertTrue(leave.contains("text = {\n                    DialogText {\n"))
+        // The "Sign in as …?" confirmation and the link's warning scroll the same way.
+        val signIn = function(dialogs, "fun ConfirmDialog(")
+        assertTrue(signIn.contains("text = {\n            DialogText {\n                Text(str(R.string.deeplink_confirm_question)"))
+        assertTrue(signIn.contains("str(R.string.mobile_confirm_warning)"))
+        val link = function(dialogs, "fun WarningDialog(")
+        assertTrue(link.contains("text = { DialogText { Text(tr(warning.body)) } },"))
+        // No other text slot of these dialogs holds a paragraph outside it.
+        for (code in listOf(warning, confirm, leave, signIn, link)) assertFalse(Regex("""text = \{\s*(Column|Text)\(""").containsMatchIn(code))
+    }
+
     /** No JVM test draws these screens: a guard that every way in goes through the warning. */
     @Test
     fun everyWayInGoesThroughTheWarning() {
@@ -174,6 +203,8 @@ class KeyResetTest {
         val host = function(enc, "fun EncryptionHost(")
         assertTrue(host.contains("val forgot = timed?.snapshot?.let { s -> KeyRules.section(s.encryption, KeyRules.signedIn(s.phase)).reset } == true"))
         assertTrue(host.contains("onForgot = if (forgot) ({ core.askKeyReset(entry.serverId) }) else null"))
+        // The hint after a wrong passphrase names no other app where the sheet offers the reset.
+        assertTrue(function(enc, "private fun UnlockSheet(").contains("EncryptionRules.lostHint(s, resetOffered = onForgot != null)"))
         val profile = source("ui/ProfileScreen.kt")
         assertTrue(profile.contains("if (askingReset) KeyResetWarning(core, entry)"))
         val warning = function(profile, "private fun KeyResetWarning(")

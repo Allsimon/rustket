@@ -240,8 +240,18 @@ class EncryptionRulesTest {
 
     @Test
     fun theSheetsAndTheScreensSmallTexts() {
-        assertNull(EncryptionRules.lostHint(UnlockState(open = true)))
-        assertEquals(text("mobile.e2e.lost_password_hint"), EncryptionRules.lostHint(UnlockState(open = true, wrong = true)))
+        // Every combination: no line before a wrong passphrase; after one, the line names no other
+        // app where the sheet offers the reset, and the web or desktop app where it does not.
+        for (wrong in listOf(false, true)) {
+            for (offered in listOf(false, true)) {
+                val expected = when {
+                    !wrong -> null
+                    offered -> text("mobile.e2e.lost_password_reset_hint")
+                    else -> text("mobile.e2e.lost_password_hint")
+                }
+                assertEquals("$wrong $offered", expected, EncryptionRules.lostHint(UnlockState(open = true, wrong = wrong), offered))
+            }
+        }
         assertEquals(text("mobile.e2e.saved_confirm_body"), EncryptionRules.savedConfirmBody())
         assertEquals(text("mobile.profile.show_password"), EncryptionRules.toggleLabel(false))
         assertEquals(text("mobile.profile.hide_password"), EncryptionRules.toggleLabel(true))
@@ -249,7 +259,8 @@ class EncryptionRulesTest {
         assertFalse(EncryptionRules.AUTOFILL_HINT.contains("assword", ignoreCase = true))
         assertFalse(EncryptionRules.AUTOFILL_HINT.contains("username", ignoreCase = true))
         listOf(
-            EncryptionRules.lostHint(UnlockState(wrong = true))!!,
+            EncryptionRules.lostHint(UnlockState(wrong = true), resetOffered = false)!!,
+            EncryptionRules.lostHint(UnlockState(wrong = true), resetOffered = true)!!,
             EncryptionRules.savedConfirmBody(),
             EncryptionRules.toggleLabel(true),
         ).forEach(::assertResolvable)
@@ -324,7 +335,7 @@ class EncryptionRulesTest {
         assertTrue(code.contains("var shown by remember { mutableStateOf(false) }"))
         assertTrue(code.contains("textObfuscationMode = if (shown) TextObfuscationMode.Visible else TextObfuscationMode.RevealLastTyped"))
         assertTrue(code.contains("val hint = ContentType(EncryptionRules.AUTOFILL_HINT)"))
-        assertTrue(code.contains("modifier = Modifier.fillMaxWidth().semantics { contentType = hint; contentDataType = ContentDataType.None },"))
+        assertTrue(code.contains("modifier = Modifier.fillMaxWidth().semantics { contentType = hint; contentDataType = ContentDataType.None }.secretText(state, hidden = !shown),"))
         // The rows: the placeholder's tap and the copy go through the rules.
         val ui = java.io.File(file.path.substringBefore("Encryption.kt"))
         val row = SourceGuard.stripComments(ui.resolve("MessageRow.kt").readText())

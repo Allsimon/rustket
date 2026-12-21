@@ -18,9 +18,10 @@ use std::time::Duration;
 
 use rocketchat::e2e::{AttachmentEncryption, EncryptedContent, FileKey, RoomKey, Sha256Hasher};
 use rustket_ffi::{
-    Account, AttachmentContent, DownloadedFile, EncryptedMark, Encryption, ErrorKind, FfiError,
-    FileKind, FileOptions, FileToSend, FilesQuery, HostDirs, MessageRow, Refusal, Room, RoomHeader,
-    Rustket, SendEncryption, TimelineSnapshot, UploadAvailability, UploadRow, UploadState,
+    Account, AccountNotice, AttachmentContent, DownloadedFile, EncryptedMark, Encryption,
+    ErrorInfo, ErrorKind, FfiError, FileKind, FileOptions, FileToSend, FilesQuery, HostDirs,
+    MessageRow, Refusal, Room, RoomHeader, Rustket, SendEncryption, TimelineSnapshot,
+    UploadAvailability, UploadRow, UploadState,
 };
 use serde_json::{Value, json};
 use support::account::*;
@@ -1488,45 +1489,90 @@ fn a_file_accepted_plain_goes_encrypted_when_the_room_asks_at_its_start() {
 }
 
 /// An upload that failed encrypted, retried after the server came to keep
-/// files unencrypted (unencrypted messages allowed): the retry is refused
-/// `EncryptionRequired`, the row stays failed, nothing plain goes out.
-/// Seen red with the entry's seal ignored (the retry sent the file as it
-/// is) and with the retry answering `Ok` before the row failed again.
+/// files unencrypted: with unencrypted messages allowed the retry is
+/// refused `EncryptionRequired`, without them `FilesMustBeEncrypted`. The
+/// row then carries that refusal (not the old failure), no second
+/// `UploadFailed` is raised, nothing plain goes out; files encrypted again,
+/// a retry is accepted and posts the file encrypted. Seen red with the
+/// entry's seal ignored (the retry sent the file as it is), with the retry
+/// answering `Ok` before the row failed again, and with the refused retry
+/// leaving the row's old failure (`Server`).
 #[test]
 fn a_sealed_retry_is_refused_and_sends_nothing() {
     if proxied() {
         return;
     }
-    let (mock, _rooms) = mock();
-    mock.set_setting("E2E_Allow_Unencrypted_Messages", json!(true));
-    upload_routes(&mock, Some(Reply::json(500, json!({"success": false}))));
-    let r = reader(&mock, "e2e-files-sealed", true);
-    r.obs
-        .wait_timeline("files encrypted", |t| t.header.encryption.files_encrypted);
-    let path = host_file("pa.bin", &content("hedgewick-sealed", 5000));
-    let id = send_file(&r.room, &path, "pa-secret.bin", "hedgewick").unwrap();
-    r.obs
-        .wait_uploads("failed", |u| failed(u).is_some_and(|f| f.id == id));
-    live_setting(&mock, "E2E_Enable_Encrypt_Files", false);
-    r.obs.wait_timeline("files plain", |t| {
-        !t.header.encryption.files_encrypted && t.header.upload == UploadAvailability::Allowed
-    });
-    upload_routes(&mock, None);
-    assert_eq!(
-        upload_op(&r.room, &id, true),
-        Err(FfiError::EncryptionRequired)
-    );
-    let rows = r
-        .obs
-        .wait_uploads("still failed", |u| failed(u).is_some_and(|f| f.id == id));
-    assert_eq!(rows.len(), 1);
-    std::thread::sleep(WINDOW);
-    assert_eq!(mock.requests_to("POST", &media_path()).len(), 1);
-    let all = traffic(&mock);
-    for word in ["hedgewick", "pa-secret"] {
-        assert!(!all.contains(word), "{word} in the traffic");
+    for allow_unencrypted in [true, false] {
+        let (mock, _rooms) = mock();
+        mock.set_setting("E2E_Allow_Unencrypted_Messages", json!(allow_unencrypted));
+        upload_routes(&mock, Some(Reply::json(500, json!({"success": false}))));
+        let name = if allow_unencrypted {
+            "e2e-files-sealed"
+        } else {
+            "e2e-files-sealed-strict"
+        };
+        let r = reader(&mock, name, true);
+        r.obs
+            .wait_timeline("files encrypted", |t| t.header.encryption.files_encrypted);
+        let path = host_file("pa.bin", &content("hedgewick-sealed", 5000));
+        let id = send_file(&r.room, &path, "pa-secret.bin", "hedgewick").unwrap();
+        r.obs
+            .wait_uploads("failed", |u| failed_with(u, &id, &ErrorKind::Server));
+        live_setting(&mock, "E2E_Enable_Encrypt_Files", false);
+        let refusal = if allow_unencrypted {
+            r.obs.wait_timeline("files plain", |t| {
+                !t.header.encryption.files_encrypted
+                    && t.header.upload == UploadAvailability::Allowed
+            });
+            FfiError::EncryptionRequired
+        } else {
+            r.obs.wait_timeline("files refused", |t| {
+                t.header.upload == UploadAvailability::Encrypted
+            });
+            FfiError::Refused {
+                refusal: Refusal::FilesMustBeEncrypted,
+            }
+        };
+        let kind = ErrorInfo::from(&refusal).kind;
+        let notices = |rec: &Recorder| {
+            rec.seen
+                .lock()
+                .unwrap()
+                .notices
+                .iter()
+                .filter(|n| matches!(n, AccountNotice::UploadFailed { .. }))
+                .count()
+        };
+        let raised = notices(&r.rec);
+        upload_routes(&mock, None);
+        assert_eq!(upload_op(&r.room, &id, true), Err(refusal));
+        // Answered after the state that shows it was published.
+        let rows = r.room.uploads();
+        assert!(failed_with(&rows, &id, &kind), "{rows:?}");
+        assert_eq!(rows.len(), 1);
+        std::thread::sleep(WINDOW);
+        assert_eq!(mock.requests_to("POST", &media_path()).len(), 1);
+        assert_eq!(notices(&r.rec), raised);
+        let all = traffic(&mock);
+        for word in ["hedgewick", "pa-secret"] {
+            assert!(!all.contains(word), "{word} in the traffic");
+        }
+
+        live_setting(&mock, "E2E_Enable_Encrypt_Files", true);
+        r.obs.wait_timeline("files encrypted again", |t| {
+            t.header.encryption.files_encrypted
+        });
+        assert_eq!(upload_op(&r.room, &id, true), Ok(()));
+        r.obs.wait_uploads("posted", <[UploadRow]>::is_empty);
+        let media = mock.requests_to("POST", &media_path());
+        assert_eq!(media.len(), 2);
+        assert_eq!(uploaded_plain(&media[1]), content("hedgewick-sealed", 5000));
+        let all = traffic(&mock);
+        for word in ["hedgewick", "pa-secret"] {
+            assert!(!all.contains(word), "{word} in the traffic");
+        }
+        r.room.detach();
     }
-    r.room.detach();
 }
 
 /// A marked address reaches the host only where the decrypt pass put it: an

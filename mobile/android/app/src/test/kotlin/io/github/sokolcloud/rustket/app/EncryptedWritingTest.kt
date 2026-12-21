@@ -123,6 +123,26 @@ class EncryptedWritingTest {
         )
     }
 
+    /** A row whose Retry the room refused carries that refusal (facade): its line says the room's sentence. */
+    @Test
+    fun aRowFailedByARefusedRetrySaysTheRoomsSentence() {
+        val cases = listOf(
+            ErrorKind.EncryptionRequired to text("mobile.e2e.file_not_encrypted"),
+            ErrorKind.Refused(Refusal.FILES_MUST_BE_ENCRYPTED) to text("e2e.files_unencrypted_refused"),
+        )
+        for ((kind, said) in cases) {
+            for (send in listOf(SendAvailability.Allowed, SendAvailability.EncryptionRequired(EncryptionBlock.LOCKED), null)) {
+                val line = UploadStrip.lines(
+                    listOf(UploadRow("u1", "a.pdf", 3u, 0u, UploadState.Failed(ErrorInfo(kind, null)))),
+                    send,
+                    10L,
+                ).single()
+                assertEquals("$kind $send", FileProblem.Said(said), line.failed)
+            }
+            assertResolvable(said)
+        }
+    }
+
     @Test
     fun aCommandInAnEncryptedRoomIsRefusedWithItsTextKept() = runBlocking<Unit> {
         assertEquals(text("mobile.e2e.slash_unavailable"), SendText.commandFailure(FfiException.EncryptionRequired(), SendAvailability.Allowed))

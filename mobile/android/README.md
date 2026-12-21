@@ -355,7 +355,9 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   stopping a change, a restored model empty, the new password sent as typed, a factor change
   emptying the proof, an earlier visit's read ignored, a failed re-read holding the change back,
   the bounds and their cut, a keystroke of the old prompt refused after a factor change, the
-  screen's failed read said with "Retry", no secret in a state, a log line or a snackbar),
+  screen's failed read said with "Retry", no secret in a state, a log line or a snackbar; a trip
+  to the background emptying the secret fields of each kind and hiding them, keeping the sheet, a
+  new address and a change under way, whose answer is said; `AppCore.appHidden` reaching it),
   `CredentialCoreTest` (`AppCore`'s wiring: the sheet only over its profile screen and closed with
   it while a change goes on and is said, with its account too, a late pass of the navigation not
   closing what the screen or the sheet opened since, a navigation change during a pass handled
@@ -1206,16 +1208,36 @@ its snapshots say and decides nothing of it (`app/Encryption.kt`: `EncryptionRul
   the server's reason) shows no notice: the login screen of the account says the desktop's "E2E
   password reset. Log in again to create new encryption keys." in place of any sign-out reason,
   until the account signs in again. The warning and the sheet stay through a trip to the
-  background.
+  background, and a change under way goes on; what was typed into the sheet's secret fields is
+  emptied and their "show" toggles go back to hidden (`CredentialModel.background`, from
+  `AppCore.appHidden`), as in the password and e-mail sheets: the current password, the code (an
+  authenticator's or an e-mailed one), a new password and its confirmation; a new e-mail address
+  stays.
 - The passphrase sheet (`encryption_unlock`): a secure window, one secure field (hidden, a show
   toggle whose description follows it, no autocorrect, Done submits, at most 1,024 UTF-16 units,
   an autofill hint that is no credential's, so nothing is filled or offered to save), "Enable
   encryption" off while the field is empty, the call runs or the state is `Loading`, one call per
   tap; the buttons stay under the scrolling texts, above the keyboard. A wrong passphrase empties
   the field and says so (also when the state says `last_wrong`), with a line on what to do when
-  it is lost; another failure keeps the value with "could not be unlocked" and the error's
+  it is lost: where the sheet offers "Forgot your E2E password?" under it, "Lost this password? The
+  only way back is to reset your encryption keys. …", naming no other app; where it does not (the
+  account's state does not take the reset now), the reset "in the web or desktop app"
+  (`EncryptionRules.lostHint`); another failure keeps the value with "could not be unlocked" and the error's
   sentence; `NotConnected` and `NotSignedIn` keep it and say so; success closes the sheet. The
   insecure-server line when `insecure`.
+- What a hidden secret field gives accessibility: the sign-in password (and the password as
+  second factor, `SecretField` in `ui/LoginScreen.kt`), the passphrase fields (`PassphraseField`
+  in `ui/Encryption.kt`: the passphrase sheet, the change's new passphrase and its confirmation)
+  and the secure fields of the credentials sheet (`Input` in `ui/CredentialSheet.kt`: new
+  password, confirmation, current password) all go through `Modifier.secretText`
+  (`ui/SecretText.kt`). While a field is hidden its accessibility text (Compose's `EditableText`)
+  is one bullet (U+2022) per character, as a platform password `EditText` gives; shown with its
+  toggle, it is the text (the sign-in field has no toggle). Autofill reads other properties of
+  the same node (the value from `FillableData`, its changes from `InputText`), which the modifier
+  leaves alone: a password manager still saves and fills the sign-in password, and the passphrase
+  fields still offer it nothing (`ContentDataType.None`). `SecretTextTest` checks the masking and
+  that every `OutlinedSecureTextField` in `src/main` goes through the modifier, with its toggle
+  where it has one.
 - The save screen: a full-screen, secure dialog (no screenshot, no picture in Recents) with the
   desktop's title and body, the passphrase in a monospace block that cannot be selected, "Copy"
   (the one way to the clipboard: the clip marked `EXTRA_IS_SENSITIVE`, by its value on every
@@ -1258,7 +1280,8 @@ its snapshots say and decides nothing of it (`app/Encryption.kt`: `EncryptionRul
   stopped taking files says the refusal over its files. The app takes no share, paste or drop of a file from
   outside, so these two sheets are every way in. A pending upload (or a Retry) refused
   `EncryptionRequired` says "Not sent: the file could no longer be encrypted", Retry and Discard
-  still offered. A received encrypted file (`Attachment.encrypted`) is drawn as a plain one, with
+  still offered; a Retry the room refuses leaves its refusal as the row's line (`FilesMustBeEncrypted`:
+  "Files cannot be sent unencrypted in an encrypted room"), not the earlier failure. A received encrypted file (`Attachment.encrypted`) is drawn as a plain one, with
   the facade's address and the same taps and menu, plus a quiet lock before its name described
   "Encrypted file"; a download refused `FILE_HASH_MISMATCH` or `FILE_KEY_MISSING` says the
   desktop's sentence where a download's failure shows; a picture whose preview is refused (also

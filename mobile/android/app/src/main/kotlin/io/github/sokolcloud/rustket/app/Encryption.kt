@@ -286,8 +286,17 @@ object EncryptionRules {
     /** The clip's extras of a row's "Copy text": a decrypted row's text is marked sensitive as the passphrase is. */
     fun copyExtras(row: MessageRow): Map<String, Boolean> = if (locked(row)) clipExtras() else emptyMap()
 
-    /** The line under the sheet's "wrong password": the passphrase cannot be recovered here, what can be done. */
-    fun lostHint(u: UnlockState): LocalizedText? = if (u.wrong) text("mobile.e2e.lost_password_hint") else null
+    /**
+     * The line under the sheet's "wrong password": the passphrase cannot be recovered, what can be
+     * done. [resetOffered]: the sheet offers "Forgot your E2E password?" under it, so the line names
+     * no other app; without it (the account's state does not take the reset now) the reset is done
+     * in the web or desktop app.
+     */
+    fun lostHint(u: UnlockState, resetOffered: Boolean): LocalizedText? = when {
+        !u.wrong -> null
+        resetOffered -> text("mobile.e2e.lost_password_reset_hint")
+        else -> text("mobile.e2e.lost_password_hint")
+    }
 
     /** The confirmation of "I saved my password": a question (the app shows the password again until then). */
     fun savedConfirmBody(): LocalizedText = text("mobile.e2e.saved_confirm_body")

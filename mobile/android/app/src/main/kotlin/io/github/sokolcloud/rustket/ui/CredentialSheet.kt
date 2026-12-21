@@ -86,7 +86,8 @@ import io.github.sokolcloud.rustket.ffi.OwnProfile
  *
  * A secure window (no screenshot, no Recents thumbnail), as the invite link's sheet. What is
  * typed is held by the model only (in memory: kept over a rotation, gone after a process death);
- * the fields' own states are remembered, never saved. The password, confirmation and current
+ * the fields' own states are remembered, never saved. A trip to the background empties the secret
+ * fields and hides them again; the sheet stays. The password, confirmation and current
  * password fields are secure fields, which offer no copy or cut; a code and the address are
  * plain fields (a code as on the login screen), each with its own autofill hint.
  */
@@ -247,8 +248,10 @@ private fun Input(
 ) {
     val kind = CredentialRules.input(field, s.factor)
     val value = s.form.of(field)
-    val state = remember(field, kind) { TextFieldState(value) }
-    var shown by remember(field, kind) { mutableStateOf(false) }
+    // After a trip to the background ([CredentialState.hidden]) a field starts again from the
+    // model's text (a secret one emptied) and hidden.
+    val state = remember(field, kind, s.hidden) { TextFieldState(value) }
+    var shown by remember(field, kind, s.hidden) { mutableStateOf(false) }
     // The model's own changes (a proof emptied, a form dropped): the field takes the model's text
     // as it is when this runs, never an older value (keystrokes made since are in both already).
     LaunchedEffect(state, value) {
@@ -258,7 +261,7 @@ private fun Input(
     // Each edit reaches the model as it is made, in order, before the field shows it: refused (a
     // change being sent, a field drawn for another factor), it is undone; cut to the field's bound,
     // the field shows the cut. So no keystroke is lost between the field and the model.
-    val input = remember(field, kind) {
+    val input = remember(field, kind, s.hidden) {
         InputTransformation {
             val typed = asCharSequence().toString()
             if (!model.type(field, typed, kind)) {
@@ -291,7 +294,7 @@ private fun Input(
     if (CredentialRules.secure(kind)) {
         OutlinedSecureTextField(
             state = state,
-            modifier = modifier,
+            modifier = modifier.secretText(state, hidden = !shown),
             enabled = enabled,
             label = { Text(label) },
             trailingIcon = { ShowToggle(shown) { shown = it } },

@@ -247,7 +247,8 @@ private fun TwoFactorPanel(core: AppCore, entry: AccountEntry, prompt: TwoFactor
 private fun SecretField(state: TextFieldState, label: String, enabled: Boolean, onDone: () -> Unit) {
     OutlinedSecureTextField(
         state = state,
-        modifier = Modifier.fillMaxWidth(),
+        // Never shown (no toggle): accessibility reads bullets.
+        modifier = Modifier.fillMaxWidth().secretText(state, hidden = true),
         enabled = enabled,
         label = { Text(label) },
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),

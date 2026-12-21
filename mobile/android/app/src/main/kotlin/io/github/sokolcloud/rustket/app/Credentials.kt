@@ -471,7 +471,8 @@ object CredentialRules {
  * again by the app.
  *
  * What was typed lives only here, in memory: it is never saved, logged or written out, and it is
- * dropped when the sheet closes and when a change answers `Ok`. A rotation keeps it (the model
+ * dropped when the sheet closes and when a change answers `Ok`; the secret fields (not a new
+ * address) are emptied when the app's screens go to the background ([background]). A rotation keeps it (the model
  * outlives the activity); a process death does not (the sheet comes back closed).
  */
 class CredentialModel(
@@ -523,6 +524,23 @@ class CredentialModel(
     fun closeUnless(shown: () -> Boolean): Unit {
         deciding?.invoke()
         synchronized(lock) { if (!shown()) close() }
+    }
+
+    /**
+     * The app's screens went to the background: what was typed into the secret fields goes (a new
+     * password and its confirmation, the current password or the code) and the fields' "show"
+     * toggles go back to hidden ([CredentialState.hidden]); the sheet, a new address and a change
+     * under way stay (its answer is said as usual).
+     */
+    fun background(): Unit = synchronized(lock) {
+        val s = stateFlow.value
+        if (s.kind == null) return
+        val next = s.copy(
+            form = s.form.copy(newPassword = "", confirm = "", proof = ""),
+            typed = s.typed - setOf(CredentialField.NEW_PASSWORD, CredentialField.CONFIRM, CredentialField.PROOF),
+            hidden = s.hidden + 1,
+        )
+        stateFlow.value = next.copy(check = check(next))
     }
 
     /** "Retry" after the profile could not be read: reads it again. */
@@ -757,7 +775,9 @@ class CredentialModel(
  * what was typed ([form]; [typed]: the fields typed into) and the facade's [check] of it; the
  * e-mailed [code] step and its line ([codeSaid]); [sending] the change; how it ended: a sentence
  * at a field ([fieldError]) or the sheet's own line ([said]), [maybe] the "may have been changed"
- * line, [again] "Confirm the change again." (the factor changed).
+ * line, [again] "Confirm the change again." (the factor changed); [hidden]: how many times the app's
+ * screens went to the background while the sheet was open (its fields start again from the model,
+ * hidden).
  */
 data class CredentialState(
     val kind: CredentialKind? = null,
@@ -778,6 +798,7 @@ data class CredentialState(
     val said: LocalizedText? = null,
     val maybe: LocalizedText? = null,
     val again: Boolean = false,
+    val hidden: Long = 0,
 ) {
     // What was typed and the profile's values are never written out.
     override fun toString(): String =
@@ -785,5 +806,5 @@ data class CredentialState(
             "factor=$factor, policy=${policy?.rules?.size}, policyReading=$policyReading, form=$form, typed=$typed, " +
             "check=${check?.let { "known=${it.policyKnown}, unmet=${it.unmet.size}, mismatch=${it.mismatch}, empty=${it.empty}, tooLong=${it.tooLong}" }}, " +
             "code=$code, codeSaid=${codeSaid?.key}, sending=$sending, fieldError=${fieldError?.let { it.first to it.second.key }}, " +
-            "said=${said?.key}, maybe=${maybe?.key}, again=$again)"
+            "said=${said?.key}, maybe=${maybe?.key}, again=$again, hidden=$hidden)"
 }

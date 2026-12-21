@@ -605,6 +605,12 @@ mobile.e2e.lost_password_hint:
   es: "¿Has perdido esta contraseña? Restablece tus claves de cifrado en la aplicación web o de escritorio. Después, los mensajes cifrados anteriores no se podrán leer."
   th: "ทำรหัสผ่านนี้หาย? รีเซ็ตคีย์การเข้ารหัสในแอปเว็บหรือแอปเดสก์ท็อป หลังจากนั้นจะอ่านข้อความที่เข้ารหัสก่อนหน้านี้ไม่ได้"
   zh: "丢失了此密码？请在网页版或桌面应用中重置你的加密密钥。之后将无法读取以前的加密消息。"
+mobile.e2e.lost_password_reset_hint:
+  en: "Lost this password? The only way back is to reset your encryption keys. Older encrypted messages will then be unreadable."
+  ru: "Потеряли пароль? Вернуть доступ можно только сбросом ключей шифрования. После этого старые зашифрованные сообщения прочитать не получится."
+  es: "¿Has perdido esta contraseña? La única salida es restablecer tus claves de cifrado. Después, los mensajes cifrados anteriores no se podrán leer."
+  th: "ทำรหัสผ่านนี้หาย? ทางเดียวที่จะกลับมาใช้งานได้คือรีเซ็ตคีย์การเข้ารหัส หลังจากนั้นจะอ่านข้อความที่เข้ารหัสก่อนหน้านี้ไม่ได้"
+  zh: "丢失了此密码？唯一的办法是重置你的加密密钥。之后将无法读取以前的加密消息。"
 mobile.e2e.sign_out_unsure:
   en: "An end-to-end encryption password on this device may not be saved yet, and it cannot be shown now. Without it, encrypted messages cannot be read after you sign in again."
   ru: "Пароль сквозного шифрования на этом устройстве, возможно, ещё не сохранён, а показать его сейчас нельзя. Без него после повторного входа зашифрованные сообщения прочитать не получится."

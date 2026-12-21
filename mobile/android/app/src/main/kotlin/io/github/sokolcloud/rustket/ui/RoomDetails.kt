@@ -407,7 +407,7 @@ private fun ConfirmAction(
         onDismissRequest = onDismiss,
         title = DetailsRules.title(action)?.let { t -> { Text(tr(t)) } },
         text = {
-            Column {
+            DialogText(spacing = 0.dp) {
                 Text(tr(question))
                 if (hint != null) {
                     Spacer(Modifier.size(12.dp))

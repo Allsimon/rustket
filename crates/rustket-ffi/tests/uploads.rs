@@ -917,8 +917,10 @@ fn no_notice_while_a_handle_is_open() {
 }
 
 /// `retry_upload` runs the room checks of `send_file`: a room that became
-/// read-only refuses it, and nothing is sent. Catches: a retry without the
-/// room checks.
+/// read-only refuses it, the row then says that refusal (not the old
+/// failure), no notice is raised and nothing is sent. Catches: a retry
+/// without the room checks; a refused retry that leaves the row's old
+/// failure (`Server`).
 #[test]
 fn a_retry_in_a_room_that_became_read_only_is_refused() {
     if proxied() {
@@ -941,14 +943,88 @@ fn a_retry_in_a_room_that_became_read_only_is_refused() {
     obs.wait_timeline("read-only", |t| {
         t.header.upload == UploadAvailability::Blocked
     });
+    assert_eq!(failed_kind(&room.uploads(), &id), Some(ErrorKind::Server));
     assert_eq!(
         retry_up(&room, &id),
         Err(FfiError::Refused {
             refusal: Refusal::RoomNotWritable
         })
     );
+    // Answered after the state that shows it was published.
+    assert_eq!(
+        failed_kind(&room.uploads(), &id),
+        Some(ErrorKind::Refused {
+            refusal: Refusal::RoomNotWritable
+        })
+    );
     std::thread::sleep(WINDOW);
     assert_eq!(medias(&s, MAIN), 1);
+    let notices = s.rec.seen.lock().unwrap().notices.clone();
+    assert!(
+        !notices
+            .iter()
+            .any(|n| matches!(n, AccountNotice::UploadFailed { .. })),
+        "{notices:?}"
+    );
+}
+
+/// A thread's failed upload retried after threads were turned off: the
+/// retry is refused `ThreadsOff`, the thread's row says that refusal (not
+/// the old failure) once the answer is there, and nothing is sent. Catches:
+/// a refused retry in a thread that leaves the row's old failure (`Server`).
+#[test]
+fn a_retry_in_a_thread_turned_off_is_refused_and_said_on_the_row() {
+    if proxied() {
+        return;
+    }
+    let (s, _t) = thread_setup("up-retry-thread-off");
+    let mut p = message(THREADS, "p1", T0 + 200_000, (BOB, "bob"), "parent");
+    p["tcount"] = json!(1);
+    p["tlm"] = json!(iso(T0 + 201_000));
+    p["replies"] = json!([BOB]);
+    let mut r = message(THREADS, "p1-r0", T0 + 201_000, (BOB, "bob"), "reply");
+    r["tmid"] = json!("p1");
+    let mut history = s.rooms.history.lock().unwrap();
+    let h = history.entry(THREADS.to_owned()).or_default();
+    h.push((T0 + 200_000, p));
+    h.push((T0 + 201_000, r));
+    drop(history);
+    let up = Up::install(&s.mock, &[THREADS]);
+    let room_obs = RoomRec::new();
+    let room = open(&s.account, THREADS, &room_obs).unwrap();
+    room_obs.wait_timeline("the room's first page", |t| row(t, "p1").is_some());
+    let obs = RoomRec::new();
+    let th = open_thread(&s.account, THREADS, "p1", &obs).unwrap();
+    obs.wait_timeline("the thread's first page", |t| row(t, "p1-r0").is_some());
+    up.media_fails
+        .lock()
+        .unwrap()
+        .push_back(Reply::json(500, json!({"success": false})));
+    let id = plain(&th, &host_file("t.txt", 10)).unwrap();
+    obs.wait_uploads("failed", |u| failed_kind(u, &id).is_some());
+    assert_eq!(failed_kind(&th.uploads(), &id), Some(ErrorKind::Server));
+    s.mock.stream(
+        "stream-notify-all",
+        "public-settings-changed",
+        json!(["updated", {"_id": "Threads_enabled", "value": false}]),
+    );
+    room_obs.wait_timeline("threads off", |t| !t.header.threads);
+    assert_eq!(
+        retry_up(&th, &id),
+        Err(FfiError::Refused {
+            refusal: Refusal::ThreadsOff
+        })
+    );
+    // Answered after the state that shows it was published.
+    assert_eq!(
+        failed_kind(&th.uploads(), &id),
+        Some(ErrorKind::Refused {
+            refusal: Refusal::ThreadsOff
+        })
+    );
+    std::thread::sleep(WINDOW);
+    assert_eq!(medias(&s, THREADS), 1);
+    assert!(room.uploads().is_empty());
 }
 
 /// `cancel_upload` on a failed row removes it, as `discard_upload` does.

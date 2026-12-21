@@ -366,6 +366,7 @@ object L10nTable {
         "mobile.e2e.file_not_encrypted" to L10nEntry(R.string.mobile_e2e_file_not_encrypted, false, listOf()),
         "mobile.e2e.files_unencrypted" to L10nEntry(R.string.mobile_e2e_files_unencrypted, false, listOf()),
         "mobile.e2e.lost_password_hint" to L10nEntry(R.string.mobile_e2e_lost_password_hint, false, listOf()),
+        "mobile.e2e.lost_password_reset_hint" to L10nEntry(R.string.mobile_e2e_lost_password_reset_hint, false, listOf()),
         "mobile.e2e.remove_signed_out_body" to L10nEntry(R.string.mobile_e2e_remove_signed_out_body, false, listOf()),
         "mobile.e2e.remove_unsure" to L10nEntry(R.string.mobile_e2e_remove_unsure, false, listOf()),
         "mobile.e2e.reset_done" to L10nEntry(R.string.mobile_e2e_reset_done, false, listOf("done", "then")),

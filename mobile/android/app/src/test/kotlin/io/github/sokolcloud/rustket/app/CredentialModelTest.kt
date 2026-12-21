@@ -722,6 +722,138 @@ class CredentialModelTest {
         holds("nothing sent") { sent.isEmpty() }
     }
 
+    // The app's screens to the background: the secret fields are emptied, the sheet stays.
+
+    @Test
+    fun theBackgroundEmptiesThePasswordsAndKeepsTheSheet() = runBlocking<Unit> {
+        current = credProfile(CredentialFactor.PASSWORD)
+        val (_, c) = models()
+        opened(c, CredentialKind.PASSWORD)
+        typePassword(c, "Secret-123")
+        assertTrue(c.type(CredentialField.PROOF, "Current-1"))
+        assertTrue(c.canSubmit())
+        // Nothing is emptied without it.
+        holds("kept") { c.state.value.form.proof == "Current-1" && c.state.value.form.newPassword == "Secret-123" }
+        val before = c.state.value
+        c.background()
+        val s = c.state.value
+        assertEquals(CredentialKind.PASSWORD, s.kind)
+        same("form", CredentialForm(), s.form)
+        assertTrue(s.typed.isEmpty())
+        // The fields start again hidden.
+        assertEquals(before.hidden + 1, s.hidden)
+        // The check follows the emptied fields: no "required" before the person types again.
+        same("checked", "" to "", lastCheck)
+        assertNull(CredentialRules.error(s, CredentialField.NEW_PASSWORD))
+        assertFalse(c.canSubmit())
+        // The sheet takes text again.
+        typePassword(c, "Again-1234")
+        assertTrue(c.type(CredentialField.PROOF, "Current-2"))
+        assertTrue(c.canSubmit())
+        assertTrue(sent.isEmpty())
+    }
+
+    @Test
+    fun theBackgroundEmptiesTheCodeAndKeepsTheNewAddress() = runBlocking<Unit> {
+        for (factor in listOf(CredentialFactor.TOTP, CredentialFactor.EMAIL)) {
+            current = credProfile(factor)
+            val (_, c) = models()
+            opened(c, CredentialKind.EMAIL)
+            assertTrue(c.type(CredentialField.ADDRESS, "new@example.org"))
+            if (factor == CredentialFactor.EMAIL) {
+                c.requestCode()
+                c.state.await("sent") { it.code == CodeStep.SENT }
+            }
+            assertTrue(c.type(CredentialField.PROOF, "123456"))
+            c.background()
+            val s = c.state.value
+            assertEquals(CredentialKind.EMAIL, s.kind)
+            same("address", "new@example.org", s.form.address)
+            assertEquals("$factor", "", s.form.proof)
+            assertEquals(setOf(CredentialField.ADDRESS), s.typed)
+            // An e-mailed code already sent stays sent: the person types it again.
+            if (factor == CredentialFactor.EMAIL) assertEquals(CodeStep.SENT, s.code)
+            assertFalse(c.canSubmit())
+            c.close()
+        }
+        assertTrue(sent.isEmpty())
+    }
+
+    @Test
+    fun theBackgroundEmptiesTheResetsProof() = runBlocking<Unit> {
+        for (factor in listOf(CredentialFactor.PASSWORD, CredentialFactor.TOTP)) {
+            current = credProfile(factor, password = FieldState.LOCKED, email = FieldState.LOCKED)
+            val (_, c) = models()
+            opened(c, CredentialKind.ENCRYPTION_RESET)
+            assertTrue(c.type(CredentialField.PROOF, "proof-1"))
+            assertTrue(c.canSubmit())
+            c.background()
+            val s = c.state.value
+            assertEquals(CredentialKind.ENCRYPTION_RESET, s.kind)
+            assertEquals("$factor", "", s.form.proof)
+            assertTrue(s.typed.isEmpty())
+            assertFalse(c.canSubmit())
+        }
+        assertTrue(sent.isEmpty())
+    }
+
+    @Test
+    fun aChangeUnderWayGoesOnThroughTheBackgroundAndIsSaid() = runBlocking<Unit> {
+        current = credProfile(CredentialFactor.PASSWORD)
+        val (p, c) = models()
+        opened(c, CredentialKind.PASSWORD)
+        typePassword(c, "Secret-123")
+        assertTrue(c.type(CredentialField.PROOF, "Current-1"))
+        val gate = CompletableDeferred<Unit>().also { changeGate = it }
+        changeAnswer = { throw FfiException.Refused(Refusal.PASSWORD_REJECTED) }
+        c.submit()
+        waitUntil("sent") { sent.size == 1 }
+        c.background()
+        val s = c.state.value
+        assertTrue(s.sending)
+        assertEquals(CredentialKind.PASSWORD, s.kind)
+        same("form", CredentialForm(), s.form)
+        gate.complete(Unit)
+        // Said in the sheet, at its field, as without the trip; nothing sent again.
+        val after = c.state.await("answered") { !it.sending }
+        assertEquals(CredentialField.NEW_PASSWORD to "mobile.refusal.password_rejected", after.fieldError!!.first to after.fieldError!!.second.key)
+        same("form", CredentialForm(), after.form)
+        p.state.await("slot free") { it.busy == null }
+        holds("sent once") { sent.size == 1 }
+        // An Ok under way: the sheet closes and says so.
+        changeAnswer = {}
+        val ok = CompletableDeferred<Unit>().also { changeGate = it }
+        typePassword(c, "Secret-456")
+        assertTrue(c.type(CredentialField.PROOF, "Current-1"))
+        c.submit()
+        waitUntil("sent") { sent.size == 2 }
+        c.background()
+        ok.complete(Unit)
+        waitUntil("said") { posted.isNotEmpty() }
+        assertEquals("mobile.profile.password_changed", posted.single().key)
+        assertNull(c.state.value.kind)
+    }
+
+    /** No JVM test drives the activity: a guard that the app's trip to the background reaches every account's sheet. */
+    @Test
+    fun theAppsBackgroundReachesTheCredentialsSheet() {
+        val p = "src/main/kotlin/io/github/sokolcloud/rustket/app/AppCore.kt"
+        val file = listOf(java.io.File(p), java.io.File("app/$p")).first { it.isFile }
+        val code = SourceGuard.stripComments(file.readText())
+        val at = code.indexOf("fun appHidden(")
+        assertTrue(at >= 0)
+        val body = code.substring(at, code.indexOf("\n    }\n", at))
+        assertTrue(body.contains("accountsFlow.value.forEach {"))
+        assertTrue(body.contains("it.credentials.background()"))
+    }
+
+    @Test
+    fun theBackgroundLeavesAClosedSheetClosed() = runBlocking<Unit> {
+        val (_, c) = models()
+        c.background()
+        assertEquals(CredentialState(), c.state.value)
+    }
+
     @Test
     fun aRestoredModelIsClosedEmptyAndSendsNothing() = runBlocking<Unit> {
         val (p, c) = models()

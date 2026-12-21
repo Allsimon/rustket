@@ -1717,7 +1717,10 @@ upload's id once its row is in the uploads.
   `InvalidArgument` when the file can no longer be read; `Server`,
   `Network`, `Timeout` (the watchdog: 60 s without progress, 120 s without
   an answer) otherwise) until `retry_upload(id)` (both steps again, from the
-  same path, after the room checks of `send_file`) or `discard_upload(id)`.
+  same path, after the room checks of `send_file`; a retry those checks
+  refuse answers the refusal and leaves the row `Failed` with it as its
+  error, published before the answer, with no second `UploadFailed`) or
+  `discard_upload(id)`.
   A failure of the confirm step whose answer was lost (`Network`,
   `Timeout`) may come after the server posted the file: a retry then posts
   it a second time, as the desktop's does (the confirm carries no id of the
@@ -3707,7 +3710,8 @@ every retry goes out encrypted or fails (`EncryptionRequired`, or the
 room's refusal), never as it is, also when the server came to keep files
 unencrypted, the key stopped being usable with unencrypted messages
 allowed, or the room's encryption went off meanwhile (`retry_upload` then
-answers `EncryptionRequired` and the row stays `Failed`); a file accepted
+answers `EncryptionRequired`, or the room's refusal, and the row stays
+`Failed` with that refusal as its error); a file accepted
 unencrypted goes out encrypted when its start finds the room asking for
 that.
 

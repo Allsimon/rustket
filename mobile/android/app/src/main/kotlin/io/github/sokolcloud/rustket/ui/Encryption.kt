@@ -347,7 +347,7 @@ private fun UnlockSheet(model: EncryptionModel, insecure: Boolean, onForgot: (()
                     onDone = model::submit,
                 )
                 // After a wrong one: it cannot be recovered here, and what can be done.
-                EncryptionRules.lostHint(s)?.let { Text(tr(it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                EncryptionRules.lostHint(s, resetOffered = onForgot != null)?.let { Text(tr(it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 if (onForgot != null) {
                     TextButton(onClick = onForgot, enabled = !s.busy, modifier = Modifier.heightIn(min = 48.dp)) { Text(str(R.string.e2e_forgot_password)) }
                 }
@@ -407,7 +407,7 @@ private fun PassphraseField(
         state = state,
         // No autofill value at all: the framework then starts no session for this field, so
         // nothing typed here reaches a password manager.
-        modifier = Modifier.fillMaxWidth().semantics { contentType = hint; contentDataType = ContentDataType.None },
+        modifier = Modifier.fillMaxWidth().semantics { contentType = hint; contentDataType = ContentDataType.None }.secretText(state, hidden = !shown),
         enabled = enabled,
         label = { Text(label) },
         trailingIcon = {
@@ -543,7 +543,7 @@ private fun SaveScreen(core: AppCore, model: EncryptionModel, insecure: Boolean)
         if (s.confirming) {
             AlertDialog(
                 onDismissRequest = model::dismissSaved,
-                text = { Text(tr(EncryptionRules.savedConfirmBody()), style = MaterialTheme.typography.bodyLarge) },
+                text = { DialogText { Text(tr(EncryptionRules.savedConfirmBody()), style = MaterialTheme.typography.bodyLarge) } },
                 confirmButton = { TextButton(onClick = model::confirmSaved) { Text(str(R.string.e2e_i_saved)) } },
                 dismissButton = { TextButton(onClick = model::dismissSaved) { Text(str(R.string.e2e_cancel)) } },
             )
@@ -581,7 +581,7 @@ fun LeaveDialogs(core: AppCore) {
                 onDismissRequest = core::cancelLeave,
                 title = { Text(str(R.string.e2e_sign_out_warning_title)) },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DialogText {
                         // The account it is about.
                         Text(label, style = MaterialTheme.typography.titleSmall, maxLines = 2)
                         Text(tr(EncryptionRules.leaveBody(a.leave, toSave, signedOut)), style = MaterialTheme.typography.bodyLarge)

@@ -367,6 +367,7 @@
     <string name="mobile_e2e_file_not_encrypted">No enviado: el archivo ya no se pudo cifrar</string>
     <string name="mobile_e2e_files_unencrypted">Los archivos y el mensaje que los acompaña se envían sin cifrar en esta sala</string>
     <string name="mobile_e2e_lost_password_hint">¿Has perdido esta contraseña? Restablece tus claves de cifrado en la aplicación web o de escritorio. Después, los mensajes cifrados anteriores no se podrán leer.</string>
+    <string name="mobile_e2e_lost_password_reset_hint">¿Has perdido esta contraseña? La única salida es restablecer tus claves de cifrado. Después, los mensajes cifrados anteriores no se podrán leer.</string>
     <string name="mobile_e2e_remove_signed_out_body">En este dispositivo sigue guardada una contraseña de cifrado que nunca se guardó en otro lugar, y se borrará. Para verla y guardarla, cancela e inicia sesión de nuevo.</string>
     <string name="mobile_e2e_remove_unsure">Puede que una contraseña de cifrado de extremo a extremo de este servidor aún no esté guardada, y ahora no se puede mostrar. Se borra de este dispositivo al quitar este servidor y, sin ella, los mensajes cifrados no se podrán leer cuando vuelvas a añadir el servidor e iniciar sesión.</string>
     <string name="mobile_e2e_reset_done">%1$s. %2$s</string>

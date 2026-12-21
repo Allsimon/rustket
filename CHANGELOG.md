@@ -32,6 +32,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Android app: after too many wrong e-mailed codes the password and e-mail
   sheets say so under "Send code"; the line was hidden together with the
   code's field.
+- Android app: a pending file whose Retry the room refused (a file accepted
+  encrypted where files now go unencrypted, files that may no longer go
+  unencrypted, or a room that became read-only) now says that refusal on its
+  row instead of the earlier failure, such as "The server is unreachable".
+- Android app: the warnings of the encryption screens (the reset of the own
+  key, a room's encryption switch and key reset, the sign-out while a
+  passphrase may wait), the "Sign in as …?" question and a link's warning
+  scroll where they do not fit, so they can be read in full before they are
+  confirmed; in landscape at a large font the reset's warning was cut off
+  with its button on screen.
+- Android app: the password and e-mail sheets and the key reset's sheet
+  empty the passwords and codes typed into them when the app goes to the
+  background, as the passphrase sheets do; the sheet and a change under way
+  stay.
+- Android app: a hidden password or passphrase field (sign-in, the
+  encryption passphrase, the password and e-mail sheets) no longer gives
+  its value to accessibility services; they read dots, as for any password
+  field, until it is shown. Password managers fill and save as before.
 
 ## [0.5.3] - 2026-12-21
 

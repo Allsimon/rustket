@@ -132,7 +132,7 @@ private fun KeyResetWarning(core: AppCore, entry: AccountEntry) {
         onDismissRequest = { core.cancelKeyReset(entry.serverId) },
         title = { Text(str(R.string.e2e_account_reset_title)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            DialogText {
                 for (line in KeyRules.resetWarning()) Text(tr(line))
             }
         },

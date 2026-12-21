@@ -2396,11 +2396,12 @@ class AppCore(
         entry(serverId)?.keys?.cancelReset()
     }
 
-    /** The app's screens went to the background: the encryption screens drop their passphrases. */
+    /** The app's screens went to the background: the encryption screens drop their passphrases, the credentials sheet its secret fields. */
     fun appHidden() {
         accountsFlow.value.forEach {
             it.encryption.background()
             it.keys.background()
+            it.credentials.background()
         }
     }
 
