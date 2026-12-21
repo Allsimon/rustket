@@ -86,19 +86,14 @@ pub enum RolesState {
 
 pub use rustket_core::room_admin::{available_actions, is_ignored, mute_state};
 
+pub use rustket_core::moderation::can_report;
+use rustket_core::moderation::report_description;
+
 /// Whether Block/Unblock is offered for `uid` in `rid` (the other member
 /// of this 1:1 DM), and if so whether they are blocked now.
 pub fn block_offer(ws: &Workspace, rid: &str, uid: &str, username: &str) -> Option<bool> {
     let partner = crate::room::header::dm_partner(ws, rid);
-    (ws.user_id() != Some(uid)
-        && permissions::can_block_in(ws, rid)
-        && partner.as_deref() == Some(username))
-    .then(|| permissions::blocked_by_me(ws, rid))
-}
-
-/// Whether "Report user" is offered: anyone but oneself, when signed in.
-pub fn can_report(ws: &Workspace, uid: &str) -> bool {
-    ws.user_id().is_some_and(|me| me != uid)
+    rustket_core::moderation::block_offer(ws, rid, uid, username, partner.as_deref())
 }
 
 fn action_label(a: &UserAction, team_main: bool) -> String {
@@ -500,11 +495,11 @@ impl UserInfo {
                 let (Some(user), Some(r)) = (&self.user, &mut self.report) else {
                     return Action::none();
                 };
-                if r.busy || r.description.trim().is_empty() {
+                let Some(text) = report_description(&r.description).filter(|_| !r.busy) else {
                     return Action::none();
-                }
+                };
+                let (uid, text) = (user.id.clone(), text.to_owned());
                 r.busy = true;
-                let (uid, text) = (user.id.clone(), r.description.trim().to_owned());
                 Action::task(ctx.rest_task(
                     move |rest| async move { rest.moderation_report_user(&uid, &text).await },
                     Msg::Reported,

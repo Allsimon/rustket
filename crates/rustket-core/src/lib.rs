@@ -45,6 +45,7 @@ pub mod link_preview;
 pub mod login;
 pub mod markdown;
 pub mod mention_groups;
+pub mod moderation;
 pub mod notify;
 pub mod omnichannel;
 pub mod open;

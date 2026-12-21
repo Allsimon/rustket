@@ -14,6 +14,7 @@ use iced::{Element, Length, Rectangle, Task, Vector};
 use rocketchat::models::Message as RcMessage;
 use rust_i18n::t;
 use rustket_core::Workspace;
+use rustket_core::moderation::AuthorMark;
 use rustket_core::timeline::{
     DeliveryState, Timeline as CoreTimeline, TimelineItem, is_new_day, is_sequential,
 };
@@ -329,15 +330,9 @@ pub(crate) enum Collapse {
 }
 
 /// Whether `m` comes from a user the current user ignores in room `rid`
-/// (`subscription.ignored`); system messages are never hidden (web
-/// `MessageListItem`).
-pub(crate) fn is_ignored(ws: &Workspace, rid: &str, m: &RcMessage) -> bool {
-    !m.is_system()
-        && ws
-            .subscription(rid)
-            .and_then(|s| s.ignored.as_ref())
-            .is_some_and(|list| list.contains(&m.u.id))
-}
+/// (the core's rule).
+#[cfg(test)]
+pub(crate) use rustket_core::moderation::is_ignored_author as is_ignored;
 
 /// Whether the hidden words match a message, per message id with the key
 /// of what the match read ([`CollapseCache::key`]): the match reads the
@@ -409,11 +404,10 @@ pub(crate) fn collapse_reason(
     if m.is_system() {
         return None;
     }
-    if is_ignored(ws, rid, m) {
-        return Some(Collapse::Ignored);
-    }
-    if rustket_core::permissions::is_blocked_author(ws, rid, &m.u.id) {
-        return Some(Collapse::Blocked);
+    match rustket_core::moderation::author_mark(ws, rid, m) {
+        Some(AuthorMark::Ignored) => return Some(Collapse::Ignored),
+        Some(AuthorMark::Blocked) => return Some(Collapse::Blocked),
+        None => {}
     }
     if words.is_empty() || ws.user_id() == Some(m.u.id.as_str()) {
         return None;

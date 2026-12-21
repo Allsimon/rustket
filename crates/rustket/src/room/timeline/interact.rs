@@ -14,6 +14,7 @@ use iced::Element;
 use rocketchat::models::Message as RcMessage;
 use rust_i18n::t;
 use rustket_core::Workspace;
+use rustket_core::moderation::report_description;
 use rustket_core::timeline::{DeliveryState, TimelineItem};
 use rustket_ui::widget::BannerKind;
 use serde_json::json;
@@ -517,11 +518,11 @@ impl Interactions {
                 else {
                     return Action::none();
                 };
-                if description.trim().is_empty() || *busy {
+                let Some(text) = report_description(description).filter(|_| !*busy) else {
                     return Action::none();
-                }
+                };
+                let (uid, text) = (uid.clone(), text.to_owned());
                 *busy = true;
-                let (uid, text) = (uid.clone(), description.trim().to_owned());
                 let done = uid.clone();
                 Action::task(ctx.rest_task(
                     move |rest| async move { rest.moderation_report_user(&uid, &text).await },
@@ -559,11 +560,11 @@ impl Interactions {
                 else {
                     return Action::none();
                 };
-                if description.trim().is_empty() || *busy {
+                let Some(text) = report_description(description).filter(|_| !*busy) else {
                     return Action::none();
-                }
+                };
+                let body = json!({"messageId": mid, "description": text});
                 *busy = true;
-                let body = json!({"messageId": mid, "description": description.trim()});
                 let done = mid.clone();
                 Action::task(ctx.rest_task(
                     move |rest| async move { rest.post_ok("chat.reportMessage", &body).await },
