@@ -36,8 +36,9 @@
 //!
 //! Secrets: the manager writes the private key and a generated passphrase
 //! through [`GuardedStore`], which holds `AppShared::secret_writes` around
-//! each write and refuses it once the account signed out since the manager
-//! was made (the rule of `login::store_token`). A typed passphrase is a
+//! each write and delete and, once the account signed out since the manager
+//! was made, refuses a write (the rule of `login::store_token`) and skips a
+//! delete (the sign-out's marks delete what it must). A typed passphrase is a
 //! `Zeroizing` value from the call on and dropped at the end of its task;
 //! the generated one reaches the host only as the answer of
 //! `encryption_passphrase`. No passphrase or key in a log line, an error
@@ -71,6 +72,8 @@ use crate::dto::account::{Encryption, EncryptionFailure};
 use crate::dto::text::MAX_ID_LEN;
 use crate::error::Refusal;
 
+pub(super) mod keys;
+
 /// Commands of the encryption calls. No `Debug`: `Unlock` carries a
 /// passphrase.
 pub(crate) enum E2eCmd {
@@ -87,6 +90,8 @@ pub(crate) enum E2eCmd {
     Retry { reply: Reply<()> },
     /// `Account.encryption_pending_passphrase`.
     Pending { reply: Reply<bool> },
+    /// The key calls (`keys`).
+    Keys(keys::KeysCmd),
 }
 
 /// Results of the manager's tasks, tagged with its generation.
@@ -133,6 +138,8 @@ pub(crate) enum E2eDone {
         id: String,
         result: Box<rocketchat::Result<Message>>,
     },
+    /// A key operation of `keys` ended.
+    Keys(keys::KeysDone),
 }
 
 /// A failed start: its kind, and whether it is retried by itself (a
@@ -238,6 +245,8 @@ pub(super) struct E2eState {
     /// show the encryption (a room's header) are built again.
     pub(super) rev: u64,
     quotes: QuoteFetches,
+    /// The key operations running.
+    keys: keys::KeysState,
 }
 
 /// An `encryption_unlock` in its task.
@@ -354,11 +363,15 @@ impl QuoteFetches {
     }
 }
 
-/// The secret store the manager writes through: `set` holds the app's
-/// `secret_writes` (on the blocking thread `E2eSecrets` runs it on, with no
-/// other lock held) and refuses once the account has signed out since the
-/// manager was made, so that a purge never leaves a key written after it
-/// read its list (`login::store_token`'s rule). Reads and deletes pass
+/// The secret store the manager writes through: `set` and `delete` hold the
+/// app's `secret_writes` (on the blocking thread `E2eSecrets` runs them on,
+/// with no other lock held). Once the account has signed out since the
+/// manager was made, `set` is refused, so that a purge never leaves a key
+/// written after it read its list (`login::store_token`'s rule), and
+/// `delete` does nothing: the entries may be a later session's of the same
+/// user (a reset's answer that comes after a sign-out and a new sign-in),
+/// and every sign-out marks for deletion what it deletes
+/// (`signout::mark_secrets`, `keys_reset`, the removal). Reads pass
 /// through.
 pub(crate) struct GuardedStore {
     store: Arc<SwitchableStore>,
@@ -400,6 +413,11 @@ impl SecretStore for GuardedStore {
     }
 
     fn delete(&self, key: &str) -> rustket_core::secrets::Result<()> {
+        // A blocking thread (`E2eSecrets`), as for `set`.
+        let _writing = self.writes.blocking_lock();
+        if self.signouts.load(Ordering::SeqCst) != self.seen {
+            return Ok(());
+        }
         self.store.delete(key)
     }
 
@@ -935,6 +953,7 @@ pub(super) fn handle(actor: &mut Actor, cmd: E2eCmd) {
             }
         }
         E2eCmd::Pending { reply } => pending(actor, reply),
+        E2eCmd::Keys(cmd) => keys::handle(actor, cmd),
     }
 }
 
@@ -1121,6 +1140,7 @@ pub(super) fn done(actor: &mut Actor, done: E2eDone) {
                 }
             }
         }
+        E2eDone::Keys(done) => keys::done(actor, done),
     }
 }
 
@@ -1469,18 +1489,23 @@ mod tests {
         (g, signouts, writes)
     }
 
-    /// A write after a sign-out since the store was made stores nothing;
-    /// reads and deletes still pass.
+    /// A write after a sign-out since the store was made stores nothing and
+    /// a delete deletes nothing (the entry may be a later session's: the
+    /// sign-out's marks delete what it must); reads still pass. Before the
+    /// sign-out a delete deletes.
     #[test]
     fn a_write_after_a_sign_out_is_refused() {
         let (g, signouts, _) = guarded();
         g.set("k", "v1").unwrap();
+        g.set("gone", "v0").unwrap();
+        g.delete("gone").unwrap();
+        assert_eq!(g.get("gone").unwrap(), None);
         assert_eq!(g.get("k").unwrap().as_deref(), Some("v1"));
         signouts.fetch_add(1, Ordering::SeqCst);
         assert!(g.set("k2", "v2").is_err());
         assert_eq!(g.get("k2").unwrap(), None);
         g.delete("k").unwrap();
-        assert_eq!(g.get("k").unwrap(), None);
+        assert_eq!(g.get("k").unwrap().as_deref(), Some("v1"));
     }
 
     /// A write waits while `secret_writes` is held (a purge reading its list

@@ -593,6 +593,12 @@ mobile.refusal.message_locked:
   es: "Este mensaje ya no se puede cambiar."
   th: "ข้อความนี้เปลี่ยนแปลงไม่ได้แล้ว"
   zh: "此消息已无法更改。"
+mobile.refusal.encryption_passphrase_weak:
+  en: "The encryption password does not meet the rules."
+  ru: "Пароль шифрования не соответствует требованиям."
+  es: "La contraseña de cifrado no cumple los requisitos."
+  th: "รหัสผ่านการเข้ารหัสไม่ตรงตามข้อกำหนด"
+  zh: "加密密码不符合要求。"
 mobile.refusal.other:
   en: "The server refused this."
   ru: "Сервер отклонил это действие."

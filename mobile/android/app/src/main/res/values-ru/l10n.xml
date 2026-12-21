@@ -199,6 +199,7 @@
     <string name="e2e_password_label">Пароль E2E</string>
     <string name="e2e_remove_anyway">Всё равно удалить</string>
     <string name="e2e_remove_warning_body">Вы ещё не сохранили пароль сквозного шифрования. При удалении сервера он будет удалён с этого устройства, а без него после повторного добавления сервера и входа зашифрованные сообщения прочитать не получится.</string>
+    <string name="e2e_reset_no_key">У комнаты ещё нет ключа шифрования</string>
     <string name="e2e_retry">Повторить</string>
     <string name="e2e_save_failed">Не удалось завершить сохранение пароля</string>
     <string name="e2e_save_password_body">Это ваш пароль сквозного шифрования. Он нужен, чтобы читать зашифрованные сообщения на других устройствах и после повторного входа. На сервере он не хранится.</string>
@@ -494,6 +495,7 @@
     <string name="mobile_refusal_app_command">Эту команду пока нельзя выполнить в этом приложении.</string>
     <string name="mobile_refusal_command_not_sent">Команды нельзя отправлять как сообщение.</string>
     <string name="mobile_refusal_encrypted">Недоступно для зашифрованных сообщений.</string>
+    <string name="mobile_refusal_encryption_passphrase_weak">Пароль шифрования не соответствует требованиям.</string>
     <string name="mobile_refusal_file_too_large">Этот файл слишком большой.</string>
     <string name="mobile_refusal_file_type_not_allowed">Файлы этого типа сюда отправлять нельзя.</string>
     <string name="mobile_refusal_last_owner">Вы последний владелец этой комнаты. Назначьте другого владельца, прежде чем выйти из неё.</string>

@@ -776,6 +776,15 @@ fn create_request(
     if !allowed {
         return Err(refused(Refusal::NotAllowed));
     }
+    if room.encrypted && !(room.private && abilities.create_encrypted) {
+        return Err(FfiError::invalid_argument(
+            "only a private group can be encrypted, where the server encrypts",
+        ));
+    }
+    if room.private && abilities.create_encrypted_forced && !room.encrypted {
+        // The server refuses it (`error-encrypted-private-rooms-enforced`).
+        return Err(refused(Refusal::NotAllowed));
+    }
     let name = room.name.trim();
     if check_room_name(&actor.ws, name).is_err() {
         return Err(refused(Refusal::NameInvalid));
@@ -783,8 +792,8 @@ fn create_request(
     let rest = client(actor)?;
     let mut extra = extra_data(topic.map(str::to_owned), room.broadcast);
     if room.private {
-        // Never an encrypted group: this version cannot read one.
-        extra["encrypted"] = false.into();
+        // Always said: the server's default would otherwise decide.
+        extra["encrypted"] = room.encrypted.into();
     }
     let params = CreateRoom {
         name: name.to_owned(),
@@ -996,7 +1005,8 @@ impl Account {
     /// `history_error`: join to read it), and it leaves no trace once its
     /// last handle is detached. The room's id is `Room.rid()`. On a server
     /// that encrypts new direct messages by default, a direct message made
-    /// here is encrypted, and this version cannot read it yet.
+    /// here is encrypted; with the keys loaded this device makes its first
+    /// key, and its messages are written and read encrypted.
     ///
     /// Refused, with nothing opened: `InvalidArgument` for an empty id,
     /// name or user name, more than 100 user names, or more users than a
@@ -1040,8 +1050,9 @@ impl Account {
         Ok(room)
     }
 
-    /// Creates a public channel or a private group (never end-to-end
-    /// encrypted) and returns its id. When this returns `Ok`, the room and
+    /// Creates a public channel or a private group (end-to-end encrypted as
+    /// `NewRoom.encrypted` says, where `Abilities.create_encrypted` offers
+    /// it) and returns its id. When this returns `Ok`, the room and
     /// the user's subscription are in the account's rooms and in the
     /// published room list: `open_room(id)` opens it as the user's own.
     /// When the subscription could not be read after the server made the
@@ -1050,13 +1061,14 @@ impl Account {
     ///
     /// Refused, with nothing created: `InvalidArgument` for a name over 256
     /// characters, a topic over 1,000 characters, more than 100 members or
-    /// a member name empty (also `@` alone) or over 255 bytes;
-    /// `NotSignedIn`; `NotConnected` before the account's first load (its
+    /// a member name empty (also `@` alone) or over 255 bytes, and for
+    /// `encrypted` where it is not offered (a public channel, encryption off
+    /// on the server); `NotSignedIn`; `NotConnected` before the account's first load (its
     /// permissions are not known) or without a client; `Refused
     /// { NotAllowed }` without `Abilities.create_channel` (or
-    /// `create_private` for a group), before any request, or when the
-    /// server refuses (also a server that requires encrypted private
-    /// groups); `Refused { NameInvalid }` for a name the server's rules
+    /// `create_private` for a group), and a group without `encrypted` where
+    /// `Abilities.create_encrypted_forced`, before any request, or when the
+    /// server refuses; `Refused { NameInvalid }` for a name the server's rules
     /// refuse (checked first as `check_room_name` reads them, then by the
     /// server); `Refused { NameTaken }` for a name in use;
     /// `CleartextNotAllowed`. After `RateLimited`, `Network`, `Timeout` or

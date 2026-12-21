@@ -199,6 +199,7 @@
     <string name="e2e_password_label">Contraseña E2E</string>
     <string name="e2e_remove_anyway">Quitar de todos modos</string>
     <string name="e2e_remove_warning_body">Aún no has guardado tu contraseña de cifrado de extremo a extremo. Se borra de este dispositivo al quitar este servidor y, sin ella, los mensajes cifrados no se podrán leer cuando vuelvas a añadir el servidor e iniciar sesión.</string>
+    <string name="e2e_reset_no_key">La sala aún no tiene clave de cifrado</string>
     <string name="e2e_retry">Reintentar</string>
     <string name="e2e_save_failed">No se pudo terminar de guardar la contraseña</string>
     <string name="e2e_save_password_body">Esta es tu contraseña de cifrado de extremo a extremo. La necesitas para leer mensajes cifrados en otros dispositivos y después de volver a iniciar sesión. No se almacena en el servidor.</string>
@@ -489,6 +490,7 @@
     <string name="mobile_refusal_app_command">Este comando todavía no se puede ejecutar en esta aplicación.</string>
     <string name="mobile_refusal_command_not_sent">Los comandos no se pueden enviar como mensaje.</string>
     <string name="mobile_refusal_encrypted">No disponible para mensajes cifrados.</string>
+    <string name="mobile_refusal_encryption_passphrase_weak">La contraseña de cifrado no cumple los requisitos.</string>
     <string name="mobile_refusal_file_too_large">Este archivo es demasiado grande.</string>
     <string name="mobile_refusal_file_type_not_allowed">Aquí no se pueden enviar archivos de este tipo.</string>
     <string name="mobile_refusal_last_owner">Eres el último propietario de esta sala. Nombra a otro propietario antes de salir.</string>

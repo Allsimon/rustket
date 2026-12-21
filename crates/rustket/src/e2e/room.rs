@@ -4,11 +4,9 @@
 
 use iced::widget::{column, container, row, text, tooltip};
 use iced::{Alignment, Element, Length};
-use rocketchat::models::RoomType;
 use rust_i18n::t;
 use rustket_core::Workspace;
-use rustket_core::e2e::{AccountE2eState, E2eManagerError, RoomE2eState};
-use rustket_core::permissions::has_permission;
+use rustket_core::e2e::{AccountE2eState, E2eManagerError};
 use rustket_ui::icon::{self, Icon};
 use rustket_ui::style;
 use rustket_ui::theme::{
@@ -23,7 +21,7 @@ use super::RoomRequest;
 use super::outgoing::{self, Mode};
 use crate::room::{Action, Effect, UpdateCtx, ViewCtx};
 
-const TOGGLE_PERMISSION: &str = "toggle-room-e2e-encryption";
+use rustket_core::e2e::room_menu::{self, ResetRefusal};
 
 /// The room dialogs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,23 +48,8 @@ pub struct RoomE2e {
     busy: bool,
 }
 
-fn room_type(ws: &Workspace, rid: &str) -> Option<RoomType> {
-    ws.room(rid).map(|e| e.room_type())
-}
-
 fn encrypted(ws: &Workspace, rid: &str) -> bool {
     ws.room(rid).is_some_and(|e| e.is_encrypted())
-}
-
-fn federated(ws: &Workspace, rid: &str) -> bool {
-    ws.room(rid)
-        .and_then(|e| e.room.as_ref())
-        .and_then(|r| r.federated)
-        == Some(true)
-}
-
-fn account_ready(ws: &Workspace) -> bool {
-    ws.e2e().is_some_and(|m| m.account_state().is_ready())
 }
 
 /// The key icon of the header (`E2E_Enable && room.encrypted`).
@@ -88,40 +71,13 @@ pub fn header_icon<'a, M: 'a>(ws: &Workspace, rid: &str) -> Option<Element<'a, M
 
 /// The room menu shows the encryption toggle (web `useE2EERoomAction`).
 pub fn can_toggle(ws: &Workspace, rid: &str) -> bool {
-    let Some(t) = room_type(ws, rid) else {
-        return false;
-    };
-    outgoing::settings(ws).enabled
-        && matches!(t, RoomType::Private | RoomType::Direct)
-        && ws.subscription(rid).is_some()
-        && (t == RoomType::Direct
-            || (has_permission(ws, "edit-room", Some(rid))
-                && has_permission(ws, TOGGLE_PERMISSION, Some(rid))))
-        && (account_ready(ws) || encrypted(ws, rid))
+    room_menu::can_toggle(ws, rid)
 }
 
 /// A room key reset is offered (web `canResetRoomKey`; the permission is
 /// required in DMs too, §11.18).
 pub fn can_reset(ws: &Workspace, rid: &str) -> bool {
-    let Some(mgr) = ws.e2e() else {
-        return false;
-    };
-    let has_kid = ws
-        .room(rid)
-        .and_then(|e| e.room.as_ref())
-        .is_some_and(|r| r.e2e_key_id.is_some());
-    outgoing::settings(ws).enabled
-        && mgr.account_state().is_ready()
-        && encrypted(ws, rid)
-        && has_kid
-        && has_permission(ws, TOGGLE_PERMISSION, Some(rid))
-        && matches!(
-            mgr.room_state(rid),
-            RoomE2eState::NotStarted
-                | RoomE2eState::Disabled
-                | RoomE2eState::Error(_)
-                | RoomE2eState::WaitingKeys
-        )
+    room_menu::can_reset(ws, rid)
 }
 
 /// Room menu entries (a separator first when there are any).
@@ -142,7 +98,7 @@ pub fn menu_entries(ws: &Workspace, rid: &str) -> Vec<MenuEntry<Msg>> {
             )
             .icon(Icon::KeyRound)
         };
-        v.push(item.disabled(federated(ws, rid)).into());
+        v.push(item.disabled(room_menu::federated(ws, rid)).into());
     }
     if can_reset(ws, rid) {
         v.push(
@@ -185,10 +141,10 @@ pub fn menu_entries_with<M>(ws: &Workspace, rid: &str, f: fn(Msg) -> M) -> Vec<M
 }
 
 fn error_text(e: &E2eManagerError) -> String {
-    match e {
-        E2eManagerError::NoRoomKeyId => t!("e2e.reset_no_key").into_owned(),
-        E2eManagerError::NotReady => t!("e2e.reset_not_ready").into_owned(),
-        other => super::error_text(other),
+    match ResetRefusal::of(e) {
+        Some(ResetRefusal::NoKey) => t!("e2e.reset_no_key").into_owned(),
+        Some(ResetRefusal::NotReady) => t!("e2e.reset_not_ready").into_owned(),
+        None => super::error_text(e),
     }
 }
 
@@ -497,7 +453,8 @@ pub fn filter_actions(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use rocketchat::models::{Permission, Room, Setting, Subscription};
+    use rocketchat::models::{Permission, Room, RoomType, Setting, Subscription};
+    use rustket_core::e2e::room_menu::TOGGLE_PERMISSION;
     use rustket_core::workspace::Change;
 
     fn ws(t: RoomType, encrypted: bool, perms: bool) -> Workspace {

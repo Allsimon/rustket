@@ -13,6 +13,7 @@ use rocketchat::ServerUrl;
 use rocketchat::models::{Message, MessageAttachment};
 use rustket_core::Workspace;
 use rustket_core::e2e::outgoing::{self, Mode};
+use rustket_core::e2e::room_menu;
 use rustket_core::e2e::shown::{self, Hooks, Shown, State};
 use rustket_core::e2e::status::{self, BodyState};
 use rustket_core::e2e::{AccountE2eState, RoomE2eState};
@@ -86,6 +87,20 @@ pub struct RoomEncryption {
     /// the room's key is not usable and the server allows unencrypted
     /// messages; the desktop's hint above the composer).
     pub sending: SendEncryption,
+    /// `Room.set_encrypted` may be called: offer "Disable encryption" when
+    /// `encrypted`, else "Enable encryption" (the core's `toggle_offered`: a
+    /// private group or direct message on a server with encryption on, the
+    /// permissions in a group, the account's keys loaded unless the room is
+    /// encrypted already, and not a federated room). Ask the person to
+    /// confirm.
+    #[uniffi(default = false)]
+    pub can_toggle: bool,
+    /// `Room.reset_encryption_key` may be called (the core's `can_reset`:
+    /// the account's keys loaded, the room encrypted with a key, the
+    /// permission, and its key not being set up right now). Ask the person
+    /// to confirm.
+    #[uniffi(default = false)]
+    pub can_reset_key: bool,
 }
 
 impl RoomEncryption {
@@ -95,6 +110,8 @@ impl RoomEncryption {
         key: RoomKeyState::Off,
         body: None,
         sending: SendEncryption::Off,
+        can_toggle: false,
+        can_reset_key: false,
     };
 }
 
@@ -248,8 +265,12 @@ pub(crate) fn block(ws: &Workspace, rid: &str) -> EncryptionBlock {
 
 /// The encryption of room `rid` for its header.
 pub(crate) fn room(ws: &Workspace, rid: &str) -> RoomEncryption {
+    let can_toggle = room_menu::toggle_offered(ws, rid);
     if !outgoing::room_encrypted(ws, rid) {
-        return RoomEncryption::OFF;
+        return RoomEncryption {
+            can_toggle,
+            ..RoomEncryption::OFF
+        };
     }
     let key = match ws.e2e() {
         Some(m) if m.account_state().has_keys() => match m.room_state(rid) {
@@ -279,6 +300,8 @@ pub(crate) fn room(ws: &Workspace, rid: &str) -> RoomEncryption {
             BodyState::SavePassword => EncryptedBody::SavePassphrase,
             BodyState::WaitingKeys => EncryptedBody::WaitingKeys,
         }),
+        can_toggle,
+        can_reset_key: room_menu::can_reset(ws, rid),
     }
 }
 
@@ -316,4 +339,37 @@ pub(crate) fn process_list(
     list: &mut [Message],
 ) {
     shown.process_list(ws, server, list, hooks());
+}
+
+/// A rule of a new encryption passphrase (`PassphraseRules.rules`), in the
+/// order to list them. Sentences: the desktop's `e2e.account_rule_*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum PassphraseRuleKind {
+    /// At least 30 characters (`e2e.account_rule_length`).
+    Length,
+    /// A lowercase letter (`e2e.account_rule_lower`).
+    Lowercase,
+    /// An uppercase letter (`e2e.account_rule_upper`).
+    Uppercase,
+    /// A digit (`e2e.account_rule_digit`).
+    Digit,
+    /// A special character (`e2e.account_rule_special`).
+    Special,
+    /// Latin letters, digits and symbols only (`e2e.account_rule_ascii`).
+    Ascii,
+}
+
+/// One rule and whether the candidate meets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct PassphraseRuleCheck {
+    pub rule: PassphraseRuleKind,
+    pub met: bool,
+}
+
+/// `Account.encryption_passphrase_rules`: the six rules with their state,
+/// and whether all are met (the passphrase may be set).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct PassphraseRules {
+    pub rules: Vec<PassphraseRuleCheck>,
+    pub all_met: bool,
 }

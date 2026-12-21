@@ -652,6 +652,9 @@ fn abilities_follow_the_permissions() {
         create_direct: true,
         directory_rooms: true,
         directory_people: true,
+        create_encrypted: false,
+        create_encrypted_default: false,
+        create_encrypted_forced: false,
     };
     assert_eq!(s.account.state().abilities, all);
     permission_changed(&s.mock, "create-c", &["admin"]);
@@ -1041,8 +1044,8 @@ fn a_caller_that_stops_waiting_leaves_nothing_behind() {
     assert!(obs.closed().is_empty());
 }
 
-/// A channel and a private group are made as asked (a group never
-/// encrypted); when the call returns the room is in the room list and
+/// A channel and a private group are made as asked (a group not asked to
+/// be encrypted says so); when the call returns the room is in the room list and
 /// opens.
 #[test]
 fn create_room_makes_both_kinds() {
@@ -1057,6 +1060,7 @@ fn create_room_makes_both_kinds() {
             members: vec!["@bob".into(), "bob".into()],
             read_only: true,
             broadcast: true,
+            encrypted: false,
             ..new_room(" f7-new ")
         },
     )

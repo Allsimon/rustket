@@ -920,6 +920,8 @@ fn encrypted_rows_turn_into_text_after_the_passphrase() {
             key: RoomKeyState::Locked,
             body: Some(EncryptedBody::EnterPassphrase),
             sending: SendEncryption::Off,
+            can_toggle: false,
+            can_reset_key: false,
         }
     );
     assert_eq!(
@@ -955,6 +957,8 @@ fn encrypted_rows_turn_into_text_after_the_passphrase() {
             key: RoomKeyState::Ready,
             body: None,
             sending: SendEncryption::Encrypted,
+            can_toggle: false,
+            can_reset_key: false,
         }
     );
     assert_eq!(open_rows.header.send, SendAvailability::Allowed);
@@ -2259,6 +2263,8 @@ fn a_send_into_an_encrypted_room_is_encrypted() {
             key: RoomKeyState::Ready,
             body: None,
             sending: SendEncryption::Encrypted,
+            can_toggle: false,
+            can_reset_key: false,
         }
     );
     let marker = "plumtree-4411";

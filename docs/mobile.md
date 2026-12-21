@@ -1957,9 +1957,17 @@ previews, new rooms and joining (`account/rooms/targets.rs`).
   come for a name the server allows (`create_room` answers `NotConnected`
   then: wait for the load).
 - `AccountSnapshot.abilities: Abilities { create_channel, create_private,
-  create_direct, directory_rooms, directory_people }`: from the user's
+  create_direct, directory_rooms, directory_people, create_encrypted,
+  create_encrypted_default, create_encrypted_forced }`: from the user's
   roles and the server's permissions, republished when either changes, all
   false while not signed in or before the first load. Hide what is false.
+  The last three come from the server's encryption settings (the core's
+  `create_room::private_encryption`, the web's create dialog):
+  `create_encrypted` offers the "encrypted" switch of a new private group
+  (`create_private` and `E2E_Enable`), `create_encrypted_default` is its
+  initial value (`E2E_Enabled_Default_PrivateRooms`, or forced),
+  `create_encrypted_forced` shows it on and fixed
+  (`E2E_Force_Encryption_For_Private_Rooms`).
 - Every call needs a signed-in account (`NotSignedIn`) and follows the
   cleartext rule (`CleartextNotAllowed`); a text or name over 256
   characters is `InvalidArgument` before anything is read. Server errors
@@ -2046,10 +2054,15 @@ read's error; a suspension answers it at once, a sign-out `NotSignedIn`.
   at once, a room shown again or a direct message made stays the user's
   (it exists on the server) and is in the room list.
 - `Account.create_room(room) -> String` (the new room's id): `NewRoom {
-  private, name, topic, members, read_only, broadcast }` makes a public
-  channel (`channels.create`) or a private group (`groups.create`, sent
-  with `extraData.encrypted` false: this version cannot read an encrypted
-  room); teams, discussions and encrypted rooms are not in this version.
+  private, name, topic, members, read_only, broadcast, encrypted }` makes a
+  public channel (`channels.create`) or a private group (`groups.create`,
+  always sent with `extraData.encrypted` as `encrypted` says, so the
+  server's default never decides behind the switch); teams and discussions
+  are not in this version. `encrypted` for a channel, or where
+  `Abilities.create_encrypted` is false, is `InvalidArgument`; a group
+  without it where `create_encrypted_forced` is `Refused { NotAllowed }`;
+  both with no request. An encrypted group gets its first key from this
+  device once its keys are loaded (the room's `key` passes `Establishing`).
   The name is trimmed and checked by the server's name rule first (the
   core's `check_room_name`: `Refused { NameInvalid }`, no request); a name
   in use is `Refused { NameTaken }` (`error-duplicate-channel-name`,
@@ -3545,7 +3558,8 @@ What a host reads:
   decrypted message is bounded as a plain one (Sizes of a row); its
   encrypted files show their names, never an address (this version does
   not open them).
-- `RoomHeader.encryption` (`RoomEncryption { encrypted, key, body, sending }`):
+- `RoomHeader.encryption` (`RoomEncryption { encrypted, key, body, sending,
+  can_toggle, can_reset_key }`; the last two: Changing the keys, below):
   `encrypted` the room is end-to-end encrypted (show a lock in the header);
   `key` (`RoomKeyState`): `Off` (not encrypted, or the server has
   encryption off), `Locked` (the account's keys are not loaded),
@@ -3626,10 +3640,95 @@ message and the facade keeps no outbox), so a failed encrypted message is
 gone after the app restarts; the text is in no request, error text or log
 line.
 
-Not built yet: encrypted files (sending and opening), the room encryption
-switch, the room key reset, the key reset, a change of the passphrase,
-new direct messages encrypted by default, read receipts of encrypted rooms,
-search in encrypted rooms.
+### Changing the keys
+
+What a person does with the keys themselves (`account/e2e/keys.rs`; the
+desktop's account security and room menu, with the same core rules). Each
+call answers after the state that shows its outcome is published, and runs
+to its end when the caller stops waiting.
+
+- `Account.encryption_passphrase_rules(candidate) -> PassphraseRules {
+  rules, all_met }`: synchronous, for the field as the person types. Six
+  `PassphraseRuleCheck { rule, met }` in the order to list them
+  (`PassphraseRuleKind`: `Length` 30 characters, `Lowercase`,
+  `Uppercase`, `Digit`, `Special`, `Ascii`; sentences: the desktop's
+  `e2e.account_rule_*`), from the core's `e2e::passphrase` (the rules of
+  `validate_new_passphrase`). Letters are ASCII letters only.
+- `Account.encryption_change_passphrase(new_passphrase)`: while
+  `encryption` is `Ready` or `PassphraseToSave` (the keys are loaded); the
+  key backup is uploaded again with `force` under the new passphrase
+  (`E2eManager::change_passphrase`). A generated passphrase that waited to
+  be saved is deleted and the state is `Ready` at the answer. Other devices
+  keep their keys; a new one unlocks with the new passphrase only.
+  Refused with nothing sent: `EncryptionNotWaiting` in another state or
+  while a change runs, `EncryptionPassphraseWeak` when a rule is not met,
+  `NotConnected`, `NotSignedIn`. A session that stops during the upload
+  answers `NotConnected`; a manager that started meanwhile starts again when
+  the change ends and reads the store again. After a change that ended well
+  the pending passphrase's entry is also marked for deletion (a failed
+  delete is retried by the purge). A change that ends `Network` or `Server`
+  while a generated passphrase waits to be saved starts the keys again too
+  (`Loading`, then the state the start finds): the server may have taken
+  the new backup although its answer was lost. A start with the cached key
+  offers a pending passphrase only while it opens the server's backup and
+  deletes it when it definitely does not (a wrong passphrase); a backup that
+  cannot be fetched or read keeps it. So after a lost answer the host sees
+  `Ready` with nothing pending when the change reached the server, and
+  `PassphraseToSave` with the same passphrase when it did not. Open: until
+  that start has ended (one request and one key derivation, normally under
+  a second) the old passphrase is still offered; if the start fails
+  (`Failed`), the retry's start decides.
+- `Account.encryption_reset_keys(factor, proof)`: for a forgotten
+  passphrase (`users.resetE2EKey`); offered in any encryption state but
+  `Off` and `ReadOnly`, `PassphraseNeeded` included. Warn first: every
+  message encrypted before stays unreadable for the person until others
+  share the rooms' keys again, and the server signs the person out on every
+  device. The second factor travels as for `change_password`
+  (`profile().credentials.factor`; a password only as its SHA-256); the
+  server decides whether it wants one, so a host may call with `None`
+  first and ask on `Refused { SecondFactorRequired }`. `TwoFactorInvalid`,
+  `Unauthorized { TwoFactorAttemptsExceeded }` change nothing. On success
+  the server has revoked every token: the account signs out on this device
+  as `logout(false)` does but sends nothing with the dead token
+  (`signout::keys_reset`), and its token, cached private key and generated
+  passphrase are marked and deleted; the answer comes with `SignedOut`
+  (no reason) published. When the server's own end of the session came
+  first (`SignedOut` with its reason, `SessionExpired`, `ForceLogout` or
+  `Rejected`, after an `AccountNotice::SignedOut`; it keeps a generated
+  passphrase), the reset's answer deletes that passphrase and takes it off
+  the kept list. Signed in as the same user again before the answer came,
+  nothing of the new session is touched: the manager of the old session
+  deletes nothing once the account signed out (`GuardedStore`), the
+  sign-outs' marks delete what they must.
+- `RoomEncryption.can_toggle` and `Room.set_encrypted(on)`: switch a
+  private group's or a direct message's encryption (the core's
+  `room_menu::toggle_offered`: `E2E_Enable`, the permissions `edit-room` and
+  `toggle-room-e2e-encryption` in a group, the keys loaded unless the room
+  is encrypted already, and not a federated room: the desktop shows the
+  item disabled there, the web says `E2E_unavailable_for_federation`). Through the room's queue as `set_archived`
+  (`rooms.saveRoomSettings {rid, encrypted}`, the wait for the change,
+  applied when it does not come). Switched on with the keys loaded, the
+  device makes the room's first key. `Refused { NotAllowed }` where not
+  offered, with nothing sent. Confirm first (`e2e.enable_room_body`,
+  `e2e.disable_room_body`).
+- `RoomEncryption.can_reset_key` and `Room.reset_encryption_key()`: a new
+  room key (`e2e.resetRoomKey`) where the room is encrypted with a key id
+  this device does not hold usable (`room_menu::can_reset`: keys loaded,
+  the permission, the room's key `WaitingKeys`, failed or not started).
+  The answer comes with the key `Ready`. Offered in a federated room too,
+  as on the desktop (the web reaches it only from the switch, which it
+  disables there). Refused with nothing sent:
+  `EncryptionNotWaiting` (keys not loaded, or a reset of this room's key
+  runs), `EncryptionRoomNoKey` (no key
+  yet, `e2e.reset_no_key`), `NotAllowed`. Confirm first
+  (`e2e.reset_room_key_body`).
+- A new private group: `NewRoom.encrypted` (Find and create, above). A
+  direct message a server encrypts by default gets its first key from this
+  device and is written and read encrypted like any encrypted room.
+
+Not built yet: encrypted files (sending and opening), read receipts of
+encrypted rooms, search in encrypted rooms; the Android screens of the
+key calls (the calls exist in the facade).
 
 On Android (`mobile/android/README.md`, End-to-end encryption) the app
 shows what the snapshots say and decides nothing of it: a banner above the
@@ -5094,7 +5193,7 @@ request log, pushed stream events, killed sockets, a frozen reader):
 | `signout.rs` | Logout and revoking, the purge with a failing store, removing a server |
 | `files.rs` | `Account.download`: the path's layout and modes (Unix), the account's credentials and not the address's, an answer from the disk (no request, the same type, the file marked as used), hostile names (separators, `..`, a bidi override, 300 Cyrillic letters cut with the extension, an empty name, over 4 KiB refused), foreign addresses (no request, no address in the error), signed out, `max_bytes` by `Content-Length`, by the body and on the disk, progress (`(0, total)` first, the final count last, before the answer), a refusing listener (`Cancelled`), a Kotlin cancellation and a body cut short (no part file), an unwritable directory (`Storage { Denied }`, Unix), four at once (the fifth asks once one ended; a sixth cancelled while it waits never asks), a sign-out during a transfer (`NotSignedIn`, no file left), the account stopping (`AccountStopped`), `remove_server`, the start's sweep |
 | `uploads.rs` | `Room.send_file`: every refusal with nothing registered (no request, no row; no path or name in an error), uploads off and off in a direct message (the header agrees), a file's row listed before the answer and showing the whole file sent while the server holds its answer, then gone, `msg` and `description` in the confirm body and no `tmid` or `tshow`, the message shown once (also when the stream brings it), a thread's file with `tmid` and only in the thread's list, failures of step 1 and step 2 (the row stays, a retry sends both steps, discard), the server's refusal codes as kinds, a file removed before a retry (`InvalidArgument`, no request; the host's file untouched), two at once (the others wait, start once one ends), cancel while waiting and while running (no request, nothing posted), a handle opened later lists the upload, `UploadFailed` once with no handle open, a sign-out stops the uploads (nothing posted after it, an empty list after the next sign-in), at most 50 unfinished, nothing of the file in a log line |
-| `find.rs` | The find slice's reads: `find` (an empty text with no request, the own rooms merged with the server's rows in the switcher's order, hidden and archived rooms marked, a person whose direct room is hidden, a failed, refused or rate-limited server part keeping the own rooms, one request at a time with a newer call replacing the waiting one, a Kotlin cancellation freeing the search, two accounts searching on their own), `directory` (each kind against the dev server's payloads in `tests/fixtures/f7/`, the ability gate with no request, joined rows, the service room left out, rows over the bounds), `check_room_name` (each answer, `rooms.nameExists` only for a valid name), `abilities` following the permissions stream, the refusals before a request (long texts, sorts a kind does not offer, signed out, cleartext refused while the session runs), no search text in a log line; the writes: `open_target` of a known room and by name with no request, an unjoined room as a preview (its header's `join` with a code, not listed, its history, forgotten once detached), a hidden room shown again (`rooms.open`), a person's hidden direct room shown again and a new one made after `users.info` (`im.create` once), the refusals (an unknown room and name, an over-long id with no request, empty targets, a user nobody has with no `im.create`, the server refusing `im.create`, `create-d` missing with no request), a Kotlin cancellation leaving no handle (a preview not kept, a direct room made kept), `create_room` of both kinds as the server gets them (a group never encrypted) and in the room list and openable at the answer, its refusals (the local name rule and the bounds with no request, `NameTaken` and `NameInvalid` from the dev server's answers without their text, `create-c` missing), `join` (a missing code with no request, a wrong one, the right one trimmed, the header turned at the answer, no code in a log line, a channel with no code, after `detach`), a sign-out answering a creation and an open in flight `NotSignedIn`; and: the directory's `next_offset` counted from the rows the server sent (the service room in the middle of a page, the last page, an empty one) and `NotConnected` before the first load, a hostile search answer capped at 50 and 50, a sign-out and a suspension answering a running and a waiting `find` at once, a failed subscription read never taken for "not joined" (an unjoined room, a hidden room with no `rooms.open`, a person's new direct room), a creation and a join waiting for the subscription the stream brings (and a join asked meanwhile answered with it), ending with the read's error, a suspension and a sign-out during the wait, `join` and `create_room` read in the reply's continuation, two joins with different codes, a room that cannot be joined (no offer, no request), a preview the server does not let the user read, a thread's header with no join, a name never opening a direct room, the `Users` rules (own name, repeats, the limit by default and by the server's setting, the exact user name, a rate-limited lookup), the bounds of a code, a member and a user name, the writes' cleartext check |
+| `find.rs` | The find slice's reads: `find` (an empty text with no request, the own rooms merged with the server's rows in the switcher's order, hidden and archived rooms marked, a person whose direct room is hidden, a failed, refused or rate-limited server part keeping the own rooms, one request at a time with a newer call replacing the waiting one, a Kotlin cancellation freeing the search, two accounts searching on their own), `directory` (each kind against the dev server's payloads in `tests/fixtures/f7/`, the ability gate with no request, joined rows, the service room left out, rows over the bounds), `check_room_name` (each answer, `rooms.nameExists` only for a valid name), `abilities` following the permissions stream, the refusals before a request (long texts, sorts a kind does not offer, signed out, cleartext refused while the session runs), no search text in a log line; the writes: `open_target` of a known room and by name with no request, an unjoined room as a preview (its header's `join` with a code, not listed, its history, forgotten once detached), a hidden room shown again (`rooms.open`), a person's hidden direct room shown again and a new one made after `users.info` (`im.create` once), the refusals (an unknown room and name, an over-long id with no request, empty targets, a user nobody has with no `im.create`, the server refusing `im.create`, `create-d` missing with no request), a Kotlin cancellation leaving no handle (a preview not kept, a direct room made kept), `create_room` of both kinds as the server gets them (a group not asked to be encrypted says `encrypted: false`) and in the room list and openable at the answer, its refusals (the local name rule and the bounds with no request, `NameTaken` and `NameInvalid` from the dev server's answers without their text, `create-c` missing), `join` (a missing code with no request, a wrong one, the right one trimmed, the header turned at the answer, no code in a log line, a channel with no code, after `detach`), a sign-out answering a creation and an open in flight `NotSignedIn`; and: the directory's `next_offset` counted from the rows the server sent (the service room in the middle of a page, the last page, an empty one) and `NotConnected` before the first load, a hostile search answer capped at 50 and 50, a sign-out and a suspension answering a running and a waiting `find` at once, a failed subscription read never taken for "not joined" (an unjoined room, a hidden room with no `rooms.open`, a person's new direct room), a creation and a join waiting for the subscription the stream brings (and a join asked meanwhile answered with it), ending with the read's error, a suspension and a sign-out during the wait, `join` and `create_room` read in the reply's continuation, two joins with different codes, a room that cannot be joined (no offer, no request), a preview the server does not let the user read, a thread's header with no join, a name never opening a direct room, the `Users` rules (own name, repeats, the limit by default and by the server's setting, the exact user name, a rate-limited lookup), the bounds of a code, a member and a user name, the writes' cleartext check |
 | `links.rs` | `Account.link_target` and `Room.locate` (the search slice): permalinks on the server's address and on `Site_Url` of a room the account has (by name, by id, a `direct` path of a known room) and of a channel or group it does not have (by name, percent-decoded), with no request; `None` for a `direct` path of an unknown room, a foreign host, a host that only starts like the server's, no or an empty `msg`, another path kind, a `rocketchat://` link, an empty text and a link over 8 KiB (8 KiB read), before the first sign-in and after a sign-out; `locate` of a room's message (time, no thread, the request's `msgId`), of a thread reply on the room's and on the thread's handle, of the thread's parent, of a reply also sent to the room (its thread); an empty `tmid` and the message's own id as no thread; a group name over 255 bytes answering `None` (255 read); `MessageGone` for another room's message, a missing one, a removed one, an answer about another message and one the server refuses (without its text), `RateLimited` with its wait; ids empty or over 255 bytes refused with no request, `UnknownRoom` after `detach`, a signed-out account; a Kotlin cancellation of a held request and the next call answered; no link or id in a log line or an error |
 | `reveal.rs` | `Room.reveal` (the search slice), each history page held behind the mock's gate: a loaded message shown at once with no request; the first of 120 messages found on the third page, the pages asked one at a time and the row in the snapshot at the answer; `ts_ms` reached without the message (at once, and after one page); no more history without `ts_ms`; the cap (2,000 messages: 20 pages, then nothing more asked); pages that show nothing (3,000 thread replies) waited for without counting toward the 20, and a message behind 40 such pages shown; the bound of 100 requests in all on a room and on a thread (hidden replies); the thread's own cap of 20 pages, a failed thread page ending the seek; a loaded message the timeline does not show `NotLoaded`; a time equal to the oldest loaded message's reached with no page; a thread's parent whose fetch is in flight waited for (`Shown`; `NotLoaded` when it fails); a seek through an endless history of thread replies (ended at 100 requests, its chain at 200 pages, nothing more asked), a seek started in the middle of a chain going over the chain's end and on a thread that repeats a page (20 pages of its own); a failed page ending it with its error and a retry; a newer reveal answering the running one `Cancelled` (and no further page); a `load_older` during a seek (answered `false`, one request a page); `detach` of one of two handles, a sign-out and a suspension during a seek; a Kotlin cancellation asking no further page; a reveal before the first page waiting for it (a live message older than the page's window not taken for loaded), a removed message `Gone`; a thread handle (the parent by the thread's id, a reply two pages back) and a reply that is no row of the room; ids empty or over 255 bytes refused without echo, and `UnknownRoom` after `detach` |
 | `search.rs` | `Room.search` (the search slice): a page of the dev server's answer (`tests/fixtures/f7b/chat_search.json`) as hits (the request's text trimmed, its room, offset and count; a thread reply's `thread_id`; markup not rendered; the author as the timeline names it), the second page by `next_offset` and the end, a blank text with no request, a text over 256 characters refused before any request (256 pass), a hostile answer (10,000 hits, a megabyte of text, an id and a thread id over 255 bytes, a hit of another room, system and `command` messages, an empty `tmid`: 25 hits, none of these but the last as no thread, one line of at most 1,000 characters), the count of files and the edited mark, `next_offset` counting the hits left out, an encrypted message's hit without text, the refusals with no request (an encrypted room, a thread's handle, after `detach`), the server's refusals (its bare failure and a 403 as `NotAllowed`, a bad pattern in both forms as `InvalidArgument` without its text, a rate limit with its wait), a Kotlin cancellation of a request that never answers (the client closes it), a sign-out answering a search in flight at once, a held page answered when it arrives, no search text or hit text in a log line, an error or a page's `Debug` |
@@ -6304,8 +6403,9 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
   make the server answer the user's own direct room (negligible). On a
   server that encrypts new direct messages by default
   (`E2E_Enabled_Default_DirectRooms`), a direct message `open_target`
-  makes is encrypted: `im.create` takes no flag, and this version cannot
-  read it yet (next to "encrypted rooms" above).
+  makes is encrypted: `im.create` takes no flag; the account's keys
+  loaded, this device makes the room's first key and texts sent into it go
+  out encrypted ("Changing the keys").
 
 - Search slice: the iOS app uses none of it yet. Not in this
   version: searching all rooms at once (the desktop's paced search view,

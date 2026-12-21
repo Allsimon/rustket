@@ -107,6 +107,20 @@ impl<A: E2eApi> E2eManager<A> {
             let usable = cached_key.filter(|k| server_public.as_ref() == Some(&k.public_key()));
             self.check(t)?;
             if let Some(key) = usable {
+                // A generated passphrase is offered only while it opens the
+                // server's backup (a change whose answer was lost replaced
+                // it); kept whenever that cannot be told.
+                let mut pending = pending;
+                if let Some(pw) = &pending
+                    && self.opens_envelope(&envelope, pw).await == Some(false)
+                {
+                    self.check(t)?;
+                    if let Err(e) = self.inner.secrets.delete_pending_passphrase().await {
+                        tracing::warn!(error = %e, "cannot delete the stale E2E passphrase");
+                    }
+                    self.check(t)?;
+                    pending = None;
+                }
                 {
                     let mut acc = lock(&self.inner.account);
                     acc.public_key = Some(key.public_key());
@@ -273,6 +287,25 @@ impl<A: E2eApi> E2eManager<A> {
         }
     }
 
+    /// Whether `password` opens the key backup `envelope`: `Some(false)` only
+    /// for a wrong passphrase, `None` when it cannot be told (a backup that
+    /// does not parse or has an unusable format, a failed task).
+    async fn opens_envelope(&self, envelope: &str, password: &str) -> Option<bool> {
+        let (envelope, uid) = (envelope.to_owned(), self.inner.user_id.clone());
+        let pw = Zeroizing::new(password.to_owned());
+        blocking(move || {
+            let env = PrivateKeyEnvelope::parse(&envelope, &uid).ok()?;
+            match env.decrypt(&pw) {
+                Ok(_) => Some(true),
+                Err(E2eError::WrongPassword) => Some(false),
+                Err(_) => None,
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     /// Unlocks the key backup with the E2E passphrase (state `EnterPassword`).
     pub async fn submit_password(&self, password: &str) -> Result<()> {
         let _op = self.inner.account_op.lock().await;
@@ -362,8 +395,11 @@ impl<A: E2eApi> E2eManager<A> {
             .api
             .set_user_keys(&public.to_jwk_string(), &envelope, true)
             .await?;
-        self.check(t)?;
+        // The server holds the new backup: a generated passphrase waiting to
+        // be saved no longer opens it, also when the manager stopped while
+        // the request ran (it would be offered again at the next start).
         let _ = self.inner.secrets.delete_pending_passphrase().await;
+        self.check(t)?;
         {
             let mut acc = lock(&self.inner.account);
             acc.server_envelope = Some(envelope);

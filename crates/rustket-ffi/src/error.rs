@@ -259,8 +259,11 @@ pub enum Refusal {
     /// (`AccountSnapshot.encryption`): `encryption_unlock` while no
     /// passphrase is asked for, `encryption_passphrase` or
     /// `encryption_passphrase_saved` while none waits to be saved,
-    /// `encryption_retry` while nothing failed. Nothing was done: follow
-    /// the state. Sentence: "Your encryption keys are not loaded."
+    /// `encryption_retry` while nothing failed, `encryption_change_passphrase`
+    /// while the keys are not loaded or a change runs, `encryption_reset_keys`
+    /// while encryption is off or a reset runs, `Room.reset_encryption_key`
+    /// while the keys are not loaded. Nothing was done: follow the state.
+    /// Sentence: "Your encryption keys are not loaded."
     EncryptionNotWaiting,
     /// `Account.encryption_unlock`: the passphrase is wrong; the state
     /// already says so (`PassphraseNeeded { last_wrong: true }`). Sentence:
@@ -288,6 +291,15 @@ pub enum Refusal {
     /// "This message was sent unencrypted and cannot be edited in an
     /// encrypted room" (`e2e.edit_plaintext_refused`).
     EditPlaintextRefused,
+    /// `Account.encryption_change_passphrase`: the new passphrase misses a
+    /// rule of `encryption_passphrase_rules`. Nothing was sent. Sentence:
+    /// "The passphrase does not meet the rules."
+    /// (`mobile.refusal.encryption_passphrase_weak`).
+    EncryptionPassphraseWeak,
+    /// `Room.reset_encryption_key`: the room has no encryption key yet,
+    /// nothing to reset. Sentence: "The room has no encryption key yet"
+    /// (`e2e.reset_no_key`).
+    EncryptionRoomNoKey,
     /// Another refusal of the server, without a kind of its own.
     Other,
 }

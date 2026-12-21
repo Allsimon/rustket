@@ -284,6 +284,11 @@ pub(crate) enum RoomCmd {
     TestActionWait {
         wait: Duration,
     },
+    /// `Room.reset_encryption_key` (`e2e::keys`).
+    ResetEncryptionKey {
+        handle: u64,
+        reply: Reply<()>,
+    },
 }
 
 /// Results of spawned room work. Watches are checked against the session
@@ -798,6 +803,9 @@ pub(super) fn handle(actor: &mut Actor, cmd: RoomCmd) {
         RoomCmd::TestWait { wait } => targets::set_wait(actor, wait),
         RoomCmd::Action { handle, job } => room_actions::start(actor, handle, job),
         RoomCmd::TestActionWait { wait } => room_actions::set_wait(actor, wait),
+        RoomCmd::ResetEncryptionKey { handle, reply } => {
+            super::e2e::keys::reset_room_key(actor, handle, reply);
+        }
         RoomCmd::TestClock { grace, advance } => {
             if grace.is_some() {
                 actor.rooms.grace = grace;
