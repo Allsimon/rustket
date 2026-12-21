@@ -672,8 +672,11 @@ fn failures_and_retry() {
     );
     let store = Arc::new(HostStore::default());
     let s = signed_in(&mock, "e2e-retry", &store);
-    let st = s.rec.wait_state("a failure", |x| failed(x).is_some());
-    assert_eq!(failed(&st), Some((EncryptionFailure::Server, true)));
+    // The manager's failed state can be published a moment before the
+    // start's end arms the retry: wait for the state that says it.
+    s.rec.wait_state("a failure that is retried", |x| {
+        failed(x) == Some((EncryptionFailure::Server, true))
+    });
     assert_eq!(
         refused(unlock(&s.account, "x")),
         Refusal::EncryptionNotWaiting
