@@ -10,9 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Android app: in an end-to-end encrypted room whose files go out
-  unencrypted (the server's administrator switched file encryption off, or
-  the room's key cannot be used and the server allows unencrypted messages)
-  the app now says so before a file is picked and beside each file in the
+  unencrypted (the server allows unencrypted messages, and its administrator
+  switched file encryption off or the room's key cannot be used on this
+  device) the app now says so before a file is picked and beside each file in the
   send sheet: the files and the message sent with them are not encrypted.
   A received encrypted file carries a lock mark, also in the room's file
   list.
@@ -45,8 +45,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before they leave it; and the app tells the server that the user is away
   when it goes to the background, so the server does not hold back the
   notifications of the next minutes. On a server whose administrator
-  switched file encryption off, files of an encrypted room go out
-  unencrypted, as in the other clients; the app does not warn about it yet.
+  switched file encryption off and allows unencrypted messages, files of an
+  encrypted room go out unencrypted, as in the other clients; the app does
+  not warn about it yet (where unencrypted messages are not allowed, such
+  files are refused).
   The screens for changing the passphrase, resetting keys and a room's
   encryption switch are not built there yet.
 
