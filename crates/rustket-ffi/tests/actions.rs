@@ -229,11 +229,28 @@ fn the_list_names_what_the_user_may_do() {
     );
     assert_eq!(
         actions(&w.room, &mid(MAIN, 119)).unwrap(),
-        [React, ReplyInThread, Quote, CopyLink, Follow]
+        [
+            React,
+            ReplyInThread,
+            Quote,
+            CopyLink,
+            Follow,
+            Report,
+            ReportUser
+        ]
     );
     assert_eq!(
         actions(&w.room, "reacted").unwrap(),
-        [React, ReplyInThread, Quote, Reactions, CopyLink, Follow]
+        [
+            React,
+            ReplyInThread,
+            Quote,
+            Reactions,
+            CopyLink,
+            Follow,
+            Report,
+            ReportUser
+        ]
     );
     // A source over the server's limit is not offered for editing.
     assert_eq!(
@@ -621,7 +638,12 @@ fn read_only_rooms_and_system_messages_refuse_reactions() {
     ro_obs.wait_timeline("the read-only room", |t| row(t, &mid(RO, 0)).is_some());
     assert_eq!(
         actions(&ro, &mid(RO, 0)).unwrap(),
-        [MessageAction::CopyLink, MessageAction::Follow]
+        [
+            MessageAction::CopyLink,
+            MessageAction::Follow,
+            MessageAction::Report,
+            MessageAction::ReportUser
+        ]
     );
     assert_eq!(
         refused(react(&ro, &mid(RO, 0), "👍", true)),

@@ -3432,6 +3432,228 @@ fn live_room_people() {
     assert_eq!(logout(&alice), Ok(()));
 }
 
+/// Dismisses, when dropped (also when the test fails), the reports the
+/// moderation test filed: those of its message and of its throwaway user.
+/// Both are its own, so no one else's report is touched.
+struct ReportSweep {
+    admin: Rest,
+    message: Option<String>,
+    user: String,
+}
+
+impl Drop for ReportSweep {
+    fn drop(&mut self) {
+        use serde_json::json;
+        if let Some(id) = &self.message {
+            let (c, body) = (self.admin.0.clone(), json!({ "msgId": id }));
+            let _ = support::live::quietly(async move {
+                c.post_ok("moderation.dismissReports", &body).await
+            });
+        }
+        let (c, body) = (self.admin.0.clone(), json!({ "userId": self.user }));
+        let _ = support::live::quietly(async move {
+            c.post_ok("moderation.dismissUserReports", &body).await
+        });
+    }
+}
+
+/// The administrator's view of the reports (GET as `admin`).
+fn moderation_get(admin: &Rest, path: &str, query: rocketchat::rest::Query) -> serde_json::Value {
+    let (c, p) = (admin.0.clone(), path.to_owned());
+    block(
+        path,
+        async move { c.get::<serde_json::Value>(&p, &query).await },
+    )
+    .unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+/// Reports and blocks on the dev server, as alice against a throwaway user
+/// (`rep-…`): a message of theirs in a group of alice's reported, then its
+/// author and the user from the card; the administrator sees the message's
+/// report and two user reports by alice, then dismisses them (the moderation
+/// console as it was). Alice then blocks and unblocks the user in their
+/// direct room, each seen in her subscription's `blocker` and the composer.
+#[test]
+fn live_report_and_block() {
+    use rocketchat::rest::Query;
+    use rustket_ffi::{BlockAction, MemberAction, MessageAction, SendAvailability};
+    let Some(server) = server() else { return };
+    let username = unique("rep").to_lowercase();
+    let mut user = UserGuard::create(&server, &username, &format!("{username}pass"));
+    let admin = Rest::login(&server, "admin");
+    let alice_rest = Rest::login(&server, "alice");
+    let their_rest = Rest::login(&server, &username);
+    let room = alice_rest.group("rep", &[&username]);
+    let message = their_rest.post(&room.rid, "a message to report");
+    let sweep = ReportSweep {
+        admin: Rest::login(&server, "admin"),
+        message: Some(message.clone()),
+        user: user.id.clone(),
+    };
+    let dm = block("im.create", alice_rest.0.im_create(&username))
+        .unwrap_or_else(|e| panic!("im.create: {e}"));
+    let dm_room = admin.guard(dm.id.clone(), format!("dm with {username}"));
+
+    let device = Device::new(&server, "live-report-block");
+    let (alice, _rec) = device.signed_in("alice");
+    let (alice_room, obs) = open(&alice, &room.rid);
+    wait_timeline(&obs, "the message", |t| {
+        t.rows.iter().any(|r| r.id == message)
+    });
+    let (r, m) = (alice_room.clone(), message.clone());
+    let actions = call("message_actions", async move { r.message_actions(m).await }).unwrap();
+    assert!(
+        actions.contains(&MessageAction::Report) && actions.contains(&MessageAction::ReportUser),
+        "{actions:?}"
+    );
+    let (r, m) = (alice_room.clone(), message.clone());
+    assert_eq!(
+        call("report_message", async move {
+            r.report_message(m, "  live report of a message ".into())
+                .await
+        }),
+        Ok(())
+    );
+    let (r, m) = (alice_room.clone(), message.clone());
+    assert_eq!(
+        call("report_author", async move {
+            r.report_author(m, "live report of its author".into()).await
+        }),
+        Ok(())
+    );
+    let (a, uid) = (alice.clone(), user.id.clone());
+    let card = call("user_card", async move {
+        a.user_card(UserRef::Id { user_id: uid }, None).await
+    })
+    .unwrap();
+    assert!(card.can_report);
+    assert_eq!(card.block, BlockAction::NotOffered);
+    let (a, uid) = (alice.clone(), user.id.clone());
+    assert_eq!(
+        call("report_user", async move {
+            a.report_user(uid, "live report from the card".into()).await
+        }),
+        Ok(())
+    );
+
+    // What the administrator sees: counts and ids only (the descriptions
+    // stay out of the output).
+    let alice_id = alice_rest.user_id();
+    let by_message = moderation_get(
+        &admin,
+        "moderation.reports",
+        Query::new().push("msgId", &message),
+    );
+    let reports = by_message["reports"].as_array().unwrap();
+    assert_eq!(reports.len(), 1, "reports of the message");
+    assert_eq!(reports[0]["reportedBy"]["_id"], alice_id.as_str());
+    let trimmed = reports[0]["description"].as_str() == Some("live report of a message");
+    assert!(
+        trimmed,
+        "the message's report has not the trimmed description"
+    );
+    let users = moderation_get(
+        &admin,
+        "moderation.userReports",
+        Query::new().push("selector", &username),
+    );
+    let ours: Vec<&serde_json::Value> = users["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["reportedUser"]["_id"] == user.id.as_str())
+        .collect();
+    assert_eq!(ours.len(), 1, "the user's entry");
+    assert_eq!(ours[0]["count"], 2, "two user reports");
+
+    if let Some(id) = sweep.message.clone() {
+        let c = admin.0.clone();
+        block("moderation.dismissReports", async move {
+            c.post_ok(
+                "moderation.dismissReports",
+                &serde_json::json!({ "msgId": id }),
+            )
+            .await
+        })
+        .unwrap_or_else(|e| panic!("moderation.dismissReports: {e}"));
+    }
+    let c = admin.0.clone();
+    let uid = user.id.clone();
+    block("moderation.dismissUserReports", async move {
+        c.post_ok(
+            "moderation.dismissUserReports",
+            &serde_json::json!({ "userId": uid }),
+        )
+        .await
+    })
+    .unwrap_or_else(|e| panic!("moderation.dismissUserReports: {e}"));
+    let left = moderation_get(
+        &admin,
+        "moderation.reports",
+        Query::new().push("msgId", &message),
+    );
+    assert_eq!(left["total"], 0, "the message's reports dismissed");
+    let left = moderation_get(
+        &admin,
+        "moderation.userReports",
+        Query::new().push("selector", &username),
+    );
+    let still = left["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["reportedUser"]["_id"] == user.id.as_str())
+        .count();
+    assert_eq!(still, 0, "the user's reports dismissed");
+    alice_room.detach();
+
+    // Block and unblock in the direct room.
+    let (dm_handle, dm_obs) = open(&alice, &dm.id);
+    wait_timeline(&dm_obs, "the direct room", |t| {
+        t.first_page_loaded && t.header.send == SendAvailability::Allowed
+    });
+    let blocker = || {
+        let (c, rid) = (alice_rest.0.clone(), dm.id.clone());
+        block("subscriptions.getOne", async move {
+            c.subscriptions_get_one(&rid).await
+        })
+        .unwrap()
+        .blocker
+    };
+    let card = || {
+        let (a, uid, rid) = (alice.clone(), user.id.clone(), dm.id.clone());
+        call("user_card", async move {
+            a.user_card(UserRef::Id { user_id: uid }, Some(rid)).await
+        })
+        .unwrap()
+        .block
+    };
+    assert_eq!(card(), BlockAction::Block);
+    let act = |action: MemberAction| {
+        let (r, id, name) = (dm_handle.clone(), user.id.clone(), username.clone());
+        call("member_action", async move {
+            r.member_action(id, name, action).await
+        })
+    };
+    assert_eq!(act(MemberAction::Block), Ok(()));
+    assert_eq!(
+        dm_handle.snapshot().header.send,
+        SendAvailability::YouBlocked
+    );
+    assert_eq!(card(), BlockAction::Unblock);
+    assert_eq!(blocker(), Some(true));
+    assert_eq!(act(MemberAction::Unblock), Ok(()));
+    assert_eq!(dm_handle.snapshot().header.send, SendAvailability::Allowed);
+    assert_eq!(card(), BlockAction::Block);
+    assert_ne!(blocker(), Some(true));
+    dm_handle.detach();
+    assert_eq!(logout(&alice), Ok(()));
+    drop(dm_room);
+    drop(room);
+    drop(sweep);
+    assert!(user.delete(), "the throwaway user deleted");
+}
+
 /// A room's settings on the dev server, as alice in a channel of her own
 /// (named `f11-`): its topic and description changed, made private (its
 /// handle goes on and gets a new message), made read-only, archived (not

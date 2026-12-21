@@ -31,7 +31,7 @@ generated at build time and never committed (`crates/rustket-ffi/uniffi.toml`).
 | M0 | Library builds; `hello` from Swift and Kotlin; CI | Done. Both apps build; CI runs on pushes (`ci.yml` on the desktop hosts, `mobile.yml` for Android and the iOS simulator). On devices: the Android debug build with all 13 instrumented tests on a Samsung phone (Android 17), and the 7 XCTest cases of the M0 and M1 state on an iPhone 12 Pro (iOS 27.2), keychain backend `platform`. |
 | M1 | Core changes for mobile | Done. Secrets, directories and the User-Agent; the session runner, the session-event dispatcher, the sync driver, the server probe and deep-link rules, the browser-login helpers and the system message texts live in `rustket-core`. |
 | M2 | Facade: server, login, rooms, messages | Done: adding and removing servers, password and two-factor login, browser login and `rocketchat://` links, restoring saved accounts, the room list, open rooms (history, live messages, sending, reading, assets), sign-out, suspend, resume and network changes (below), tested against mock servers and live against the dev server. Android uses the server, login, lifecycle and link parts, the room list and open rooms (M3); the iOS app calls none of it yet. Android has the Flow adapters for the screens (`AccountFlows`, `RoomFlows`). |
-| M3 | Minimal UI | Android: the app's shell, adding a server, signing in (password, two-factor, browser login through a Custom Tab, account confirmation), the room list (sections, folding, search, avatars, how the list is shown, the connection strip), an account screen with sign-out and removing a server, and the room: its messages (rich text, system messages, attachments: pictures, files, quotes, cards, link previews; reactions with custom emoji, thread reply counts, delivery), replies with a quote, paging, reading under rule B with the unread bar, and the composer; message actions (the long-press menu: reply in thread, quote, reactions with the quick row and the picker, who reacted, copy text, copy link, edit, follow and unfollow the thread, delete); threads (a thread opened from its summary, from "Replied in a thread" at that reply, from the menu and from the thread list; its replies, paging and composer with "Also send to channel"; the bell; read by the facade's rule; the room's Threads button with its unread indicator and the thread list with its pills, search, follow bells and paging); pictures and files (`Account.download`: a picture full screen with zoom, a file opened, saved or shared through the app's provider, a sound played in its card, a video on its own screen; photos, the camera's pictures and files sent from the composer's attach button through a "Send files" sheet, with the uploads strip above the composer); end-to-end encryption: reading and writing text (the banner above the room list, the passphrase sheet, the save screen of a generated passphrase, the room's key mark and body, the rows' lock and placeholders, the composer's line and its mark per `RoomEncryption.sending`, no attach button in encrypted rooms, the warning before a sign-out or a removal) ([README](../mobile/android/README.md), App structure, Threads, Pictures and files, End-to-end encryption). iOS: diagnostic screens only. |
+| M3 | Minimal UI | Android: the app's shell, adding a server, signing in (password, two-factor, browser login through a Custom Tab, account confirmation), the room list (sections, folding, search, avatars, how the list is shown, the connection strip), an account screen with sign-out and removing a server, and the room: its messages (rich text, system messages, attachments: pictures, files, quotes, cards, link previews; reactions with custom emoji, thread reply counts, delivery), replies with a quote, paging, reading under rule B with the unread bar, and the composer; message actions (the long-press menu: reply in thread, quote, reactions with the quick row and the picker, who reacted, copy text, copy link, edit, follow and unfollow the thread, delete, report the message or its author; on a user's card "Report user" and blocking the partner of a direct message; the rows of ignored and blocked authors collapsed to one line); threads (a thread opened from its summary, from "Replied in a thread" at that reply, from the menu and from the thread list; its replies, paging and composer with "Also send to channel"; the bell; read by the facade's rule; the room's Threads button with its unread indicator and the thread list with its pills, search, follow bells and paging); pictures and files (`Account.download`: a picture full screen with zoom, a file opened, saved or shared through the app's provider, a sound played in its card, a video on its own screen; photos, the camera's pictures and files sent from the composer's attach button through a "Send files" sheet, with the uploads strip above the composer); end-to-end encryption: reading and writing text (the banner above the room list, the passphrase sheet, the save screen of a generated passphrase, the room's key mark and body, the rows' lock and placeholders, the composer's line and its mark per `RoomEncryption.sending`, no attach button in encrypted rooms, the warning before a sign-out or a removal) ([README](../mobile/android/README.md), App structure, Threads, Pictures and files, End-to-end encryption, Reports and blocks). iOS: diagnostic screens only. |
 | M4 | Offline cache | Done for Android. The facade saves each signed-in account's state, room list and recent messages on the device, shows the state and the room list at a cold start before the server answers (`AccountSnapshot.saved_data`), shows a room's or a thread's saved messages until its first page arrives (`TimelineSnapshot.saved_rows`), writes what is shown at a suspension, and deletes the saved data at every sign-out, at another user's sign-in and at the removal of the server (Offline cache, below). The Android app shows the saved room list and the saved messages with a strip that says so, and nothing is marked read from them (`mobile/android/README.md`, Saved data). Not built: sending later what was written offline, saved pictures, the thread list's data, search in saved messages, encryption of the saved data, a connection line on a room that shows live rows (Open items). iOS has no screens yet. Suspend, resume and network changes are part of M2. |
 | M5 | Push notifications | Client side in Rust built: the device's token registered by every signed-in account (`set_push_token`, `AccountSnapshot.push`) and an incoming push read for display (`push_note`); Android gets the token from Firebase and shows and opens the notifications (Push notifications, below). Not built: the iOS code, id-only text, decryption, actions. |
 
@@ -764,7 +764,23 @@ the notice.
   (`EncryptedMark`) is set on a row decrypted on this device:
   `Decrypted`, or `DecryptedPlaintextEdited` (the server's copy also
   carries plain text, an edit made by a client that does not encrypt);
-  `None` on every other row.
+  `None` on every other row. `MessageRow.collapsed` (`Collapsed`) is set
+  on a row whose author the user ignores in this room (`IgnoredAuthor`,
+  the subscription's `ignored` list) or is the partner the user blocked in
+  this direct room (`BlockedAuthor`, the subscription's `blocker`); never
+  on system messages, and never on the user's own messages for a block
+  (the user's own id in the room's `ignored` list marks their own rows
+  `IgnoredAuthor`, as on the desktop). The row keeps its
+  content: draw one line in its place ("Message ignored", the desktop's
+  `room_timeline.message_ignored`; "Message from a blocked user",
+  `moderation.message_blocked`) and show the content when the person taps
+  it, as the desktop does. The mark follows the subscription: ignoring
+  someone, from here or another client, redraws their rows (their
+  `revision` changes) without a new message. Room and thread rows only:
+  the thread list's previews, the pinned, starred and mention lists,
+  search results, quotes and the room list's preview show such messages
+  as they are, as on the desktop (a push's text is the server's, which
+  sends none for an ignored sender).
   A text too large for the row is cut (Sizes of a row, below). System types
   hidden by the server's or the room's settings, `command` messages, and
   messages whose id is longer than 255 bytes are not in `rows`; a sender
@@ -1175,9 +1191,10 @@ the notice.
     `Reactions`, still answers with any the server stored for it;
     `NotSent`/`MessageGone` as above.
   `Quote` is `send` with `SendOptions.quoting` (above). Copying the text is
-  the host's (the row's text is in the snapshot). Reply in thread, forward,
-  pin, star, follow, reminders, report and the other entries of the
-  desktop's menu come in later slices.
+  the host's (the row's text is in the snapshot). `Report` and
+  `ReportUser` are `Room.report_message` and `Room.report_author`
+  (Reports and blocks, below). Forward, pin, star, reminders and the other
+  entries of the desktop's menu come in later slices.
 - `set_visible(visible)`: the room is on screen with the app in the
   foreground; handles start hidden. Becoming visible moves the unread
   divider to what arrived while the room was hidden. A hidden room is never
@@ -2522,9 +2539,12 @@ settings, archiving and deleting it are A room's settings, below.
   the desktop), `bio` (plain text with its line breaks, at most 1,000
   characters), `utc_offset_min` (the host shows the local time),
   `is_me`, `direct_rid` (the account's one-to-one room with this user,
-  hidden ones too: open it with `open_target(Room …)`) and `can_message`
+  hidden ones too: open it with `open_target(Room …)`), `can_message`
   (not the user's own card, and the room exists or the user may create
-  direct messages: open it with `open_target(User { username })`). Lists
+  direct messages: open it with `open_target(User { username })`),
+  `block` (Blocking, under Managing a room's people) and `can_report`
+  (signed in and not the user's own card: offer "Report user",
+  `Account.report_user`). Lists
   of roles hold at most 32 ids of at most 255 bytes. Refused with nothing
   asked: `InvalidArgument` for an empty user name or id or one longer than
   255 bytes, or such a `rid`; `UnknownRoom` for a `rid` the account does
@@ -2652,14 +2672,16 @@ queue of `room_actions.rs`, records in `dto/people.rs`.
   `details_digest` like the other actions.
 - `Room.member_action(user_id, username, action)`: `MemberAction { SetOwner,
   RemoveOwner, SetModerator, RemoveModerator, SetLeader, RemoveLeader,
-  Mute, Unmute, Remove, Ignore, Unignore }` on the member (the card's
+  Mute, Unmute, Remove, Ignore, Unignore, Block, Unblock }` on the member (the card's
   `user_id` and `username`). The desktop's requests: the role calls and
   removal by id (`channels.addOwner` … or `groups.*`; removal is
   `channels.kick`, `groups.kick`, in a team's main room
   `teams.removeMember`), muting by user name (`rooms.muteUser`,
-  `rooms.unmuteUser`), ignoring as `chat.ignoreUser`. The call does what it
-  names, whatever the card showed: muting a muted member asks again (the
-  server answers success). A role or a removal answers after the server's
+  `rooms.unmuteUser`), ignoring as `chat.ignoreUser`; `Block` and
+  `Unblock` below. The call does what it names, whatever the card showed
+  (every action but a block: one the room already shows answers `Ok` with
+  nothing sent): muting a muted member asks again (the server answers
+  success). A role or a removal answers after the server's
   answer (`user_card` asked again reads the room roles from the server
   each time). A mute, unmute, ignore or unignore answers once the
   account's state shows it: the card's muted and ignored marks come from
@@ -2677,6 +2699,33 @@ queue of `room_actions.rs`, records in `dto/people.rs`.
   after the call's answer and whenever it opens: a mute or an ignore made
   from another client shows at the card's next read (`details_digest` does
   not follow these marks).
+- Blocking the partner of a direct room: `UserCard.block` (`BlockAction {
+  NotOffered, Block, Unblock }`) on a card asked with the `rid` of the
+  user's direct room with that person (by the core's `block_offer`: not
+  the user's own card, a direct room of two whose partner is the card's
+  user, known only once the room's record lists its members: its `uids`,
+  two at most and the card's `user_id` among them, or without `uids` its
+  `usernames`, exactly two);
+  `Unblock` when the subscription's `blocker` is set. `NotOffered`
+  without a `rid`, in any other room, on the user's own card, and for a
+  moment in a direct room whose record has not come yet.
+  `Room.member_action(user_id, username, Block)` and `Unblock` on that
+  room's handle carry it out (refused with `Refused { NotAllowed }` and
+  nothing sent where the card does not offer it, an id the room's `uids`
+  does not list included) (`im.blockUser` from Rocket.Chat 8.6, the
+  methods `blockUser` and `unblockUser` before, by the server's version),
+  in the room's action queue like ignoring: refused with
+  `Refused { NotAllowed }` and nothing sent where the card would not offer
+  it (another room, another user, the user's own id), `Ok` with nothing
+  sent when the room already shows it, a second same call while one runs
+  joins it. The answer comes once the state shows it: the composer's
+  `RoomHeader.send` is `YouBlocked` after a block and no longer after an
+  unblock, and `user_card` asked again offers the other one (the same
+  5-second rule as an ignore). A failure leaves both as they were. A
+  blocked partner's messages are marked `BlockedAuthor`
+  (`MessageRow.collapsed`). Blocking does not change what the partner
+  sees of their own messages; `SendAvailability::BlockedByPartner` (the
+  partner blocked the user) is the server's, nothing to undo here.
 - `Room.invite(usernames) -> InviteOutcome { added, failed, stopped }`:
   1 to 50 user names (`MAX_INVITES` in the Rust code; the bindings do not
   carry it) (each 1 to 255 bytes, no two the same
@@ -4856,6 +4905,91 @@ The writes:
    `mime`, `shape` and a marked `url`; one that does not: empty `name` and
    `url`, `mime` `None`.
 
+#### Reports and blocks
+
+The desktop's reports (`crates/rustket/src/room/timeline/interact.rs`, the
+user panel's report form) without their dialogs. The rules are the core's
+`rustket_core::moderation` (`report_description`, `MAX_REPORT_CHARS`,
+`can_report`, `block_offer`, `author_mark`); the facade's part is
+`crates/rustket-ffi/src/account/rooms/reports.rs`.
+
+- `Room.report_message(message_id, description)`: `chat.reportMessage`
+  with the message's id, offered where `message_actions` lists `Report`
+  (a sent message of someone else, not a system message, in a room the
+  user is in). `Room.report_author(message_id, description)`:
+  `moderation.reportUser` with the author of that message, where the
+  list has `ReportUser` (the host passes the message, the facade takes its
+  author's id). `Account.report_user(user_id, description)`: the same
+  from the user's card (`UserCard.can_report`, `UserCard.user_id`; no room
+  needed). Each sends one request and answers when the server did; nothing
+  is published (the server keeps the report for its moderators: no row,
+  no mark changes).
+- The description is trimmed; empty after trimming is refused with
+  `InvalidArgument` and nothing sent, and so is one over
+  `report_max_chars()` characters (2,000 Unicode scalar values; a host
+  that counts UTF-16 units stays within it at the same number): limit the
+  field to it, nothing is cut.
+- One report of a target at a time: a second call for the same message,
+  or for the same user (from a message or from the card: one target),
+  while the first is out is refused with `InvalidArgument` and sends
+  nothing (it is not joined: its own text would be dropped). Keep the
+  form busy until the call returns. A form closed while its call was out
+  and sent again meets the first one still running: show that
+  `InvalidArgument` as "a report is being sent" (its reason is a fixed
+  English sentence), not as a wrong text.
+- Refused with nothing sent: `NotSignedIn`; `Refused { NotAllowed }` where
+  the menu or the card does not offer it (the user's own message or id, a
+  system message); `Refused { NotSent }` for a pending or failed row;
+  `Refused { MessageGone }` for a row the handle does not have (another
+  room's message, a room message on a thread's handle outside the thread); `InvalidArgument` for an empty user id or one over
+  255 bytes; `NotConnected` while suspended or without a client;
+  `CleartextNotAllowed`. From the server: `Refused { MessageGone }` (it
+  does not know the message), `Refused { UnknownUser }` (it does not know
+  the user), `RateLimited`, the rest by `FfiError::of_action`.
+  `NotConnected` means the request never went out; `Network`, `Timeout`,
+  `Server` and `Internal` that it went out and no answer said how it
+  ended (the report may be filed: say so, no automatic retry).
+- A report is a write: it runs in a task of its own that ends whatever the
+  caller does (cancelling the coroutine stops only the wait); a sign-out
+  answers the waiting caller `NotSignedIn`.
+- The description may name people: it reaches no log line, no error
+  text, no snapshot and no `Debug` output. It is held only by the command
+  and the request's task until the request ends.
+
+#### Changes for hosts in the reports slice
+
+1. New calls: `Room.report_message(message_id, description)` and
+   `Room.report_author(message_id, description)` (Kotlin
+   `room.reportMessage(messageId, description)`,
+   `room.reportAuthor(messageId, description)`),
+   `Account.report_user(user_id, description)` (Kotlin
+   `account.reportUser(userId, description)`), all async; the free
+   function `report_max_chars() -> u32` (Kotlin `reportMaxChars()`).
+2. New enum entries: `MessageAction::Report`, `MessageAction::ReportUser`
+   (listed after `Follow`/`Unfollow`, before `Delete`), `MemberAction::Block`,
+   `MemberAction::Unblock`. New enums `BlockAction` and `Collapsed`. An
+   exhaustive `when` over `MessageAction` or `MemberAction` needs the new
+   entries. `Block` and `Unblock` are never in a `MemberActions` list: the
+   card offers them by `UserCard.block`.
+3. `UserCard` has two new fields at its end, `block` (`BlockAction`) and
+   `can_report` (Kotlin `canReport`): a fixture that builds it
+   positionally must pass them (`BlockAction.NOT_OFFERED`, `false` will
+   do). `MessageRow` has a new field `collapsed` (`Collapsed?`, default
+   `null`).
+4. The menu offers "Report" (`room_timeline.act_report`) and "Report user"
+   (`moderation.act_report_user`) by the list; each opens a form with a
+   text field bounded by `report_max_chars()` (the desktop's
+   `room_timeline.report_title`, `report_body`, `report_send`;
+   `moderation.report_user_title`, `report_user_body`) and says
+   `room_timeline.reported` or `moderation.user_reported` after `Ok`,
+   `moderation.report_user_failed` or the error's sentence otherwise. The
+   card offers "Report user" when `can_report`, and "Block" or "Unblock"
+   by `block` (`moderation.block`, `moderation.unblock`; ask first before
+   blocking, `moderation.confirm_block`; then `moderation.done_blocked`,
+   `moderation.done_unblocked`).
+5. A row with `collapsed` is drawn as one line until tapped
+   (`room_timeline.message_ignored`, `moderation.message_blocked`).
+
 #### Signing out and removing a server
 
 - `logout(everywhere)`: allowed while `SignedIn`, `Suspended`, `Restoring`
@@ -5349,6 +5483,7 @@ request log, pushed stream events, killed sockets, a frozen reader):
 | `details.rs` | The details slice's reads: `Room.details` with no request (a channel's names, kind, avatar, texts with their line breaks, count, marks and actions; a direct message's partner; a broadcast room; a thread's handle; `detach`), `leave` not offered without `leave-c`, a new topic, a favourite set elsewhere and a member count each publishing the timeline with a new `details_digest` and answered by `details`, hostile room texts (a megabyte, bidi and control characters: at most 2,000 characters); `Room.members` from the dev server's answer (`tests/fixtures/f8/`: the request, the owner's role, names by the real-names preference, `filter`, `status`, `offset`, `im.members` in a direct message) and a hostile one (10,000 members, a megabyte of name, long ids and user names, no user name, 42 roles: 25 rows, roles only the three), the refusals (a text over 256 characters with no request, a 403, a 404, a bare failure, a rate limit, `detach`); the three message lists from the dev server's answers equal to `Room.search`'s page of the same answer, 25 hits of 31 with the next offset; `Room.files` from the dev server's answer (every field of the row, `typeGroup`, `name`, `groups.files` in a private group) and a hostile one (10,000 files, a megabyte of name, a long id, another server's address, an address over 8 KiB, an encrypted upload); `Account.user_card` from the dev server's answers (bob in a channel with its roles, alice's own card, jonas's direct room and server roles, no roles asked in a direct message or without a room, an unknown user, an answer about another user, an unknown room and bad arguments with no request, the room's roles failing) and a hostile one (a megabyte of bio, of status text and of name, 10,000 roles, 10,000 role holders); a Kotlin cancellation of each of the four requests (the client closes it); a sign-out answering two reads in flight at once; no filter, name, bio or status text in a log line, an error or a `Debug` |
 | `room_actions.rs` | The details slice's writes, each server answer held behind the mock's gate where the order matters: `set_favorite` answering after the stream's change when the server answered first and after the server's answer when the change came first (one request; the row and `details` read when the call returns), the mark the room has with no request; `hide` out of the room list with its handle still open and its timeline going on, a hidden room with no request; `leave` out of the list with both handles of the room ended `Gone`; a change that never arrives applied by the account after the wait; the refusals with no request (no `leave-c`, a direct message, `Favorite_Rooms` off, `detach`) and the server's (the dev server's answers in `tests/fixtures/f8/`: the last owner, a favourite of a room the user is not in; a 401, a rate limit, a 500 without its text) with nothing changed, `error-room-already-hidden` and `error-user-not-in-room` counted as done; two favourites at once sharing one request and a hide waiting behind them; a Kotlin cancellation that does not stop the action; a suspension while the request runs and while the call waits for its change (applied at once), a sign-out while one call waits for its change and another's request runs (`NotSignedIn` at once); a thread's handle acting on its room |
 | `people.rs` | A room's people (`tests/fixtures/f11/`, the dev server's answers): what a card and a room offer by the user's role (owner, moderator, plain member, an administrator) and the room (a channel, a private group, a team's main room, a read-only room, a room where the member is muted and ignored, a direct message, no room, the user's own card); each action's request (the endpoint by the room's type, by id or by name, ignoring as a query, `teams.removeMember` in a team's main room, a thread's handle acting on its room); refusals with nothing asked (the rule, the user acting on themselves by id and by their own user name, bad ids, `detach`); the server's refusals by code (already owner, not a moderator, the last owner, not in the room, an unknown user, a 403, a 500 without its text, a rate limit), an answer lost after the request (asked once) and a connection never made (`NotConnected`, nothing sent); the room's queue (a member action behind a favourite, a leave behind a member action, in order); a Kotlin cancellation that stops neither a member action nor an invite; a suspension (the running request answered, the next call `NotConnected` with nothing asked, an invite stopped before its next name) and a sign-out (`NotSignedIn`, an invite's outcome with the name in flight unsure); `invite` (a refused name in the middle with the next one tried, an answer lost in the middle, a rate limit, an archived room ending at the first name, a group's endpoint, the bounds and the rule with nothing asked); `invite_link` (the record with expiry and uses, the desktop's defaults in the request, an address that is neither `https://` nor the server's refused without it, `not_authorized`, the rule; no link in a log line or a `Debug`) |
+| `moderation.rs` | Reports and blocks (the reports slice): the menu's `Report`/`ReportUser` by the core's rule and `report_max_chars`; one request each for a message, its author and the card's user, with the id and the trimmed description (the bound inclusive in characters); refusals with nothing sent (empty and over-long descriptions, ids, the user's own message and id, a system message, an unknown row, another room's message, a room message on a thread's handle); a second report of the same target in flight refused (a user from a message and from the card one target); a Kotlin cancellation that does not stop a report; a sign-out answering a running report `NotSignedIn` and the target free after signing in again; a suspension (`NotConnected`, nothing sent); the server's refusals by code against a lost answer and a 502; no description in a flushed log line, an error text or a `Debug`; the card's `block` and `can_report` (the user's own card, another room, no room); block and unblock by `im.blockUser` and, before 8.6, the methods (answered once the subscription shows it, a second block joining the first, the 5-second rule's settle); a failed block (`error-invalid-room` as `NotAllowed`, by REST and by the method) changing nothing; no offer in a direct room whose record has not come (of two or three) or for an id its `uids` lacks, `member_action` refused with nothing sent; `MessageRow.collapsed` on room and thread rows by the stream (`IgnoredAuthor`, `BlockedAuthor`, its revision, own and system rows, blocked by the partner); `live.rs` `live_report_and_block` |
 | `settings.rs` | A room's settings: what is offered and locked by role (owner, moderator, plain member, an administrator) and room (a channel, a private group, a direct message, a team's main room, a broadcast room, a default room, an archived room, a topic the facade shows cut), with nothing asked; each field alone and several together (the request's body, the answer only after the stream's room and, for the name and the type, the subscription; `settings` showing it; a type change keeping the handle); nothing sent for an unchanged field, a value the facade shows normalised, a locked field with its value, no field; a locked field that differs, archiving and deleting not offered, bad names and texts over the bounds refused with nothing asked; the dev server's refusals by code (`tests/fixtures/f11/`: name taken, name invalid, not allowed, not authorized, a room gone), a rate limit, a 500 without its text, an answer lost after the request (asked once), a connection never made (`NotConnected`, nothing sent); archive and unarchive (out of the room list and back, the handle going on); a delete ending every handle of the room once with `Gone` before its answer; the 5-second bound applying the change (also a delete) and a newer copy standing; the room's queue (a save behind a favourite, two archivings sharing one request, a delete behind them, a second save with nothing left to send); a Kotlin cancellation; a suspension and a sign-out |
 | `commands.rs` | `Room.run_command` (the input slice): a built-in command run as the desktop runs it (the list loaded once, `commands.run` with the name in lower case and without its slash, the parameters trimmed, the room, a fresh 17-character trigger id; the call answering only after the server, held behind the gate), on a thread's handle with `tmid`; every refusal with nothing sent (not a command, over 1 MiB, over the server's limit, unknown, an app's, without the permission, a 300-byte name, a read-only and an encrypted room, `detach`; an encrypted room whose server allows unencrypted messages and a room known only by its subscription, both `EncryptionRequired`; a room encrypted while the call waits for the list, `EncryptionRequired` at its turn; a thread's handle after threads were turned off, `Refused { ThreadsOff }`); the list loaded on demand, an empty list and a failed load as the call's error and tried again at once, a suggestion's load waited for; the server's refusals by code with no server text and no parameter in an error or a log line; a Kotlin cancellation that does not stop the command; two calls on one room in turn while another room's runs; a sign-out (`NotSignedIn` for a running, a queued and a list-waiting call) and a suspension (`NotConnected` for the queued call, the running one answered as usual) |
 | `suggest.rs` | `Room.suggest` and `apply_suggestion` (the input slice): each trigger at a cursor in UTF-16 units with non-ASCII text before it and inside a surrogate pair; `/` only at the text's start; the local answer with nothing loaded (`pending`, one load for many calls) and after the load (the core's ranking, `@all`/`@here` by the room's rule, real names); `ask_server` merging the server's users and rooms without duplicates, cut to ten; a cancelled call (its query dropped, the load still kept); a failed members load tried again after the 15-second pause, an empty list kept five minutes; a call parked for one room's members not answered by another room's load; at most 64 rooms' members kept; the commands by permission, their retry pause and their i18n keys apart (`hint_key`, `subtitle_key`); emoji with the server's own first; a long room name that takes none of the ten places; nothing where the composer may not send; a direct message's members by its type; a thread suggesting for its room; the bounds; a sign-out (waiting calls `NotSignedIn`, a load in flight dropped, nothing kept for the next login) and a suspension (`NotConnected`, a query in flight dropped); no text in a log line or `Debug` |
@@ -5417,7 +5552,12 @@ settings in a channel alice makes (named `f11-…`): topic and description
 changed, made private (its handle gets a new message), made read-only,
 archived (unarchiving refused with nothing asked: `unarchive-room` is an
 administrator's by default) and deleted through `Room.delete` (its handle
-ended `Gone`),
+ended `Gone`), reports and blocks against a throwaway user (`rep-…`, with
+its group and direct room deleted afterwards): a message of theirs, its
+author and the user from the card reported as alice, seen as `admin` in the
+moderation console (the trimmed description, two user reports) and
+dismissed again; block and unblock in the direct room read back from the
+subscription's `blocker`,
 the probe, and an OAuth browser login through Keycloak
 (`RUSTKET_TEST_KEYCLOAK`; that test skips itself when the server has no
 `keycloak` service or Keycloak does not answer, also with

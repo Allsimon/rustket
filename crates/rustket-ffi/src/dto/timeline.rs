@@ -16,6 +16,7 @@ use rustket_core::e2e::outgoing::{Mode, UploadMode, UploadRefusal};
 use rustket_core::e2e::shown::Shown;
 use rustket_core::emoji::ResolvedEmoji;
 use rustket_core::indicators::{self, IndicatorScheme, ThreadMarks};
+use rustket_core::moderation::{AuthorMark, author_mark};
 use rustket_core::own_state::{self, OwnState};
 use rustket_core::permissions::{self, PostBlock};
 use rustket_core::room_list::{self as core_list, Avatar};
@@ -333,6 +334,33 @@ pub struct MessageRow {
     /// row (an encrypted one that is not decrypted is `Encrypted`).
     #[uniffi(default)]
     pub encrypted: Option<EncryptedMark>,
+    /// The row is collapsed for its author, as the desktop collapses it:
+    /// draw one line instead of the message ("Message ignored",
+    /// `room_timeline.message_ignored`; "Message from a blocked user",
+    /// `moderation.message_blocked`) and show the row's content when the
+    /// user asks. The content is all there. `None` for every other row
+    /// (never a system message, never the user's own message for a block).
+    #[uniffi(default)]
+    pub collapsed: Option<Collapsed>,
+}
+
+/// Why a row is collapsed for its author (`MessageRow.collapsed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum Collapsed {
+    /// The user ignores the author in this room (`MemberAction::Ignore`).
+    IgnoredAuthor,
+    /// The author is the partner of this direct room, whom the user blocked
+    /// (`MemberAction::Block`).
+    BlockedAuthor,
+}
+
+impl From<AuthorMark> for Collapsed {
+    fn from(m: AuthorMark) -> Self {
+        match m {
+            AuthorMark::Ignored => Self::IgnoredAuthor,
+            AuthorMark::Blocked => Self::BlockedAuthor,
+        }
+    }
 }
 
 /// Who sent a message.
@@ -1208,6 +1236,7 @@ fn row_of(
         more_reactions,
         ephemeral: cx.ws.is_ephemeral(&m.rid, &m.id),
         encrypted: encryption::mark(cx.shown, m),
+        collapsed: author_mark(cx.ws, &m.rid, m).map(Collapsed::from),
         delivery: match state {
             DeliveryState::Sent => Delivery::Sent,
             DeliveryState::Sending => Delivery::Sending,

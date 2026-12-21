@@ -35,7 +35,7 @@ use super::settings::Before;
 use super::{RoomDone, answer, handle_of};
 use crate::FfiError;
 use crate::dto::people::{
-    InviteFailure, InviteLink, InviteOutcome, InviteStop, MemberAction, member_action_offered,
+    InviteFailure, InviteLink, InviteOutcome, InviteStop, member_action_offered,
 };
 use crate::dto::rich::MAX_URL_LEN;
 use crate::error::{ErrorInfo, Refusal, never_sent};
@@ -93,13 +93,13 @@ impl Job {
     pub(crate) fn member(
         user_id: String,
         username: String,
-        action: MemberAction,
+        action: UserAction,
         reply: Reply<()>,
     ) -> Self {
         Self::Member {
             user_id,
             username,
-            action: action.into(),
+            action,
             reply,
         }
     }

@@ -82,6 +82,14 @@ pub(crate) enum Job {
     Archive { archived: bool, reply: Reply<()> },
     /// `Room.set_encrypted` (its rules: `e2e::keys`).
     Encrypted { on: bool, reply: Reply<()> },
+    /// `Room.member_action` with `Block` (`on`) or `Unblock`: the partner
+    /// of the direct room.
+    Block {
+        user_id: String,
+        username: String,
+        on: bool,
+        reply: Reply<()>,
+    },
 }
 
 /// A room run's call, without its caller.
@@ -97,6 +105,12 @@ enum Call {
         username: String,
         action: UserAction,
     },
+    /// A block (`on`) or an unblock of the direct room's partner.
+    Block {
+        user_id: String,
+        username: String,
+        on: bool,
+    },
 }
 
 impl Job {
@@ -107,6 +121,19 @@ impl Job {
             Self::Settings { changes, reply } => Ok((Call::Settings(changes), reply)),
             Self::Archive { archived, reply } => Ok((Call::Archive(archived), reply)),
             Self::Encrypted { on, reply } => Ok((Call::Encrypted(on), reply)),
+            Self::Block {
+                user_id,
+                username,
+                on,
+                reply,
+            } => Ok((
+                Call::Block {
+                    user_id,
+                    username,
+                    on,
+                },
+                reply,
+            )),
             Self::People(people::Job::Member {
                 user_id,
                 username,
@@ -140,6 +167,12 @@ enum Act {
         action: UserAction,
         call: admin::Call,
     },
+    /// The direct room's partner `user_id` blocked (`on`) or unblocked
+    /// (`dm_set_blocked`, the server's version choosing the path).
+    Block {
+        user_id: String,
+        on: bool,
+    },
 }
 
 impl Act {
@@ -158,6 +191,12 @@ impl Act {
             (Self::Core(a), Job::Room { action, .. }) => a == action,
             (Self::Archive(a), Job::Archive { archived, .. }) => a == archived,
             (Self::Encrypted(a), Job::Encrypted { on, .. }) => a == on,
+            (
+                Self::Block { user_id, on },
+                Job::Block {
+                    user_id: u, on: o, ..
+                },
+            ) => on == o && user_id == u,
             _ => false,
         }
     }
@@ -281,6 +320,12 @@ fn shown(actor: &Actor, rid: &str, action: &Act) -> Option<Result<(), FfiError>>
             action,
             ..
         } => return people::member_shows(&actor.ws, rid, action, user_id, username),
+        Act::Block { on, .. } => {
+            return match actor.ws.subscription(rid) {
+                None => Some(Err(FfiError::UnknownRoom)),
+                Some(s) => ((s.blocker == Some(true)) == *on).then_some(Ok(())),
+            };
+        }
     };
     let sub = actor.ws.subscription(rid);
     match action {
@@ -328,6 +373,7 @@ fn settle(actor: &mut Actor, rid: &str) {
                     action,
                     ..
                 } => people::member_settle(&mut actor.ws, rid, action, user_id, username, before),
+                Act::Block { on, .. } => block_settle(&mut actor.ws, rid, *on, before),
                 Act::Core(_) => {}
             }
         }
@@ -426,6 +472,16 @@ fn step(actor: &Actor, handle: u64, call: Call) -> Result<Option<(RestClient, Ac
                 call,
             }
         }
+        Call::Block {
+            user_id,
+            username,
+            on,
+        } => {
+            if crate::dto::people::block_offered(&actor.ws, rid, &user_id, &username).is_none() {
+                return Err(not_allowed());
+            }
+            Act::Block { user_id, on }
+        }
         Call::Settings(changes) => match dto::prepare(&actor.ws, rid, &changes)? {
             Prepared::Nothing => return Ok(None),
             Prepared::Send {
@@ -476,7 +532,8 @@ pub(super) fn start(actor: &mut Actor, handle: u64, job: Job) {
                 Job::Room { reply, .. }
                 | Job::Archive { reply, .. }
                 | Job::Settings { reply, .. }
-                | Job::Encrypted { reply, .. },
+                | Job::Encrypted { reply, .. }
+                | Job::Block { reply, .. },
             ) if joins => r.waiters.push(reply),
             (_, job) => run.queued.push_back(Asked { handle, job }),
         }
@@ -529,6 +586,11 @@ enum Request {
     Archive(bool),
     Encrypted(bool),
     Member(admin::Call),
+    Block {
+        partner: String,
+        on: bool,
+        version: Option<(u32, u32, u32)>,
+    },
 }
 
 fn run(
@@ -547,6 +609,11 @@ fn run(
         Act::Archive(a) => Request::Archive(*a),
         Act::Encrypted(on) => Request::Encrypted(*on),
         Act::Member { call, .. } => Request::Member(call.clone()),
+        Act::Block { user_id, on } => Request::Block {
+            partner: user_id.clone(),
+            on: *on,
+            version: actor.ws.server_version(),
+        },
     };
     let a = &mut actor.rooms.actions;
     a.next += 1;
@@ -575,6 +642,11 @@ fn run(
             // What the core's `E2eManager::toggle_room` sends.
             Request::Encrypted(on) => rest.e2e_set_room_encrypted(&rid, on).await,
             Request::Member(call) => admin::run_call(rest, call).await,
+            Request::Block {
+                partner,
+                on,
+                version,
+            } => rest.dm_set_blocked(&rid, &partner, on, version).await,
         };
         let _ = tx.send(Done::Room(RoomDone::Action(ActionDone::Ended {
             epoch,
@@ -788,6 +860,7 @@ fn failure(action: &Act, e: &rocketchat::Error) -> Option<FfiError> {
     let action = match action {
         Act::Core(a) if !action.admin() => *a,
         Act::Member { action, .. } => return Some(people::member_failure(action, e)),
+        Act::Block { .. } => return Some(block_failure(e)),
         _ => return Some(settings::failure(e)),
     };
     match (action, e.api_error_code()) {
@@ -802,6 +875,36 @@ fn failure(action: &Act, e: &rocketchat::Error) -> Option<FfiError> {
         }
         _ => Some(FfiError::of_action(e)),
     }
+}
+
+/// A failed block or unblock. The server answers `error-invalid-room` for a
+/// room that exists but takes no block (a group or federated direct room, a
+/// partner without a subscription): a refusal, not an unknown room.
+fn block_failure(e: &rocketchat::Error) -> FfiError {
+    let invalid_room = people::codes(e).any(|c| c == "error-invalid-room")
+        || matches!(e, rocketchat::Error::Method(m) if m.code().as_deref() == Some("error-invalid-room"));
+    if invalid_room {
+        return FfiError::Refused {
+            refusal: Refusal::NotAllowed,
+        };
+    }
+    settings::failure(e)
+}
+
+/// The server blocked (`on`) or unblocked the partner of `rid` and its
+/// change did not come: the user's subscription carries the mark as the
+/// server sets it (`blocker`, removed on an unblock), only when that copy is
+/// still the one the request started from (`before`).
+fn block_settle(ws: &mut rustket_core::Workspace, rid: &str, on: bool, before: Before) {
+    let Some(mut sub) = ws
+        .subscription(rid)
+        .filter(|s| s.updated_at == before.sub)
+        .cloned()
+    else {
+        return;
+    };
+    sub.blocker = on.then_some(true);
+    ws.apply_subscription(Change::Updated, sub);
 }
 
 /// Ends the room action running on `rid`: its callers get `r`, then the

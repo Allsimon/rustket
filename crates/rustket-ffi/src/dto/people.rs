@@ -52,6 +52,29 @@ pub enum IgnoreAction {
     Unignore,
 }
 
+/// Blocking the partner of a 1:1 direct room (`UserCard.block`): the
+/// partner's messages are collapsed for the user and neither can write to
+/// the other there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum BlockAction {
+    NotOffered,
+    /// Not blocked: block (`MemberAction::Block`).
+    Block,
+    /// Blocked by the user: unblock (`MemberAction::Unblock`).
+    Unblock,
+}
+
+impl BlockAction {
+    /// The card's offer from the core's `block_offer`.
+    pub(crate) fn of(offer: Option<bool>) -> Self {
+        match offer {
+            None => Self::NotOffered,
+            Some(false) => Self::Block,
+            Some(true) => Self::Unblock,
+        }
+    }
+}
+
 /// What the user may do to a member of a room now (`UserCard.member`), by
 /// the desktop's rule: the role actions with the permission (`set-owner`,
 /// `set-moderator`, `set-leader`) once the member's room roles are known;
@@ -84,24 +107,33 @@ pub enum MemberAction {
     Remove,
     Ignore,
     Unignore,
+    /// Block the partner of the direct room of the handle
+    /// (`UserCard.block`).
+    Block,
+    /// Unblock them.
+    Unblock,
 }
 
-impl From<MemberAction> for UserAction {
-    fn from(a: MemberAction) -> Self {
+impl MemberAction {
+    /// The core's action, or (`Err`) a block (`true`) or an unblock of a
+    /// direct room's partner, which the core's member actions do not have.
+    pub(crate) fn split(self) -> Result<UserAction, bool> {
         use MemberAction as M;
-        match a {
-            M::SetOwner => Self::SetRole(Role::Owner, true),
-            M::RemoveOwner => Self::SetRole(Role::Owner, false),
-            M::SetModerator => Self::SetRole(Role::Moderator, true),
-            M::RemoveModerator => Self::SetRole(Role::Moderator, false),
-            M::SetLeader => Self::SetRole(Role::Leader, true),
-            M::RemoveLeader => Self::SetRole(Role::Leader, false),
-            M::Mute => Self::Mute(true),
-            M::Unmute => Self::Mute(false),
-            M::Remove => Self::Remove,
-            M::Ignore => Self::Ignore(true),
-            M::Unignore => Self::Ignore(false),
-        }
+        Ok(match self {
+            M::SetOwner => UserAction::SetRole(Role::Owner, true),
+            M::RemoveOwner => UserAction::SetRole(Role::Owner, false),
+            M::SetModerator => UserAction::SetRole(Role::Moderator, true),
+            M::RemoveModerator => UserAction::SetRole(Role::Moderator, false),
+            M::SetLeader => UserAction::SetRole(Role::Leader, true),
+            M::RemoveLeader => UserAction::SetRole(Role::Leader, false),
+            M::Mute => UserAction::Mute(true),
+            M::Unmute => UserAction::Mute(false),
+            M::Remove => UserAction::Remove,
+            M::Ignore => UserAction::Ignore(true),
+            M::Unignore => UserAction::Ignore(false),
+            M::Block => return Err(true),
+            M::Unblock => return Err(false),
+        })
     }
 }
 
@@ -155,6 +187,26 @@ pub(crate) fn member_actions(
         remove: has(&UserAction::Remove),
         ignore,
     })
+}
+
+/// The core's `block_offer` for `uid` (`username`) in `rid`, with the
+/// partner the facade names a direct room by (`dto::timeline::dm_partner`):
+/// `Some(blocked now)` when Block/Unblock is offered. Only once the room's
+/// record lists its members: its `uids` (two at most, `uid` among them), or
+/// without `uids` its `usernames` (exactly two). Before that the
+/// subscription's name alone cannot tell a direct room of two from one of
+/// three.
+pub(crate) fn block_offered(ws: &Workspace, rid: &str, uid: &str, username: &str) -> Option<bool> {
+    let entry = ws.room(rid)?;
+    let room = entry.room.as_ref()?;
+    match &room.uids {
+        Some(uids) if !uids.iter().any(|u| u == uid) => return None,
+        Some(_) => {}
+        None if room.usernames.as_ref().is_none_or(|u| u.len() != 2) => return None,
+        None => {}
+    }
+    let partner = super::timeline::dm_partner(ws, entry);
+    rustket_core::moderation::block_offer(ws, rid, uid, username, partner)
 }
 
 /// Whether `action` on `uid` (`username`) in `rid` is offered now, by the
@@ -315,12 +367,17 @@ mod tests {
     fn actions_convert_to_the_cores() {
         use MemberAction as M;
         assert_eq!(
-            UserAction::from(M::RemoveLeader),
-            UserAction::SetRole(Role::Leader, false)
+            M::RemoveLeader.split(),
+            Ok(UserAction::SetRole(Role::Leader, false))
         );
-        assert_eq!(UserAction::from(M::Unmute), UserAction::Mute(false));
-        assert_eq!(UserAction::from(M::Ignore), UserAction::Ignore(true));
-        assert_eq!(UserAction::from(M::Remove), UserAction::Remove);
+        assert_eq!(M::Unmute.split(), Ok(UserAction::Mute(false)));
+        assert_eq!(M::Ignore.split(), Ok(UserAction::Ignore(true)));
+        assert_eq!(M::Remove.split(), Ok(UserAction::Remove));
+        assert_eq!(M::Block.split(), Err(true));
+        assert_eq!(M::Unblock.split(), Err(false));
+        assert_eq!(BlockAction::of(None), BlockAction::NotOffered);
+        assert_eq!(BlockAction::of(Some(false)), BlockAction::Block);
+        assert_eq!(BlockAction::of(Some(true)), BlockAction::Unblock);
     }
 
     /// The link and the user names never reach a `Debug` output.

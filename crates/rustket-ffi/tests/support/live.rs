@@ -92,7 +92,7 @@ fn rt() -> &'static tokio::runtime::Runtime {
 /// (inside a runtime, no runtime) or timed out. Never panics: it runs in
 /// `Drop`, where a panic during unwinding aborts the process and hides the
 /// test's own failure.
-fn quietly<F: std::future::Future>(fut: F) -> Option<F::Output> {
+pub fn quietly<F: std::future::Future>(fut: F) -> Option<F::Output> {
     if tokio::runtime::Handle::try_current().is_ok() {
         return None;
     }

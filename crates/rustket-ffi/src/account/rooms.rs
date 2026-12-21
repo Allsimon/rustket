@@ -43,6 +43,7 @@ mod details;
 mod links;
 mod lists;
 mod people;
+pub(crate) mod reports;
 mod reveal;
 mod room_actions;
 mod search;
@@ -289,6 +290,13 @@ pub(crate) enum RoomCmd {
         handle: u64,
         reply: Reply<()>,
     },
+    /// `Account.report_user` (`reports`). No `Debug`: the description is
+    /// the user's.
+    ReportUser {
+        user_id: String,
+        description: String,
+        reply: Reply<()>,
+    },
 }
 
 /// Results of spawned room work. Watches are checked against the session
@@ -344,6 +352,8 @@ pub(crate) enum RoomDone {
     Suggest(Box<suggest::SuggestDone>),
     /// The request of a `Room.run_command` ended (`commands`).
     Command(commands::CommandDone),
+    /// The request of a report ended (`reports`).
+    Report(reports::ReportDone),
     /// Row (e)'s grace period of an open room ended ([`Grace`]).
     GraceOver {
         epoch: u64,
@@ -484,6 +494,8 @@ pub(super) struct RoomsState {
     suggest: suggest::Suggest,
     /// The slash commands running and waiting, by room (`commands`).
     commands: commands::Commands,
+    /// The reports running (`reports`).
+    reports: reports::Reports,
 }
 
 /// What a handle number names.
@@ -788,6 +800,25 @@ pub(super) fn handle(actor: &mut Actor, cmd: RoomCmd) {
             }
         }
         RoomCmd::Act { handle, cmd } => super::actions::handle(actor, handle, cmd),
+        RoomCmd::ReportUser {
+            user_id,
+            description,
+            reply,
+        } => {
+            if !actor.is_signed_in() {
+                answer(actor, reply, Err(FfiError::NotSignedIn));
+            } else if !rustket_core::moderation::can_report(&actor.ws, &user_id) {
+                answer(
+                    actor,
+                    reply,
+                    Err(FfiError::Refused {
+                        refusal: Refusal::NotAllowed,
+                    }),
+                );
+            } else {
+                reports::start(actor, reports::Target::User(user_id), description, reply);
+            }
+        }
         RoomCmd::OpenTarget {
             target,
             handle,
@@ -918,6 +949,7 @@ pub(super) fn done(actor: &mut Actor, done: RoomDone) {
         RoomDone::Details(done) => details::done(actor, *done),
         RoomDone::Suggest(done) => suggest::done(actor, *done),
         RoomDone::Command(done) => commands::done(actor, done),
+        RoomDone::Report(done) => reports::done(actor, done),
         RoomDone::Resolved {
             epoch,
             handle,
@@ -1271,6 +1303,7 @@ pub(super) fn workspace_replaced(actor: &mut Actor) {
     room_actions::workspace_replaced(actor);
     suggest::workspace_replaced(actor);
     commands::workspace_replaced(actor);
+    reports::workspace_replaced(actor);
     reveal::end_all(actor, &FfiError::NotSignedIn);
     // A dropped reply would reach its caller as `AccountStopped`.
     for (_, o) in std::mem::take(&mut actor.rooms.opening) {

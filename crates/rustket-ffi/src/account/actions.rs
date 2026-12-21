@@ -74,6 +74,14 @@ pub(crate) enum ActCmd {
         follow: bool,
         reply: Reply<()>,
     },
+    /// `Room.report_message` (`author` false) and `Room.report_author`
+    /// (`author` true): the description, checked and trimmed.
+    Report {
+        id: String,
+        author: bool,
+        description: String,
+        reply: Reply<()>,
+    },
 }
 
 /// `RoomDone::Act`: the server's answer and the caller waiting for it.
@@ -170,7 +178,41 @@ pub(super) fn handle(actor: &mut Actor, handle: u64, cmd: ActCmd) {
             Ok(start) => start(actor, reply),
             Err(e) => rooms::answer(actor, reply, Err(e)),
         },
+        ActCmd::Report {
+            id,
+            author,
+            description,
+            reply,
+        } => match in_room(actor, handle).and_then(|at| report_target(actor, &at, &id, author)) {
+            Ok(target) => rooms::reports::start(actor, target, description, reply),
+            Err(e) => rooms::answer(actor, reply, Err(e)),
+        },
     }
+}
+
+/// What a report of message `id` (`author`: of its author) is about, when
+/// the list offers it now (`Report`, `ReportUser`): `NotAllowed` when it
+/// does not, and the kinds of `message_actions`.
+fn report_target(
+    actor: &Actor,
+    at: &At,
+    id: &str,
+    author: bool,
+) -> Result<rooms::reports::Target, FfiError> {
+    let m = sent(actor, at, id)?;
+    let wanted = if author {
+        MessageAction::ReportUser
+    } else {
+        MessageAction::Report
+    };
+    if !actions(actor, at, id)?.contains(&wanted) {
+        return Err(refused(Refusal::NotAllowed));
+    }
+    Ok(if author {
+        rooms::reports::Target::User(m.u.id.clone())
+    } else {
+        rooms::reports::Target::Message(m.id.clone())
+    })
 }
 
 pub(super) fn done(actor: &mut Actor, done: ActDone) {
@@ -404,6 +446,8 @@ fn listed(
                     MessageAction::Unfollow
                 })
             }
+            Act::Report => Some(MessageAction::Report),
+            Act::ReportUser => Some(MessageAction::ReportUser),
             _ => None,
         })
         .collect()
@@ -1069,6 +1113,8 @@ mod tests {
                 Act::Delete => Some(MessageAction::Delete),
                 Act::Follow => Some(MessageAction::Follow),
                 Act::Unfollow => Some(MessageAction::Unfollow),
+                Act::Report => Some(MessageAction::Report),
+                Act::ReportUser => Some(MessageAction::ReportUser),
                 _ => None,
             })
             .collect()
@@ -1198,19 +1244,46 @@ mod tests {
                 "theirs",
                 &plain,
                 &theirs,
-                vec![React, ReplyInThread, Quote, CopyLink, Follow],
+                vec![
+                    React,
+                    ReplyInThread,
+                    Quote,
+                    CopyLink,
+                    Follow,
+                    Report,
+                    ReportUser,
+                ],
             ),
             (
                 "moderator",
                 &moderator,
                 &theirs,
-                vec![React, ReplyInThread, Quote, CopyLink, Edit, Follow, Delete],
+                vec![
+                    React,
+                    ReplyInThread,
+                    Quote,
+                    CopyLink,
+                    Edit,
+                    Follow,
+                    Report,
+                    ReportUser,
+                    Delete,
+                ],
             ),
             (
                 "reacted",
                 &plain,
                 &reacted,
-                vec![React, ReplyInThread, Quote, Reactions, CopyLink, Follow],
+                vec![
+                    React,
+                    ReplyInThread,
+                    Quote,
+                    Reactions,
+                    CopyLink,
+                    Follow,
+                    Report,
+                    ReportUser,
+                ],
             ),
             ("read-only", &read_only, &mine, vec![CopyLink, Follow]),
             (
@@ -1254,7 +1327,17 @@ mod tests {
                 "moderator, no editing",
                 &mod_no_editing,
                 &theirs,
-                vec![React, ReplyInThread, Quote, CopyLink, Edit, Follow, Delete],
+                vec![
+                    React,
+                    ReplyInThread,
+                    Quote,
+                    CopyLink,
+                    Edit,
+                    Follow,
+                    Report,
+                    ReportUser,
+                    Delete,
+                ],
             ),
             (
                 "direct message",
@@ -1272,14 +1355,14 @@ mod tests {
                 "archived, theirs",
                 &archived,
                 &reacted,
-                vec![React, Reactions, CopyLink, Follow],
+                vec![React, Reactions, CopyLink, Follow, Report, ReportUser],
             ),
             ("muted", &muted, &mine, vec![CopyLink, Follow, Delete]),
             (
                 "muted, theirs",
                 &muted,
                 &reacted,
-                vec![Reactions, CopyLink, Follow],
+                vec![Reactions, CopyLink, Follow, Report, ReportUser],
             ),
             (
                 "react when read-only",

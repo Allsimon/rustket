@@ -754,6 +754,71 @@ impl Room {
         self.act(|reply| ActCmd::Delete { id, reply }).await
     }
 
+    /// Reports message `message_id` to the server's moderators with the
+    /// user's `description` (`chat.reportMessage`), when `message_actions`
+    /// offers `Report`: the desktop's "Report" dialog. The description is
+    /// trimmed and sent as it is otherwise; ask for it first. Nothing is
+    /// published: the server keeps the report for its moderators (and the
+    /// reported person is not told). Answers after the server's answer.
+    ///
+    /// A write that runs to its end in the account when the caller stops
+    /// waiting (Kotlin); one report of a message at a time.
+    /// Refused, with nothing sent: `InvalidArgument` for an empty
+    /// description (after trimming), one longer than `report_max_chars()`
+    /// characters (nothing is cut), and while a report of the same message
+    /// runs; `Refused { NotAllowed }` where the list would not offer it
+    /// (the user's own message, a room the user is not in, an omnichannel
+    /// room, a system message); `NotSignedIn`; `NotConnected` while the app
+    /// is suspended or without a client; `CleartextNotAllowed`; and the
+    /// kinds of `message_actions` (`NotSent`, `MessageGone`). The server's
+    /// answers: `Refused { MessageGone }` for a message it does not have or
+    /// show (`error-invalid-message_id`); the others as for the other
+    /// actions. `NotConnected` after the call means nothing was sent;
+    /// after `Network`, `Timeout` or `Server` the report may have reached
+    /// the server (no automatic retry). A sign-out while it runs answers
+    /// `NotSignedIn` (the request may still reach the server). The
+    /// description reaches no log line, no error text and no `Debug`
+    /// output.
+    pub async fn report_message(
+        &self,
+        message_id: String,
+        description: String,
+    ) -> Result<(), FfiError> {
+        let description = crate::account::rooms::reports::description(&description)?.to_owned();
+        let id = message_id;
+        self.act(|reply| ActCmd::Report {
+            id,
+            author: false,
+            description,
+            reply,
+        })
+        .await
+    }
+
+    /// Reports the author of message `message_id` to the server's
+    /// moderators with the user's `description` (`moderation.reportUser`
+    /// with the message's `u._id`), when `message_actions` offers
+    /// `ReportUser`: the desktop's "Report user" of a message's menu. The
+    /// host passes the message, never a user id. As `report_message`, but:
+    /// one report of a user at a time (also with `Account.report_user`), and
+    /// the server's `Refused { UnknownUser }` for an author it does not have
+    /// ("Invalid user id provided.").
+    pub async fn report_author(
+        &self,
+        message_id: String,
+        description: String,
+    ) -> Result<(), FfiError> {
+        let description = crate::account::rooms::reports::description(&description)?.to_owned();
+        let id = message_id;
+        self.act(|reply| ActCmd::Report {
+            id,
+            author: true,
+            description,
+            reply,
+        })
+        .await
+    }
+
     /// The link of message `message_id` (what "copy link" copies; the
     /// desktop's): `{Site_Url}/channel|group|direct|live/{name or id}?msg=…`.
     /// Refused: `Encrypted` for an encrypted message, `NotAllowed` for a
@@ -1206,6 +1271,15 @@ impl Room {
     /// at the card's next read. Other clients see the change by the
     /// server's stream.
     ///
+    /// `Block`/`Unblock` (offered by `UserCard.block`, on the handle of
+    /// that direct room): `im.blockUser` from 8.6, the methods `blockUser`
+    /// and `unblockUser` before; `Ok` with nothing sent when the
+    /// subscription's `blocker` already says so (every other action goes
+    /// out as asked); answered once it does (the composer's `YouBlocked`),
+    /// with the same 5-second rule. Not sent while suspended
+    /// (`NotConnected`). The server's `error-invalid-room` (a room that
+    /// takes no block) is `Refused { NotAllowed }`.
+    ///
     /// Refused, with nothing asked: `InvalidArgument` for an empty id or
     /// user name or one longer than 255 bytes; `UnknownRoom` after `detach`
     /// or when the room is gone by the call's turn; `NotSignedIn`;
@@ -1240,8 +1314,21 @@ impl Room {
                 "the user id or name is empty or longer than 255 bytes",
             ));
         }
-        self.people(|reply| PeopleJob::member(user_id, username, action, reply))
-            .await
+        match action.split() {
+            Ok(action) => {
+                self.people(|reply| PeopleJob::member(user_id, username, action, reply))
+                    .await
+            }
+            Err(on) => {
+                self.room_job(|reply| QueueJob::Block {
+                    user_id,
+                    username,
+                    on,
+                    reply,
+                })
+                .await
+            }
+        }
     }
 
     /// Adds people to the room as the desktop's invite panel does

@@ -57,6 +57,7 @@ use rustket_core::config::ServerEntry;
 use rustket_core::login::ServerProbe;
 
 pub use account::download::{DownloadedFile, TransferListener};
+pub use account::rooms::reports::report_max_chars;
 pub use account::{Account, AccountObserver};
 pub use dto::account::*;
 pub use dto::actions::{MessageAction, ReactionUsers, Reactor, WhoReacted};
@@ -81,8 +82,8 @@ pub use dto::own::{
     ProfileEdits, ProfileField, StatusClear, StatusOptions,
 };
 pub use dto::people::{
-    IgnoreAction, InviteFailure, InviteLink, InviteOutcome, InviteStop, MAX_INVITES, MemberAction,
-    MemberActions, MuteAction, RoleAction,
+    BlockAction, IgnoreAction, InviteFailure, InviteLink, InviteOutcome, InviteStop, MAX_INVITES,
+    MemberAction, MemberActions, MuteAction, RoleAction,
 };
 pub use dto::push::{PushNote, PushNoteKind, PushState, PushStatus, PushTokenKind};
 pub use dto::rich::{BlockKind, EmojiRef, MentionKind, MentionRef, RichText, TextBlock, TextSpan};
@@ -101,9 +102,10 @@ pub use dto::suggest::{
 pub use dto::text::{LocalizedText, TextArg, TextLabel, TextValue};
 pub use dto::thread_list::{ThreadFilter, ThreadListRow, ThreadListSnapshot};
 pub use dto::timeline::{
-    Asset, Author, Delivery, FollowState, JoinOffer, MAX_UNREAD_THREADS, MessageBody, MessageRow,
-    Participant, ReactionStub, RoomClosedReason, RoomHeader, RoomReading, SendAvailability,
-    SendOptions, ThreadInfo, ThreadMark, ThreadSummary, TimelineSnapshot, UploadAvailability,
+    Asset, Author, Collapsed, Delivery, FollowState, JoinOffer, MAX_UNREAD_THREADS, MessageBody,
+    MessageRow, Participant, ReactionStub, RoomClosedReason, RoomHeader, RoomReading,
+    SendAvailability, SendOptions, ThreadInfo, ThreadMark, ThreadSummary, TimelineSnapshot,
+    UploadAvailability,
 };
 pub use dto::upload::{FileOptions, FileToSend, UploadRow, UploadState};
 pub use error::{AuthRejection, ErrorInfo, ErrorKind, FfiError, Refusal, StorageFailure};

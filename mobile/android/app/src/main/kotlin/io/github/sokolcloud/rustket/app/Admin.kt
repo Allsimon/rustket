@@ -91,6 +91,8 @@ object MemberRules {
         MemberAction.REMOVE -> if (team) text("room_panel.remove_from_team") else text("room_panel.remove_from_room")
         MemberAction.IGNORE -> text("room_panel.ignore")
         MemberAction.UNIGNORE -> text("room_panel.unignore")
+        // Not offered yet: blocking has no screen on Android and no member list offers it (brief s3-report).
+        MemberAction.BLOCK, MemberAction.UNBLOCK -> error("blocking is not offered on Android yet")
     }
 
     /**
@@ -120,6 +122,8 @@ object MemberRules {
         MemberAction.REMOVE -> text("room_panel.done_removed", "user" to user)
         MemberAction.IGNORE -> text("room_panel.done_ignored", "user" to user)
         MemberAction.UNIGNORE -> text("room_panel.done_unignored", "user" to user)
+        // Not offered yet (brief s3-report), as in [label].
+        MemberAction.BLOCK, MemberAction.UNBLOCK -> error("blocking is not offered on Android yet")
     }
 
     /**

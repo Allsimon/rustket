@@ -40,6 +40,15 @@ pub enum MessageAction {
     /// user may follow it; both are listed when the thread's followers were
     /// too many to keep (`FollowState::Unknown`).
     Unfollow,
+    /// Report the message to the server's moderators
+    /// (`Room.report_message`): asks the user for a description first.
+    /// Offered on someone else's sent message in a room the user is in
+    /// (not an omnichannel room).
+    Report,
+    /// Report the message's author to the server's moderators
+    /// (`Room.report_author`): asks the user for a description first.
+    /// Offered with `Report` when the author is known by id.
+    ReportUser,
 }
 
 /// The users who reacted to a message, by reaction (`Room.who_reacted`).

@@ -24,7 +24,7 @@ use rustket_core::room_list::{self as core_list, Avatar};
 
 use super::account::PresenceStatus;
 use super::attachment::{clean_mime, own_asset, own_asset_marked};
-use super::people::{MemberActions, member_actions};
+use super::people::{BlockAction, MemberActions, block_offered, member_actions};
 use super::rich::MAX_URL_LEN;
 use super::room_list::{AVATAR_PX, RoomKind, avatar_url, cut_id};
 use super::settings::{ArchiveAction, archive_action};
@@ -623,6 +623,14 @@ pub struct UserCard {
     /// card, and the room exists or the user may create direct messages.
     /// Open it with `Account.open_target(User { username })`.
     pub can_message: bool,
+    /// Block or unblock this person (`Room.member_action` with
+    /// `MemberAction::Block`/`Unblock` on a handle of the room named by
+    /// `rid`): offered when that room is the user's 1:1 direct room with
+    /// them, by the desktop's rule.
+    pub block: BlockAction,
+    /// "Report user" is offered (`Account.report_user` with `user_id`):
+    /// anyone but the user, by the desktop's rule.
+    pub can_report: bool,
 }
 
 impl fmt::Debug for UserCard {
@@ -640,6 +648,8 @@ impl fmt::Debug for UserCard {
             .field("bio_chars", &self.bio.as_ref().map(|s| s.chars().count()))
             .field("utc_offset_min", &self.utc_offset_min)
             .field("member", &self.member)
+            .field("block", &self.block)
+            .field("can_report", &self.can_report)
             .field("is_me", &self.is_me)
             .field("direct_rid", &self.direct_rid)
             .field("can_message", &self.can_message)
@@ -702,6 +712,7 @@ pub(crate) fn card(
         .filter(|s| !s.is_empty());
     let member =
         rid.and_then(|rid| member_actions(ws, rid, &user.id, username, room_roles.as_deref()));
+    let block = BlockAction::of(rid.and_then(|rid| block_offered(ws, rid, &user.id, username)));
     Some(UserCard {
         user_id: user.id.clone(),
         username: username.to_owned(),
@@ -712,6 +723,8 @@ pub(crate) fn card(
         roles: bounded_roles(user.roles.iter().flatten().filter(|r| card_server_role(r))),
         room_roles,
         member,
+        block,
+        can_report: rustket_core::moderation::can_report(ws, &user.id),
         bio: user
             .bio
             .as_deref()

@@ -62,6 +62,8 @@ object MenuRules {
                 MessageAction.DELETE -> MenuItem.DELETE
                 MessageAction.FOLLOW -> MenuItem.FOLLOW
                 MessageAction.UNFOLLOW -> MenuItem.UNFOLLOW
+                // Not offered yet: reporting has no screen on Android (brief s3-report).
+                MessageAction.REPORT, MessageAction.REPORT_USER -> null
             } ?: continue
             if (!copied && item.group >= MenuItem.COPY_TEXT.group) {
                 out += MenuItem.COPY_TEXT

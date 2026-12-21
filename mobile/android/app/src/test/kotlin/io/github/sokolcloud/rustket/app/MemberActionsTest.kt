@@ -150,7 +150,8 @@ class MemberActionsTest {
 
     @Test
     fun onlyMutingAndRemovingAskFirstNamingThePersonAndTheRoom() {
-        for (a in MemberAction.entries) {
+        // Blocking is not offered on Android yet (brief s3-report).
+        for (a in MemberAction.entries - listOf(MemberAction.BLOCK, MemberAction.UNBLOCK)) {
             val asks = a == MemberAction.MUTE || a == MemberAction.REMOVE
             assertEquals("$a", asks, MemberRules.confirms(a))
             val q = MemberRules.question(a, "Bob", "general")
