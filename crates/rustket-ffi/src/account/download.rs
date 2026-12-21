@@ -54,6 +54,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::actor::{Actor, Cmd};
+use super::e2e::files as e2e_files;
 use super::rooms::{RoomCmd, asset_client, asset_error, asset_type, asset_url};
 use super::{Account, AccountShared};
 use crate::error::Refusal;
@@ -173,6 +174,12 @@ impl Downloads {
         }
     }
 
+    /// The account's download gate: also held by an encrypted upload for
+    /// its temporary file (`e2e::files::upload`).
+    pub(super) fn gate(&self) -> Arc<Semaphore> {
+        self.gate.clone()
+    }
+
     /// Stops every download granted until now: each ends with the error
     /// of `why` and removes its part file. No lock is held across it (the
     /// channel's own is a leaf).
@@ -287,7 +294,7 @@ fn remove_tree(dir: &Path) {
 // --- names ----------------------------------------------------------------------
 
 /// The directory of server `sid` in the downloads of `cache_dir`.
-fn account_dir(cache_dir: &Path, sid: &ServerId) -> PathBuf {
+pub(super) fn account_dir(cache_dir: &Path, sid: &ServerId) -> PathBuf {
     cache_dir.join(DIR).join(account_dir_name(sid))
 }
 
@@ -385,7 +392,7 @@ fn key(uid: &str, url: &str, name: &str) -> String {
 
 /// A disk failure as the host sees it: its kind, never the path or the
 /// system's text.
-fn storage(e: &io::Error) -> FfiError {
+pub(super) fn storage(e: &io::Error) -> FfiError {
     use crate::error::StorageFailure as F;
     use io::ErrorKind as K;
     let failure = match e.kind() {
@@ -398,12 +405,12 @@ fn storage(e: &io::Error) -> FfiError {
 }
 
 /// The permit of a download at the gate, shared with its blocking steps.
-type Held = Arc<OwnedSemaphorePermit>;
+pub(super) type Held = Arc<OwnedSemaphorePermit>;
 
 /// Runs `f` on a blocking thread, holding the download's permit until `f`
 /// has returned: also when the caller is gone meanwhile (a Kotlin
 /// cancellation), a removal never runs beside it.
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     held: &Held,
     f: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> Result<T, FfiError> {
@@ -419,7 +426,7 @@ async fn blocking<T: Send + 'static>(
 
 /// Creates `dir` and the directories above it up to `cache_dir` (0700
 /// where the platform has modes).
-fn create_private_dir(dir: &Path) -> io::Result<()> {
+pub(super) fn create_private_dir(dir: &Path) -> io::Result<()> {
     let mut b = std::fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]
@@ -429,7 +436,7 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
 
 /// A new file in `dir` named [`PART_PREFIX`], a random part and `suffix`,
 /// created exclusively (0600 where the platform has modes).
-fn create_part(dir: &Path, suffix: &str) -> io::Result<(PathBuf, std::fs::File)> {
+pub(super) fn create_part(dir: &Path, suffix: &str) -> io::Result<(PathBuf, std::fs::File)> {
     use std::hash::{BuildHasher as _, Hasher as _};
     let mut last = None;
     for _ in 0..8 {
@@ -692,8 +699,11 @@ impl Job {
     }
 
     async fn transfer(&mut self, held: &Held) -> Result<DownloadedFile, FfiError> {
+        // An encrypted file's key, before any request; its ciphertext is
+        // decrypted as it arrives and its hash checked before the rename.
+        let mut decrypt = e2e_files::decryptor(&self.shared, &self.url)?;
         let rest = self.rest.clone();
-        let url = self.url.clone();
+        let url = e2e_files::request_url(&self.url).to_owned();
         let dl = self
             .unless_cut(rest.download(&url))
             .await?
@@ -704,7 +714,11 @@ impl Job {
         {
             return Err(too_large());
         }
-        let content_type = dl.content_type.as_deref().and_then(asset_type);
+        let content_type = if decrypt.is_some() {
+            e2e_files::decrypted_type(&self.shared, &self.url, Some(&self.name))
+        } else {
+            dl.content_type.as_deref().and_then(asset_type)
+        };
         let dir = self.dir.clone();
         let (guard, part, file) = blocking(held, move || {
             create_private_dir(&dir)?;
@@ -741,16 +755,32 @@ impl Job {
             let Some(mut f) = file.take() else {
                 return Err(FfiError::internal("a file task failed"));
             };
-            file = Some(
-                blocking(held, move || {
-                    io::Write::write_all(&mut f, &chunk)?;
-                    Ok(f)
-                })
-                .await?,
-            );
+            let mut d = decrypt.take();
+            let (f, d) = blocking(held, move || {
+                match &mut d {
+                    Some(d) => {
+                        let mut plain = chunk.to_vec();
+                        d.apply_in_place(&mut plain);
+                        io::Write::write_all(&mut f, &plain)?;
+                    }
+                    None => io::Write::write_all(&mut f, &chunk)?,
+                }
+                Ok((f, d))
+            })
+            .await?;
+            file = Some(f);
+            decrypt = d;
             self.progress.report(done, total, false);
         }
         drop(file);
+        if let Some(d) = decrypt
+            && !d.finish()
+        {
+            // The guard removes the part file.
+            return Err(FfiError::Refused {
+                refusal: Refusal::FileHashMismatch,
+            });
+        }
         let dir = self.dir.clone();
         let name = self.name.clone();
         let kept = content_type.clone().unwrap_or_default();
@@ -951,9 +981,17 @@ impl Account {
     /// the call returned successfully; after an error, a call already
     /// running on the callback thread may still end after it.
     ///
+    /// An encrypted file's address (`Attachment.encrypted`, an encrypted
+    /// `FileRow.url`) is decrypted as it arrives; its hash is checked before
+    /// the file is put in place, and the type is the decrypted message's.
+    /// Only the account that gave the address holds its key.
+    ///
     /// Errors: `NotSignedIn` (also when the account signs out meanwhile),
     /// `AccountStopped`, `CleartextNotAllowed`, `InvalidArgument`,
-    /// `Refused { FileTooLarge }`, `Storage { failure }` (the device's
+    /// `Refused { FileTooLarge }`, `Refused { FileHashMismatch }` (nothing
+    /// kept), `Refused { FileKeyMissing }` (an encrypted file's address
+    /// whose key this account does not hold: no request; ask again from the
+    /// message's current row), `Storage { failure }` (the device's
     /// storage), `Cancelled`, and those of `fetch_asset` (`Server` for a
     /// missing file, `Network`, `Timeout`, ...). No error names the address
     /// or the path. Cancelling the call (Kotlin) stops the transfer. Every

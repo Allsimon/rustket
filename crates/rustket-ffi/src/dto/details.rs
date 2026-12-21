@@ -15,6 +15,7 @@ use std::fmt;
 use rocketchat::ServerUrl;
 use rocketchat::models::{FileItem, User, UserRef as RcUserRef, UserSummary};
 use rustket_core::Workspace;
+use rustket_core::e2e::files::FileItemState;
 use rustket_core::room_admin as admin;
 use rustket_core::room_details::{
     self as core, FILE_TYPES, RoomAction, card_server_role, member_row_role,
@@ -22,7 +23,7 @@ use rustket_core::room_details::{
 use rustket_core::room_list::{self as core_list, Avatar};
 
 use super::account::PresenceStatus;
-use super::attachment::{clean_mime, own_asset};
+use super::attachment::{clean_mime, own_asset, own_asset_marked};
 use super::people::{MemberActions, member_actions};
 use super::rich::MAX_URL_LEN;
 use super::room_list::{AVATAR_PX, RoomKind, avatar_url, cut_id};
@@ -430,7 +431,9 @@ pub struct FileRow {
     /// to show, `Account.fetch_asset`): absolute, made from a path of at
     /// most 8 KiB (so up to 8 KiB longer than the server's address). Empty
     /// when the server gave no address of its own, a path longer than 8
-    /// KiB, or the file is encrypted.
+    /// KiB, or the file is encrypted and its metadata could not be
+    /// decrypted here. An encrypted file's address is opaque: it opens only
+    /// through this account, decrypted.
     pub url: String,
     /// When it was uploaded (Unix milliseconds), when the server said.
     pub uploaded_ms: Option<i64>,
@@ -439,8 +442,10 @@ pub struct FileRow {
     pub uploader: Option<Author>,
     /// What the timeline would draw for it.
     pub shape: FileShape,
-    /// An end-to-end encrypted upload: this version cannot open it (no
-    /// `url`); show a placeholder.
+    /// An end-to-end encrypted upload. With a `url`, its name, type and
+    /// shape are the decrypted metadata's; without one it cannot be read
+    /// here (no key, or metadata too large): `name` is empty and `mime`
+    /// `None`, show a placeholder.
     pub encrypted: bool,
 }
 
@@ -463,18 +468,28 @@ pub(crate) fn file_rows(
     ws: &Workspace,
     url: &ServerUrl,
     files: &[FileItem],
+    states: &[FileItemState],
     real_names: bool,
 ) -> Vec<FileRow> {
     files
         .iter()
-        .filter(|f| !f.id.is_empty() && f.id.len() <= MAX_ID_LEN)
+        .zip(states)
+        .filter(|(f, _)| !f.id.is_empty() && f.id.len() <= MAX_ID_LEN)
         .take(DETAILS_PAGE as usize)
-        .map(|f| file_row(ws, url, f, real_names))
+        .map(|(f, s)| file_row(ws, url, f, *s, real_names))
         .collect()
 }
 
-fn file_row(ws: &Workspace, url: &ServerUrl, f: &FileItem, real_names: bool) -> FileRow {
-    let encrypted = f.content.is_some() || f.content_dropped;
+/// The row of `f`, whose encrypted metadata (if any) was processed into
+/// `state` (`FileRegistry::process_file_items`).
+fn file_row(
+    ws: &Workspace,
+    url: &ServerUrl,
+    f: &FileItem,
+    state: FileItemState,
+    real_names: bool,
+) -> FileRow {
+    let encrypted = state != FileItemState::Plain;
     let mime = f.mime.as_deref().and_then(clean_mime);
     let shape = shape_of(mime.as_deref(), f.type_group.as_deref());
     FileRow {
@@ -482,13 +497,19 @@ fn file_row(ws: &Workspace, url: &ServerUrl, f: &FileItem, real_names: bool) -> 
         name: label(&f.name, MAX_LABEL),
         mime,
         size: f.size,
-        url: if encrypted {
-            String::new()
-        } else {
-            f.download_path()
+        url: match state {
+            FileItemState::Undecryptable => String::new(),
+            // Marked by `process_file_items` with the key it recorded.
+            FileItemState::Decrypted => f
+                .download_path()
+                .filter(|p| p.len() <= MAX_URL_LEN)
+                .and_then(|p| own_asset_marked(url, p))
+                .unwrap_or_default(),
+            FileItemState::Plain => f
+                .download_path()
                 .filter(|p| p.len() <= MAX_URL_LEN)
                 .and_then(|p| own_asset(url, p))
-                .unwrap_or_default()
+                .unwrap_or_default(),
         },
         uploaded_ms: f.uploaded_at.map(|d| d.timestamp_millis()),
         uploader: f.user.as_ref().map(|u| person(ws, url, u, real_names)),

@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 
 use rustket_core::Workspace;
+use rustket_core::e2e::files::FileRegistry;
 use rustket_core::e2e::shown::{self, Shown};
 use rustket_core::indicators::ThreadMarks;
 
@@ -121,12 +122,17 @@ fn entry(ws: &Workspace, url: &ServerUrl, shown: &Shown, m: &Message, raw: &Mess
 }
 
 /// The entry of parent `raw` (the server's copy), decrypted first.
-fn entry_of(ws: &Workspace, url: &ServerUrl, shown: &Shown, raw: &Message) -> Entry {
+fn entry_of(
+    ws: &Workspace,
+    url: &ServerUrl,
+    (shown, files): (&Shown, &FileRegistry),
+    raw: &Message,
+) -> Entry {
     if !raw.is_encrypted() && raw.t.as_deref() != Some("message_pinned_e2e") {
         return entry(ws, url, shown, raw, raw);
     }
     let mut m = raw.clone();
-    encryption::process_list(shown, ws, url, std::slice::from_mut(&mut m));
+    encryption::process_list(shown, ws, url, files, std::slice::from_mut(&mut m));
     entry(ws, url, shown, &m, raw)
 }
 
@@ -134,7 +140,8 @@ fn entry_of(ws: &Workspace, url: &ServerUrl, shown: &Shown, raw: &Message) -> En
 /// encrypted and not decrypted are built again once it decrypts. Work: one
 /// pass over such rows, only after a key or state change.
 pub(super) fn reread(actor: &mut Actor, rooms: Option<&std::collections::BTreeSet<String>>) {
-    let (ws, url, shown) = (&actor.ws, &actor.url, &actor.e2e.shown);
+    let (ws, url) = (&actor.ws, &actor.url);
+    let shown = (&actor.e2e.shown, &actor.shared.e2e_files);
     for (rid, room) in &mut actor.rooms.rooms {
         if room.lists.is_empty() || rooms.is_some_and(|r| !r.contains(rid)) {
             continue;
@@ -312,7 +319,7 @@ pub(super) fn page_done(
     let waiters = std::mem::take(&mut l.waiters);
     let outcome = match result {
         Ok(page) => {
-            let decrypting = &actor.e2e.shown;
+            let decrypting = (&actor.e2e.shown, &actor.shared.e2e_files);
             let shown = dto::shown_filter(ws, rid);
             for m in &page.items {
                 if l.rows.len() >= MAX_LIST_THREADS {
@@ -359,7 +366,8 @@ pub(super) fn changed(actor: &mut Actor, rid: &str, changes: &Changes) {
     {
         return;
     }
-    let (ws, url, decrypting) = (&actor.ws, &actor.url, &actor.e2e.shown);
+    let (ws, url) = (&actor.ws, &actor.url);
+    let decrypting = (&actor.e2e.shown, &actor.shared.e2e_files);
     let shown = dto::shown_filter(ws, rid);
     let Some(room) = actor.rooms.rooms.get_mut(rid) else {
         return;
@@ -410,7 +418,8 @@ pub(super) fn followed(
     {
         return;
     }
-    let (ws, url, decrypting) = (&actor.ws, &actor.url, &actor.e2e.shown);
+    let (ws, url) = (&actor.ws, &actor.url);
+    let decrypting = (&actor.e2e.shown, &actor.shared.e2e_files);
     let Some(room) = actor.rooms.rooms.get_mut(rid) else {
         return;
     };

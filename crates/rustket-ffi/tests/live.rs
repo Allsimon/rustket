@@ -4148,11 +4148,12 @@ impl Drop for E2eLive {
 /// encrypted group another fresh user made with the core's manager over
 /// REST, and reads that user's encrypted message as text marked decrypted;
 /// then sends an encrypted answer the other user decrypts, and shows that
-/// user's encrypted edit decrypted. Then the reader's key calls: an
-/// encrypted group of its own (its first key made here, the switch off and
-/// on), a new passphrase a second device unlocks with (the old one
-/// refused), and the reset of its keys (signed out, no keys left on the
-/// server).
+/// user's encrypted edit decrypted; then downloads the other user's
+/// encrypted file decrypted and uploads one the other user decrypts. Then
+/// the reader's key calls: an encrypted group of its own (its first key made
+/// here, the switch off and on), a new passphrase a second device unlocks
+/// with (the old one refused), and the reset of its keys (signed out, no
+/// keys left on the server).
 #[test]
 fn live_e2e_reads_an_encrypted_message() {
     use rocketchat::models::RoomType;
@@ -4352,6 +4353,127 @@ fn live_e2e_reads_an_encrypted_message() {
         );
         std::thread::sleep(Duration::from_millis(200));
     }
+
+    // Encrypted files: the sender uploads one with the core; the facade
+    // shows it encrypted and downloads it decrypted.
+    let sent_bytes: Vec<u8> = (0..70_000u32).map(|i| (i % 253) as u8).collect();
+    let file_name = format!("{}.bin", unique("e2e-file"));
+    let mut prepared = block_for(
+        "prepare_upload",
+        E2E_WAIT,
+        mgr.prepare_upload_async(
+            &rid,
+            file_name.clone(),
+            "application/octet-stream".into(),
+            sent_bytes.clone(),
+        ),
+    )
+    .unwrap();
+    rustket_core::e2e::files::finish_upload(&mgr, &rid, &mut prepared, None, "", None)
+        .unwrap_or_else(|_| panic!("finish_upload failed"));
+    let source = rocketchat::rest::UploadSource::Bytes(prepared.encrypted.clone());
+    block_for(
+        "send_upload",
+        E2E_WAIT,
+        rustket_core::e2e::files::send_upload(
+            &mgr, &sender, &rid, None, &prepared, source, "", None, None,
+        ),
+    )
+    .unwrap_or_else(|_| panic!("send_upload failed"));
+    let t = wait_timeline(&obs, "the encrypted file", |t| {
+        t.rows.iter().any(|row| {
+            row.encrypted == Some(EncryptedMark::Decrypted)
+                && row.attachments.iter().any(|a| a.encrypted)
+        })
+    });
+    let url = t
+        .rows
+        .iter()
+        .flat_map(|row| row.attachments.iter())
+        .find_map(|a| match &a.content {
+            rustket_ffi::AttachmentContent::File { url, name, .. }
+                if a.encrypted && name.as_deref() == Some(file_name.as_str()) =>
+            {
+                Some(url.clone())
+            }
+            _ => None,
+        })
+        .expect("the file's row");
+    let a = account.clone();
+    let (u, n) = (url.clone(), file_name.clone());
+    let got = call("download", async move {
+        a.download(u, Some(n), None, None).await
+    })
+    .unwrap();
+    assert_eq!(std::fs::read(&got.path).unwrap(), sent_bytes);
+
+    // The facade uploads one; the sender decrypts its message and its file.
+    let dir = std::env::temp_dir().join(unique("rustket-live-e2e-up"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("answer.bin");
+    let answer: Vec<u8> = (0..90_000u32).map(|i| (i % 241) as u8).collect();
+    std::fs::write(&path, &answer).unwrap();
+    let answer_name = format!("{}.bin", unique("e2e-answer"));
+    let file = rustket_ffi::FileToSend {
+        path: path.to_string_lossy().into_owned(),
+        name: answer_name.clone(),
+        mime: None,
+    };
+    let rr = r.clone();
+    call("send_file", async move {
+        rr.send_file(file, Default::default()).await
+    })
+    .unwrap();
+    let t = wait_timeline(&obs, "the facade's file posted", |t| {
+        t.rows.iter().any(|row| {
+            row.encrypted == Some(EncryptedMark::Decrypted)
+                && row.attachments.iter().any(|a| {
+                    a.encrypted
+                        && matches!(&a.content, rustket_ffi::AttachmentContent::File { name, .. }
+                            if name.as_deref() == Some(answer_name.as_str()))
+                })
+        })
+    });
+    let posted_id = t
+        .rows
+        .iter()
+        .find(|row| {
+            row.attachments.iter().any(|a| {
+                matches!(&a.content, rustket_ffi::AttachmentContent::File { name, .. }
+                    if name.as_deref() == Some(answer_name.as_str()))
+            })
+        })
+        .unwrap()
+        .id
+        .clone();
+    let stored = block("chat.getMessage", sender.get_message(&posted_id)).unwrap();
+    assert_eq!(stored.t.as_deref(), Some("e2e"));
+    assert!(
+        !serde_json::to_string(&stored)
+            .unwrap()
+            .contains(&answer_name),
+        "the file's name in clear on the server"
+    );
+    let attachment = match mgr.decrypt_message(&stored) {
+        rustket_core::e2e::DecryptResult::Decrypted(d) => d
+            .message
+            .attachments
+            .as_ref()
+            .and_then(|a| a.first().cloned())
+            .expect("the decrypted attachment"),
+        _ => panic!("the sender cannot decrypt the facade's file message"),
+    };
+    assert_eq!(attachment.title.as_deref(), Some(answer_name.as_str()));
+    let link = attachment.title_link.clone().unwrap();
+    let cipher = block("download", async {
+        sender.download(&link).await?.bytes().await
+    })
+    .unwrap();
+    assert_ne!(&cipher[..], &answer[..], "the file is plain on the server");
+    let plain = rustket_core::e2e::files::decrypt_download(&attachment, &cipher).unwrap();
+    assert_eq!(plain, answer);
+    let _ = std::fs::remove_dir_all(&dir);
+
     r.detach();
     mgr.stop();
 

@@ -187,7 +187,11 @@
     <string name="e2e_err_internal">Algo salió mal con el cifrado de extremo a extremo</string>
     <string name="e2e_err_not_ready">Tus claves de cifrado no están cargadas</string>
     <string name="e2e_err_secret">No se pudo usar el almacén de secretos</string>
+    <string name="e2e_file_hash_mismatch">El archivo descifrado no coincide con su suma de comprobación</string>
+    <string name="e2e_file_key_missing">La clave de este archivo cifrado no está disponible</string>
+    <string name="e2e_files_unencrypted_refused">No se pueden enviar archivos sin cifrar en una sala cifrada</string>
     <string name="e2e_i_saved">He guardado mi contraseña</string>
+    <string name="e2e_image_too_large">La imagen es demasiado grande</string>
     <string name="e2e_insecure_server">Este servidor no usa HTTPS: las claves de cifrado viajan por una conexión sin protección.</string>
     <string name="e2e_later">Hacerlo más tarde</string>
     <string name="e2e_msg_key_error">Este mensaje no se puede descifrar con la clave de la sala.</string>

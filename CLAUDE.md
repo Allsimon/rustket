@@ -161,6 +161,17 @@ need moves from `crates/rustket` into `rustket-core` in separate desktop-first c
   `e2e::outgoing::mode` (the facade's `rooms::send_how`, read at each send and retry); an
   encryption that fails fails the send, never a plain fallback. The typed text of an encrypted
   room is never written anywhere (no outbox, no saved pending row, no log or error text).
+  A file likewise: only `e2e::outgoing::upload_mode` (the facade's `dto::encryption::upload_mode`),
+  read when the file is accepted, at its start and at each retry, the stricter decision winning:
+  a file accepted (or once started) encrypted is sealed and goes out encrypted or fails, never
+  plain; one accepted plain goes encrypted when its start finds the room asking for it. Its
+  temporary file holds only ciphertext. An encrypted file's key lives only in its account's
+  `FileRegistry` (`AccountShared::e2e_files`, emptied when the workspace is replaced); a snapshot
+  gives its marked address only as an `Image` or `File` at the top of a message that account
+  shows decrypted and as a decrypted entry of a files list (`dto::attachment::own_asset` drops a
+  marked address everywhere else). A downloaded or previewed file is kept only after its hash
+  matched when its sender gave one; one without a hash is kept unverified, as on the desktop and
+  the web.
 - Which `rocketchat://` link may sign a user in is decided only by the core's
   `deeplink::decide`, under the `LinkState` lock that also takes the claim (`links.rs`): a
   second decision path would reopen login CSRF and duplicate-link races.

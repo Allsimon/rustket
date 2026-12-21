@@ -164,6 +164,52 @@ pub fn edit_refusal(ws: &Workspace, rid: &str, block: EditBlock) -> EditRefusal 
     }
 }
 
+/// What the upload path does in a room (§2.1 `E2E_Enable_Encrypt_Files`).
+#[derive(Debug, Clone)]
+pub enum UploadMode {
+    Plain,
+    Encrypt(E2eManager),
+    /// Refused, with the reason.
+    Refused(UploadRefusal),
+}
+
+/// Why a file must not go into a room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadRefusal {
+    /// The room is [`Mode::Blocked`].
+    Blocked(Blocked),
+    /// Files may not go unencrypted into this room and this device does not
+    /// encrypt them: the server's `E2E_Enable_Encrypt_Files` is off, or the
+    /// room key is not usable, and unencrypted messages are not allowed.
+    FilesMustBeEncrypted,
+}
+
+/// The upload mode of `rid` (the web's rules).
+pub fn upload_mode(ws: &Workspace, rid: &str) -> UploadMode {
+    upload_mode_with(ws, rid, mode(ws, rid))
+}
+
+/// [`upload_mode`] for a send mode of `rid` the caller decided
+/// (`mode` itself, or a stricter one).
+pub fn upload_mode_with(ws: &Workspace, rid: &str, mode: Mode) -> UploadMode {
+    let s = settings(ws);
+    match mode {
+        Mode::Plain | Mode::Unencrypted => {
+            // Files are refused even with E2E off when the room is encrypted
+            // and files must not be sent unencrypted (web behaviour).
+            if room_encrypted(ws, rid) && !s.encrypt_files && !s.allow_unencrypted {
+                UploadMode::Refused(UploadRefusal::FilesMustBeEncrypted)
+            } else {
+                UploadMode::Plain
+            }
+        }
+        Mode::Encrypt(m) if s.encrypt_files => UploadMode::Encrypt(m),
+        Mode::Encrypt(_) if s.allow_unencrypted => UploadMode::Plain,
+        Mode::Encrypt(_) => UploadMode::Refused(UploadRefusal::FilesMustBeEncrypted),
+        Mode::Blocked => UploadMode::Refused(UploadRefusal::Blocked(blocked(ws, rid))),
+    }
+}
+
 /// Whether `m` is an end-to-end encrypted message (`t: e2e`, or an envelope).
 pub fn is_encrypted_message(m: &Message) -> bool {
     m.t.as_deref() == Some("e2e") || m.content.is_some()
@@ -563,6 +609,70 @@ mod tests {
             assert!(mgr.can_encrypt(rid));
         }
         mgr
+    }
+
+    /// The upload modes as the web decides them, refusals as kinds: blocked
+    /// rooms say why, files that may not go unencrypted are refused where
+    /// this device does not encrypt them, and a ready key encrypts unless the
+    /// server keeps files unencrypted.
+    #[tokio::test]
+    async fn upload_modes_are_kinds() {
+        let set = |w: &mut Workspace, id: &str, v: bool| {
+            w.apply_setting(
+                Change::Updated,
+                Setting {
+                    id: id.into(),
+                    value: serde_json::json!(v),
+                    ..Default::default()
+                },
+            );
+        };
+        let refusal = |m: UploadMode| match m {
+            UploadMode::Refused(r) => Some(r),
+            _ => None,
+        };
+        assert!(matches!(
+            upload_mode(&ws(Some((true, true)), RoomIs::Plain), "r"),
+            UploadMode::Plain
+        ));
+        assert_eq!(
+            refusal(upload_mode(&ws(None, RoomIs::Encrypted), "r")),
+            Some(UploadRefusal::Blocked(Blocked::SettingsUnknown))
+        );
+        assert_eq!(
+            refusal(upload_mode(
+                &ws(Some((true, false)), RoomIs::Encrypted),
+                "r"
+            )),
+            Some(UploadRefusal::Blocked(Blocked::NoKey))
+        );
+        assert!(matches!(
+            upload_mode(&ws(Some((true, true)), RoomIs::Encrypted), "r"),
+            UploadMode::Plain
+        ));
+        // E2E off on the server, files kept from going unencrypted.
+        let mut w = ws(Some((false, false)), RoomIs::Encrypted);
+        set(&mut w, "E2E_Enable_Encrypt_Files", false);
+        assert_eq!(
+            refusal(upload_mode(&w, "r")),
+            Some(UploadRefusal::FilesMustBeEncrypted)
+        );
+        let mgr = ready_manager().await;
+        let mut w = ws(Some((true, false)), RoomIs::Encrypted);
+        w.set_e2e(Some(mgr));
+        assert!(matches!(upload_mode(&w, "r"), UploadMode::Encrypt(_)));
+        // A stricter mode decided by the caller wins.
+        assert_eq!(
+            refusal(upload_mode_with(&w, "r", Mode::Blocked)),
+            Some(UploadRefusal::Blocked(Blocked::NoKey))
+        );
+        set(&mut w, "E2E_Enable_Encrypt_Files", false);
+        assert_eq!(
+            refusal(upload_mode(&w, "r")),
+            Some(UploadRefusal::FilesMustBeEncrypted)
+        );
+        set(&mut w, "E2E_Allow_Unencrypted_Messages", true);
+        assert!(matches!(upload_mode(&w, "r"), UploadMode::Plain));
     }
 
     /// With the keys ready: sends and edits are encrypted, a text too large

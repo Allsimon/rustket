@@ -81,6 +81,7 @@ enum End {
         reply: Reply<SearchPage>,
     },
     Files {
+        rid: String,
         offset: u32,
         result: Ended<Paginated<FileItem>>,
         reply: Reply<FilesPage>,
@@ -170,12 +171,13 @@ pub(super) fn handle(actor: &mut Actor, cmd: DetailsCmd) {
                 let request = core::files(
                     rest,
                     t,
-                    rid,
+                    rid.clone(),
                     query.kind.type_group(),
                     query.text,
                     u64::from(offset),
                 );
                 spawn(actor, request, reply, move |result, reply| End::Files {
+                    rid,
                     offset,
                     result,
                     reply,
@@ -297,6 +299,7 @@ pub(super) fn done(actor: &mut Actor, done: DetailsDone) {
     let pref = real_names(actor);
     let names = actor.ws.use_real_names(pref);
     let (ws, url, shown) = (&actor.ws, &actor.url, &actor.e2e.shown);
+    let files = &actor.shared.e2e_files;
     match done.end {
         End::Members {
             offset,
@@ -316,19 +319,31 @@ pub(super) fn done(actor: &mut Actor, done: DetailsDone) {
             reply,
         } => answer(current, result, reply, read_error, |mut page| {
             // Outside the workspace: decrypted here, before its rows.
-            crate::dto::encryption::process_list(shown, ws, url, &mut page.items);
+            crate::dto::encryption::process_list(shown, ws, url, files, &mut page.items);
             Ok(SearchPage {
                 hits: search::hits(ws, url, &rid, &page.items, names, Some(shown)),
                 next_offset: search::next_offset(offset, page.raw_len),
             })
         }),
         End::Files {
+            rid,
             offset,
             result,
             reply,
-        } => answer(current, result, reply, read_error, |page| {
+        } => answer(current, result, reply, read_error, |mut page| {
+            // Encrypted uploads: their metadata decrypted, their keys kept
+            // for their addresses as the rows give them.
+            for f in page.items.iter_mut() {
+                if f.content.is_some() || f.content_dropped {
+                    f.path = f
+                        .download_path()
+                        .and_then(|p| crate::dto::attachment::own_asset(url, p));
+                    f.url = None;
+                }
+            }
+            let states = files.process_file_items(ws, url, &rid, &mut page.items);
             Ok(FilesPage {
-                rows: dto_details::file_rows(ws, url, &page.items, names),
+                rows: dto_details::file_rows(ws, url, &page.items, &states, names),
                 next_offset: search::next_offset(offset, page.raw_len),
             })
         }),

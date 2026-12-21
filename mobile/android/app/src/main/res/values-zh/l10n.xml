@@ -187,7 +187,11 @@
     <string name="e2e_err_internal">端到端加密出现错误</string>
     <string name="e2e_err_not_ready">你的加密密钥尚未加载</string>
     <string name="e2e_err_secret">无法使用密钥存储</string>
+    <string name="e2e_file_hash_mismatch">解密后的文件与其校验和不符</string>
+    <string name="e2e_file_key_missing">此加密文件的密钥不可用</string>
+    <string name="e2e_files_unencrypted_refused">在加密聊天室中不能发送未加密的文件</string>
     <string name="e2e_i_saved">我已保存密码</string>
+    <string name="e2e_image_too_large">图片过大</string>
     <string name="e2e_insecure_server">此服务器未使用 HTTPS：加密密钥通过不受保护的连接传输。</string>
     <string name="e2e_later">稍后再说</string>
     <string name="e2e_msg_key_error">无法用聊天室密钥解密此消息。</string>

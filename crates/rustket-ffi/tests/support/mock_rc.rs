@@ -133,6 +133,8 @@ pub struct Reply {
     /// Send the head and this many bytes of the body, then the rest once
     /// the gate opens.
     pub body_gate: Option<(usize, Gate)>,
+    /// A body of any bytes, sent instead of `body`.
+    pub bytes: Option<Vec<u8>>,
 }
 
 impl Reply {
@@ -154,6 +156,15 @@ impl Reply {
             gate: None,
             unsized_body: false,
             body_gate: None,
+            bytes: None,
+        }
+    }
+
+    /// A reply whose body is `bytes` (a file's ciphertext).
+    pub fn bytes(status: u16, content_type: &str, bytes: Vec<u8>) -> Self {
+        Self {
+            bytes: Some(bytes),
+            ..Self::raw(status, content_type, "")
         }
     }
 
@@ -252,6 +263,8 @@ pub struct Request {
     /// Lowercased names.
     pub headers: Vec<(String, String)>,
     pub body: String,
+    /// The body as the bytes received (`body` is their lossy text).
+    pub raw: Vec<u8>,
     /// When the mock had read it.
     pub at: Instant,
 }
@@ -898,8 +911,9 @@ async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(server: &Arc<Shared>, mut
         reply.status,
         reason_phrase(reply.status),
     );
+    let body = reply.bytes.as_deref().unwrap_or(reply.body.as_bytes());
     if !reply.unsized_body {
-        out.push_str(&format!("content-length: {}\r\n", reply.body.len()));
+        out.push_str(&format!("content-length: {}\r\n", body.len()));
     }
     for (k, v) in &reply.headers {
         out.push_str(&format!("{k}: {v}\r\n"));
@@ -908,16 +922,16 @@ async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(server: &Arc<Shared>, mut
     let mut out = out.into_bytes();
     let rest = match &reply.body_gate {
         Some((sent, gate)) => {
-            let sent = (*sent).min(reply.body.len());
-            out.extend_from_slice(&reply.body.as_bytes()[..sent]);
+            let sent = (*sent).min(body.len());
+            out.extend_from_slice(&body[..sent]);
             if s.write_all(&out).await.is_err() || s.flush().await.is_err() {
                 return;
             }
             out.clear();
             gate.wait().await;
-            &reply.body.as_bytes()[sent..]
+            &body[sent..]
         }
-        None => reply.body.as_bytes(),
+        None => body,
     };
     out.extend_from_slice(rest);
     let _ = s.write_all(&out).await;
@@ -994,7 +1008,8 @@ async fn read_request<S: AsyncRead + Unpin>(s: &mut S) -> Option<Request> {
     }
     let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
     let body_end = buf.len().min(head_end + 4 + len);
-    let body = String::from_utf8_lossy(&buf[head_end + 4..body_end]).to_string();
+    let raw = buf[head_end + 4..body_end].to_vec();
+    let body = String::from_utf8_lossy(&raw).to_string();
     let mut lines = head.split("\r\n");
     let mut first = lines.next()?.split(' ');
     let method = first.next()?.to_owned();
@@ -1013,6 +1028,7 @@ async fn read_request<S: AsyncRead + Unpin>(s: &mut S) -> Option<Request> {
         query,
         headers,
         body,
+        raw,
         at: Instant::now(),
     })
 }

@@ -187,7 +187,11 @@
     <string name="e2e_err_internal">Something went wrong with end-to-end encryption</string>
     <string name="e2e_err_not_ready">Your encryption keys are not loaded</string>
     <string name="e2e_err_secret">The secret store could not be used</string>
+    <string name="e2e_file_hash_mismatch">The decrypted file does not match its checksum</string>
+    <string name="e2e_file_key_missing">The key of this encrypted file is not available</string>
+    <string name="e2e_files_unencrypted_refused">Files cannot be sent unencrypted in an encrypted room</string>
     <string name="e2e_i_saved">I saved my password</string>
+    <string name="e2e_image_too_large">The image is too large</string>
     <string name="e2e_insecure_server">This server is not using HTTPS: encryption keys travel over an unprotected connection.</string>
     <string name="e2e_later">Do it later</string>
     <string name="e2e_msg_key_error">This message cannot be decrypted with the room key.</string>

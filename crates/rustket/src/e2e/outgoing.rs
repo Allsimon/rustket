@@ -2,16 +2,20 @@
 //! and the encrypted forms of messages, edits and uploads.
 
 use rocketchat::RestClient;
-use rocketchat::e2e::DecryptedMessage;
-use rocketchat::models::{Message, UploadedFile};
-use rocketchat::rest::EncryptedMediaConfirm;
+use rocketchat::models::Message;
 use rust_i18n::t;
 use rustket_core::Workspace;
-use rustket_core::e2e::outgoing::{self, Blocked, EditRefusal, SendRefusal, room_encrypted};
+use rustket_core::e2e::files::{self, UploadError};
+use rustket_core::e2e::outgoing::{self, Blocked, EditRefusal, SendRefusal, UploadRefusal};
 pub use rustket_core::e2e::outgoing::{
     Mode, is_group, mode, room_known, settings, settings_loaded, slash_commands_blocked,
 };
-use rustket_core::e2e::{E2eManager, OutgoingEncrypted, PreparedUpload};
+use rustket_core::e2e::{E2eManager, OutgoingEncrypted};
+
+#[cfg(test)]
+use rustket_core::e2e::files::{PLACEHOLDER_URL_LEN, payload_for, placeholder};
+#[cfg(test)]
+use rustket_core::e2e::outgoing::room_encrypted;
 
 /// Why sending to `rid` is refused ([`Mode::Blocked`]), for a toast.
 pub fn blocked_text(ws: &Workspace, rid: &str) -> String {
@@ -165,21 +169,15 @@ pub enum UploadMode {
 }
 
 pub fn upload_mode(ws: &Workspace, rid: &str) -> UploadMode {
-    let s = settings(ws);
-    match mode(ws, rid) {
-        Mode::Plain | Mode::Unencrypted => {
-            // Files are refused even with E2E off when the room is encrypted
-            // and files must not be sent unencrypted (web behaviour).
-            if room_encrypted(ws, rid) && !s.encrypt_files && !s.allow_unencrypted {
-                UploadMode::Refused(t!("e2e.files_unencrypted_refused").into_owned())
-            } else {
-                UploadMode::Plain
-            }
+    match outgoing::upload_mode(ws, rid) {
+        outgoing::UploadMode::Plain => UploadMode::Plain,
+        outgoing::UploadMode::Encrypt(m) => UploadMode::Encrypt(m),
+        outgoing::UploadMode::Refused(UploadRefusal::FilesMustBeEncrypted) => {
+            UploadMode::Refused(t!("e2e.files_unencrypted_refused").into_owned())
         }
-        Mode::Encrypt(m) if s.encrypt_files => UploadMode::Encrypt(m),
-        Mode::Encrypt(_) if s.allow_unencrypted => UploadMode::Plain,
-        Mode::Encrypt(_) => UploadMode::Refused(t!("e2e.files_unencrypted_refused").into_owned()),
-        Mode::Blocked => UploadMode::Refused(blocked_text(ws, rid)),
+        outgoing::UploadMode::Refused(UploadRefusal::Blocked(b)) => {
+            UploadMode::Refused(blocked_kind_text(b))
+        }
     }
 }
 
@@ -195,39 +193,13 @@ fn image_dimensions(mime: &str, data: &[u8]) -> Option<(u32, u32)> {
         .ok()
 }
 
-/// The decrypted payload of an uploaded file's message (the alt text of an
-/// image also on its attachment).
-fn payload_for(
-    prepared: &PreparedUpload,
-    uploaded: &UploadedFile,
-    caption: &str,
-    dims: Option<(u32, u32)>,
-) -> DecryptedMessage {
-    let mut payload = rustket_core::e2e::upload_payload(prepared, uploaded, caption, dims);
-    if let (Some(alt), Some(a)) = (
-        prepared.metadata.alt_text.clone(),
-        payload.attachments.as_mut().and_then(|a| a.first_mut()),
-    ) && a.image_url.is_some()
-    {
-        a.image_alt = Some(alt);
+/// The text of an [`UploadError`].
+fn upload_error_text(e: UploadError) -> String {
+    match e {
+        UploadError::Encrypt(e) => super::error_text(&e),
+        UploadError::Internal => t!("e2e.err_internal").into_owned(),
+        UploadError::Rest(e) => crate::error::user_text(&e),
     }
-    payload
-}
-
-/// Bytes of [`placeholder`]'s address: more than the server's
-/// `/file-upload/<id>/<name>` of a hashed name, so the size probe before the
-/// upload does not under-count.
-const PLACEHOLDER_URL_LEN: usize = 512;
-
-/// A stand-in for the upload's record, at least as long as the real one, to
-/// size the message before the file goes out.
-fn placeholder(prepared: &PreparedUpload) -> UploadedFile {
-    let id = "x".repeat(24);
-    let mut url = format!("/file-upload/{id}/{}", prepared.hashed_name);
-    if url.len() < PLACEHOLDER_URL_LEN {
-        url.push_str(&"x".repeat(PLACEHOLDER_URL_LEN - url.len()));
-    }
-    UploadedFile { id, url }
 }
 
 /// Encrypts and uploads a file, then confirms it as an encrypted message
@@ -251,45 +223,14 @@ pub async fn upload(
         .prepare_upload_async(&rid, name, mime, data)
         .await
         .map_err(|e| super::error_text(&e))?;
-    if let Some(alt) = alt.filter(|a| !a.trim().is_empty()) {
-        prepared.metadata.alt_text = Some(alt);
-        let meta = serde_json::to_value(&prepared.metadata)
-            .map_err(|_| t!("e2e.err_internal").into_owned())?;
-        prepared.file_content = mgr
-            .encrypt_value(&rid, &meta)
-            .map_err(|e| super::error_text(&e))?;
-    }
-    // A message too large to keep is refused before anything is uploaded (a
-    // refused confirm would leave an unconfirmed file on the server).
-    mgr.encrypt_payload(
-        &rid,
-        &payload_for(&prepared, &placeholder(&prepared), &caption, dims),
-    )
-    .map_err(|e| super::error_text(&e))?;
-    let uploaded: UploadedFile = rest
-        .e2e_upload_media(
-            &rid,
-            prepared.hashed_name.clone(),
-            rocketchat::rest::UploadSource::Bytes(prepared.encrypted.clone()),
-            &prepared.file_content,
-            progress,
-        )
-        .await
-        .map_err(|e| crate::error::user_text(&e))?;
-    let content = mgr
-        .encrypt_payload(&rid, &payload_for(&prepared, &uploaded, &caption, dims))
-        .map_err(|e| super::error_text(&e))?;
-    rest.e2e_confirm_media(
-        &rid,
-        &uploaded.id,
-        &EncryptedMediaConfirm {
-            tmid,
-            content,
-            file_content: prepared.file_content,
-        },
+    files::finish_upload(&mgr, &rid, &mut prepared, alt, &caption, dims)
+        .map_err(upload_error_text)?;
+    let source = rocketchat::rest::UploadSource::Bytes(prepared.encrypted.clone());
+    files::send_upload(
+        &mgr, &rest, &rid, tmid, &prepared, source, &caption, dims, progress,
     )
     .await
-    .map_err(|e| crate::error::user_text(&e))
+    .map_err(upload_error_text)
 }
 
 #[cfg(test)]

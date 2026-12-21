@@ -19,8 +19,10 @@ use std::sync::atomic::AtomicU64;
 
 use futures::stream::BoxStream;
 use rocketchat::rest::{Bytes, ProgressFn, UploadRequest, UploadSource};
+use rustket_core::e2e::outgoing::{UploadMode, UploadRefusal};
 use rustket_core::files::{UploadBlock, direct_uploads_off, mime_for, upload_block};
 
+use super::super::e2e::files::{EncryptFail, EncryptedUpload, upload as upload_encrypted};
 use super::*;
 use crate::dto::account::AccountNotice;
 use crate::dto::upload::{FileOptions, FileToSend, UploadRow, UploadState};
@@ -78,6 +80,9 @@ struct Entry {
     /// Grows with every start: a late result of an earlier run is ignored.
     attempt: u64,
     state: State,
+    /// Accepted (or started once) encrypted: sent encrypted or failed at
+    /// every start and retry, never as it is.
+    sealed: bool,
 }
 
 enum State {
@@ -108,6 +113,8 @@ pub(crate) struct Checked {
     /// The file's size, or `None` when it is no regular file the app can
     /// read.
     size: Option<u64>,
+    /// Accepted for encryption: the entry is sealed from its registration.
+    sealed: bool,
 }
 
 /// Why an upload's task ended without a message.
@@ -115,6 +122,14 @@ pub(crate) enum Fail {
     /// The file could not be opened or read.
     File,
     Rc(rocketchat::Error),
+    /// The facade's own error (an encrypted upload's storage or encryption).
+    Error(FfiError),
+}
+
+/// How a file goes out of a room now.
+enum UploadHow {
+    Plain,
+    Encrypt(E2eManager),
 }
 
 /// Results of upload work (`RoomDone::Upload`).
@@ -180,6 +195,7 @@ pub(super) fn send_file(
                     description: p.description,
                     reply,
                     size,
+                    sealed: p.sealed,
                 });
                 let _ = tx.send(Done::Room(RoomDone::Upload(UpDone::Checked {
                     epoch,
@@ -200,6 +216,8 @@ struct Prepared {
     mime: String,
     text: Option<String>,
     description: Option<String>,
+    /// The room's decision when the file was accepted was to encrypt it.
+    sealed: bool,
 }
 
 fn prepare(
@@ -224,7 +242,10 @@ fn prepare(
         return Err(FfiError::invalid_argument("the name is longer than 4 KiB"));
     }
     let tmid = kind.tmid().map(str::to_owned);
-    room_checks(actor, &rid, tmid.as_deref())?;
+    let sealed = matches!(
+        room_checks(actor, &rid, tmid.as_deref())?,
+        UploadHow::Encrypt(_)
+    );
     let (text, description) = texts(actor, options)?;
     let u = &actor.rooms.uploads;
     if u.entries.len() + u.checking >= MAX_UNFINISHED {
@@ -253,19 +274,36 @@ fn prepare(
         mime,
         text,
         description,
+        sealed,
     })
 }
 
-/// The room's refusals of a file, as of a text (`send`), plus uploads off.
-fn room_checks(actor: &Actor, rid: &str, tmid: Option<&str>) -> Result<(), FfiError> {
+/// The room's refusals of a file, as of a text (`send`), plus uploads off,
+/// and how the file goes out: the core's upload mode under the facade's
+/// send mode (`dto::encryption::upload_mode`), read when the file is
+/// accepted, at each start and at each retry. The stricter decision wins:
+/// an entry accepted (or once started) encrypted is sealed and never goes
+/// out as it is; one accepted plain goes encrypted when its start finds the
+/// room asking for it.
+fn room_checks(actor: &Actor, rid: &str, tmid: Option<&str>) -> Result<UploadHow, FfiError> {
     if let Some(tmid) = tmid {
         threads::accepts_reply(actor, rid, tmid)?;
     }
-    room_accepts(actor, rid)?;
+    room_writable(actor, rid)?;
+    let how = match crate::dto::encryption::upload_mode(&actor.ws, rid) {
+        UploadMode::Plain => UploadHow::Plain,
+        UploadMode::Encrypt(m) => UploadHow::Encrypt(m),
+        UploadMode::Refused(UploadRefusal::FilesMustBeEncrypted) => {
+            return Err(refused(Refusal::FilesMustBeEncrypted));
+        }
+        UploadMode::Refused(UploadRefusal::Blocked(_)) => {
+            return Err(FfiError::EncryptionRequired);
+        }
+    };
     if !actor.ws.settings().file_upload_enabled() || direct_uploads_off(&actor.ws, rid) {
         return Err(refused(Refusal::UploadsOff));
     }
-    Ok(())
+    Ok(how)
 }
 
 /// The message and the description as they go out: the message with the
@@ -336,6 +374,7 @@ fn checked(actor: &mut Actor, epoch: u64, c: Checked) {
         description,
         reply,
         size,
+        sealed,
     } = c;
     let Some(size) = size else {
         answer(actor, reply, Err(unreadable()));
@@ -367,6 +406,7 @@ fn checked(actor: &mut Actor, epoch: u64, c: Checked) {
         description,
         attempt: 0,
         state: State::Waiting,
+        sealed,
     });
     pump(actor);
     answer(actor, reply, Ok(id));
@@ -422,7 +462,11 @@ fn run_op(
             if !actor.is_signed_in() {
                 return Err(FfiError::NotSignedIn);
             }
-            room_checks(actor, rid, tmid)?;
+            let how = room_checks(actor, rid, tmid)?;
+            if matches!(how, UploadHow::Plain) && actor.rooms.uploads.entries[i].sealed {
+                // As `retry_send`: sealed, and the room would take it plain.
+                return Err(FfiError::EncryptionRequired);
+            }
             asset_client(actor)?;
             let mut e = actor.rooms.uploads.entries.remove(i);
             e.state = State::Waiting;
@@ -461,8 +505,17 @@ fn pump(actor: &mut Actor) {
             actor.rooms.uploads.entries.remove(i);
             continue;
         }
-        match room_checks(actor, &rid, tmid.as_deref()).and_then(|()| asset_client(actor)) {
-            Ok(rest) => start(actor, i, rest),
+        let checked = room_checks(actor, &rid, tmid.as_deref())
+            .and_then(|how| asset_client(actor).map(|rest| (how, rest)));
+        match checked {
+            // Accepted or started encrypted: never as it is, also where the
+            // server now keeps files unencrypted, the key is not usable here
+            // with unencrypted messages allowed, or the room is no longer
+            // encrypted.
+            Ok((UploadHow::Plain, _)) if actor.rooms.uploads.entries[i].sealed => {
+                fail(actor, i, ErrorInfo::from(&FfiError::EncryptionRequired));
+            }
+            Ok((how, rest)) => start(actor, i, rest, how),
             Err(e) => fail(actor, i, ErrorInfo::from(&e)),
         }
     }
@@ -485,7 +538,10 @@ pub(super) fn rooms_gone(actor: &mut Actor) {
 }
 
 /// Runs upload `i` in a task of its own.
-fn start(actor: &mut Actor, i: usize, rest: RestClient) {
+fn start(actor: &mut Actor, i: usize, rest: RestClient, how: UploadHow) {
+    if let UploadHow::Encrypt(mgr) = how {
+        return start_encrypted(actor, i, rest, mgr);
+    }
     let (tx, epoch) = (actor.done_tx.clone(), actor.epoch);
     let e = &mut actor.rooms.uploads.entries[i];
     e.attempt += 1;
@@ -500,6 +556,54 @@ fn start(actor: &mut Actor, i: usize, rest: RestClient) {
     let path = e.path.clone();
     let task = tokio::spawn(async move {
         let result = run(rest, rid, path, req).await;
+        let _ = tx.send(Done::Room(RoomDone::Upload(UpDone::Ended {
+            epoch,
+            id,
+            attempt,
+            result: Box::new(result),
+        })));
+    });
+    e.state = State::Uploading {
+        sent: 0,
+        _task: Task(task.abort_handle()),
+    };
+}
+
+/// Runs upload `i` encrypted (`e2e::files::upload`) in a task of its own;
+/// the entry is sealed: a retry encrypts it again, never sends it as it is.
+fn start_encrypted(actor: &mut Actor, i: usize, rest: RestClient, mgr: E2eManager) {
+    let Some(dir) =
+        actor.with_app(|app| super::super::download::account_dir(&app.cache_dir, &actor.sid))
+    else {
+        return fail(actor, i, ErrorInfo::from(&FfiError::AccountStopped));
+    };
+    let gate = actor.shared.downloads.gate();
+    let (tx, epoch) = (actor.done_tx.clone(), actor.epoch);
+    let e = &mut actor.rooms.uploads.entries[i];
+    e.attempt += 1;
+    e.sealed = true;
+    let attempt = e.attempt;
+    let id = e.id.clone();
+    let job = EncryptedUpload {
+        mgr,
+        rest,
+        rid: e.rid.clone(),
+        tmid: e.tmid.clone(),
+        path: e.path.clone(),
+        name: e.name.clone(),
+        mime: e.mime.clone(),
+        caption: e.text.clone(),
+        alt: e.description.clone(),
+        progress: progress(tx.clone(), epoch, id.clone(), attempt),
+        dir,
+        gate,
+    };
+    let task = tokio::spawn(async move {
+        let result = upload_encrypted(job).await.map_err(|f| match f {
+            EncryptFail::File => Fail::File,
+            EncryptFail::Error(e) => Fail::Error(e),
+            EncryptFail::Rc(e) => Fail::Rc(e),
+        });
         let _ = tx.send(Done::Room(RoomDone::Upload(UpDone::Ended {
             epoch,
             id,
@@ -669,6 +773,7 @@ pub(super) fn done(actor: &mut Actor, done: UpDone) {
                         let error = match &f {
                             Fail::File => ErrorInfo::from(&unreadable()),
                             Fail::Rc(e) => ErrorInfo::from(&FfiError::of_action(e)),
+                            Fail::Error(e) => ErrorInfo::from(e),
                         };
                         fail(actor, i, error);
                     }

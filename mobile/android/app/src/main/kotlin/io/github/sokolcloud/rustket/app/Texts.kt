@@ -161,6 +161,10 @@ object ErrorText {
         Refusal.EDIT_PLAINTEXT_REFUSED -> text("e2e.edit_plaintext_refused")
         Refusal.ENCRYPTION_PASSPHRASE_WEAK -> text("mobile.refusal.encryption_passphrase_weak")
         Refusal.ENCRYPTION_ROOM_NO_KEY -> text("e2e.reset_no_key")
+        Refusal.FILE_HASH_MISMATCH -> text("e2e.file_hash_mismatch")
+        Refusal.FILE_KEY_MISSING -> text("e2e.file_key_missing")
+        Refusal.IMAGE_TOO_LARGE -> text("e2e.image_too_large")
+        Refusal.FILES_MUST_BE_ENCRYPTED -> text("e2e.files_unencrypted_refused")
         Refusal.OTHER -> text("mobile.refusal.other")
     }
 

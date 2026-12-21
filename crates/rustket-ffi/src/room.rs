@@ -511,12 +511,29 @@ impl Room {
     /// or discarded), or the account signed out; a retry reads the file
     /// again from `file.path`.
     ///
+    /// In an end-to-end encrypted room where `RoomEncryption.files_encrypted`
+    /// says so, the file goes out encrypted on this device: its bytes, name,
+    /// type, `text` and `description` reach the server only inside the
+    /// ciphertext, under a random name. How a file goes out is read when it
+    /// is accepted, at its start and at each retry, and the stricter
+    /// decision wins: a file accepted encrypted is sealed from then on, and
+    /// at its start and every retry it goes out encrypted or fails
+    /// (`EncryptionRequired`, `Refused { EncryptedTooLarge }`, or the room's
+    /// refusal), never as it is, also when the room would now take files
+    /// unencrypted (a retry is then answered `EncryptionRequired`); a file
+    /// accepted unencrypted goes out encrypted when its start finds the
+    /// room asking for that. Its encrypted copy is written to a temporary
+    /// file in the account's download directory (removed at the upload's
+    /// end, whatever it is; a cancel or a sign-out stops the encryption
+    /// between two chunks), and a retry encrypts it again with a new key.
+    ///
     /// Refused, with nothing registered: `NotSignedIn`; `UnknownRoom` after
     /// `detach`; `InvalidArgument` for an empty or relative path, a path or
     /// name longer than 4 KiB, or a file that is not a regular file the app
     /// can read (no path in the text); the room's refusals of `send` (`Refused {
     /// RoomNotWritable }`, `EncryptionRequired`, and on a thread handle `Refused {
-    /// ThreadsOff }` or `{ MessageGone }`); `Refused { UploadsOff }` where
+    /// ThreadsOff }` or `{ MessageGone }`); `Refused { FilesMustBeEncrypted }`
+    /// where `RoomHeader.upload` is `Encrypted`; `Refused { UploadsOff }` where
     /// `RoomHeader.upload` is `Off` or `OffInDirectMessages`; for `text`
     /// `Refused { CommandNotSent }` (a slash command) and `MessageTooLong`, for
     /// `description` `MessageTooLong` (both against the server's limit, as
@@ -568,8 +585,11 @@ impl Room {
     /// one that is waiting or running; `InvalidArgument` for an id the list
     /// does not hold. The room checks of `send_file` apply first
     /// (`NotSignedIn`, `Refused { RoomNotWritable }`, `EncryptionRequired`,
-    /// `Refused { UploadsOff }`, `Refused { ThreadsOff }`,
-    /// `CleartextNotAllowed`): the upload then stays `Failed`. A file removed
+    /// `Refused { FilesMustBeEncrypted }`, `Refused { UploadsOff }`,
+    /// `Refused { ThreadsOff }`,
+    /// `CleartextNotAllowed`), and `EncryptionRequired` for a file accepted
+    /// encrypted where the room would now take it unencrypted: the upload
+    /// then stays `Failed`. A file removed
     /// or no longer readable fails again with `InvalidArgument`. After a
     /// failure of the confirm step whose answer was lost (`Network`,
     /// `Timeout`), the server may have posted the file already: a retry then

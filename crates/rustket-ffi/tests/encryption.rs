@@ -922,6 +922,7 @@ fn encrypted_rows_turn_into_text_after_the_passphrase() {
             sending: SendEncryption::Off,
             can_toggle: false,
             can_reset_key: false,
+            files_encrypted: false,
         }
     );
     assert_eq!(
@@ -959,6 +960,7 @@ fn encrypted_rows_turn_into_text_after_the_passphrase() {
             sending: SendEncryption::Encrypted,
             can_toggle: false,
             can_reset_key: false,
+            files_encrypted: true,
         }
     );
     assert_eq!(open_rows.header.send, SendAvailability::Allowed);
@@ -1948,11 +1950,12 @@ fn a_thread_list_reads_its_parent_again_when_the_key_arrives() {
     room.detach();
 }
 
-/// An encrypted file of a decrypted message is shown without an address
-/// (files are not decrypted here yet). Seen red with the passes' hook off:
+/// An encrypted file of a decrypted message is shown only with its marked
+/// address (opened decrypted through this account), never the server's,
+/// and nothing of its key is shown. Seen red with the passes' hook off:
 /// the row showed a file with the server's address.
 #[test]
-fn encrypted_files_of_decrypted_messages_have_no_address() {
+fn encrypted_files_of_decrypted_messages_have_only_marked_addresses() {
     use rustket_ffi::AttachmentContent;
     use support::rooms::{RoomRec, T0, open};
 
@@ -1991,15 +1994,19 @@ fn encrypted_files_of_decrypted_messages_have_no_address() {
         shows_decrypted(t, "file-1", "see the file")
     });
     let row = enc_row(&t, "file-1").unwrap();
+    assert_eq!(row.attachments.len(), 2);
     for a in &row.attachments {
-        assert!(
-            !matches!(
-                a.content,
-                AttachmentContent::Image { .. } | AttachmentContent::File { .. }
-            ),
-            "a file with an address"
-        );
-        assert!(!format!("{a:?}").contains("file-upload"));
+        let url = match &a.content {
+            AttachmentContent::Image { url, full_url, .. } => {
+                assert!(full_url.contains("#rustket-e2e-"), "{full_url}");
+                url
+            }
+            AttachmentContent::File { url, .. } => url,
+            other => panic!("not a file: {other:?}"),
+        };
+        assert!(url.contains("#rustket-e2e-"), "{url}");
+        assert!(a.encrypted);
+        assert!(!format!("{a:?}").contains("aXY="), "the key");
     }
     room.detach();
 }
@@ -2265,6 +2272,7 @@ fn a_send_into_an_encrypted_room_is_encrypted() {
             sending: SendEncryption::Encrypted,
             can_toggle: false,
             can_reset_key: false,
+            files_encrypted: true,
         }
     );
     let marker = "plumtree-4411";
@@ -2518,7 +2526,9 @@ fn unencrypted_messages_where_the_server_allows_them() {
         t.header.encryption.sending == SendEncryption::NotEncrypted
     });
     assert_eq!(t.header.send, SendAvailability::Allowed);
-    assert_eq!(t.header.upload, UploadAvailability::Encrypted);
+    // Files follow the web's rule: as texts, unencrypted where allowed.
+    assert_eq!(t.header.upload, UploadAvailability::Allowed);
+    assert!(!t.header.encryption.files_encrypted);
     // The room's handshake ended: its key must come from another member.
     assert_eq!(
         t.header.encryption.key,
@@ -2807,43 +2817,47 @@ fn a_row_accepted_for_encryption_never_goes_out_plain() {
     w.room.detach();
 }
 
-/// A file (and the text and caption with it) and a slash command are
-/// refused in an encrypted room whose key is ready and in one whose server
-/// allows unencrypted messages: no upload request, the typed words in no
-/// request. Seen red with the upload's rule replaced by the text rule
-/// (`send_how`).
+/// A slash command is refused in an encrypted room whose key is ready and in
+/// one whose server allows unencrypted messages, and a file (with its text
+/// and caption) goes out of the keyed room only encrypted: the typed words
+/// and the file's bytes in no request. Seen red with the upload's rule
+/// replaced by the text rule (`send_how`), and (the file) with the upload
+/// sent as it is.
 #[test]
-fn files_and_commands_stay_refused_in_encrypted_rooms() {
+fn commands_stay_refused_and_files_go_encrypted_in_encrypted_rooms() {
     use rustket_ffi::{FileOptions, FileToSend, SendEncryption};
     use support::rooms::{RoomRec, call, open};
 
     if proxied() {
         return;
     }
-    let try_all = |mock: &MockRc, room: &Arc<rustket_ffi::Room>, case: &str| {
-        let path = std::env::temp_dir().join(format!("rustket-e2e-{case}-{}.txt", UID));
-        std::fs::write(&path, "file body").unwrap();
-        let f = FileToSend {
-            path: path.to_string_lossy().into_owned(),
-            name: "notes.txt".into(),
-            mime: None,
-        };
-        let options = FileOptions {
-            text: Some(format!("hedgewick-{case} text")),
-            description: Some(format!("hedgewick-{case} caption")),
-        };
-        let r = room.clone();
-        let sent = call("send_file", async move { r.send_file(f, options).await });
-        assert_eq!(sent, Err(FfiError::EncryptionRequired), "{case}");
+    let try_all = |mock: &MockRc, room: &Arc<rustket_ffi::Room>, case: &str, file: bool| {
+        if file {
+            let path = std::env::temp_dir().join(format!("rustket-e2e-{case}-{}.txt", UID));
+            std::fs::write(&path, "hedgewick file body").unwrap();
+            let f = FileToSend {
+                path: path.to_string_lossy().into_owned(),
+                name: "notes.txt".into(),
+                mime: None,
+            };
+            let options = FileOptions {
+                text: Some(format!("hedgewick-{case} text")),
+                description: Some(format!("hedgewick-{case} caption")),
+            };
+            let r = room.clone();
+            let sent = call("send_file", async move { r.send_file(f, options).await });
+            assert!(sent.is_ok(), "{case}: {sent:?}");
+            mock.wait_request(|r| r.path.starts_with("/api/v1/rooms.media/"));
+            let _ = std::fs::remove_file(&path);
+        }
         let r = room.clone();
         let command = format!("/shrug hedgewick-{case}");
         let ran = call("run_command", async move { r.run_command(command).await });
         assert_eq!(ran, Err(FfiError::EncryptionRequired), "{case}");
         let traffic = all_traffic(mock);
-        assert!(!traffic.contains("rooms.media"), "{case}: an upload");
         assert!(!traffic.contains("commands.run"), "{case}: a command");
-        assert!(!traffic.contains("hedgewick-"), "{case}: the typed words");
-        let _ = std::fs::remove_file(&path);
+        assert!(!traffic.contains("hedgewick"), "{case}: the typed words");
+        assert!(!traffic.contains("notes.txt"), "{case}: the name");
     };
 
     let w = writer("e2e-write-files", |_| {});
@@ -2851,7 +2865,7 @@ fn files_and_commands_stay_refused_in_encrypted_rooms() {
         w.room.snapshot().header.encryption.sending,
         SendEncryption::Encrypted
     );
-    try_all(&w.mock, &w.room, "keyed");
+    try_all(&w.mock, &w.room, "keyed", true);
     w.room.detach();
 
     let (mock, _rooms) = mock(true);
@@ -2867,7 +2881,7 @@ fn files_and_commands_stay_refused_in_encrypted_rooms() {
     obs.wait_timeline("writable unencrypted", |t| {
         t.header.encryption.sending == SendEncryption::NotEncrypted
     });
-    try_all(&mock, &room, "unencrypted");
+    try_all(&mock, &room, "unencrypted", false);
     room.detach();
 }
 

@@ -187,7 +187,11 @@
     <string name="e2e_err_internal">Ошибка сквозного шифрования</string>
     <string name="e2e_err_not_ready">Ваши ключи шифрования не загружены</string>
     <string name="e2e_err_secret">Не удалось обратиться к хранилищу секретов</string>
+    <string name="e2e_file_hash_mismatch">Расшифрованный файл не совпадает с контрольной суммой</string>
+    <string name="e2e_file_key_missing">Ключ этого зашифрованного файла недоступен</string>
+    <string name="e2e_files_unencrypted_refused">В зашифрованную комнату нельзя отправлять незашифрованные файлы</string>
     <string name="e2e_i_saved">Я сохранил пароль</string>
+    <string name="e2e_image_too_large">Изображение слишком большое</string>
     <string name="e2e_insecure_server">Сервер не использует HTTPS: ключи шифрования передаются по незащищённому соединению.</string>
     <string name="e2e_later">Позже</string>
     <string name="e2e_msg_key_error">Сообщение не удаётся расшифровать ключом комнаты.</string>

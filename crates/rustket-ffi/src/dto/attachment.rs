@@ -8,6 +8,7 @@ use std::cell::Cell;
 
 use rocketchat::ServerUrl;
 use rocketchat::models::{Message, MessageAttachment, MessageUrl};
+use rustket_core::e2e::files;
 use rustket_core::files::safe_file_name;
 use rustket_core::link_preview::preview_data;
 
@@ -38,6 +39,14 @@ pub struct Attachment {
     pub depth: u8,
     /// What it shows.
     pub content: AttachmentContent,
+    /// An end-to-end encrypted file of a message shown decrypted (an
+    /// `Image` or a `File`): its addresses are opaque and open only through
+    /// this account's `Account.fetch_asset` (an image, decrypted in memory)
+    /// and `Account.download` (decrypted to the disk, its hash checked);
+    /// show the file as encrypted. Name, type and size come from the
+    /// decrypted message.
+    #[uniffi(default = false)]
+    pub encrypted: bool,
 }
 
 /// What an attachment shows. Every address is absolute and carries no
@@ -169,6 +178,10 @@ pub(crate) struct AttachmentContext<'a> {
     /// The `Site_Url` setting, which permalinks may name instead of `url`.
     pub site: Option<&'a str>,
     pub rich: RichContext<'a>,
+    /// The message is end-to-end encrypted and shown decrypted by the
+    /// account's own `Shown`: only then are the marked addresses of its
+    /// encrypted files (`rustket_core::e2e::files`) given.
+    pub decrypted: bool,
 }
 
 /// An attachment built without its text, and the texts that go into it.
@@ -211,7 +224,14 @@ pub(crate) fn shells<'a>(
             break;
         }
         if let Some(content) = link_preview(u) {
-            c.take(Attachment { depth: 0, content }, Vec::new());
+            c.take(
+                Attachment {
+                    depth: 0,
+                    content,
+                    encrypted: false,
+                },
+                Vec::new(),
+            );
         }
     }
     (c.out, c.used, own.len() - listed)
@@ -326,7 +346,18 @@ fn attachment<'a>(
     }
     let (content, texts) = content_of(a, m, depth, cx);
     let nests = nests(&content);
-    if !c.take(Attachment { depth, content }, texts) {
+    let encrypted = match &content {
+        AttachmentContent::Image { url, .. } | AttachmentContent::File { url, .. } => {
+            files::is_marked(url)
+        }
+        _ => false,
+    };
+    let row = Attachment {
+        depth,
+        content,
+        encrypted,
+    };
+    if !c.take(row, texts) {
         return;
     }
     if nests && depth < MAX_DEPTH {
@@ -352,7 +383,7 @@ fn content_of<'a>(
     } else if a.is_quote() {
         quote(a, cx)
     } else if let Some(image) = a.image_url.as_deref() {
-        image_content(a, image, is_file, cx).unwrap_or_else(|| card(a, cx))
+        image_content(a, image, is_file, depth, cx).unwrap_or_else(|| card(a, cx))
     } else if a.audio_url.is_some() || a.video_url.is_some() || (is_file && a.title_link.is_some())
     {
         file_content(a, m, depth, cx).unwrap_or_else(|| card(a, cx))
@@ -472,13 +503,21 @@ pub(crate) fn attachment_weight(a: &Attachment) -> usize {
         } => s(url) + os(title) + os(description) + os(site),
         AttachmentContent::Removed => 0,
     };
-    1 + 4 + fields
+    1 + 4 + fields + 1
 }
 
 /// `raw` (relative or absolute) as this server's file or image address
-/// without credentials; `None` for any other address, and for one longer
-/// than [`MAX_URL_LEN`].
+/// without credentials; `None` for any other address, for one longer than
+/// [`MAX_URL_LEN`], and for an encrypted file's marked address (only
+/// [`own_asset_marked`] keeps one).
 pub(crate) fn own_asset(url: &ServerUrl, raw: &str) -> Option<String> {
+    own_asset_marked(url, raw).filter(|u| !files::is_marked(u))
+}
+
+/// [`own_asset`] keeping a marked address: only for the files of a message
+/// this account shows decrypted ([`file_asset`]) and the decrypted entries
+/// of a files list.
+pub(crate) fn own_asset_marked(url: &ServerUrl, raw: &str) -> Option<String> {
     if raw.len() > MAX_URL_LEN {
         return None;
     }
@@ -489,6 +528,14 @@ pub(crate) fn own_asset(url: &ServerUrl, raw: &str) -> Option<String> {
     crate::account::rooms::asset_url(url, &url.absolute(raw)).ok()
 }
 
+/// [`own_asset`] of an attachment's file at `depth`: a marked address (an
+/// encrypted file's) only at the top of a message shown decrypted
+/// ([`AttachmentContext::decrypted`]), where its decrypted payload's own
+/// attachments are; the pass marks no nested one.
+fn file_asset(cx: &AttachmentContext<'_>, depth: u8, raw: &str) -> Option<String> {
+    own_asset_marked(cx.url, raw).filter(|u| (cx.decrypted && depth == 0) || !files::is_marked(u))
+}
+
 /// An attachment's content without its text, and the texts that go into it
 /// (in order, one after another).
 type Unfilled<'a> = (AttachmentContent, Vec<TextSource<'a>>);
@@ -497,14 +544,15 @@ fn image_content<'a>(
     a: &'a MessageAttachment,
     image: &str,
     is_file: bool,
+    depth: u8,
     cx: &AttachmentContext<'_>,
 ) -> Option<Unfilled<'a>> {
-    let url = own_asset(cx.url, image)?;
+    let url = file_asset(cx, depth, image)?;
     let full_url = a
         .title_link
         .as_deref()
         .filter(|_| is_file)
-        .and_then(|l| own_asset(cx.url, l))
+        .and_then(|l| file_asset(cx, depth, l))
         .unwrap_or_else(|| url.clone());
     let (width, height) = match a.image_dimensions {
         Some(d) if (1..=MAX_SIDE).contains(&d.width) && (1..=MAX_SIDE).contains(&d.height) => {
@@ -585,7 +633,7 @@ fn file_content<'a>(
     };
     Some((
         AttachmentContent::File {
-            url: own_asset(cx.url, raw)?,
+            url: file_asset(cx, depth, raw)?,
             name: a
                 .title
                 .as_deref()
@@ -672,7 +720,7 @@ fn card<'a>(a: &'a MessageAttachment, cx: &AttachmentContext<'_>) -> Unfilled<'a
             link: a
                 .title_link
                 .as_deref()
-                .filter(|l| l.len() <= MAX_URL_LEN)
+                .filter(|l| l.len() <= MAX_URL_LEN && !files::is_marked(l))
                 .and_then(|l| link(&cx.url.absolute(l))),
             author: a
                 .author_name
@@ -814,6 +862,7 @@ mod tests {
                 url: &url,
                 real_names: false,
             },
+            decrypted: false,
         };
         let mut v = json!({"_id": "m", "rid": "r", "msg": "", "u": {"_id": "u"}});
         for (k, x) in m.as_object().unwrap() {
@@ -835,6 +884,7 @@ mod tests {
                 url: &URL,
                 real_names: false,
             },
+            decrypted: false,
         }
     }
 
@@ -1008,6 +1058,7 @@ mod tests {
                 url: &url,
                 real_names: false,
             },
+            decrypted: false,
         };
         assert_eq!(attachments(&m, &cx, &row_budget()).len(), 3);
         drop(m);
@@ -1168,7 +1219,11 @@ mod tests {
         let AttachmentContent::Card { link: None, .. } = &content else {
             panic!("{content:?}")
         };
-        let bytes = lowered(Attachment { content, depth: 0 });
+        let bytes = lowered(Attachment {
+            content,
+            depth: 0,
+            encrypted: false,
+        });
         assert!(bytes < 64, "{bytes}");
         eprintln!("a card with a 15 MB link: {bytes} bytes");
 
@@ -1337,7 +1392,7 @@ mod tests {
             &context(),
             &budget,
         );
-        assert_eq!(r.len(), 100 / 14);
+        assert_eq!(r.len(), 100 / 15);
         assert!(r.iter().map(attachment_weight).sum::<usize>() <= 100);
     }
 
@@ -1417,6 +1472,7 @@ mod tests {
                 url: &url,
                 real_names: false,
             },
+            decrypted: false,
         };
         let r = attachments(&m, &cx, &row_budget());
         let kinds: Vec<(u8, &str)> = r
