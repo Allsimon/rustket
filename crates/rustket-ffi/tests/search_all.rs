@@ -642,6 +642,9 @@ fn a_sign_out_closes_the_search() {
 /// nothing: the command left in that poll, and the query runs. (That the
 /// actor runs a query whose caller left before it was read is the lib test
 /// `a_query_is_answered_after_its_publish_and_runs_without_its_caller`.)
+/// Nothing holds the answer back here, so on a slow machine it can be there
+/// at the first poll (seen once on the Windows arm64 runner): the query
+/// runs all the same.
 #[test]
 fn the_caller_of_set_query_may_leave() {
     if proxied() {
@@ -652,7 +655,7 @@ fn the_caller_of_set_query_may_leave() {
     let obs = SearchRec::new();
     let search = open_search(&s.account, &obs).unwrap();
     let q = search.clone();
-    poll_once_and_drop(async move { q.set_query("found".into()).await });
+    let _left = poll_once_and_drop_or_finish(async move { q.set_query("found".into()).await });
     let done = obs.wait_snapshot("the query over", |x| {
         x.serial == 1 && x.phase == SearchPhase::Done
     });

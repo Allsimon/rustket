@@ -815,7 +815,8 @@ fn a_cancelled_caller_does_not_stop_it() {
         return;
     };
     let a = s.account.clone();
-    poll_once_and_drop(async move {
+    // Nothing holds the answer back: it may be there at the first poll.
+    let _left = poll_once_and_drop_or_finish(async move {
         a.change_email("c@rustket.local".into(), P, Some(CURRENT.into()))
             .await
     });

@@ -380,6 +380,27 @@ pub fn poll_once_and_drop<F: std::future::Future + Send + 'static>(fut: F) {
     .unwrap();
 }
 
+/// As [`poll_once_and_drop`] for a call that nothing holds back: its task
+/// runs on the facade's runtime while this thread is between starting it and
+/// the poll, so the answer can be there at the first poll, and then nobody
+/// left. Returns whether the caller left.
+pub fn poll_once_and_drop_or_finish<F: std::future::Future + Send + 'static>(fut: F) -> bool {
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let mut fut = Box::pin(fut);
+                std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(fut.as_mut().poll(cx).is_pending())
+                })
+                .await
+            })
+    })
+    .join()
+    .unwrap()
+}
+
 pub fn signed_out(reason: SignedOutReason) -> impl Fn(&AccountSnapshot) -> bool {
     move |s| {
         s.phase

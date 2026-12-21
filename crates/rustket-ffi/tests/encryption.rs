@@ -365,7 +365,8 @@ fn a_cancelled_unlock_still_unlocks() {
     );
     let a = s.account.clone();
     let p = passphrase();
-    poll_once_and_drop(async move { a.encryption_unlock(p).await });
+    // Nothing holds the answer back: it may be there at the first poll.
+    let _left = poll_once_and_drop_or_finish(async move { a.encryption_unlock(p).await });
     wait_encryption(&s.rec, "the keys", Encryption::Ready);
     assert!(stored(&store, &private_entry(&s.sid)).is_some());
 }

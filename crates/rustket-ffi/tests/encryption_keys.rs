@@ -697,11 +697,14 @@ fn a_cancelled_reset_still_signs_out() {
         return;
     }
     let (mock, _rooms) = mock(true);
-    mock.route("POST", "/api/v1/users.resetE2EKey", ok());
+    let gate = Gate::new();
+    mock.route("POST", "/api/v1/users.resetE2EKey", ok().held(&gate));
     let store = Arc::new(HostStore::default());
     let s = ready(&mock, "keys-reset-cancel", &store);
     let a = s.account.clone();
     poll_once_and_drop(async move { a.encryption_reset_keys(CredentialFactor::None, None).await });
+    mock.wait_request(|r| r.is("POST", "/api/v1/users.resetE2EKey"));
+    gate.open();
     last_state(&s.rec, "signed out", signed_out_plainly);
     wait_until("the key deleted", || {
         stored(&store, &private_entry(&s.sid)).is_none()
