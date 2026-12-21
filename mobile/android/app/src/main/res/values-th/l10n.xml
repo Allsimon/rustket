@@ -179,6 +179,7 @@
     <string name="e2e_edit_unavailable">แก้ไขข้อความที่เข้ารหัสไม่ได้จนกว่าคีย์เข้ารหัสของห้องจะพร้อม</string>
     <string name="e2e_edit_unreadable">ไม่สามารถแก้ไขข้อความที่เข้ารหัสนี้ที่นี่ได้</string>
     <string name="e2e_enable_encryption">เปิดใช้การเข้ารหัส</string>
+    <string name="e2e_encrypted_file">ไฟล์ที่เข้ารหัส</string>
     <string name="e2e_encrypted_message">ข้อความที่เข้ารหัส</string>
     <string name="e2e_encrypted_room">เข้ารหัสแล้ว</string>
     <string name="e2e_enter_password_body">ป้อนรหัสผ่านการเข้ารหัสแบบต้นทางถึงปลายทาง เพื่อเข้าถึงห้องและข้อความที่เข้ารหัสของคุณ รหัสผ่านนี้ไม่ใช่รหัสผ่านสำหรับเข้าสู่ระบบ</string>
@@ -323,7 +324,8 @@
     <string name="mobile_directory_ascending">จากน้อยไปมาก</string>
     <string name="mobile_directory_descending">จากมากไปน้อย</string>
     <string name="mobile_e2e_composer_encrypted">ข้อความที่คุณส่งที่นี่จะได้รับการเข้ารหัส</string>
-    <string name="mobile_e2e_files_not_available">เวอร์ชันนี้ยังส่งไฟล์ไปยังห้องที่เข้ารหัสไม่ได้</string>
+    <string name="mobile_e2e_file_not_encrypted">ยังไม่ได้ส่ง: ไม่สามารถเข้ารหัสไฟล์ได้อีกต่อไป</string>
+    <string name="mobile_e2e_files_unencrypted">ไฟล์และข้อความที่ส่งพร้อมไฟล์จะถูกส่งแบบไม่เข้ารหัสในห้องนี้</string>
     <string name="mobile_e2e_lost_password_hint">ทำรหัสผ่านนี้หาย? รีเซ็ตคีย์การเข้ารหัสในแอปเว็บหรือแอปเดสก์ท็อป หลังจากนั้นจะอ่านข้อความที่เข้ารหัสก่อนหน้านี้ไม่ได้</string>
     <string name="mobile_e2e_remove_signed_out_body">อุปกรณ์นี้ยังเก็บรหัสผ่านการเข้ารหัสที่ไม่เคยบันทึกไว้ และรหัสผ่านนั้นจะถูกลบ หากต้องการดูและบันทึก ให้ยกเลิกแล้วลงชื่อเข้าใช้อีกครั้ง</string>
     <string name="mobile_e2e_remove_unsure">รหัสผ่านการเข้ารหัสแบบต้นทางถึงปลายทางของเซิร์ฟเวอร์นี้อาจยังไม่ได้บันทึก และไม่สามารถแสดงได้ในขณะนี้ รหัสผ่านจะถูกลบออกจากอุปกรณ์นี้เมื่อคุณนำเซิร์ฟเวอร์นี้ออก และหากไม่มีรหัสผ่านนี้ คุณจะอ่านข้อความที่เข้ารหัสไม่ได้หลังจากเพิ่มเซิร์ฟเวอร์และลงชื่อเข้าใช้อีกครั้ง</string>
@@ -355,7 +357,6 @@
     <string name="mobile_error_unknown_server">เวิร์กสเปซนี้ไม่อยู่ในแอปแล้ว</string>
     <string name="mobile_files_cancel_download">ยกเลิกการดาวน์โหลด</string>
     <string name="mobile_files_downloading">กำลังดาวน์โหลด %1$s</string>
-    <string name="mobile_files_encrypted">ไฟล์ที่เข้ารหัส</string>
     <string name="mobile_files_gone">ไฟล์ที่ดาวน์โหลดไม่อยู่ในโทรศัพท์นี้แล้ว</string>
     <string name="mobile_files_menu">การดำเนินการกับไฟล์</string>
     <string name="mobile_files_no_app">ไม่มีแอปในโทรศัพท์นี้ที่เปิดไฟล์นี้ได้</string>

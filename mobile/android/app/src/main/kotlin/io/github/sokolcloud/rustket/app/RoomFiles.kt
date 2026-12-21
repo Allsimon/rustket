@@ -86,12 +86,25 @@ object FilesRules {
     /** Whether the row shows the picture itself (its file loaded): a picture of this server known to be small enough. */
     fun thumbnail(row: FileRow): Boolean = row.shape == FileShape.IMAGE && row.url.isNotEmpty() && row.size in 1uL..MAX_THUMBNAIL_BYTES
 
-    /** Why a row cannot be opened (no address of this server), null when it can: an encrypted upload, or a file that is not this server's. */
+    /** Whether a row opens at all: only with the facade's address. */
+    fun opens(row: FileRow): Boolean = row.url.isNotEmpty()
+
+    /** The row's name when the facade gives none: an encrypted file not readable here (the desktop's "Encrypted file"), else "File"; null: its own name. */
+    fun placeholder(row: FileRow): LocalizedText? = when {
+        row.name.isNotEmpty() -> null
+        row.encrypted -> text("e2e.encrypted_file")
+        else -> text("room_render.file")
+    }
+
+    /** The line under a row that cannot be opened (no address). An encrypted one not readable here says it in its name ([placeholder]). */
     fun disabled(row: FileRow): LocalizedText? = when {
-        row.url.isNotEmpty() -> null
-        row.encrypted -> text("mobile.files.encrypted")
+        opens(row) || (row.encrypted && row.name.isEmpty()) -> null
         else -> text("mobile.files.not_here")
     }
+
+    /** The description of a readable encrypted row's lock mark (the facade's field only); null without one (an unreadable row says it in its name). */
+    fun encryptedMark(row: FileRow): LocalizedText? =
+        if (row.encrypted && placeholder(row) == null) text("e2e.encrypted_file") else null
 
     /** The uploader as the row names them: the shown name, else the user name. */
     fun uploader(row: FileRow): String? = row.uploader?.let { a -> a.name.ifEmpty { a.username.orEmpty() } }?.takeIf { it.isNotEmpty() }

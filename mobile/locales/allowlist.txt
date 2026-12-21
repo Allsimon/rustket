@@ -382,6 +382,7 @@ e2e.i_saved
 e2e.save_failed
 e2e.insecure_server
 e2e.encrypted_message
+e2e.encrypted_file
 e2e.encrypted_room
 e2e.msg_locked
 e2e.msg_waiting

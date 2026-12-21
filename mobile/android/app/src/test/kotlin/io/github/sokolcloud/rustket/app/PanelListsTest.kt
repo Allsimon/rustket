@@ -152,10 +152,11 @@ class PanelListsTest {
         assertEquals(FileTap.PLAY, FilesRules.tap(fileRow("a", FileShape.AUDIO)))
         assertEquals(FileTap.VIDEO, FilesRules.tap(fileRow("a", FileShape.VIDEO)))
         assertEquals(FileTap.OPEN, FilesRules.tap(fileRow("a", FileShape.OTHER)))
-        // No address: nothing opens, whatever its shape, and the row says why: encrypted, or not this server's.
-        val sealed = fileRow("a", FileShape.IMAGE, url = "")
+        // No address: nothing opens, whatever its shape, and the row says why: encrypted (its name), or not this server's.
+        val sealed = fileRow("a", FileShape.IMAGE, url = "", name = "")
         assertEquals(FileTap.NONE, FilesRules.tap(sealed))
-        assertEquals(text("mobile.files.encrypted"), FilesRules.disabled(sealed))
+        assertNull(FilesRules.disabled(sealed))
+        assertEquals(text("e2e.encrypted_file"), FilesRules.placeholder(sealed))
         val elsewhere = fileRow("a", FileShape.OTHER, url = "", encrypted = false)
         assertEquals(FileTap.NONE, FilesRules.tap(elsewhere))
         assertEquals(text("mobile.files.not_here"), FilesRules.disabled(elsewhere))

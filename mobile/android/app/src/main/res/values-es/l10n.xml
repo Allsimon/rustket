@@ -179,6 +179,7 @@
     <string name="e2e_edit_unavailable">Los mensajes cifrados no se pueden editar hasta que la clave de cifrado de la sala esté disponible</string>
     <string name="e2e_edit_unreadable">Este mensaje cifrado no se puede editar aquí</string>
     <string name="e2e_enable_encryption">Activar cifrado</string>
+    <string name="e2e_encrypted_file">Archivo cifrado</string>
     <string name="e2e_encrypted_message">Mensaje cifrado</string>
     <string name="e2e_encrypted_room">Cifrada</string>
     <string name="e2e_enter_password_body">Para acceder a tus salas y mensajes cifrados, introduce tu contraseña de cifrado de extremo a extremo. No es tu contraseña de inicio de sesión.</string>
@@ -327,7 +328,8 @@
     <string name="mobile_directory_ascending">Ascendente</string>
     <string name="mobile_directory_descending">Descendente</string>
     <string name="mobile_e2e_composer_encrypted">Los mensajes que envías aquí se cifran</string>
-    <string name="mobile_e2e_files_not_available">En esta versión aún no se pueden enviar archivos a salas cifradas.</string>
+    <string name="mobile_e2e_file_not_encrypted">No enviado: el archivo ya no se pudo cifrar</string>
+    <string name="mobile_e2e_files_unencrypted">Los archivos y el mensaje que los acompaña se envían sin cifrar en esta sala</string>
     <string name="mobile_e2e_lost_password_hint">¿Has perdido esta contraseña? Restablece tus claves de cifrado en la aplicación web o de escritorio. Después, los mensajes cifrados anteriores no se podrán leer.</string>
     <string name="mobile_e2e_remove_signed_out_body">En este dispositivo sigue guardada una contraseña de cifrado que nunca se guardó en otro lugar, y se borrará. Para verla y guardarla, cancela e inicia sesión de nuevo.</string>
     <string name="mobile_e2e_remove_unsure">Puede que una contraseña de cifrado de extremo a extremo de este servidor aún no esté guardada, y ahora no se puede mostrar. Se borra de este dispositivo al quitar este servidor y, sin ella, los mensajes cifrados no se podrán leer cuando vuelvas a añadir el servidor e iniciar sesión.</string>
@@ -363,7 +365,6 @@
     <string name="mobile_error_unknown_server">Este espacio de trabajo ya no está en la aplicación.</string>
     <string name="mobile_files_cancel_download">Cancelar la descarga</string>
     <string name="mobile_files_downloading">Descargando %1$s</string>
-    <string name="mobile_files_encrypted">Archivo cifrado</string>
     <string name="mobile_files_gone">El archivo descargado ya no está en este teléfono.</string>
     <string name="mobile_files_menu">Acciones del archivo</string>
     <string name="mobile_files_no_app">Ninguna aplicación de este teléfono abre este archivo</string>

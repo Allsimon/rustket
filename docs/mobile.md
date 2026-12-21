@@ -3717,7 +3717,7 @@ What the host shows (from `RoomHeader`, before a file is picked):
 |---|---|---|
 | `encryption.encrypted` false | as it is (not an encrypted room) | nothing |
 | encrypted, `upload` `Allowed`, `files_encrypted` true | encrypted | "files are sent encrypted" |
-| encrypted, `upload` `Allowed`, `files_encrypted` false | **as it is**: the server keeps files unencrypted and allows unencrypted messages (texts may still go encrypted, `sending` `Encrypted`), or the key is not usable here (`sending` `NotEncrypted`), or encryption is off on the server (`sending` `Off`) | a warning before a file is picked: "files are sent unencrypted in this room" |
+| encrypted, `upload` `Allowed`, `files_encrypted` false | **as it is**: the server keeps files unencrypted and allows unencrypted messages (texts may still go encrypted, `sending` `Encrypted`), or the key is not usable here (`sending` `NotEncrypted`), or encryption is off on the server (`sending` `Off`) | a warning before a file is picked and beside each file in the confirmation: "files, and the message sent with them, are sent unencrypted in this room" |
 | encrypted, `upload` `Encrypted` | refused `FilesMustBeEncrypted` | no attach; `e2e.files_unencrypted_refused` |
 | encrypted, `upload` `Blocked` | refused (`send` says why: `EncryptionRequired { block }`, or the room's own refusal) | no attach; the composer's notice |
 | `upload` `Off`, `OffInDirectMessages` | refused `UploadsOff` | no attach |

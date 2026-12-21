@@ -75,6 +75,7 @@ import io.github.sokolcloud.rustket.R
 import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.Decoding
 import io.github.sokolcloud.rustket.app.FileProblem
+import io.github.sokolcloud.rustket.app.FileRoute
 import io.github.sokolcloud.rustket.app.FileSizes
 import io.github.sokolcloud.rustket.app.PickedItem
 import io.github.sokolcloud.rustket.app.PickedMeta
@@ -90,6 +91,7 @@ import io.github.sokolcloud.rustket.app.UploadStrip
 import io.github.sokolcloud.rustket.app.ViewerDecode
 import io.github.sokolcloud.rustket.app.ViewerRules
 import io.github.sokolcloud.rustket.app.text
+import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.RoomHeader
 import java.io.File
 import java.io.FileInputStream
@@ -230,12 +232,20 @@ fun AttachButton(onClick: () -> Unit) {
     }
 }
 
-/** "Photos and videos", "Camera", "Files". */
+/** "Photos and videos", "Camera", "Files"; above them [warning] ([FileRoute.warning]) when there is one. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AttachSheet(attach: Attach, onDismiss: () -> Unit) {
+fun AttachSheet(attach: Attach, warning: LocalizedText?, onDismiss: () -> Unit) {
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 8.dp)) {
+            if (warning != null) {
+                Text(
+                    tr(warning),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp),
+                )
+            }
             AttachLine(AppIcons.Image, R.string.mobile_attach_photos) {
                 onDismiss()
                 attach.photos()
@@ -280,7 +290,7 @@ private fun problemText(problem: FileProblem): String {
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SendFilesSheet(session: RoomSession) {
+fun SendFilesSheet(session: RoomSession, route: FileRoute?) {
     val sheet = session.sheet
     val state by sheet.state.collectAsStateWithLifecycle()
     if (!state.open) return
@@ -299,8 +309,9 @@ fun SendFilesSheet(session: RoomSession) {
                 style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.padding(bottom = 8.dp).semantics { heading() },
             )
+            FileRoute.sheetRefusal(route)?.let { ErrorLine(tr(it)) }
             LazyColumn(Modifier.weight(1f, fill = false)) {
-                items(state.items, key = { it.key }) { item -> SheetLine(item, enabled = !state.sending) { sheet.remove(item.key) } }
+                items(state.items, key = { it.key }) { item -> SheetLine(item, route, enabled = !state.sending) { sheet.remove(item.key) } }
             }
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
             var value by remember(sheet) { mutableStateOf(TextFieldValue(state.text, TextRange(state.text.length))) }
@@ -339,7 +350,7 @@ fun SendFilesSheet(session: RoomSession) {
 }
 
 @Composable
-private fun SheetLine(item: SheetItem, enabled: Boolean, onRemove: () -> Unit) {
+private fun SheetLine(item: SheetItem, route: FileRoute?, enabled: Boolean, onRemove: () -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 4.dp)) {
         Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
             val copy = item.copy
@@ -363,6 +374,10 @@ private fun SheetLine(item: SheetItem, enabled: Boolean, onRemove: () -> Unit) {
                 problem != null -> ErrorLine(problemText(problem))
                 item.copying && item.name.isNotEmpty() -> Small(str(R.string.mobile_send_files_preparing))
                 item.size != null -> Small(fileSize(item.size))
+            }
+            // Beside the file's name, after its problem: a Send would send it unencrypted although the room is encrypted.
+            FileRoute.lineWarning(route, item)?.let {
+                Text(tr(it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
         }
         if (item.sending) {

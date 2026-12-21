@@ -179,6 +179,7 @@
     <string name="e2e_edit_unavailable">Encrypted messages can\'t be edited until the room\'s encryption key is available</string>
     <string name="e2e_edit_unreadable">This encrypted message cannot be edited here</string>
     <string name="e2e_enable_encryption">Enable encryption</string>
+    <string name="e2e_encrypted_file">Encrypted file</string>
     <string name="e2e_encrypted_message">Encrypted message</string>
     <string name="e2e_encrypted_room">Encrypted</string>
     <string name="e2e_enter_password_body">To access your encrypted rooms and messages, enter your end-to-end encryption password. It is not your login password.</string>
@@ -325,7 +326,8 @@
     <string name="mobile_directory_ascending">Ascending</string>
     <string name="mobile_directory_descending">Descending</string>
     <string name="mobile_e2e_composer_encrypted">Messages you send here are encrypted</string>
-    <string name="mobile_e2e_files_not_available">Files cannot be sent to encrypted rooms in this version yet.</string>
+    <string name="mobile_e2e_file_not_encrypted">Not sent: the file could no longer be encrypted</string>
+    <string name="mobile_e2e_files_unencrypted">Files and the message with them are sent unencrypted in this room</string>
     <string name="mobile_e2e_lost_password_hint">Lost this password? Reset your encryption keys in the web or desktop app. Older encrypted messages will then be unreadable.</string>
     <string name="mobile_e2e_remove_signed_out_body">An encryption password that was never saved is still stored on this device and will be deleted. To see and save it, cancel and sign in again.</string>
     <string name="mobile_e2e_remove_unsure">An end-to-end encryption password of this server may not be saved yet, and it cannot be shown now. It is deleted from this device when you remove this server, and without it encrypted messages cannot be read after you add the server and sign in again.</string>
@@ -359,7 +361,6 @@
     <string name="mobile_error_unknown_server">This workspace is no longer in the app.</string>
     <string name="mobile_files_cancel_download">Cancel download</string>
     <string name="mobile_files_downloading">Downloading %1$s</string>
-    <string name="mobile_files_encrypted">Encrypted file</string>
     <string name="mobile_files_gone">The downloaded file is no longer on this phone.</string>
     <string name="mobile_files_menu">File actions</string>
     <string name="mobile_files_no_app">No app on this phone opens this file</string>

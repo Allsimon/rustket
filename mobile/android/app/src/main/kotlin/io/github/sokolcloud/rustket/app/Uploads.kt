@@ -2,8 +2,11 @@ package io.github.sokolcloud.rustket.app
 
 import io.github.sokolcloud.rustket.ffi.ErrorInfo
 import io.github.sokolcloud.rustket.ffi.ErrorKind
+import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.Refusal
+import io.github.sokolcloud.rustket.ffi.RoomEncryption
+import io.github.sokolcloud.rustket.ffi.RoomHeader
 import io.github.sokolcloud.rustket.ffi.SendAvailability
 import io.github.sokolcloud.rustket.ffi.UploadAvailability
 import io.github.sokolcloud.rustket.ffi.UploadRow
@@ -24,6 +27,48 @@ object AttachRules {
      */
     fun shown(upload: UploadAvailability, send: SendAvailability, editing: Boolean): Boolean =
         upload == UploadAvailability.ALLOWED && send == SendAvailability.Allowed && !editing
+}
+
+/** How a file sent into the room now would go, as the room's header says ([of]). */
+sealed interface FileRoute {
+    /** No file goes: [reason] says why. */
+    data class Refused(val reason: LocalizedText) : FileRoute
+
+    /** Encrypted on this device (`RoomEncryption.files_encrypted`). */
+    data object Encrypted : FileRoute
+
+    /** As it is, in a room that is not end-to-end encrypted: nothing to say. */
+    data object Plain : FileRoute
+
+    /** As it is, in an end-to-end encrypted room: said before a file is picked and beside each file to send. */
+    data object PlainInEncryptedRoom : FileRoute
+
+    companion object {
+        /** From the header's [upload], [send] (a blocked upload's reason) and [encryption]. */
+        fun of(upload: UploadAvailability, send: SendAvailability, encryption: RoomEncryption): FileRoute = when (upload) {
+            UploadAvailability.OFF, UploadAvailability.OFF_IN_DIRECT_MESSAGES -> Refused(text("room_composer.upload.disabled"))
+            UploadAvailability.BLOCKED -> Refused(SendText.blocked(send) ?: text("mobile.refusal.room_not_writable"))
+            UploadAvailability.ENCRYPTED -> Refused(text("e2e.files_unencrypted_refused"))
+            UploadAvailability.ALLOWED -> when {
+                encryption.filesEncrypted -> Encrypted
+                encryption.encrypted -> PlainInEncryptedRoom
+                else -> Plain
+            }
+        }
+
+        fun of(header: RoomHeader): FileRoute = of(header.upload, header.send, header.encryption)
+
+        /** The line where the person chooses to attach and beside each file of the send sheet: only a file that goes unencrypted in an encrypted room. */
+        fun warning(route: FileRoute?): LocalizedText? =
+            if (route == PlainInEncryptedRoom) text("mobile.e2e.files_unencrypted") else null
+
+        /** The warning beside one file of the send sheet: every file a Send may still send (a staged copy, or one being made), also under a refusal's line. */
+        fun lineWarning(route: FileRoute?, item: SheetItem): LocalizedText? =
+            warning(route)?.takeIf { item.copy != null || item.copying }
+
+        /** The send sheet's line over its files: the refusal when the room takes no file now (the header changed under it). */
+        fun sheetRefusal(route: FileRoute?): LocalizedText? = (route as? Refused)?.reason
+    }
 }
 
 /** What is wrong with a file to send: a sentence, or "too large" with the limit in the user's units (drawn by the screen). */
@@ -48,19 +93,26 @@ object UploadText {
     /**
      * Why `send_file` refused, or why an upload failed ([UploadState.Failed]): over the limit
      * with the limit when the header names it ([maxBytes]); a file that is not readable any
-     * more ([ErrorKind.InvalidArgument]); an encrypted room ([ErrorKind.EncryptionRequired]: no
-     * files there yet); otherwise as a message's send ([SendText.failure]).
+     * more ([ErrorKind.InvalidArgument]); a file accepted encrypted that could no longer be
+     * encrypted ([ErrorKind.EncryptionRequired]: it never goes plain, a retry sends it encrypted
+     * or fails again); otherwise as a message's send ([SendText.failure]).
      */
     fun of(error: ErrorInfo, send: SendAvailability?, maxBytes: Long?): FileProblem {
         val kind = error.kind
         return when {
             kind is ErrorKind.Refused && kind.refusal == Refusal.FILE_TOO_LARGE && maxBytes != null -> FileProblem.TooLarge(maxBytes)
             kind == ErrorKind.InvalidArgument -> unreadable()
-            // No file goes into an end-to-end encrypted room in this version, whatever the keys.
-            kind == ErrorKind.EncryptionRequired -> FileProblem.Said(text("mobile.e2e.files_not_available"))
+            kind == ErrorKind.EncryptionRequired -> FileProblem.Said(notEncryptable())
             else -> FileProblem.Said(SendText.failure(error, send))
         }
     }
+
+    /** A file accepted encrypted was not sent: it could no longer be encrypted. */
+    fun notEncryptable(): LocalizedText = text("mobile.e2e.file_not_encrypted")
+
+    /** Why "Retry" or "Cancel" of an upload was refused: as a message's send, but a file that could no longer be encrypted says so. */
+    fun callRefusal(e: FfiException, send: SendAvailability?): LocalizedText =
+        if (e is FfiException.EncryptionRequired) notEncryptable() else SendText.failure(e, send)
 
     /** Whether a refusal of `send_file` is about the message's text, not the file: the text then waits in its field. */
     fun aboutText(error: ErrorInfo): Boolean {

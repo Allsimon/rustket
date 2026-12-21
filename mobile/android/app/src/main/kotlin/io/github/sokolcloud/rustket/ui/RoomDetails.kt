@@ -526,6 +526,7 @@ private fun FileListRow(core: AppCore, serverId: String, room: OpenRoom, row: Fi
     val actor = rememberFileActor(core, ref, play = { core.openMedia(OpenMedia(room, null, MediaKind.VIDEO, row.url, row.name)) })
     var menu by remember { mutableStateOf(false) }
     val disabled = FilesRules.disabled(row)
+    val opens = FilesRules.opens(row)
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val onTap: () -> Unit = {
         when (tap) {
@@ -544,7 +545,7 @@ private fun FileListRow(core: AppCore, serverId: String, room: OpenRoom, row: Fi
                 .fillMaxWidth()
                 .semantics(mergeDescendants = true) {}
                 .combinedClickable(
-                    enabled = disabled == null,
+                    enabled = opens,
                     role = Role.Button,
                     onClickLabel = str(R.string.room_render_open_file),
                     onLongClickLabel = str(R.string.mobile_files_save),
@@ -577,14 +578,18 @@ private fun FileListRow(core: AppCore, serverId: String, room: OpenRoom, row: Fi
             }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
-                Text(row.name.ifEmpty { str(R.string.room_render_file) }, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    FilesRules.encryptedMark(row)?.let { EncryptedMark(tr(it)) }
+                    val title = FilesRules.placeholder(row)?.let { tr(it) } ?: row.name
+                    Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
                 val time = row.uploadedMs?.let { ThreadRules.lastReplyTime(it, formats.today, formats.zone, formats.time, formats.stamp) }
                 val meta = listOfNotNull(fileSize(row.size.toLong()), time, FilesRules.uploader(row)).joinToString(" · ")
                 Text(meta, style = MaterialTheme.typography.labelSmall, color = quiet, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 disabled?.let { Text(tr(it), style = MaterialTheme.typography.labelSmall, color = quiet) }
             }
         }
-        DropdownMenu(expanded = menu && disabled == null, onDismissRequest = { menu = false }) {
+        DropdownMenu(expanded = menu && opens, onDismissRequest = { menu = false }) {
             DropdownMenuItem(text = { Text(str(R.string.mobile_files_save)) }, leadingIcon = { Icon(AppIcons.Save, null) }, onClick = {
                 menu = false
                 actor.act(FileAction.SAVE)

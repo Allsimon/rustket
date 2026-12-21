@@ -390,11 +390,22 @@ class SendSheetTest {
         s.discardUpload("u4")
         assertTrue("discard upload:u4" in room.calls)
         // A refused retry is said; an id no longer listed is not.
-        room.uploadAnswer = { id -> throw if (id == "u5") FfiException.Refused(Refusal.UPLOADS_OFF) else FfiException.InvalidArgument("gone") }
+        room.uploadAnswer = { id ->
+            throw when (id) {
+                "u5" -> FfiException.Refused(Refusal.UPLOADS_OFF)
+                "u7" -> FfiException.EncryptionRequired()
+                else -> FfiException.InvalidArgument("gone")
+            }
+        }
         s.retryUpload("u5")
         s.retryUpload("u6")
-        waitUntil("both answered") { s.uploadBusy.value.isEmpty() && "retry upload:u6" in room.calls && "retry upload:u5" in room.calls }
-        assertEquals(listOf(text("room_composer.upload.disabled")), posted.toList())
+        s.retryUpload("u7")
+        waitUntil("all answered") {
+            s.uploadBusy.value.isEmpty() && listOf("u5", "u6", "u7").all { "retry upload:$it" in room.calls } && posted.size >= 2
+        }
+        // A file that could no longer be encrypted says so, not the composer's sentence.
+        assertEquals(setOf(text("room_composer.upload.disabled"), text("mobile.e2e.file_not_encrypted")), posted.toSet())
+        assertEquals(2, posted.size)
         s.close()
     }
 }

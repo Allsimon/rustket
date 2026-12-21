@@ -93,6 +93,7 @@ import io.github.sokolcloud.rustket.ffi.Encryption
 import io.github.sokolcloud.rustket.app.AccountEntry
 import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.AttachRules
+import io.github.sokolcloud.rustket.app.FileRoute
 import io.github.sokolcloud.rustket.app.JoinRules
 import io.github.sokolcloud.rustket.app.Composer
 import io.github.sokolcloud.rustket.app.EncryptionOpen
@@ -309,8 +310,10 @@ private fun Room(
             ComposerArea(core, entry.serverId, encryption, session.composer, session, snapshot.header, core.clock, onAttach = { attachOpen = true })
         }
     }
-    if (attachOpen) AttachSheet(attach) { attachOpen = false }
-    SendFilesSheet(session)
+    // How a file would go, from the header alone: warned before a file is picked and beside each one to send.
+    val fileRoute = snapshot?.header?.let(FileRoute::of)
+    if (attachOpen) AttachSheet(attach, FileRoute.warning(fileRoute)) { attachOpen = false }
+    SendFilesSheet(session, fileRoute)
     val composer = session.composer
     val formats = rememberRoomFormats()
     val onQuote = remember(composer, core) {

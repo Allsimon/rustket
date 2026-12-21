@@ -11,6 +11,8 @@ import io.github.sokolcloud.rustket.ffi.Refusal
 import io.github.sokolcloud.rustket.ffi.SendAvailability
 import io.github.sokolcloud.rustket.ffi.SendEncryption
 import io.github.sokolcloud.rustket.ffi.UploadAvailability
+import io.github.sokolcloud.rustket.ffi.UploadRow
+import io.github.sokolcloud.rustket.ffi.UploadState
 import java.time.ZoneId
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
@@ -93,13 +95,32 @@ class EncryptedWritingTest {
     }
 
     @Test
-    fun aFileRefusedInAnEncryptedRoomSaysFilesAreNotAvailable() {
-        val said = FileProblem.Said(text("mobile.e2e.files_not_available"))
+    fun aFileThatCouldNoLongerBeEncryptedSaysSoAndKeepsRetry() {
+        val said = FileProblem.Said(text("mobile.e2e.file_not_encrypted"))
         for (send in listOf(SendAvailability.Allowed, SendAvailability.EncryptionRequired(EncryptionBlock.LOCKED), null)) {
             assertEquals("$send", said, UploadText.of(ErrorInfo(ErrorKind.EncryptionRequired, null), send, 10L))
+            // The answer of "Retry" says the same.
+            assertEquals("$send", said.text, UploadText.callRefusal(FfiException.EncryptionRequired(), send))
         }
         assertFalse(UploadText.aboutText(ErrorInfo(ErrorKind.EncryptionRequired, null)))
         assertResolvable(said.text)
+        // A pending row that failed so: its sentence, and Retry and Discard offered (a failed line).
+        val line = UploadStrip.lines(
+            listOf(UploadRow("u1", "a.pdf", 3u, 0u, UploadState.Failed(ErrorInfo(ErrorKind.EncryptionRequired, null)))),
+            SendAvailability.Allowed,
+            10L,
+        ).single()
+        assertEquals(said, line.failed)
+        // Another refusal of a call still says what a message's send would.
+        assertEquals(
+            text("room_composer.upload.disabled"),
+            UploadText.callRefusal(FfiException.Refused(Refusal.UPLOADS_OFF), SendAvailability.Allowed),
+        )
+        // A refusal for a room that takes no unencrypted file.
+        assertEquals(
+            FileProblem.Said(text("e2e.files_unencrypted_refused")),
+            UploadText.of(ErrorInfo(ErrorKind.Refused(Refusal.FILES_MUST_BE_ENCRYPTED), null), SendAvailability.Allowed, 10L),
+        )
     }
 
     @Test

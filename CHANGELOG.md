@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Android app: in an end-to-end encrypted room whose files go out
+  unencrypted (the server's administrator switched file encryption off, or
+  the room's key cannot be used and the server allows unencrypted messages)
+  the app now says so before a file is picked and beside each file in the
+  send sheet: the files and the message sent with them are not encrypted.
+  A received encrypted file carries a lock mark, also in the room's file
+  list.
+
+### Fixed
+
+- Android app: a file that could no longer be encrypted says so and can be
+  retried, and a download refused because the file's hash does not match or
+  its key is missing says why, where a stopgap text stood before.
+
 ## [0.5.3] - 2026-12-21
 
 ### Added

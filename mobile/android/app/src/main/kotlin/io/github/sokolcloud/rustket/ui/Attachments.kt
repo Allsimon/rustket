@@ -49,6 +49,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sokolcloud.rustket.R
 import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.AttachmentNode
+import io.github.sokolcloud.rustket.app.AttachmentRules
 import io.github.sokolcloud.rustket.app.CardTap
 import io.github.sokolcloud.rustket.app.DownloadState
 import io.github.sokolcloud.rustket.app.FileAction
@@ -152,8 +153,10 @@ private fun sizeText(bytes: Long): String {
 private fun PictureView(p: Shown.Picture, cx: AttachmentContext) {
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Caption(p.caption, cx)
-        if (p.name != null || p.size != null) {
+        val mark = AttachmentRules.encryptedMark(p)
+        if (p.name != null || p.size != null || mark != null) {
             Row(verticalAlignment = Alignment.CenterVertically) {
+                mark?.let { EncryptedMark(tr(it)) }
                 p.name?.let {
                     Text(
                         it,
@@ -331,13 +334,16 @@ internal fun KindMark(kind: FileKind) {
 @Composable
 internal fun FileLines(f: Shown.FileCard, below: String?, error: Boolean = false, maxLines: Int = 3) {
     Column {
-        Text(
-            f.name ?: str(R.string.room_render_file),
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            AttachmentRules.encryptedMark(f)?.let { EncryptedMark(tr(it)) }
+            Text(
+                f.name ?: str(R.string.room_render_file),
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         val meta = below ?: listOfNotNull(f.size?.let { sizeText(it) }, f.extension).joinToString(" · ")
         if (meta.isNotEmpty()) {
             Text(
@@ -349,6 +355,17 @@ internal fun FileLines(f: Shown.FileCard, below: String?, error: Boolean = false
             )
         }
     }
+}
+
+/** The quiet lock before an end-to-end encrypted file's name, described by [description] ("Encrypted file"). */
+@Composable
+internal fun EncryptedMark(description: String) {
+    Icon(
+        AppIcons.Locked,
+        contentDescription = description,
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(end = 4.dp).size(14.dp),
+    )
 }
 
 /** A size in the user's units, for the file cards. */

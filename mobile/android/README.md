@@ -374,8 +374,11 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   ask, one ask at a time, a cancelled ask's late answer, an answer for an account no longer on
   screen), `EncryptionCoreTest` (the removal's ask, the app's moves, a late pass of the
   navigation), `EncryptedWritingTest` (the composer's mark per `sending`, no attach on
-  `ENCRYPTED`, a refused file's and command's sentence, each new refusal of a send and an edit with
-  the text kept, a failed encrypted row, the draft never on disk, the composer's wiring).
+  `ENCRYPTED`, a file that could no longer be encrypted and a refused command's sentence, each
+  new refusal of a send and an edit with the text kept, a failed encrypted row, the draft never on
+  disk, the composer's wiring), `FileRouteTest` (how a file would go from every header, the
+  warning and the send sheet's refusal line), `EncryptedFilesTest` (a received encrypted file's
+  mark from `Attachment.encrypted` only, the file list's encrypted rows).
 - `LiveFlowTest` walks the app's path through `AccountFlows` and `RoomFlows` against the dev
   server: alice signs in, a private room made over REST appears, a message is sent and one from
   bob arrives, older pages, read, `use {}`/`detach()`, `onClosed`, suspend and resume, sign-out,
@@ -788,8 +791,11 @@ large photos would cost tens of megabytes), else an icon by shape, its name, siz
 uploader. A tap does what the same file's card does in the timeline (`FilesRules.tap`: the viewer,
 the video's screen, open); a sound plays in the timeline's own player (its card: play, pause, the
 position) on a sheet over the files, which stops it when it closes; leaving the files stops it too
-(`MediaPlace.files`). A long press offers Save and Share; a row with an empty `url` is disabled
-and says why: "Encrypted file" (`FileRow.encrypted`) or "This file cannot be opened here".
+(`MediaPlace.files`). A long press offers Save and Share; a row with an empty `url` is disabled:
+an encrypted one not readable here (`FileRow.encrypted`, no name) is titled with the desktop's
+"Encrypted file", any other (an encrypted one with its name included) says "This file cannot be
+opened here". A readable encrypted row shows
+its decrypted name with a quiet lock described "Encrypted file" (`FilesRules.encryptedMark`).
 
 Actions, shown only as `RoomDetails.actions` offers them: "Favorites" as a switch row (on or off
 as the record says, read out with its state, and as busy while it runs), Hide and Leave (in the
@@ -1072,7 +1078,7 @@ Sending (`app/Uploads`, `app/SendSheet`, `ui/SendFiles`):
   sent." with "Show", which opens the room (or the thread over it), where the failed row waits.
 
 Not there yet: sharing into Rustket from another app, uploads that go on after the system stops
-the app (a foreground service), end-to-end encrypted files, pictures of other hosts (link
+the app (a foreground service), pictures of other hosts (link
 previews, integration cards: not loaded, the owner's decision), a pager through a room's
 pictures, recording a voice message. Audio and video are downloaded whole before they play, and
 the app strips no EXIF (the server's setting does).
@@ -1182,9 +1188,28 @@ its snapshots say and decides nothing of it (`app/Encryption.kt`: `EncryptionRul
   stays plain); `NOT_ENCRYPTED` the desktop's "Messages are sent unencrypted until the room key is
   available" as a line over the field, before anything is typed and over an edit, the room's and
   the thread's composer alike (a failed row's Retry is on the same screen; the facade retries a row
-  that went out encrypted only encrypted); `OFF` nothing. `UploadAvailability.ENCRYPTED` has no
-  attach button, and a file refused there says that files cannot be sent to encrypted rooms in this
-  version yet (the app takes no share or drop of a file from outside). A slash command refused there
+  that went out encrypted only encrypted); `OFF` nothing. How a file would go is read from the
+  header alone (`FileRoute.of`): refused where `upload` is not `ALLOWED` (no attach button, and
+  with no sheet open nothing is said; for `ENCRYPTED` a file refused there, or an open send sheet,
+  says the desktop's "Files cannot be sent unencrypted in an encrypted room"), encrypted where
+  `RoomEncryption.filesEncrypted`, and plain in an encrypted room otherwise: then "Files and the
+  message with them are sent unencrypted in this room" heads the attach sheet (before a file is
+  picked) and stands under the name of each file a Send may still send (a staged copy or one being
+  copied, also under a refusal's line: `FileRoute.lineWarning`); an open send sheet whose room
+  stopped taking files says the refusal over its files. The app takes no share, paste or drop of a file from
+  outside, so these two sheets are every way in. A pending upload (or a Retry) refused
+  `EncryptionRequired` says "Not sent: the file could no longer be encrypted", Retry and Discard
+  still offered. A received encrypted file (`Attachment.encrypted`) is drawn as a plain one, with
+  the facade's address and the same taps and menu, plus a quiet lock before its name described
+  "Encrypted file"; a download refused `FILE_HASH_MISMATCH` or `FILE_KEY_MISSING` says the
+  desktop's sentence where a download's failure shows; a picture whose preview is refused (also
+  `IMAGE_TOO_LARGE`, which only the preview gives) says nothing by itself: it is drawn as its file,
+  and the tap downloads it (a picture over 8 MiB opens that way). Pictures are kept in
+  memory only (`PictureLoader`, dropped at sign-out); a decrypted file downloaded for opening sits
+  in the core's download directory under the app's cache (removed at sign-out), and leaves the
+  app only on the person's action: a tap that opens it in another app or "Open with" (a read grant
+  to the app that opens it), Share (a read grant to the app the person picks) or Save (a place the
+  person picks). A slash command refused there
   says that commands are not available in encrypted rooms, its text kept. The new refusals
   (`ENCRYPTED_TOO_LARGE`, `EDIT_*`) are said where a send's or an edit's refusal is, the text kept.
   A failed encrypted row is gone after a restart (the facade keeps no outbox). The draft of an

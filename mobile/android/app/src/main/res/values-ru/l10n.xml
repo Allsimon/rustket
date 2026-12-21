@@ -179,6 +179,7 @@
     <string name="e2e_edit_unavailable">Зашифрованные сообщения нельзя изменять, пока ключ шифрования комнаты недоступен</string>
     <string name="e2e_edit_unreadable">Это зашифрованное сообщение нельзя изменить здесь</string>
     <string name="e2e_enable_encryption">Включить шифрование</string>
+    <string name="e2e_encrypted_file">Зашифрованный файл</string>
     <string name="e2e_encrypted_message">Зашифрованное сообщение</string>
     <string name="e2e_encrypted_room">Зашифровано</string>
     <string name="e2e_enter_password_body">Чтобы открыть зашифрованные комнаты и сообщения, введите пароль сквозного шифрования. Это не пароль от аккаунта.</string>
@@ -329,7 +330,8 @@
     <string name="mobile_directory_ascending">По возрастанию</string>
     <string name="mobile_directory_descending">По убыванию</string>
     <string name="mobile_e2e_composer_encrypted">Сообщения, которые вы отправляете сюда, шифруются</string>
-    <string name="mobile_e2e_files_not_available">В этой версии пока нельзя отправлять файлы в зашифрованные комнаты.</string>
+    <string name="mobile_e2e_file_not_encrypted">Не отправлено: файл больше не удаётся зашифровать</string>
+    <string name="mobile_e2e_files_unencrypted">Файлы и сообщение к ним отправляются в эту комнату без шифрования</string>
     <string name="mobile_e2e_lost_password_hint">Потеряли пароль? Сбросьте ключи шифрования в веб- или настольном приложении. После этого старые зашифрованные сообщения прочитать не получится.</string>
     <string name="mobile_e2e_remove_signed_out_body">На этом устройстве хранится пароль шифрования, который так и не был сохранён, и он будет удалён. Чтобы увидеть и сохранить его, отмените удаление и войдите снова.</string>
     <string name="mobile_e2e_remove_unsure">Пароль сквозного шифрования для этого сервера, возможно, ещё не сохранён, а показать его сейчас нельзя. При удалении сервера он будет удалён с этого устройства, а без него после повторного добавления сервера и входа зашифрованные сообщения прочитать не получится.</string>
@@ -367,7 +369,6 @@
     <string name="mobile_error_unknown_server">Этого рабочего пространства больше нет в приложении.</string>
     <string name="mobile_files_cancel_download">Отменить загрузку</string>
     <string name="mobile_files_downloading">Загрузка: %1$s</string>
-    <string name="mobile_files_encrypted">Зашифрованный файл</string>
     <string name="mobile_files_gone">Загруженного файла больше нет на этом телефоне.</string>
     <string name="mobile_files_menu">Действия с файлом</string>
     <string name="mobile_files_no_app">На этом телефоне нет приложения, которое открывает этот файл</string>

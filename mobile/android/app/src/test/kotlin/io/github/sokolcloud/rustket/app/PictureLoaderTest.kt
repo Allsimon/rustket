@@ -1,6 +1,7 @@
 package io.github.sokolcloud.rustket.app
 
 import io.github.sokolcloud.rustket.ffi.FfiException
+import io.github.sokolcloud.rustket.ffi.Refusal
 import io.github.sokolcloud.rustket.waitUntil
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -16,6 +17,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -159,6 +161,30 @@ class PictureLoaderTest {
         assertEquals(2, l.downloads)
     }
 
+    /**
+     * An encrypted picture (the facade's marked address; `fetch_asset` decrypts it in memory and
+     * writes nothing) stays in this memory cache only, and goes with its account's sign-out. The
+     * loader and its wiring have no disk cache: a guard over their source.
+     */
+    @Test
+    fun anEncryptedPictureIsKeptInMemoryOnlyAndGoesAtSignOut() = runBlocking<Unit> {
+        val l = loader()
+        val marked = image("/file-upload/f1/cat.png#rustket-e2e-0123abcd")
+        assertTrue(l.load(marked) is PictureLoader.Result.Loaded)
+        assertTrue(l.cached(marked) != null)
+        l.dropAccount("s1")
+        assertNull(l.cached(marked))
+        for (path in listOf("app/Pictures.kt", "RustketApp.kt")) {
+            val rel = "src/main/kotlin/io/github/sokolcloud/rustket/$path"
+            val file = listOf(java.io.File(rel), java.io.File("app/$rel")).firstOrNull { it.isFile } ?: error("$rel not found")
+            var code = SourceGuard.stripComments(file.readText())
+            if (path == "RustketApp.kt") code = code.substringAfter("pictures = PictureLoader(").substringBefore("core = AppCore(")
+            for (banned in listOf("java.io", "File(", "OutputStream", "cacheDir", "filesDir", "DiskLru", "coil", "Glide")) {
+                assertFalse("$banned in $path's picture loader", code.contains(banned))
+            }
+        }
+    }
+
     @Test
     fun aSignOutDropsTheAccountsImagesAndDownloads() = runBlocking<Unit> {
         val l = loader()
@@ -298,6 +324,11 @@ class PictureLoaderTest {
         assertEquals(PictureFailure.FINAL, PictureErrors.classify(AppCore.AccountGone()))
         assertEquals(PictureFailure.LASTING, PictureErrors.classify(FfiException.InvalidArgument("x")))
         assertEquals(PictureFailure.LASTING, PictureErrors.classify(FfiException.Unsupported("x")))
+        // An encrypted picture that cannot be previewed is shown as its file (a lasting failure):
+        // a tap downloads it, and the download says the refusal's sentence.
+        for (r in listOf(Refusal.IMAGE_TOO_LARGE, Refusal.FILE_KEY_MISSING, Refusal.FILE_HASH_MISMATCH)) {
+            assertEquals("$r", PictureFailure.LASTING, PictureErrors.classify(FfiException.Refused(r)))
+        }
     }
 
     private fun image(url: String, server: String = "s1") = PictureLoader.Key(server, url, 300, PictureKind.IMAGE)

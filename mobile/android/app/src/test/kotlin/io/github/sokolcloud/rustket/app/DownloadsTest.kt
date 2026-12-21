@@ -167,6 +167,20 @@ class DownloadsTest {
     }
 
     @Test
+    fun anEncryptedFilesRefusalsSayTheDesktopsSentences() {
+        for ((refusal, key) in listOf(
+            Refusal.FILE_HASH_MISMATCH to "e2e.file_hash_mismatch",
+            Refusal.FILE_KEY_MISSING to "e2e.file_key_missing",
+            Refusal.IMAGE_TOO_LARGE to "e2e.image_too_large",
+        )) {
+            val said = DownloadErrors.text(FfiException.Refused(refusal))!!
+            assertEquals("$refusal", text(key), said)
+            assertEquals(DownloadState.Failed(said), DownloadErrors.state(FfiException.Refused(refusal)))
+            assertResolvable(said)
+        }
+    }
+
+    @Test
     fun aSignOutDropsEveryDownloadAndFile() {
         downloads.start("done", null)
         waitUntil("done") { state("done") is DownloadState.Done }

@@ -52,6 +52,7 @@ sealed interface Shown {
      * An uploaded picture: its thumbnail [url] in a place of [box], its file [name] and [size]
      * above it (the desktop's title line), the [caption] above that (the desktop puts an
      * upload's description above the media). [fullUrl]: the original, for the viewer.
+     * [encrypted]: an end-to-end encrypted file (`Attachment.encrypted`), drawn with its mark.
      */
     data class Picture(
         val url: String,
@@ -60,11 +61,12 @@ sealed interface Shown {
         val name: String?,
         val size: Long?,
         val caption: List<RichBlock>?,
+        val encrypted: Boolean = false,
     ) : Shown
 
     /**
      * Any other file: a card with its kind's mark, name (null: "File"), size and extension;
-     * [url] is what a tap downloads (null: none).
+     * [url] is what a tap downloads (null: none). [encrypted]: as [Picture.encrypted].
      */
     data class FileCard(
         val url: String?,
@@ -73,6 +75,7 @@ sealed interface Shown {
         val size: Long?,
         val extension: String?,
         val caption: List<RichBlock>?,
+        val encrypted: Boolean = false,
     ) : Shown
 
     /** A quoted message; [target] is the row of the open timeline a tap goes to, null when none. */
@@ -199,6 +202,20 @@ object AttachmentRules {
         return ext.takeIf { e -> e.length <= 8 && e.all { it.isLetterOrDigit() } }?.uppercase(Locale.ROOT)
     }
 
+    /** [shown] marked as an end-to-end encrypted file when the facade says so ([encrypted]); only a picture or a file carries the mark. */
+    fun encrypted(shown: Shown?, encrypted: Boolean): Shown? = when {
+        !encrypted -> shown
+        shown is Shown.Picture -> shown.copy(encrypted = true)
+        shown is Shown.FileCard -> shown.copy(encrypted = true)
+        else -> shown
+    }
+
+    /** The description of an attachment's lock mark (the desktop's "Encrypted file"); null without one. */
+    fun encryptedMark(shown: Shown?): LocalizedText? = when {
+        shown is Shown.Picture && shown.encrypted || shown is Shown.FileCard && shown.encrypted -> text("e2e.encrypted_file")
+        else -> null
+    }
+
     /**
      * The attachments in the facade's order as a tree: each one after a quote or card one level
      * deeper goes into it. A depth that skips a level goes into the nearest shallower one; a card
@@ -211,7 +228,7 @@ object AttachmentRules {
         for (a in list) {
             val depth = a.depth.toInt()
             while (stack.isNotEmpty() && stack.last().depth >= depth) stack.removeAt(stack.lastIndex)
-            val node = Building(depth, shown(a.content))
+            val node = Building(depth, encrypted(shown(a.content), a.encrypted))
             (stack.lastOrNull()?.children ?: roots) += node
             stack += node
         }

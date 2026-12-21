@@ -1149,7 +1149,7 @@ class RoomSession(
             } catch (e: FfiException) {
                 log("upload $what refused: ${e.javaClass.simpleName}")
                 if (e !is FfiException.InvalidArgument && !synchronized(lock) { closed }) {
-                    post(SendText.failure(e, flows.timeline.value?.header?.send))
+                    post(UploadText.callRefusal(e, flows.timeline.value?.header?.send))
                 }
             } catch (e: Exception) {
                 log("upload $what failed: ${e.javaClass.simpleName}")

@@ -521,12 +521,18 @@ mobile.e2e.slash_unavailable:
   es: "Los comandos de barra no están disponibles en salas cifradas."
   th: "คำสั่งสแลชใช้ไม่ได้ในห้องที่เข้ารหัส"
   zh: "斜杠命令在加密聊天室中不可用。"
-mobile.e2e.files_not_available:
-  en: "Files cannot be sent to encrypted rooms in this version yet."
-  ru: "В этой версии пока нельзя отправлять файлы в зашифрованные комнаты."
-  es: "En esta versión aún no se pueden enviar archivos a salas cifradas."
-  th: "เวอร์ชันนี้ยังส่งไฟล์ไปยังห้องที่เข้ารหัสไม่ได้"
-  zh: "此版本暂不支持向加密聊天室发送文件。"
+mobile.e2e.file_not_encrypted:
+  en: "Not sent: the file could no longer be encrypted"
+  ru: "Не отправлено: файл больше не удаётся зашифровать"
+  es: "No enviado: el archivo ya no se pudo cifrar"
+  th: "ยังไม่ได้ส่ง: ไม่สามารถเข้ารหัสไฟล์ได้อีกต่อไป"
+  zh: "未发送：该文件已无法加密"
+mobile.e2e.files_unencrypted:
+  en: "Files and the message with them are sent unencrypted in this room"
+  ru: "Файлы и сообщение к ним отправляются в эту комнату без шифрования"
+  es: "Los archivos y el mensaje que los acompaña se envían sin cifrar en esta sala"
+  th: "ไฟล์และข้อความที่ส่งพร้อมไฟล์จะถูกส่งแบบไม่เข้ารหัสในห้องนี้"
+  zh: "在此聊天室中，文件及随附的消息将以未加密方式发送"
 mobile.e2e.state_to_save:
   en: "Password not saved yet"
   ru: "Пароль ещё не сохранён"
@@ -1379,12 +1385,6 @@ mobile.details.nothing:
   es: "Todavía no hay nada aquí"
   th: "ยังไม่มีอะไรที่นี่"
   zh: "这里还没有内容"
-mobile.files.encrypted:
-  en: "Encrypted file"
-  ru: "Зашифрованный файл"
-  es: "Archivo cifrado"
-  th: "ไฟล์ที่เข้ารหัส"
-  zh: "加密文件"
 mobile.files.not_here:
   en: "This file cannot be opened here"
   ru: "Этот файл нельзя открыть здесь"

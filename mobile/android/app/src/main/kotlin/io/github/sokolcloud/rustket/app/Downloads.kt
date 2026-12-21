@@ -183,11 +183,12 @@ object DownloadErrors {
         val info = ErrorText.info(e)
         return when (val kind = info.kind) {
             ErrorKind.Cancelled -> null
-            // These have their own sentence; the rest says the download failed and why.
-            is ErrorKind.Refused -> if (kind.refusal == Refusal.FILE_TOO_LARGE) {
-                text("mobile.refusal.file_too_large")
-            } else {
-                text("room_render.download_failed", "error" to ErrorText.room(info))
+            // These have their own sentence (an encrypted file's: the desktop's); the rest says
+            // the download failed and why.
+            is ErrorKind.Refused -> when (kind.refusal) {
+                Refusal.FILE_TOO_LARGE -> text("mobile.refusal.file_too_large")
+                Refusal.FILE_HASH_MISMATCH, Refusal.FILE_KEY_MISSING, Refusal.IMAGE_TOO_LARGE -> ErrorText.refusal(kind.refusal, null)
+                else -> text("room_render.download_failed", "error" to ErrorText.room(info))
             }
             is ErrorKind.Storage -> ErrorText.storage(kind.failure)
             else -> text("room_render.download_failed", "error" to ErrorText.room(info))
