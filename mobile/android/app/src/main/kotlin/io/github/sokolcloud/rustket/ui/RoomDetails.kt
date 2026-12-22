@@ -187,7 +187,8 @@ private fun DetailsScreen(core: AppCore, entry: AccountEntry, screen: Screen.Pan
     // The place is kept by the model: Back from an entry returns to it as it was.
     val listState = remember(model) { LazyListState(model.position.first, model.position.second) }
     DisposableEffect(model, listState) { onDispose { model.position = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset } }
-    LazyColumn(state = listState, modifier = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
+    BoundedRows(Widths.List, Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) { side ->
+    LazyColumn(state = listState, contentPadding = PaddingValues(horizontal = side), modifier = Modifier.fillMaxSize()) {
         if (d == null) {
             item {
                 val e = state.error
@@ -236,6 +237,7 @@ private fun DetailsScreen(core: AppCore, entry: AccountEntry, screen: Screen.Pan
         for (a in actions) {
             item(key = a) { ActionRow(a, d, state.busy) { if (DetailsRules.confirms(a)) asking = a else model.run(a) } }
         }
+    }
     }
     // A question restored after a process death waits for the details: it names the room. It is
     // asked only while its action is offered (an encryption flag may have turned meanwhile).
@@ -499,30 +501,34 @@ private fun FilesScreen(core: AppCore, entry: AccountEntry, screen: Screen.Panel
     }
     PagingEffect(m, listState)
     Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(horizontal = 16.dp)) {
-            items(FilesRules.KINDS) { kind ->
-                FilterChip(selected = state.filter == kind, onClick = { m.filter(kind) }, label = { Text(tr(FilesRules.label(kind))) })
+        Column(Modifier.boundedTo(Widths.List)) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(horizontal = 16.dp)) {
+                items(FilesRules.KINDS) { kind ->
+                    FilterChip(selected = state.filter == kind, onClick = { m.filter(kind) }, label = { Text(tr(FilesRules.label(kind))) })
+                }
             }
+            // The field mirrors the model's text (a rotation keeps it there); it is not in the saved state.
+            var typed by remember(m) { mutableStateOf(m.state.value.text) }
+            OutlinedTextField(
+                value = typed,
+                onValueChange = { v ->
+                    val cut = TextLimits.cut(v, MessageSearchRules.MAX_TEXT)
+                    typed = cut
+                    m.type(cut)
+                },
+                placeholder = { Text(str(R.string.room_panel_search_files), maxLines = 1) },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { m.submit() }),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            )
         }
-        // The field mirrors the model's text (a rotation keeps it there); it is not in the saved state.
-        var typed by remember(m) { mutableStateOf(m.state.value.text) }
-        OutlinedTextField(
-            value = typed,
-            onValueChange = { v ->
-                val cut = TextLimits.cut(v, MessageSearchRules.MAX_TEXT)
-                typed = cut
-                m.type(cut)
-            },
-            placeholder = { Text(str(R.string.room_panel_search_files), maxLines = 1) },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = { m.submit() }),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-        )
         val formats = rememberRoomFormats()
-        LazyColumn(state = listState, modifier = Modifier.weight(1f)) {
-            items(state.hits, key = { it.fileId }) { row -> FileListRow(core, entry.serverId, screen.room, row, formats) }
-            item { PagedEnd(m, state, tr(DetailsRules.empty(PanelKind.FILES))) }
+        BoundedRows(Widths.List, Modifier.weight(1f).fillMaxWidth()) { side ->
+            LazyColumn(state = listState, contentPadding = PaddingValues(horizontal = side), modifier = Modifier.fillMaxSize()) {
+                items(state.hits, key = { it.fileId }) { row -> FileListRow(core, entry.serverId, screen.room, row, formats) }
+                item { PagedEnd(m, state, tr(DetailsRules.empty(PanelKind.FILES))) }
+            }
         }
     }
     FilesPlayer(core, screen.room)

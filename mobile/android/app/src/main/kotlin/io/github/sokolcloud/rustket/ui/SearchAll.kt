@@ -3,6 +3,7 @@ package io.github.sokolcloud.rustket.ui
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -82,12 +83,14 @@ import io.github.sokolcloud.rustket.app.text
 /** The room list search's row "Search messages" with the text (after the own rows); a tap opens the search of every room with it. */
 @Composable
 internal fun SearchMessagesRow(core: AppCore, serverId: String, text: String) {
+    // In the room list: beside another screen it asks that screen first ([ListGate]).
+    val gate = LocalListGate.current
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
             .semantics(mergeDescendants = true) {}
-            .clickable(role = Role.Button) { core.openSearchAll(serverId, text) }
+            .clickable(role = Role.Button) { gate.open { core.openSearchAll(serverId, text) } }
             .heightIn(min = 48.dp)
             .padding(horizontal = 16.dp, vertical = 8.dp),
     ) {
@@ -178,10 +181,10 @@ fun SearchAllScreen(core: AppCore, entry: AccountEntry, screen: Screen.SearchAll
             .consumeWindowInsets(padding)
             .imePadding(),
     ) {
-        StatusBlock(m, state)
+        Column(Modifier.boundedTo(Widths.List)) { StatusBlock(m, state) }
         when (SearchAllRules.body(state)) {
-            SearchAllBody.HINT -> Hint()
-            SearchAllBody.NOTHING -> NothingFound()
+            SearchAllBody.HINT -> Box(Modifier.boundedTo(Widths.List)) { Hint() }
+            SearchAllBody.NOTHING -> Box(Modifier.boundedTo(Widths.List)) { NothingFound() }
             SearchAllBody.LIST -> Groups(core, entry, m, state)
             SearchAllBody.NONE -> Unit
         }
@@ -316,8 +319,10 @@ private fun Groups(core: AppCore, entry: AccountEntry, m: SearchAll, state: Sear
     val serverId = entry.serverId
     // Stale lines' "Show all" / "Show less" would do nothing: disabled (no ripple, announced as such).
     val toggles = SearchAllRules.toggles(state)
+    BoundedRows(Widths.List) { side ->
     LazyColumn(
         state = listState,
+        contentPadding = PaddingValues(horizontal = side),
         modifier = Modifier.fillMaxSize().alpha(if (SearchAllRules.dimmed(state)) 0.38f else 1f),
     ) {
         items(lines.items, key = { it.key }, contentType = { it::class.simpleName }) { item ->
@@ -347,6 +352,7 @@ private fun Groups(core: AppCore, entry: AccountEntry, m: SearchAll, state: Sear
                 )
             }
         }
+    }
     }
 }
 

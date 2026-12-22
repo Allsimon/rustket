@@ -822,20 +822,9 @@ class AppCore(
         entry.openRowFlow.value = row
         roomRequestFlow.value = null
         // An open under way gives way: its answer must not take the screen from this room.
-        updateNav {
-            it.copy(
-                selected = serverId,
-                room = OpenRoom(serverId, row.rid),
-                accountScreen = null,
-                thread = null,
-                threadList = null,
-                opening = null,
-                // What was over the list is replaced (a search of the same room too).
-                below = emptyList(),
-                search = null,
-                panels = null,
-            )
-        }
+        // What was over the list is replaced (a search of the same room too, and a screen of the
+        // whole window the room beside was opened from).
+        updateNav { ScreenRules.fromList(it).copy(selected = serverId, room = OpenRoom(serverId, row.rid), accountScreen = null) }
     }
 
     /** Opens the thread [tmid] of [room] by its message [id] (the parent or a reply), over the room's screen. */
@@ -872,14 +861,16 @@ class AppCore(
      * "Opening…" screen with [title] until the facade answers, then the room's screen. [over]:
      * opened from inside the room on screen (a mention, a link), which stays under it (Back
      * returns there; a room already on the stack comes to the front instead). Otherwise it leaves
-     * the room on screen; the search and the directory under it stay as they were.
+     * the room on screen; the search and the directory under it stay as they were. [fromList]:
+     * a found row of the room list's search, which drops what was over the list first
+     * ([ScreenRules.fromList]; only beside a room in two panes is anything there).
      */
-    fun openTarget(serverId: String, target: AppTarget, title: String, over: Boolean = false) {
-        startOpen(serverId, target, title, over)
+    fun openTarget(serverId: String, target: AppTarget, title: String, over: Boolean = false, fromList: Boolean = false) {
+        startOpen(serverId, target, title, over, fromList)
     }
 
     /** [openTarget]; the open started, or null when none did (a room of the stack came to the front, or nothing opens). */
-    private fun startOpen(serverId: String, target: AppTarget, title: String, over: Boolean): OpenTarget? {
+    private fun startOpen(serverId: String, target: AppTarget, title: String, over: Boolean, fromList: Boolean = false): OpenTarget? {
         val entry = entry(serverId) ?: return null
         // Never a direct room with oneself from a tap (a mention, the directory, the search).
         if (target is AppTarget.User && NewRules.isMe(target.username, me(entry))) return null
@@ -892,7 +883,7 @@ class AppCore(
             }
         }
         val opening = OpenTarget(serverId, target, title, ids.getAndIncrement())
-        updateNav { ScreenRules.opening(it, opening, over) }
+        updateNav { ScreenRules.opening(if (fromList) ScreenRules.fromList(it) else it, opening, over) }
         return opening
     }
 
@@ -1571,7 +1562,7 @@ class AppCore(
     fun openDirectory(serverId: String) {
         entry(serverId) ?: return
         dropRoomRequest()
-        updateNav { it.copy(selected = serverId, directory = serverId, accountScreen = null, searchAll = null) }
+        updateNav { ScreenRules.fromList(it).copy(selected = serverId, directory = serverId, accountScreen = null, searchAll = null) }
     }
 
     // Searching every room's messages
@@ -1581,7 +1572,7 @@ class AppCore(
         entry(serverId) ?: return
         dropRoomRequest()
         searchAllHolder.startWith(serverId, text)
-        updateNav { it.copy(selected = serverId, searchAll = serverId, directory = null, accountScreen = null) }
+        updateNav { ScreenRules.fromList(it).copy(selected = serverId, searchAll = serverId, directory = null, accountScreen = null) }
     }
 
     /** The model of the search of every room of [serverId] ([SearchAllHolder]); its connection follows the account's. */
@@ -1650,7 +1641,7 @@ class AppCore(
     fun openNew(serverId: String, kind: NewKind) {
         entry(serverId) ?: return
         dropRoomRequest()
-        updateNav { it.copy(selected = serverId, create = OpenNew(serverId, kind), accountScreen = null, directory = null) }
+        updateNav { ScreenRules.fromList(it).copy(selected = serverId, create = OpenNew(serverId, kind), accountScreen = null, directory = null) }
     }
 
     /** Ends the screen left, starts the one of [open]. */
@@ -1952,23 +1943,23 @@ class AppCore(
      * edit first asks ([MessageActions.leaving]); otherwise as [back].
      */
     fun backFrom(screen: Screen) {
-        if (screen is Screen.Thread) {
-            val s = threadSessionFlow.value?.takeIf { it.thread == screen.key }
-            if (s != null && s.actions.holdLeave()) return
-        }
-        if (screen is Screen.Room) {
-            val s = sessionFlow.value?.takeIf { it.key == OpenRoom(screen.serverId, screen.rid) }
-            if (s != null && s.actions.holdLeave()) return
-        }
-        // The settings form: not while it saves; with unsaved edits it asks first.
-        if (screen is Screen.Panel && screen.kind == PanelKind.EDIT) {
-            val form = settingsForm(OpenRoom(screen.serverId, screen.rid))
-            if (form != null && form.holdLeave()) return
-        }
-        // The profile: with unsaved edits it asks first.
-        if (screen is Screen.Profile && entry(screen.serverId)?.profile?.holdLeave() == true) return
+        if (holdsLeave(screen)) return
         back(screen)
     }
+
+    /**
+     * Whether leaving [screen] waits ([LeaveRules]): a changed message edit of the room or thread
+     * asks first ([MessageActions.leaving]), the settings form asks with unsaved edits and holds
+     * while it saves, the profile asks with unsaved edits. The question shows on [screen]. Back
+     * asks it, and so does the room list beside [screen] (two panes) before it opens anything.
+     */
+    fun holdsLeave(screen: Screen): Boolean = LeaveRules.holds(
+        screen,
+        room = { key -> sessionFlow.value?.takeIf { it.key == key }?.actions?.holdLeave() == true },
+        thread = { key -> threadSessionFlow.value?.takeIf { it.thread == key }?.actions?.holdLeave() == true },
+        settings = { room -> settingsForm(room)?.holdLeave() == true },
+        profile = { id -> entry(id)?.profile?.holdLeave() == true },
+    )
 
     private fun dropDrafts(serverId: String) = synchronized(composers) {
         draftOwners.forget(serverId)

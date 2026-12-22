@@ -495,6 +495,31 @@ object ScreenRules {
     fun start(nav: NavState, from: OpenNew, opening: OpenTarget): NavState =
         if (nav.create != from) nav else opening(nav, opening).copy(create = null)
 
+    /**
+     * [nav] with what was over the room list dropped, for what the list opens (a row, a found
+     * row, "new", the directory, search everywhere): the room and its thread, thread list,
+     * search, panels, media, an open under way and the rooms below. Beside a room (two panes) the
+     * new screen replaces it; on a phone nothing is over the list then.
+     */
+    fun fromList(nav: NavState): NavState {
+        // The screen of the whole window that the room (or open) beside the list came from goes
+        // with it; a workspace's screens with nothing of it over them stay as they were.
+        val under = nav.selected?.takeIf { nav.room?.serverId == it || nav.opening?.serverId == it }
+        return nav.copy(
+            room = null,
+            thread = null,
+            threadList = null,
+            search = null,
+            panels = null,
+            media = null,
+            opening = null,
+            below = emptyList(),
+            directory = nav.directory?.takeIf { it != under },
+            searchAll = nav.searchAll?.takeIf { it != under },
+            create = nav.create?.takeIf { it.serverId != under },
+        )
+    }
+
     /** The workspace whose room list [nav] puts in front (nothing over it), or null. */
     fun listInFront(nav: NavState): String? {
         val id = nav.selected ?: return null
@@ -732,6 +757,27 @@ object ScreenRules {
         Screen.Starting, is Screen.StartFailed, is Screen.Restoring, is Screen.WaitingForSecrets,
         is Screen.Login, is Screen.Home, is Screen.Failed,
         -> null
+    }
+}
+
+/**
+ * Whether leaving [screen] waits for its own question or a save ([AppCore.holdsLeave]): a room's
+ * or a thread's changed message edit, the room settings form, the profile. Each hold shows its
+ * question when asked and is true while one is up or a save runs; other screens never hold.
+ */
+object LeaveRules {
+    fun holds(
+        screen: Screen,
+        room: (OpenRoom) -> Boolean,
+        thread: (OpenThread) -> Boolean,
+        settings: (OpenRoom) -> Boolean,
+        profile: (String) -> Boolean,
+    ): Boolean = when {
+        screen is Screen.Thread -> thread(screen.key)
+        screen is Screen.Room -> room(OpenRoom(screen.serverId, screen.rid))
+        screen is Screen.Panel && screen.kind == PanelKind.EDIT -> settings(screen.room)
+        screen is Screen.Profile -> profile(screen.serverId)
+        else -> false
     }
 }
 

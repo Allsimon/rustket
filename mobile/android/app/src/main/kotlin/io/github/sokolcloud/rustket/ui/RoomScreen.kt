@@ -11,13 +11,11 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -69,6 +67,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.unit.Constraints
+import io.github.sokolcloud.rustket.app.LayoutRules
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -259,57 +260,64 @@ private fun Room(
     // The pickers belong to the screen, so that an answer after a rotation finds them.
     val attach = rememberAttach(core, session)
     var attachOpen by rememberSaveable { mutableStateOf(false) }
-    Column(
+    RoomColumn(
         modifier = Modifier
             .fillMaxSize()
             .padding(padding)
             .consumeWindowInsets(padding)
             .imePadding(),
-    ) {
         // Only while saved data is on screen (docs/mobile.md, "Offline cache").
-        ConnectionStrip(core, entry, timed, savedRows = snapshot?.savedRows == true, onlySaved = true)
-        view.bar(row, visible)?.let { bar ->
-            UnreadBarLine(bar, onJump = session::jumpToFirstUnread, onMarkRead = session::markRead)
-        }
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            when {
-                phase is RoomPhase.Closed -> Unit
-                // A preview the server lets no non-member read: join, or it cannot be read.
-                JoinRules.unreadable(snapshot) != null -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                    Text(
-                        tr(JoinRules.unreadable(snapshot)!!),
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                    )
+        strip = { ConnectionStrip(core, entry, timed, savedRows = snapshot?.savedRows == true, onlySaved = true) },
+        bar = {
+            view.bar(row, visible)?.let { bar ->
+                Box(Modifier.boundedTo(Widths.Chat)) {
+                    UnreadBarLine(bar, onJump = session::jumpToFirstUnread, onMarkRead = session::markRead)
                 }
-                // An encrypted room the account cannot read yet: the body alone while there are no rows.
-                encryptedBody != null && view.messages == 0 ->
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        EncryptedBodyView(core, entry.serverId, encryptedBody)
-                    }
-                // The rows the facade sends stay visible below it.
-                encryptedBody != null -> Column(Modifier.fillMaxSize()) {
-                    EncryptedBodyView(core, entry.serverId, encryptedBody, Modifier.fillMaxWidth(), compact = true)
-                    Box(Modifier.weight(1f).fillMaxWidth()) {
-                        // The body says why: locked and waiting rows are one short line each.
-                        Messages(core, entry.serverId, session, view, snapshot.header.canReact, onUnlock, explained = true)
-                    }
-                }
-                // The first page still loading (also when a live message came meanwhile), unless
-                // saved rows stand in for it.
-                snapshot == null || TimelineRules.loadingFirst(snapshot) ->
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Progress(str(R.string.room_timeline_loading))
-                    }
-                else -> Messages(core, entry.serverId, session, view, snapshot.header.canReact, onUnlock)
             }
-        }
-        Typing(snapshot?.typing?.let { tr(it) })
-        if (snapshot != null) {
-            ComposerArea(core, entry.serverId, encryption, session.composer, session, snapshot.header, core.clock, onAttach = { attachOpen = true })
-        }
-    }
+        },
+        timeline = {
+            Box(modifier = Modifier.fillMaxSize()) {
+                when {
+                    phase is RoomPhase.Closed -> Unit
+                    // A preview the server lets no non-member read: join, or it cannot be read.
+                    JoinRules.unreadable(snapshot) != null -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                        Text(
+                            tr(JoinRules.unreadable(snapshot)!!),
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                    // An encrypted room the account cannot read yet: the body alone while there are no rows.
+                    encryptedBody != null && view.messages == 0 ->
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            EncryptedBodyView(core, entry.serverId, encryptedBody)
+                        }
+                    // The rows the facade sends stay visible below it.
+                    encryptedBody != null -> Column(Modifier.fillMaxSize()) {
+                        EncryptedBodyView(core, entry.serverId, encryptedBody, Modifier.fillMaxWidth(), compact = true)
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            // The body says why: locked and waiting rows are one short line each.
+                            Messages(core, entry.serverId, session, view, snapshot.header.canReact, onUnlock, explained = true)
+                        }
+                    }
+                    // The first page still loading (also when a live message came meanwhile), unless
+                    // saved rows stand in for it.
+                    snapshot == null || TimelineRules.loadingFirst(snapshot) ->
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Progress(str(R.string.room_timeline_loading))
+                        }
+                    else -> Messages(core, entry.serverId, session, view, snapshot.header.canReact, onUnlock)
+                }
+            }
+        },
+        typing = { Typing(snapshot?.typing?.let { tr(it) }) },
+        composer = {
+            if (snapshot != null) {
+                ComposerArea(core, entry.serverId, encryption, session.composer, session, snapshot.header, core.clock, onAttach = { attachOpen = true })
+            }
+        },
+    )
     // How a file would go, from the header alone: warned before a file is picked and beside each one to send.
     val fileRoute = snapshot?.header?.let(FileRoute::of)
     if (attachOpen) AttachSheet(attach, FileRoute.warning(fileRoute)) { attachOpen = false }
@@ -320,6 +328,65 @@ private fun Room(
         { q: QuoteDraft -> if (!composer.addQuote(q)) core.post(SendText.quoteLimit()) }
     }
     MessageActionsLayer(core, entry.serverId, session, view, me, formats, screen, onQuote)
+}
+
+/**
+ * The room's column, the composer served first: it may take the whole height (inside it the
+ * field's row comes first, then the bars and uploads, which scroll in what is left). The
+ * timeline gets what is left when that is at least a message row, otherwise nothing (never a
+ * sliver), and the optional lines (the connection strip, the unread bar, the typing slot) only
+ * where the timeline keeps a row beside them ([LayoutRules.roomColumn]). In a tall window this
+ * is a plain column; in a short one with the keyboard up the field, an edit or quote bar and
+ * the newest messages stay readable. Each slot is one node, at most [Widths.Chat] wide where it
+ * holds the chat.
+ */
+@Composable
+private fun RoomColumn(
+    modifier: Modifier,
+    strip: @Composable () -> Unit,
+    bar: @Composable () -> Unit,
+    timeline: @Composable () -> Unit,
+    typing: @Composable () -> Unit,
+    composer: @Composable () -> Unit,
+) {
+    Layout(
+        contents = listOf(
+            { Column(Modifier.fillMaxWidth()) { strip() } },
+            { Column(Modifier.fillMaxWidth()) { bar() } },
+            { Box(Modifier.fillMaxSize()) { timeline() } },
+            { Box(Modifier.boundedTo(Widths.Chat)) { typing() } },
+            { Column(Modifier.boundedTo(Widths.Chat)) { composer() } },
+        ),
+        modifier = modifier,
+    ) { slots, constraints ->
+        val width = constraints.maxWidth
+        val row = LayoutRules.MESSAGE_ROW_DP.dp.roundToPx()
+        val total = if (constraints.hasBoundedHeight) constraints.maxHeight else Int.MAX_VALUE / 2
+        val line = { max: Int -> Constraints(minWidth = width, maxWidth = width, minHeight = 0, maxHeight = max.coerceAtLeast(0)) }
+        val composerP = slots[4].first().measure(line(total))
+        val optional = listOf(slots[0], slots[1], slots[3]).map { it.first().measure(line(total)) }
+        val plan = LayoutRules.roomColumn(total, composerP.height, optional.map { it.height }, row)
+        val shown = plan.shown
+        val timelineP = slots[2].first().measure(Constraints.fixed(width, plan.timelinePx))
+        val used = composerP.height + plan.timelinePx + optional.indices.sumOf { if (shown[it]) optional[it].height else 0 }
+        val height = if (constraints.hasBoundedHeight) constraints.maxHeight else used
+        layout(width, height) {
+            // Top down: the strip, the bar, the timeline; the typing slot and the composer at the bottom.
+            var y = 0
+            if (shown[0]) {
+                optional[0].placeRelative(0, y)
+                y += optional[0].height
+            }
+            if (shown[1]) {
+                optional[1].placeRelative(0, y)
+                y += optional[1].height
+            }
+            timelineP.placeRelative(0, y)
+            val composerTop = height - composerP.height
+            composerP.placeRelative(0, composerTop)
+            if (shown[2]) optional[2].placeRelative(0, composerTop - optional[2].height)
+        }
+    }
 }
 
 /** The typing line: a slot of its own, so that it never pushes the messages. */
@@ -470,9 +537,12 @@ private fun Messages(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
+        BoundedRows(Widths.Chat) { side ->
         LazyColumn(
             state = listState,
             reverseLayout = true,
+            // The rows at most the chat's width; the list itself (and a drag in its margin) takes the pane.
+            contentPadding = PaddingValues(horizontal = side),
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(Unit) {
@@ -523,19 +593,23 @@ private fun Messages(
                 }
             }
         }
-        // A message being brought into view: the loading line at the top; the list stays usable.
-        if (revealing) {
-            LinearProgressIndicator(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .semantics { contentDescription = loadingOlder },
-            )
-        }
-        if (!atBottom) {
-            JumpToBottom(newBelow, session.thread != null, Modifier.align(Alignment.BottomEnd).padding(12.dp)) {
-                jumps.launch { jumpToBottom(session, listState) { currentView } }
+        // Over the list, inside the chat's column: the loading line of a message being brought
+        // into view (the list stays usable) and the button to the newest.
+        Box(Modifier.fillMaxSize().padding(horizontal = side)) {
+            if (revealing) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .semantics { contentDescription = loadingOlder },
+                )
             }
+            if (!atBottom) {
+                JumpToBottom(newBelow, session.thread != null, Modifier.align(Alignment.BottomEnd).padding(12.dp)) {
+                    jumps.launch { jumpToBottom(session, listState) { currentView } }
+                }
+            }
+        }
         }
     }
 }
@@ -714,16 +788,19 @@ private fun ComposerArea(
     }
     val send = header.send
     val density = LocalDensity.current
-    val windowDp = with(density) { LocalWindowInfo.current.containerSize.height.toDp() }.value.toInt()
+    val window = LocalWindowLayout.current
+    val windowDp = window.heightDp
     // Above the composer and its bars, in a bounded place; also where the user may not write now.
-    UploadsStrip(session, header, QuoteBars.maxHeightDp(windowDp).coerceAtMost(UPLOADS_MAX_DP))
+    val uploadsMax = QuoteBars.maxHeightDp(windowDp).coerceAtMost(UPLOADS_MAX_DP)
     // An encrypted room: the facade's block, with "Enter password" where the account asks for it.
     if (send is SendAvailability.EncryptionRequired) {
+        UploadsStrip(session, header, uploadsMax)
         EncryptionComposerLine(core, serverId, EncryptionRules.composer(send.block, encryption))
         return
     }
     val blocked = SendText.blocked(send)
     if (blocked != null) {
+        UploadsStrip(session, header, uploadsMax)
         Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
             Text(
                 tr(blocked),
@@ -753,8 +830,7 @@ private fun ComposerArea(
     // A low window with the keyboard up: the box goes into the field's row, so that it never
     // takes the field's place.
     val alsoSend = session.thread != null && editing == null
-    val imeBottom = WindowInsets.ime.getBottom(density)
-    val alsoInline = alsoSend && ThreadRules.alsoSendInline(windowDp, keyboard = imeBottom > 0)
+    val alsoInline = alsoSend && ThreadRules.alsoSendInline(windowDp, keyboard = window.keyboard)
     // The suggestions follow the field as it is on screen: its text, its cursor, its focus.
     val suggester = session.suggester
     var focused by remember { mutableStateOf(false) }
@@ -764,39 +840,48 @@ private fun ComposerArea(
     val suggestions = SuggestRules.shown(asked, state)
     // Back hides the list first (the keyboard, when up, takes the Back before it).
     BackHandler(enabled = suggestions != null) { suggester.dismiss() }
+    // What happens to what is typed, as the facade says it.
+    val mark = EncryptionRules.sendingMark(header.encryption.sending, editing = editing != null)
+    // The field's row is served first (the only unweighted child): above it, what it leaves, the
+    // uploads first (whole, as they always were), then the bars, which scroll in the rest. A tall
+    // window shows them whole; a low one never squeezes the field below its line.
     Column(modifier = Modifier.fillMaxWidth()) {
-        SuggestPopup(suggestions, session.key.serverId, clock) { item ->
-            if (suggestions != null) {
-                suggester.pick(item, suggestions)?.let { edit ->
-                    val cursor = edit.cursor.toInt()
-                    value = TextFieldValue(edit.text, TextRange(cursor))
+        Column(Modifier.fillMaxWidth().weight(1f, fill = false)) {
+            UploadsStrip(session, header, uploadsMax)
+            // The suggestions' anchor (no height): under the uploads, over the bars, as before.
+            SuggestPopup(suggestions, session.key.serverId, clock) { item ->
+                if (suggestions != null) {
+                    suggester.pick(item, suggestions)?.let { edit ->
+                        val cursor = edit.cursor.toInt()
+                        value = TextFieldValue(edit.text, TextRange(cursor))
+                    }
                 }
             }
-        }
-        if (alsoSend && !alsoInline) AlsoSendLine(session)
-        state.error?.let { Box(Modifier.padding(horizontal = 16.dp)) { ErrorLine(tr(it)) } }
-        // What happens to what is typed, as the facade says it.
-        val mark = EncryptionRules.sendingMark(header.encryption.sending, editing = editing != null)
-        if (mark != null && !mark.encrypted) SendingLine(tr(mark.text))
-        if (state.lookingUp) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    str(R.string.mobile_composer_quote_loading),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                )
-            }
-        }
-        if (editing != null) EditBar(editing.excerpt, saving = editing.saving, onCancel = session.actions::cancelEdit)
-        if (state.quotes.isNotEmpty()) {
-            // Bounded: many quotes scroll, and the bars take only what the field and the button
-            // leave (down to nothing in a low window with the keyboard up).
-            val max = QuoteBars.maxHeightDp(windowDp).dp
-            Column(Modifier.weight(1f, fill = false).heightIn(max = max).verticalScroll(rememberScrollState())) {
-                for (q in state.quotes) QuoteBar(q) { composer.removeQuote(q.id) }
+            Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                if (alsoSend && !alsoInline) AlsoSendLine(session)
+                state.error?.let { Box(Modifier.padding(horizontal = 16.dp)) { ErrorLine(tr(it)) } }
+                if (mark != null && !mark.encrypted) SendingLine(tr(mark.text))
+                if (state.lookingUp) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            str(R.string.mobile_composer_quote_loading),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                    }
+                }
+                if (editing != null) EditBar(editing.excerpt, saving = editing.saving, onCancel = session.actions::cancelEdit)
+                if (state.quotes.isNotEmpty()) {
+                    // Bounded: many quotes scroll, and the bars take only what the field and the button
+                    // leave (down to nothing in a low window with the keyboard up).
+                    val max = QuoteBars.maxHeightDp(windowDp).dp
+                    Column(Modifier.heightIn(max = max).verticalScroll(rememberScrollState())) {
+                        for (q in state.quotes) QuoteBar(q) { composer.removeQuote(q.id) }
+                    }
+                }
             }
         }
         Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.padding(start = 8.dp, end = 4.dp, bottom = 4.dp)) {
@@ -884,8 +969,7 @@ private fun AlsoSendLine(session: RoomSession) {
 private fun AlsoSendToggle(session: RoomSession) {
     val checked by session.alsoSend.checked.collectAsStateWithLifecycle()
     val label = str(R.string.room_panel_thread_also_send)
-    val density = LocalDensity.current
-    val third = with(density) { LocalWindowInfo.current.containerSize.width.toDp() } / 3
+    val third = LocalWindowLayout.current.widthDp.dp / 3
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier

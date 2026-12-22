@@ -90,7 +90,7 @@ fun SettingsScreen(core: AppCore, screen: Screen.Panel, form: RoomSettingsForm, 
             isError = state.nameLine != null,
             supportingText = state.nameLine?.let { l -> { Text(tr(l), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } },
             trailingIcon = lockIcon(locks.name),
-            modifier = Modifier.fillMaxWidth().semantics { if (locks.name) stateDescription = lockedText },
+            modifier = Modifier.fillMaxWidth().wholeInView().semantics { if (locks.name) stateDescription = lockedText },
         )
         RoomTextField(str(R.string.room_panel_topic), values.topic, state.generation, form, open, locks.topic, lockedText, form::topic)
         RoomTextField(str(R.string.room_panel_announcement), values.announcement, state.generation, form, open, locks.announcement, lockedText, form::announcement)
@@ -204,7 +204,7 @@ private fun RoomTextField(
         minLines = 2,
         maxLines = 8,
         trailingIcon = lockIcon(locked),
-        modifier = Modifier.fillMaxWidth().semantics { if (locked) stateDescription = lockedText },
+        modifier = Modifier.fillMaxWidth().wholeInView().semantics { if (locked) stateDescription = lockedText },
     )
 }
 

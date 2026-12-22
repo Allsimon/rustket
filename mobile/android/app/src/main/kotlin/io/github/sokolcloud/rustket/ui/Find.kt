@@ -105,13 +105,15 @@ internal fun FoundTitle(title: String) {
 @Composable
 internal fun FoundRow(core: AppCore, serverId: String, line: FoundLine) {
     val title = line.title
+    // In the room list: beside another screen it asks that screen first ([ListGate]).
+    val gate = LocalListGate.current
     when (line) {
         is FoundLine.Person -> {
             val presence = line.status?.let { tr(RowRules.presenceText(it)) }
             // A long press opens the person's card (as in the directory); a tap their direct message.
             val who = CardRules.ofFound(line)
             FoundLineLayout(
-                onClick = { core.openTarget(serverId, line.target, title) },
+                onClick = { gate.open { core.openTarget(serverId, line.target, title, fromList = true) } },
                 onLongClick = who?.let { w -> { core.openCard(serverId, w, null) } },
                 avatar = {
                     Avatar(serverId, line.avatarUrl, title, RowRules.kind(RoomKind.Direct), 44.dp, core.clock, line.status, presence)
@@ -124,7 +126,7 @@ internal fun FoundRow(core: AppCore, serverId: String, line: FoundLine) {
         is FoundLine.Room -> {
             val kind = RowRules.kind(line.kind)
             FoundLineLayout(
-                onClick = { core.openTarget(serverId, line.target, title) },
+                onClick = { gate.open { core.openTarget(serverId, line.target, title, fromList = true) } },
                 avatar = { Avatar(serverId, line.avatarUrl, title, kind, 44.dp, core.clock) },
                 title = title,
                 subtitle = tr(RowRules.kindText(kind)),
@@ -373,7 +375,8 @@ private fun DirectoryRows(core: AppCore, entry: AccountEntry, m: DirectoryModel)
             if (DirectoryRules.reached(s, info.visibleItemsInfo.lastOrNull()?.index, info.totalItemsCount, DIRECTORY_HEAD)) s.rows.size else -1
         }.distinctUntilChanged().filter { it >= 0 }.collect { m.reachedEnd() }
     }
-    LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+    BoundedRows(Widths.List) { side ->
+    LazyColumn(state = listState, contentPadding = PaddingValues(horizontal = side), modifier = Modifier.fillMaxSize()) {
         item(key = "search") { DirectorySearch(m, state.text) }
         item(key = "sort") { DirectorySort(m) }
         items(state.rows, key = DirectoryRules::key) { row -> DirectoryLine(core, entry.serverId, row) }
@@ -393,6 +396,7 @@ private fun DirectoryRows(core: AppCore, entry: AccountEntry, m: DirectoryModel)
                 else -> Spacer(Modifier.heightIn(min = 1.dp))
             }
         }
+    }
     }
 }
 

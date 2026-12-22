@@ -236,40 +236,44 @@ fun MembersScreen(core: AppCore, entry: AccountEntry, screen: Screen.Panel, padd
     PagingEffect(m, listState)
     val details = (models[PanelKey(screen.room, PanelKind.DETAILS)] as? RoomDetailsModel)?.state?.collectAsStateWithLifecycle()?.value?.details
     Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
-        // What the facade offers: adding people and the invite link.
-        details?.let { MembersAdminRows(core, screen.room, it.actions) }
-        // The field mirrors the model's text (a rotation keeps it there); it is not in the saved state.
-        var typed by remember(m) { mutableStateOf(m.state.value.text) }
-        OutlinedTextField(
-            value = typed,
-            onValueChange = { v ->
-                val cut = TextLimits.cut(v, MessageSearchRules.MAX_TEXT)
-                typed = cut
-                m.type(cut)
-            },
-            placeholder = { Text(str(R.string.room_panel_search_members), maxLines = 1) },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = { m.submit() }),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-        )
-        val online = MembersRules.onlineOnly(state)
-        FilterChip(
-            selected = online,
-            onClick = { m.filter(!online) },
-            label = { Text(str(R.string.mobile_members_online_only)) },
-            // As the files' type chips: the chip's own size (its touch target is 48 dp by itself).
-            modifier = Modifier.padding(horizontal = 16.dp),
-        )
+        Column(Modifier.boundedTo(Widths.List)) {
+            // What the facade offers: adding people and the invite link.
+            details?.let { MembersAdminRows(core, screen.room, it.actions) }
+            // The field mirrors the model's text (a rotation keeps it there); it is not in the saved state.
+            var typed by remember(m) { mutableStateOf(m.state.value.text) }
+            OutlinedTextField(
+                value = typed,
+                onValueChange = { v ->
+                    val cut = TextLimits.cut(v, MessageSearchRules.MAX_TEXT)
+                    typed = cut
+                    m.type(cut)
+                },
+                placeholder = { Text(str(R.string.room_panel_search_members), maxLines = 1) },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { m.submit() }),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+            val online = MembersRules.onlineOnly(state)
+            FilterChip(
+                selected = online,
+                onClick = { m.filter(!online) },
+                label = { Text(str(R.string.mobile_members_online_only)) },
+                // As the files' type chips: the chip's own size (its touch target is 48 dp by itself).
+                modifier = Modifier.padding(horizontal = 16.dp),
+            )
+        }
         PullToRefreshBox(
             // The list's own line shows the loading ([PagedEnd]): one indicator, not two.
             isRefreshing = false,
             onRefresh = m::refresh,
             modifier = Modifier.weight(1f),
         ) {
-            LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
-                items(state.hits, key = { it.userId }) { row -> MemberLine(core, entry.serverId, screen.room, row) }
-                item { PagedEnd(m, state, tr(MembersRules.nothing(state))) }
+            BoundedRows(Widths.List) { side ->
+                LazyColumn(state = listState, contentPadding = PaddingValues(horizontal = side), modifier = Modifier.fillMaxSize()) {
+                    items(state.hits, key = { it.userId }) { row -> MemberLine(core, entry.serverId, screen.room, row) }
+                    item { PagedEnd(m, state, tr(MembersRules.nothing(state))) }
+                }
             }
         }
     }

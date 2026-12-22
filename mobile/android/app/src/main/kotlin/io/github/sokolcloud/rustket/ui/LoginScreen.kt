@@ -154,7 +154,7 @@ private fun PasswordForm(core: AppCore, id: String, options: LoginOptions, locke
     OutlinedTextField(
         value = user,
         onValueChange = { user = it },
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().wholeInView(),
         enabled = !locked,
         singleLine = true,
         label = { Text(str(if (options.ldap) R.string.login_ldap_user else R.string.login_user)) },
@@ -215,7 +215,7 @@ private fun TwoFactorPanel(core: AppCore, entry: AccountEntry, prompt: TwoFactor
         OutlinedTextField(
             value = code,
             onValueChange = { code = it },
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().wholeInView(),
             enabled = !locked,
             singleLine = true,
             label = { Text(str(R.string.login_tfa_code)) },
@@ -248,7 +248,7 @@ private fun SecretField(state: TextFieldState, label: String, enabled: Boolean, 
     OutlinedSecureTextField(
         state = state,
         // Never shown (no toggle): accessibility reads bullets.
-        modifier = Modifier.fillMaxWidth().secretText(state, hidden = true),
+        modifier = Modifier.fillMaxWidth().wholeInView().secretText(state, hidden = true),
         enabled = enabled,
         label = { Text(label) },
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),

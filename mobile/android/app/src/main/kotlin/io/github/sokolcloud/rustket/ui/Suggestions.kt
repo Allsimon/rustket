@@ -34,7 +34,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -97,7 +96,7 @@ internal fun SuggestPopup(
     ) {
         val at = anchor
         if (list != null && at != null && at.width > 0) {
-            val windowPx = LocalWindowInfo.current.containerSize.height
+            val windowPx = with(density) { LocalWindowLayout.current.heightDp.dp.roundToPx() }
             val aboveKeyboard = windowPx - WindowInsets.ime.getBottom(density)
             val free = at.top - WindowInsets.safeDrawing.getTop(density)
             val maxHeight = SuggestRules.maxHeightDp(

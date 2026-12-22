@@ -64,7 +64,7 @@ fun AddServerScreen(
                 OutlinedTextField(
                     value = address,
                     onValueChange = model::setAddress,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().wholeInView(),
                     enabled = editing,
                     singleLine = true,
                     label = { Text(str(R.string.add_server_url_label)) },

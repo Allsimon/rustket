@@ -53,13 +53,13 @@ fun NoticesScreen(padding: PaddingValues) {
         modifier = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding),
         contentAlignment = Alignment.TopCenter,
     ) {
-        val column = Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(horizontal = 24.dp, vertical = 16.dp)
+        val column = Modifier.widthIn(max = Widths.Form).fillMaxWidth().padding(horizontal = 24.dp, vertical = 16.dp)
         when (val s = state) {
             NoticesState.Loading -> Box(column) { CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp) }
             NoticesState.Failed -> Box(column) { ErrorLine(str(R.string.app_error)) }
             is NoticesState.Shown -> SelectionContainer {
                 LazyColumn(
-                    modifier = Modifier.widthIn(max = 560.dp).fillMaxWidth(),
+                    modifier = Modifier.widthIn(max = Widths.Form).fillMaxWidth(),
                     contentPadding = PaddingValues(vertical = 16.dp),
                 ) {
                     itemsIndexed(s.blocks) { i, block ->

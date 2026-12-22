@@ -161,9 +161,11 @@ private fun ThreadList(core: AppCore, serverId: String, screen: Screen.ThreadLis
             .consumeWindowInsets(padding)
             .imePadding(),
     ) {
-        Pills(state.query.filter, session::setFilter)
-        SearchField(session)
-        HorizontalDivider()
+        Column(Modifier.boundedTo(Widths.List)) {
+            Pills(state.query.filter, session::setFilter)
+            SearchField(session)
+        }
+        HorizontalDivider(Modifier.boundedTo(Widths.List))
         val generation = state.generation
         // A new list starts at its top; the same list (a thread over it, a rotation) where it was.
         val listState = remember(session, generation) {
@@ -193,22 +195,24 @@ private fun ThreadList(core: AppCore, serverId: String, screen: Screen.ThreadLis
             Box(
                 contentAlignment = Alignment.TopCenter,
                 modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
-            ) { Footer(footer, state, session) }
+            ) { Box(Modifier.boundedTo(Widths.List)) { Footer(footer, state, session) } }
         } else {
-            LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth()) {
-                items(state.list?.rows.orEmpty(), key = { it.id }) { row ->
-                    ThreadRow(
-                        serverId,
-                        row,
-                        ThreadListRules.bell(row, busy),
-                        formats,
-                        core.clock,
-                        onOpen = { core.openThreadFromList(screen.key, row.id) },
-                        onFollow = { on -> session.follow(row.id, on) },
-                    )
+            BoundedRows(Widths.List, Modifier.weight(1f).fillMaxWidth()) { side ->
+                LazyColumn(state = listState, contentPadding = PaddingValues(horizontal = side), modifier = Modifier.fillMaxSize()) {
+                    items(state.list?.rows.orEmpty(), key = { it.id }) { row ->
+                        ThreadRow(
+                            serverId,
+                            row,
+                            ThreadListRules.bell(row, busy),
+                            formats,
+                            core.clock,
+                            onOpen = { core.openThreadFromList(screen.key, row.id) },
+                            onFollow = { on -> session.follow(row.id, on) },
+                        )
+                    }
+                    // An Int key: never one of the rows' ids.
+                    item(key = 0) { Footer(footer, state, session) }
                 }
-                // An Int key: never one of the rows' ids.
-                item(key = 0) { Footer(footer, state, session) }
             }
         }
     }

@@ -4,6 +4,19 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.composed
+import androidx.compose.ui.focus.onFocusChanged
+import kotlinx.coroutines.delay
+import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.ui.unit.Dp
+import io.github.sokolcloud.rustket.app.LayoutRules
+import io.github.sokolcloud.rustket.app.Screen
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -66,8 +79,98 @@ fun tr(text: LocalizedText): String = LocalTexts.current.resolve(text)
 fun str(@StringRes id: Int, vararg args: Any): String = stringResource(id, *args)
 
 /**
- * A screen's scrolling column: inside the bars, above the keyboard, at most 560 dp wide; [scroll]
- * held by the caller when the place must outlive the screen.
+ * The content widths every screen uses ([LayoutRules]; mobile/android/README.md, "Window
+ * sizes"): a screen states no width of its own, it goes through these and [boundedTo] or
+ * [BoundedRows].
+ */
+object Widths {
+    /** Forms: sign-in, settings, the profile. */
+    val Form: Dp = LayoutRules.FORM_DP.dp
+
+    /** Lists: the room list, threads, details, members, files, search results, the directory. */
+    val List: Dp = LayoutRules.LIST_DP.dp
+
+    /** The chat: timeline, composer, suggestions, typing line, unread bar. */
+    val Chat: Dp = LayoutRules.CHAT_DP.dp
+}
+
+/**
+ * The window as the shell measured it (dp): its size and whether the keyboard is up. Screens
+ * read this, never the window themselves, so that one place decides from it.
+ */
+@Immutable
+data class WindowLayout(val widthDp: Int, val heightDp: Int, val keyboard: Boolean)
+
+val LocalWindowLayout = compositionLocalOf { WindowLayout(0, 0, keyboard = false) }
+
+/**
+ * How the room list opens something ([LayoutRules.listOpensAsk]): beside a screen that is not
+ * the list ([beside], two panes) it first asks that screen whether it may be left ([holds]:
+ * `AppCore.holdsLeave`, which shows the screen's own question) and opens nothing while it holds;
+ * a row of the room that is itself the screen beside opens nothing ([LayoutRules.rowTapOpens]).
+ * In one pane, or beside the list's placeholder, it opens at once.
+ */
+class ListGate(private val beside: Screen?, private val holds: (Screen) -> Boolean) {
+    fun open(action: () -> Unit) {
+        if (beside == null || !holds(beside)) action()
+    }
+
+    fun openRoom(rid: String, action: () -> Unit) {
+        if (beside != null && !LayoutRules.rowTapOpens(beside, rid)) return
+        open(action)
+    }
+}
+
+/** The list's [ListGate]: the shell provides it to the list pane; elsewhere it opens at once. */
+val LocalListGate = compositionLocalOf { ListGate(null) { false } }
+
+/** Centred, at most [max] wide, in the width it is given (a pane, a window). */
+fun Modifier.boundedTo(max: Dp): Modifier =
+    this.fillMaxWidth().wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = max).fillMaxWidth()
+
+/**
+ * A scrolling list whose rows are at most [max] wide and centred: [content] gets the side padding
+ * ([LayoutRules.sidePaddingDp]) for its `contentPadding`, so that the list itself keeps the whole
+ * width and a drag in the margin scrolls it.
+ */
+@Composable
+fun BoundedRows(max: Dp, modifier: Modifier = Modifier, content: @Composable (side: Dp) -> Unit) {
+    // It fills what it is given (a weight, a pane), as the list inside does.
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        val side = LayoutRules.sidePaddingDp(maxWidth.value.toInt(), max.value.toInt()).dp
+        content(side)
+    }
+}
+
+/**
+ * A form field of a [ScreenColumn] that comes into view whole, its label and supporting text
+ * included: the text field itself keeps only its inner line in view, which leaves an outlined
+ * field's label above the top edge in a low window. While it has the focus this asks for the
+ * field's decorated bounds (this modifier's node, which holds the label's space) once the
+ * keyboard has settled, again when the keyboard opens or closes or the window changes
+ * ([LocalWindowLayout]'s derived flag and size, not each frame of the keyboard's animation). A
+ * field already whole in view (a phone upright) does not move.
+ */
+fun Modifier.wholeInView(): Modifier = composed {
+    val requester = remember { BringIntoViewRequester() }
+    var focused by remember { mutableStateOf(false) }
+    val window = LocalWindowLayout.current
+    LaunchedEffect(focused, window) {
+        if (!focused) return@LaunchedEffect
+        // After the keyboard's travel (a new window or keyboard state starts this again): the
+        // field is fitted into the viewport that stays.
+        delay(SETTLE_MS)
+        requester.bringIntoView()
+    }
+    this.bringIntoViewRequester(requester).onFocusChanged { focused = it.hasFocus }
+}
+
+/** About the keyboard's travel. */
+private const val SETTLE_MS = 350L
+
+/**
+ * A screen's scrolling column: inside the bars, above the keyboard, at most [Widths.Form] wide;
+ * [scroll] held by the caller when the place must outlive the screen.
  */
 @Composable
 fun ScreenColumn(padding: PaddingValues, scroll: ScrollState = rememberScrollState(), content: @Composable ColumnScope.() -> Unit) {
@@ -81,7 +184,7 @@ fun ScreenColumn(padding: PaddingValues, scroll: ScrollState = rememberScrollSta
     ) {
         Column(
             modifier = Modifier
-                .widthIn(max = 560.dp)
+                .widthIn(max = Widths.Form)
                 .fillMaxWidth()
                 .verticalScroll(scroll)
                 .padding(horizontal = 24.dp, vertical = 16.dp),

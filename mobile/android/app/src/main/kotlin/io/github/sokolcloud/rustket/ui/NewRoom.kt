@@ -167,7 +167,7 @@ fun NewRoomScreen(core: AppCore, serverId: String, screen: NewScreen.Room, paddi
             },
             trailingIcon = if (checking) ({ CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp) }) else null,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().wholeInView(),
         )
         val failed = state.nameState as? NameState.Failed
         if (failed != null) {
@@ -184,7 +184,7 @@ fun NewRoomScreen(core: AppCore, serverId: String, screen: NewScreen.Room, paddi
             placeholder = { Text(str(R.string.create_room_topic_placeholder)) },
             enabled = enabled,
             maxLines = 4,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().wholeInView(),
         )
         PeoplePickerPart(core, serverId, form.members, str(R.string.create_room_members), enabled)
         SwitchWithHelp(

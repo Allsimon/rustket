@@ -350,4 +350,118 @@ class NavigationTest {
         assertTrue(AddServerRules.leavingCancels(AddServerPhase.Found(info)))
         assertFalse(AddServerRules.leavingCancels(AddServerPhase.Found(info, adding = true)))
     }
+
+    // The list's screens of the whole window opened while a room is open (two panes: the room
+    // beside the list): each is the screen, and Back returns to the list, not to the room.
+
+    private fun screenOf(nav: NavState) = ScreenRules.decide(started, nav, listOf("a"), AccountPhase.SignedIn, debug = false)
+
+    private val openers: List<Pair<(NavState) -> NavState, Screen>> = listOf(
+        // As AppCore.openDirectory, openSearchAll and openNew change the navigation.
+        { n: NavState -> ScreenRules.fromList(n).copy(selected = "a", directory = "a", accountScreen = null, searchAll = null) } to Screen.Directory("a"),
+        { n: NavState -> ScreenRules.fromList(n).copy(selected = "a", searchAll = "a", directory = null, accountScreen = null) } to Screen.SearchAll("a"),
+        { n: NavState -> ScreenRules.fromList(n).copy(selected = "a", create = OpenNew("a", NewKind.CHANNEL), accountScreen = null, directory = null) } to Screen.New("a", NewKind.CHANNEL),
+    )
+
+    @Test
+    fun theListsWholeWindowScreensOpenedBesideARoomReturnToTheList() {
+        val room = OpenRoom("a", "R")
+        val beside = listOf(
+            NavState(selected = "a", room = room),
+            NavState(selected = "a", room = room, thread = OpenThread("a", "R", "T")),
+            NavState(selected = "a", room = room, threadList = OpenThreadList("a", "R")),
+            NavState(selected = "a", room = room, search = OpenSearch("a", "R")),
+            NavState(selected = "a", room = room, panels = OpenPanels("a", "R", listOf(PanelKind.MEMBERS))),
+            NavState(selected = "a", room = room, below = listOf(RoomLayer(OpenRoom("a", "Q")))),
+            // A room opened from a hit of search everywhere or from the directory: that screen under it.
+            NavState(selected = "a", room = room, searchAll = "a"),
+            NavState(selected = "a", room = room, directory = "a"),
+        ).map { ScreenRules.normal(it) }
+        for (nav in beside) {
+            assertTrue("$nav", screenOf(nav) !is Screen.Home)
+            for ((open, expected) in openers) {
+                val opened = ScreenRules.normal(open(nav))
+                assertEquals("$nav", expected, screenOf(opened))
+                val back = ScreenRules.normal(ScreenRules.back(opened, screenOf(opened))!!)
+                assertEquals("$nav", Screen.Home("a"), screenOf(back))
+                assertNull(back.room)
+                assertTrue(back.below.isEmpty())
+            }
+        }
+        // A row tap and a found row (as AppCore.openRoom and openTarget(fromList = true)) over such a
+        // room: the new room, and Back returns to the list, not to the screen the old room came from.
+        for (nav in beside) {
+            val tapped = ScreenRules.normal(ScreenRules.fromList(nav).copy(selected = "a", room = OpenRoom("a", "Q"), accountScreen = null))
+            assertEquals("$nav", Screen.Room("a", "Q"), screenOf(tapped))
+            assertEquals("$nav", Screen.Home("a"), screenOf(ScreenRules.normal(ScreenRules.back(tapped, screenOf(tapped))!!)))
+            val opening = OpenTarget("a", AppTarget.Room("Q"), "Q", 1)
+            val found = ScreenRules.normal(ScreenRules.opening(ScreenRules.fromList(nav), opening, over = false))
+            assertEquals("$nav", Screen.Opening("a", opening), screenOf(found))
+            assertEquals("$nav", Screen.Home("a"), screenOf(ScreenRules.normal(ScreenRules.back(found, screenOf(found))!!)))
+            val landed = ScreenRules.normal(ScreenRules.opened(found, opening, "Q"))
+            assertEquals("$nav", Screen.Room("a", "Q"), screenOf(landed))
+            assertEquals("$nav", Screen.Home("a"), screenOf(ScreenRules.normal(ScreenRules.back(landed, screenOf(landed))!!)))
+        }
+        // What fromList keeps: the account, its other screens' state.
+        val nav = NavState(selected = "a", room = room, accountScreen = "a")
+        assertEquals("a", ScreenRules.fromList(nav).selected)
+        assertEquals("a", ScreenRules.fromList(nav).accountScreen)
+        // And a workspace's whole-window screens that nothing sits over: another workspace's, and
+        // the selected one's under its account screen (no room, no open).
+        val other = NavState(selected = "b", searchAll = "a", directory = "a", create = OpenNew("a", NewKind.CHANNEL))
+        assertEquals(other, ScreenRules.fromList(other))
+        val account = NavState(selected = "a", accountScreen = "a", create = OpenNew("a", NewKind.CHANNEL))
+        assertEquals(account.create, ScreenRules.fromList(account).create)
+    }
+
+    @Test
+    fun theListsOpenersDropTheRoomFirst() {
+        val core = java.io.File(listOf("src/main", "app/src/main").first { java.io.File(it).isDirectory }, "kotlin/io/github/sokolcloud/rustket/app/AppCore.kt")
+        val text = SourceGuard.stripComments(core.readText())
+        assertTrue(text.contains("updateNav { ScreenRules.fromList(it).copy(selected = serverId, directory = serverId, accountScreen = null, searchAll = null) }"))
+        assertTrue(text.contains("updateNav { ScreenRules.fromList(it).copy(selected = serverId, searchAll = serverId, directory = null, accountScreen = null) }"))
+        assertTrue(text.contains("updateNav { ScreenRules.fromList(it).copy(selected = serverId, create = OpenNew(serverId, kind), accountScreen = null, directory = null) }"))
+        assertTrue(text.contains("updateNav { ScreenRules.fromList(it).copy(selected = serverId, room = OpenRoom(serverId, row.rid), accountScreen = null) }"))
+        assertTrue(text.contains("updateNav { ScreenRules.opening(if (fromList) ScreenRules.fromList(it) else it, opening, over) }"))
+        // Back and the list's opens ask the same holds.
+        assertTrue(text.contains("fun backFrom(screen: Screen) {\n        if (holdsLeave(screen)) return\n        back(screen)"))
+        assertTrue(text.contains("fun holdsLeave(screen: Screen): Boolean = LeaveRules.holds("))
+    }
+
+    @Test
+    fun leavingAScreenWaitsForItsOwnQuestionOnly() {
+        val room = OpenRoom("a", "R")
+        val thread = OpenThread("a", "R", "T")
+        val asked = ArrayList<String>()
+        // A fake of each form: it holds (its question is up, or a save runs) and says it was asked.
+        fun holds(screen: Screen, holding: String?) = LeaveRules.holds(
+            screen,
+            room = { asked += "room $it"; holding == "room" },
+            thread = { asked += "thread $it"; holding == "thread" },
+            settings = { asked += "settings $it"; holding == "settings" },
+            profile = { asked += "profile $it"; holding == "profile" },
+        )
+        assertTrue(holds(Screen.Room("a", "R"), "room"))
+        assertEquals(listOf("room $room"), asked)
+        assertFalse(holds(Screen.Room("a", "R"), null))
+        asked.clear()
+        val threadScreen = screenOf(ScreenRules.normal(NavState(selected = "a", room = room, thread = thread)))
+        assertTrue("$threadScreen", holds(threadScreen, "thread"))
+        assertEquals(listOf("thread $thread"), asked)
+        asked.clear()
+        val edit = screenOf(ScreenRules.normal(NavState(selected = "a", room = room, panels = OpenPanels("a", "R", listOf(PanelKind.EDIT)))))
+        assertTrue("$edit", holds(edit, "settings"))
+        assertEquals(listOf("settings $room"), asked)
+        asked.clear()
+        val members = screenOf(ScreenRules.normal(NavState(selected = "a", room = room, panels = OpenPanels("a", "R", listOf(PanelKind.MEMBERS)))))
+        assertFalse(holds(members, "settings"))
+        assertTrue(asked.isEmpty())
+        assertTrue(holds(Screen.Profile("a"), "profile"))
+        assertEquals(listOf("profile a"), asked)
+        asked.clear()
+        // A form of another screen never holds this one.
+        assertFalse(holds(Screen.Room("a", "R"), "settings"))
+        assertFalse(holds(Screen.Home("a"), "room"))
+        assertFalse(holds(Screen.Directory("a"), "room"))
+    }
 }

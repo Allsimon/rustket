@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Android app: on a tablet in landscape, a large foldable or a desktop
+  window at least 840 dp wide the room list stays beside the open room (two
+  panes, the open room marked in the list; the directory, search everywhere
+  and "new" take the whole window), and on large screens the messages, the
+  composer and the lists keep a readable width instead of stretching across
+  the screen.
 - Android app: report a message, its author or a user to the workspace's
   moderators (the message's menu and the user's card), block and unblock the
   other person of a direct message from their card, and the messages of
@@ -30,6 +36,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Android app: with the keyboard open in landscape or in a small
+  split-screen window, a room and a thread showed no message and the text
+  being typed could not be read; the top bar now gives way, the field keeps
+  its line, an edit or quote bar stays readable above it and the newest
+  messages show whenever a message row fits. The sign-in and other forms keep
+  the focused field's label in view above the keyboard.
+- Android app: the "+" button no longer covers the last room's time and
+  unread badge at the end of the room list.
 - Android app: a file that could no longer be encrypted says so and can be
   retried, and a download refused because the file's hash does not match or
   its key is missing says why, where a stopgap text stood before.

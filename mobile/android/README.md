@@ -1494,6 +1494,92 @@ foreground. The `host` must be the server address of a signed-in account as the 
 mark-read actions, per-account switches, avatars in notifications, an app switch that hides the
 text in notifications (only the system's lock-screen setting does).
 
+## Window sizes
+
+The app runs upright on a phone, in landscape, in split-screen and on tablets and foldables.
+What changes with the window is decided by `app/Layout.kt` (`LayoutRules`, pure, tested in
+`LayoutTest`) from the window's size and the keyboard's height in dp, never from a size of the
+content; the shell (`ui/AppShell`) measures the window once and hands it to the screens as
+`LocalWindowLayout`. No screen reads the window itself (`containerSize`, the configuration's
+screen size, `BoxWithConstraints` outside `ui/Common`, the keyboard's inset outside the shell
+and the suggestions' popup: `LayoutTest` checks it).
+
+- **The top bar in a short window** (`topBarShown`): while the keyboard is up and less than
+  240 dp is left above it (a phone in landscape, a small split-screen window), a bar without a
+  field gives way to the screen; the room list's search, the message search and search
+  everywhere keep theirs (the field is the bar). Back closes the keyboard and the bar returns.
+  The shell derives the answer as a Boolean, so the keyboard's animation recomposes the shell
+  only when it flips.
+- **The room's column** (`RoomColumn` in `ui/RoomScreen`, `roomColumn`): the composer may
+  take the whole column, and inside it the field's row is served first, at its own height (it
+  follows the font size; a long draft scrolls inside the field). Above the field the uploads
+  keep their own bound and scroll inside it, and the bars (also send, quotes, the edit bar, the
+  sending and error lines) scroll in what is left. The timeline gets what then remains only
+  when that is at least a message row (48 dp), otherwise no height at all (never a sliver of a
+  message); the connection strip, the unread bar and the typing slot show only while the
+  timeline keeps a row beside them. So a very full composer hides the typing line and the
+  unread bar, and under one row's height the messages too. In a phone in landscape with the
+  keyboard up an edit or quote bar stays readable over the field and the messages return once
+  it closes; a draft of several lines there takes the whole space above the keyboard, and the
+  quote and edit bars are out of reach until the keyboard closes (the field is served first).
+  In a tall window with room to spare this is the plain column it always was.
+- **Two panes** (`twoPanes`, `listPaneDp`): a window at least 840 dp wide and 480 dp tall (a
+  tablet in landscape, a large foldable or a desktop window at least 840 dp wide; not a tablet
+  upright, not a phone in landscape)
+  shows the room list on the start side, 36 % of the width between 320 and 400 dp, with its own
+  bar and "+" button, a divider, and the screen on the other side, when the screen belongs
+  beside the list: the list itself (then a quiet "Choose a conversation"), "Opening…" (a found
+  row being opened), a room, a thread, the thread list, the room's search and the screens of
+  its details (`besideList`). Every other screen (sign-in, add server, the account screens,
+  search everywhere, the directory, "new", the viewer, the player) takes the whole window. With
+  a room beside the list, "Directory", "search messages in all rooms" and a kind of "new" open
+  over the whole window and drop the room (`ScreenRules.fromList`); Back from them returns to
+  two panes with the placeholder. The navigation does not change otherwise: Back from a room
+  still closes it, and a rotation or a resize between one and two panes keeps the list's place
+  (held by the shell) and the room's state (held by its session). The open room's row is marked
+  in the list (`selectedRoom`); a tap on it does nothing while that room is the screen, and
+  shows the room when a thread, its details or a search is over it (`rowTapOpens`). Whatever the
+  list opens beside another screen (a row, a found row, "+", the directory, search everywhere,
+  the account button) first asks that screen whether it may be left (`listOpensAsk`,
+  `AppCore.holdsLeave`, the question Back asks: a changed message edit, unsaved room settings or
+  profile) and opens nothing while it holds. After "Discard" the screen beside goes back as
+  Back does and the tap has to be repeated; while a form saves, a tap in the list does nothing.
+  The list pane's workspace switch asks the same when it picks another workspace, and a row or
+  a found row, like "+", drops what was over the list (`ScreenRules.fromList`: the room and
+  what is over it, and the directory, search everywhere or "new" form of that workspace it was
+  opened over; another workspace's screens stay). "Add server" there asks too. Each pane takes
+  its own side's system insets (the list consumes the end side, the screen the start side, so
+  every bar inside pads only its own side); the keyboard pads both. The snackbar is the screen pane's (one host in both modes, so
+  it never covers the list's "+"); the sheets and the dialogs are the window's.
+- **The list is visible** (`listVisible`): the list is on screen as the screen (one pane) or as
+  the start pane (two). The list's "+" button and its sheets follow it: the preferences, "new",
+  a room's long-press sheet and its Leave and Hide questions close whenever the list is not on
+  screen (`listSheetsClose`), whatever took it away: the navigation, a window that became too
+  narrow for two panes, an activity remade at another screen. The list's search bar takes Back
+  only while nothing is over the list.
+  `ScreenRules.listInFront` (the core asks the search's people and rooms again when the list
+  comes back to the front) keeps meaning "nothing over the list".
+- **Readable widths** (`Widths` in `ui/Common`, `sidePaddingDp`): forms 560 dp
+  (`ScreenColumn`), lists 720 dp, the chat 840 dp, centred in their pane or window. A scrolling
+  list is bounded by its content padding (`BoundedRows`), never by bounding the list itself, so
+  a drag in the margin scrolls it; non-scrolling parts use `Modifier.boundedTo`. The room's
+  timeline, composer, suggestions, typing line and unread bar use the chat width; the room list,
+  the threads list, the details, members, files and message lists, the search results (in a
+  room and everywhere) and the directory use the list width; the room's button to the newest
+  message and its loading line sit in the chat's column. The room list ends with room for the
+  "+" button while it is shown.
+- **Form fields in a low window** (`Modifier.wholeInView` in `ui/Common`): a text field of a
+  full-screen form keeps only its inner line in view by itself, which can leave an outlined
+  field's label above the edge with the keyboard up; while it has the focus, this brings the
+  whole field (label and supporting text) into view after the keyboard's travel, again when the
+  keyboard opens or the window changes. On the server address, the sign-in fields (user name, password,
+  two-factor code), the new room's name and topic and the room settings' text fields.
+
+A new screen: put its scrolling list in `BoundedRows(Widths.List)` (or its form in
+`ScreenColumn`, its text fields with `wholeInView`), state no width of its own, read the window only through `LocalWindowLayout`,
+and decide in `LayoutRules.besideList` whether it belongs beside the list (then `twoPanes`,
+`listVisible`, `selectedRoom` and their tests cover it).
+
 ## App structure
 
 - `RustketApp` calls `NativeBridge.initTls(applicationContext)` (plain JNI, needed by

@@ -9,6 +9,24 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.text.style.TextAlign
+import io.github.sokolcloud.rustket.app.LayoutRules
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
@@ -108,19 +126,29 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
             return@run
         }
 
+        val window = rememberWindowLayout()
+        val search = entry?.let { e -> key(e) { e.search.collectAsStateWithLifecycle().value } }
+        // The room list's panes: beside the screen on a wide window (LayoutRules.twoPanes).
+        val twoPanes = entry != null && timed != null && LayoutRules.twoPanes(window.widthDp, window.heightDp, screen)
+        val listVisible = LayoutRules.listVisible(screen, twoPanes)
         var prefsOpen by rememberSaveable { mutableStateOf(false) }
-        // The sheet belongs to the list: leaving it (a link opening a room) closes it.
-        // The "new" sheet too.
+        // The sheets belong to the list: whenever it is not on screen (a link opening a room on a
+        // phone, a window too narrow for two panes, a remade activity at another screen) they
+        // close, the first composition included. The "new" sheet and a room's sheet too.
         var newOpen by rememberSaveable { mutableStateOf(false) }
-        LaunchedEffect(screen is Screen.Home) {
-            if (screen !is Screen.Home) {
+        LaunchedEffect(listVisible) {
+            if (LayoutRules.listSheetsClose(listVisible)) {
                 prefsOpen = false
                 newOpen = false
+                core.closeRoomSheet()
             }
         }
+        // Beside a screen that is not the list, what the list opens first asks that screen
+        // whether it may be left (its own question shows there; nothing opens while it holds).
+        val beside = screen.takeIf { LayoutRules.listOpensAsk(twoPanes, it) }
+        val listGate = remember(beside, core) { ListGate(beside, core::holdsLeave) }
         val snackbar = remember { SnackbarHostState() }
         Messages(core, snackbar)
-        val search = entry?.let { e -> key(e) { e.search.collectAsStateWithLifecycle().value } }
         val roomState = when {
             entry == null -> null
             screen is Screen.Room -> roomState(core, entry, screen.rid)
@@ -131,150 +159,99 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
             screen is Screen.Panel -> roomState(core, entry, screen.rid)
             else -> null
         }
+        // Held above the screens of this account: the list keeps its place while a room or the
+        // account screen is in front, between one and two panes, across rotation and a process
+        // restart; a new user signed in here starts at the top.
+        val user = entry?.let { e -> key(e) { e.infoFlow.collectAsStateWithLifecycle().value.username } }
+        val listState = key(entry?.serverId) { rememberSaveable(user, saver = LazyListState.Saver) { LazyListState() } }
+        // The "new" button: on the list (not its search) while the abilities allow an entry; the
+        // list keeps room under it for its last row.
+        val newOffered = entry != null && search == null && timed != null && NewRules.offered(timed.snapshot.abilities)
+        val onPrefs = { prefsOpen = true }
+        val onNew = { newOpen = true }
+        // A top bar without a field gives way in a short window with the keyboard up
+        // (LayoutRules.topBarShown); derived, so that only a change of the answer recomposes.
+        val ime = WindowInsets.ime
+        val density = LocalDensity.current
+        val keyboardDp = { with(density) { ime.getBottom(density).toDp() }.value.toInt() }
+        val barShown by remember(screen, window.heightDp, search != null, ime, density) {
+            derivedStateOf { LayoutRules.topBarShown(screen, window.heightDp, keyboardDp(), listSearch = search != null) }
+        }
 
-        Scaffold(
-            topBar = {
-                val switcher: @Composable () -> Unit = {
-                    val title = when (screen) {
-                        is Screen.AddServer -> str(R.string.add_server_title)
-                        else -> entry?.let(core::label) ?: str(R.string.app_name)
-                    }
-                    // The title is the workspace switcher.
-                    if (start == StartState.Started && (accounts.isNotEmpty() || core.debug)) {
-                        // Removing applies to the account on screen, not one hidden behind
-                        // "add server" or a room.
-                        val removable = entry?.takeIf {
-                            screen !is Screen.AddServer && screen !is Screen.Room && screen !is Screen.Thread &&
-                                screen !is Screen.Opening && screen !is Screen.Directory && screen !is Screen.New &&
-                                screen !is Screen.ThreadList && screen !is Screen.Viewer && screen !is Screen.Video &&
-                                screen !is Screen.Search && screen !is Screen.Panel && screen !is Screen.SearchAll
+        CompositionLocalProvider(LocalWindowLayout provides window) {
+            Box(Modifier.fillMaxSize()) {
+                Row(Modifier.fillMaxSize()) {
+                    // The list pane's place is always here, empty in one pane, so that the
+                    // screen's pane keeps its place (and its state) when the panes change.
+                    Box(if (twoPanes) Modifier.fillMaxHeight() else Modifier) {
+                        if (twoPanes && entry != null && timed != null) {
+                            val listBarShown by remember(entry, window.heightDp, search != null, ime, density) {
+                                derivedStateOf {
+                                    LayoutRules.topBarShown(Screen.Home(entry.serverId), window.heightDp, keyboardDp(), listSearch = search != null)
+                                }
+                            }
+                            Row(Modifier.fillMaxHeight()) {
+                                ListPane(
+                                    core, screen, start, accounts, entry, timed, search, listState,
+                                    barShown = listBarShown,
+                                    newOffered = newOffered,
+                                    onPrefs = onPrefs,
+                                    onNew = onNew,
+                                    gate = listGate,
+                                    // The list's own side: the end inset belongs to the other pane.
+                                    modifier = Modifier
+                                        .width(LayoutRules.listPaneDp(window.widthDp).dp)
+                                        .fillMaxHeight()
+                                        .consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.End)),
+                                )
+                                VerticalDivider()
+                            }
                         }
-                        WorkspaceMenu(core, title, accounts, entry, removable, onRemove = { core.askRemove(it.serverId) })
-                    } else {
-                        Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Scaffold(
+                        // Beside the list, the start inset is the list's.
+                        modifier = Modifier
+                            .weight(1f)
+                            .then(if (twoPanes) Modifier.consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.Start)) else Modifier),
+                        topBar = {
+                            when {
+                                !barShown -> Unit
+                                // Beside the list, nothing is open: no bar over the placeholder.
+                                twoPanes && screen is Screen.Home -> Unit
+                                screen is Screen.Home && entry != null -> {
+                                    ListBar(core, screen, start, accounts, entry, timed, search, onPrefs)
+                                }
+                                else -> ScreenBar(core, screen, start, accounts, entry, roomState)
+                            }
+                        },
+                        floatingActionButton = {
+                            if (!twoPanes && listVisible && newOffered) NewButton(onNew)
+                        },
+                        // Above the keyboard, where a sentence can be read; in two panes in the
+                        // screen's pane, clear of the list's "+".
+                        snackbarHost = { SnackbarHost(snackbar, modifier = Modifier.imePadding()) },
+                    ) { padding ->
+                        // The room is covered by a dialog of the app (it is not visible then).
+                        val warningShown = core.warning.collectAsStateWithLifecycle().value != null
+                        val leaving = core.leave.collectAsStateWithLifecycle().value != null
+                        val covered = timed?.snapshot?.login?.confirmation != null || warningShown || leaving || encryptionCovers(entry)
+                        if (twoPanes && screen is Screen.Home) {
+                            ChooseRoom(padding)
+                        } else {
+                            Body(
+                                core, screen, entry, timed, roomState, covered, accountScroll, settingsScroll, listState,
+                                newOffered && listVisible, padding, onRemove = core::askRemove,
+                            )
+                        }
                     }
                 }
-                when {
-                    // The viewer and the player draw their own bar over the picture.
-                    screen is Screen.Viewer || screen is Screen.Video -> Unit
-                    screen is Screen.Home && entry != null && search != null -> SearchBar(core, entry, search)
-                    screen is Screen.Home && entry != null -> TopAppBar(
-                        title = switcher,
-                        actions = {
-                            IconAction(AppIcons.Search, str(R.string.sidebar_search)) { core.openSearch(entry.serverId) }
-                            IconAction(AppIcons.Tune, str(R.string.mobile_rooms_view_title)) { prefsOpen = true }
-                            AccountAction(core, entry, timed?.snapshot?.me)
-                        },
-                    )
-                    screen is Screen.Room && roomState != null -> TopAppBar(
-                        navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.backFrom(screen) } },
-                        title = { RoomTitle(core, screen.serverId, screen.rid, roomState) },
-                        actions = {
-                            SearchMessagesAction(core, screen)
-                            ThreadsAction(core, screen)
-                        },
-                    )
-                    screen is Screen.Thread && roomState != null -> TopAppBar(
-                        navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.backFrom(screen) } },
-                        title = { ThreadTitle(core, screen) },
-                        actions = { ThreadBellAction(core, screen) },
-                    )
-                    screen is Screen.ThreadList && roomState != null -> TopAppBar(
-                        navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.backFrom(screen) } },
-                        title = { ThreadListTitle(roomState) },
-                    )
-                    screen is Screen.Search -> MessageSearchBar(core, screen, roomState)
-                    screen is Screen.SearchAll -> SearchAllBar(core, screen)
-                    screen is Screen.Panel -> PanelBar(core, screen)
-                    screen is Screen.Opening -> TopAppBar(
-                        navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
-                        title = { Text(screen.opening.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    )
-                    screen is Screen.Directory -> TopAppBar(
-                        navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
-                        title = {
-                            Text(
-                                str(R.string.directory_title),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.semantics { heading() },
-                            )
-                        },
-                    )
-                    screen is Screen.New -> TopAppBar(
-                        navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
-                        title = {
-                            Text(
-                                tr(NewRules.title(screen.kind)),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.semantics { heading() },
-                            )
-                        },
-                    )
-                    screen is Screen.Account -> TopAppBar(
-                        navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
-                        title = switcher,
-                    )
-                    screen is Screen.AppSettings -> TopAppBar(
-                        navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
-                        title = {
-                            Text(
-                                str(R.string.settings_title),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.semantics { heading() },
-                            )
-                        },
-                    )
-                    // The arrow goes through backFrom: with unsaved edits it asks first.
-                    screen is Screen.Profile -> TopAppBar(
-                        navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.backFrom(screen) } },
-                        title = {
-                            Text(
-                                str(R.string.account_profile),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.semantics { heading() },
-                            )
-                        },
-                    )
-                    screen is Screen.Notices -> TopAppBar(
-                        navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
-                        title = {
-                            Text(
-                                str(R.string.legal_third_party),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.semantics { heading() },
-                            )
-                        },
-                    )
-                    else -> TopAppBar(title = switcher)
-                }
-            },
-            // The "new" button: on the list (not its search) while the abilities allow an entry.
-            floatingActionButton = {
-                if (screen is Screen.Home && entry != null && search == null && timed != null &&
-                    NewRules.offered(timed.snapshot.abilities)
-                ) {
-                    NewButton { newOpen = true }
-                }
-            },
-            // Above the keyboard, where a sentence can be read.
-            snackbarHost = { SnackbarHost(snackbar, modifier = Modifier.imePadding()) },
-        ) { padding ->
-            // The room is covered by a dialog of the app (it is not visible then).
-            val warningShown = core.warning.collectAsStateWithLifecycle().value != null
-            val leaving = core.leave.collectAsStateWithLifecycle().value != null
-            val covered = timed?.snapshot?.login?.confirmation != null || warningShown || leaving || encryptionCovers(entry)
-            Body(core, screen, entry, timed, roomState, covered, accountScroll, settingsScroll, padding, onRemove = core::askRemove)
+            }
         }
         val prefs by core.prefs.collectAsStateWithLifecycle()
         val shownPrefs = prefs
-        // The room list's sheet of a room's actions; it closes when the list leaves the screen.
-        if (screen is Screen.Home) RoomSheetHost(core)
-        LaunchedEffect(screen is Screen.Home) { if (screen !is Screen.Home) core.closeRoomSheet() }
+        // The room list's sheet of a room's actions, while the list is on screen (closed above
+        // when the navigation takes the list away).
+        if (listVisible) RoomSheetHost(core)
         // The own status's sheet, over its account screen (leaving that screen closes it).
         if (screen is Screen.Account && entry != null && entry.serverId == screen.serverId) {
             key(entry) { StatusSheetHost(core, entry, timed?.snapshot?.me) }
@@ -285,16 +262,16 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
         if (entry != null) key(entry) { ReportSheetHost(entry) }
         // The invite link over a room's members (a change of the navigation closes it, the link with it).
         InviteLinkHost(core)
-        if (prefsOpen && shownPrefs != null && screen is Screen.Home) {
+        if (prefsOpen && shownPrefs != null && listVisible) {
             PrefsSheet(shownPrefs, onChange = core::setPrefs, onDismiss = { prefsOpen = false })
         }
         val newEntries = timed?.snapshot?.abilities?.let(NewRules::entries).orEmpty()
-        if (newOpen && screen is Screen.Home && entry != null && newEntries.isNotEmpty()) {
+        if (newOpen && listVisible && entry != null && newEntries.isNotEmpty()) {
             NewSheet(
                 newEntries,
                 onPick = { kind ->
                     newOpen = false
-                    core.openNew(entry.serverId, kind)
+                    listGate.open { core.openNew(entry.serverId, kind) }
                 },
                 onDismiss = { newOpen = false },
             )
@@ -313,6 +290,227 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
         // The passphrase sheet and the save screen of the account on screen.
         if (entry != null && screen !is Screen.AddServer) key(entry) { EncryptionHost(core, entry, timed) }
     }
+}
+
+/**
+ * The workspace switcher of the bars (the title): its menu once the app has started, the
+ * workspace's or the app's name otherwise.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun Switcher(core: AppCore, screen: Screen, start: StartState, accounts: List<AccountEntry>, entry: AccountEntry?) {
+    val title = when (screen) {
+        is Screen.AddServer -> str(R.string.add_server_title)
+        else -> entry?.let(core::label) ?: str(R.string.app_name)
+    }
+    if (start == StartState.Started && (accounts.isNotEmpty() || core.debug)) {
+        // Removing applies to the account on screen, not one hidden behind "add server" or a
+        // room (also a room beside the list).
+        val removable = entry?.takeIf {
+            screen !is Screen.AddServer && screen !is Screen.Room && screen !is Screen.Thread &&
+                screen !is Screen.Opening && screen !is Screen.Directory && screen !is Screen.New &&
+                screen !is Screen.ThreadList && screen !is Screen.Viewer && screen !is Screen.Video &&
+                screen !is Screen.Search && screen !is Screen.Panel && screen !is Screen.SearchAll
+        }
+        WorkspaceMenu(core, title, accounts, entry, removable, onRemove = { core.askRemove(it.serverId) })
+    } else {
+        Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** The room list's bar: the switcher and its actions, or the list's search field while it is open. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ListBar(
+    core: AppCore,
+    screen: Screen,
+    start: StartState,
+    accounts: List<AccountEntry>,
+    entry: AccountEntry,
+    timed: TimedSnapshot?,
+    search: SearchState?,
+    onPrefs: () -> Unit,
+) {
+    if (search != null) {
+        // Back closes the search only while nothing is over the list (beside it, Back closes the room first).
+        SearchBar(core, entry, search, backCloses = screen is Screen.Home)
+        return
+    }
+    TopAppBar(
+        title = { Switcher(core, screen, start, accounts, entry) },
+        actions = {
+            IconAction(AppIcons.Search, str(R.string.sidebar_search)) { core.openSearch(entry.serverId) }
+            IconAction(AppIcons.Tune, str(R.string.mobile_rooms_view_title)) { onPrefs() }
+            AccountAction(core, entry, timed?.snapshot?.me)
+        },
+    )
+}
+
+/**
+ * The room list as the start pane of two ([LayoutRules.twoPanes]): its own bar, its "+" button
+ * and the open room's row marked.
+ */
+@Composable
+private fun ListPane(
+    core: AppCore,
+    screen: Screen,
+    start: StartState,
+    accounts: List<AccountEntry>,
+    entry: AccountEntry,
+    timed: TimedSnapshot,
+    search: SearchState?,
+    listState: LazyListState,
+    barShown: Boolean,
+    newOffered: Boolean,
+    onPrefs: () -> Unit,
+    onNew: () -> Unit,
+    gate: ListGate,
+    modifier: Modifier,
+) {
+    // Every open of the pane (rows, found rows, "search messages", the workspace menu's
+    // directory, the account button) goes through [gate].
+    CompositionLocalProvider(LocalListGate provides gate) {
+        Scaffold(
+            modifier = modifier,
+            topBar = { if (barShown) ListBar(core, screen, start, accounts, entry, timed, search, onPrefs) },
+            floatingActionButton = { if (newOffered) NewButton(onNew) },
+        ) { padding ->
+            key(entry) {
+                RoomListScreen(core, entry, timed, listState, padding, newButton = newOffered, selected = LayoutRules.selectedRoom(screen, twoPanes = true))
+            }
+        }
+    }
+}
+
+/** Beside the list, with no room open: a quiet line where the room will be. */
+@Composable
+private fun ChooseRoom(padding: PaddingValues) {
+    Box(
+        modifier = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).padding(24.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            str(R.string.mobile_panes_choose_room),
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+/** The bar of every screen but the list: Back and the screen's title and actions. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ScreenBar(
+    core: AppCore,
+    screen: Screen,
+    start: StartState,
+    accounts: List<AccountEntry>,
+    entry: AccountEntry?,
+    roomState: RoomScreenState?,
+) {
+    when {
+        // The viewer and the player draw their own bar over the picture.
+        screen is Screen.Viewer || screen is Screen.Video -> Unit
+        screen is Screen.Room && roomState != null -> TopAppBar(
+            navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.backFrom(screen) } },
+            title = { RoomTitle(core, screen.serverId, screen.rid, roomState) },
+            actions = {
+                SearchMessagesAction(core, screen)
+                ThreadsAction(core, screen)
+            },
+        )
+        screen is Screen.Thread && roomState != null -> TopAppBar(
+            navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.backFrom(screen) } },
+            title = { ThreadTitle(core, screen) },
+            actions = { ThreadBellAction(core, screen) },
+        )
+        screen is Screen.ThreadList && roomState != null -> TopAppBar(
+            navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.backFrom(screen) } },
+            title = { ThreadListTitle(roomState) },
+        )
+        screen is Screen.Search -> MessageSearchBar(core, screen, roomState)
+        screen is Screen.SearchAll -> SearchAllBar(core, screen)
+        screen is Screen.Panel -> PanelBar(core, screen)
+        screen is Screen.Opening -> TopAppBar(
+            navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
+            title = { Text(screen.opening.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        )
+        screen is Screen.Directory -> TopAppBar(
+            navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
+            title = {
+                Text(
+                    str(R.string.directory_title),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.semantics { heading() },
+                )
+            },
+        )
+        screen is Screen.New -> TopAppBar(
+            navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
+            title = {
+                Text(
+                    tr(NewRules.title(screen.kind)),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.semantics { heading() },
+                )
+            },
+        )
+        screen is Screen.Account -> TopAppBar(
+            navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
+            title = { Switcher(core, screen, start, accounts, entry) },
+        )
+        screen is Screen.AppSettings -> TopAppBar(
+            navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
+            title = {
+                Text(
+                    str(R.string.settings_title),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.semantics { heading() },
+                )
+            },
+        )
+        // The arrow goes through backFrom: with unsaved edits it asks first.
+        screen is Screen.Profile -> TopAppBar(
+            navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.backFrom(screen) } },
+            title = {
+                Text(
+                    str(R.string.account_profile),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.semantics { heading() },
+                )
+            },
+        )
+        screen is Screen.Notices -> TopAppBar(
+            navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.back(screen) } },
+            title = {
+                Text(
+                    str(R.string.legal_third_party),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.semantics { heading() },
+                )
+            },
+        )
+        else -> TopAppBar(title = { Switcher(core, screen, start, accounts, entry) })
+    }
+}
+
+/**
+ * The window as the screens read it ([LocalWindowLayout]): its size in dp and whether the
+ * keyboard is up (derived, so that the keyboard's animation recomposes nothing until it flips).
+ */
+@Composable
+private fun rememberWindowLayout(): WindowLayout {
+    val density = LocalDensity.current
+    val size = LocalWindowInfo.current.containerSize
+    val ime = WindowInsets.ime
+    val keyboard by remember(ime, density) { derivedStateOf { ime.getBottom(density) > 0 } }
+    return with(density) { WindowLayout(size.width.toDp().value.toInt(), size.height.toDp().value.toInt(), keyboard) }
 }
 
 /** The room screen's room, from the account's list or the row that was tapped. */
@@ -335,14 +533,15 @@ private fun roomState(core: AppCore, entry: AccountEntry, rid: String): RoomScre
 @Composable
 private fun AccountAction(core: AppCore, entry: AccountEntry, me: Me?) {
     val serverId = entry.serverId
+    val gate = LocalListGate.current
     val chosen = chosenPresence(entry)
     if (me == null) {
-        IconAction(AppIcons.Account, str(R.string.account_title)) { core.openAccountScreen(serverId) }
+        IconAction(AppIcons.Account, str(R.string.account_title)) { gate.open { core.openAccountScreen(serverId) } }
         return
     }
     val label = tr(text("mobile.account.open", "status" to StatusRules.ownPresenceText(me.status, chosen)))
     IconButton(
-        onClick = { core.openAccountScreen(serverId) },
+        onClick = { gate.open { core.openAccountScreen(serverId) } },
         modifier = Modifier.semantics(mergeDescendants = true) { contentDescription = label },
     ) {
         OwnAvatar(serverId, me, 32.dp, core.clock)
@@ -357,9 +556,9 @@ private fun IconAction(icon: ImageVector, label: String, onClick: () -> Unit) {
 /** The search field in place of the top bar; back and the arrow close the search. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SearchBar(core: AppCore, entry: AccountEntry, search: SearchState) {
+private fun SearchBar(core: AppCore, entry: AccountEntry, search: SearchState, backCloses: Boolean) {
     val close = { core.closeSearch(entry.serverId) }
-    BackHandler(onBack = close)
+    BackHandler(enabled = backCloses, onBack = close)
     // The field's own state, so that typing never waits for a flow; the core gets each change.
     var value by remember(entry) { mutableStateOf(TextFieldValue(search.query, TextRange(search.query.length))) }
     val focus = remember { FocusRequester() }
@@ -411,6 +610,8 @@ private fun Body(
     covered: Boolean,
     accountScroll: ScrollState,
     settingsScroll: ScrollState,
+    listState: LazyListState,
+    newButton: Boolean,
     padding: PaddingValues,
     onRemove: (String) -> Unit,
 ) {
@@ -439,7 +640,7 @@ private fun Body(
         is Screen.Failed -> screen.serverId
         Screen.Starting, is Screen.StartFailed, is Screen.AddServer, Screen.Diagnostics -> null
     }
-    key(account) { Screens(core, screen, entry, timed, roomState, covered, accountScroll, settingsScroll, padding, onRemove) }
+    key(account) { Screens(core, screen, entry, timed, roomState, covered, accountScroll, settingsScroll, listState, newButton, padding, onRemove) }
 }
 
 @Composable
@@ -452,14 +653,11 @@ private fun Screens(
     covered: Boolean,
     accountScroll: ScrollState,
     settingsScroll: ScrollState,
+    listState: LazyListState,
+    newButton: Boolean,
     padding: PaddingValues,
     onRemove: (String) -> Unit,
 ) {
-    // Held above the screens of this account: the list keeps its place while a room or the
-    // account screen is in front, across rotation and a process restart; a new user signed in
-    // here starts at the top.
-    val user = entry?.let { e -> key(e) { e.infoFlow.collectAsStateWithLifecycle().value.username } }
-    val listState = rememberSaveable(user, saver = LazyListState.Saver) { LazyListState() }
     when (screen) {
         Screen.Starting -> ScreenColumn(padding) { Progress(str(R.string.mobile_app_starting)) }
         is Screen.StartFailed -> ScreenColumn(padding) {
@@ -477,7 +675,7 @@ private fun Screens(
         is Screen.WaitingForSecrets -> WaitingForSecretsScreen(core, screen.serverId, padding)
         is Screen.Failed -> FailedScreen(core, screen.serverId, screen.error, padding)
         is Screen.Login -> if (entry != null && timed != null) LoginScreen(core, entry, timed.snapshot, padding)
-        is Screen.Home -> if (entry != null && timed != null) RoomListScreen(core, entry, timed, listState, padding)
+        is Screen.Home -> if (entry != null && timed != null) RoomListScreen(core, entry, timed, listState, padding, newButton = newButton, selected = null)
         is Screen.Room -> if (roomState != null && entry != null) RoomScreen(core, entry, screen, roomState, covered, padding)
         // Keyed: another open is a screen of its own.
         is Screen.Opening -> key(screen.opening.id) { OpeningScreen(core, screen, padding) }
@@ -537,6 +735,7 @@ private fun WorkspaceItems(
     removable: AccountEntry?,
     onRemove: (AccountEntry) -> Unit,
 ) {
+    val gate = LocalListGate.current
     DropdownMenu(expanded = open, onDismissRequest = onClose) {
         for (account in accounts) {
             DropdownMenuItem(
@@ -555,7 +754,8 @@ private fun WorkspaceItems(
                 leadingIcon = { RadioButton(selected = account === selected, onClick = null) },
                 onClick = {
                     onClose()
-                    core.select(account.serverId)
+                    // Another workspace leaves the screen beside the list: asked first ([ListGate]).
+                    if (account === selected) core.select(account.serverId) else gate.open { core.select(account.serverId) }
                 },
             )
         }
@@ -567,7 +767,7 @@ private fun WorkspaceItems(
                 text = { Text(str(R.string.directory_title)) },
                 onClick = {
                     onClose()
-                    core.openDirectory(selected.serverId)
+                    gate.open { core.openDirectory(selected.serverId) }
                 },
             )
         }
@@ -575,7 +775,8 @@ private fun WorkspaceItems(
             text = { Text(str(R.string.rail_add_server)) },
             onClick = {
                 onClose()
-                core.openAddServer()
+                // Adding a server leaves the screen beside the list in the end: asked first.
+                gate.open { core.openAddServer() }
             },
         )
         if (removable != null) {

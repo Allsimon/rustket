@@ -14,6 +14,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -111,7 +115,12 @@ fun MessageSearchBar(core: AppCore, screen: Screen.Search, state: RoomScreenStat
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 4.dp).semantics { heading() },
+                // In line with the hits below: the bar's side insets, then the list's width.
+                modifier = Modifier
+                    .windowInsetsPadding(TopAppBarDefaults.windowInsets.only(WindowInsetsSides.Horizontal))
+                    .boundedTo(Widths.List)
+                    .padding(start = 16.dp, end = 16.dp, bottom = 4.dp)
+                    .semantics { heading() },
             )
         }
     }
@@ -191,19 +200,21 @@ fun HitsList(core: AppCore, entry: AccountEntry, m: MessageSearch, nothing: Stri
     }
     PagingEffect(m, listState)
     val formats = rememberRoomFormats()
-    LazyColumn(
-        state = listState,
-        modifier = Modifier
+    BoundedRows(
+        Widths.List,
+        Modifier
             .fillMaxSize()
             .padding(padding)
             .consumeWindowInsets(padding)
             .imePadding(),
-    ) {
-        items(state.hits, key = { it.messageId }) { hit ->
-            HitRow(entry.serverId, hit, formats, core.clock) { open(hit) }
+    ) { side ->
+        LazyColumn(state = listState, contentPadding = PaddingValues(horizontal = side), modifier = Modifier.fillMaxSize()) {
+            items(state.hits, key = { it.messageId }) { hit ->
+                HitRow(entry.serverId, hit, formats, core.clock) { open(hit) }
+            }
+            // Not keyed: a list that holds only this line keeps no place on it.
+            item { PagedEnd(m, state, nothing) }
         }
-        // Not keyed: a list that holds only this line keeps no place on it.
-        item { PagedEnd(m, state, nothing) }
     }
 }
 

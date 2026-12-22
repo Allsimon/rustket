@@ -74,12 +74,27 @@ import io.github.sokolcloud.rustket.app.SearchItem
 import io.github.sokolcloud.rustket.app.SearchLines
 import io.github.sokolcloud.rustket.app.TimedSnapshot
 import io.github.sokolcloud.rustket.app.text
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.semantics.selected
 import java.time.ZoneId
 import kotlinx.coroutines.CancellationException
 
-/** The room list of a signed-in (or suspended) account, with the strip and the search's states. */
+/**
+ * The room list of a signed-in (or suspended) account, with the strip and the search's states;
+ * rows at most [Widths.List] wide. [newButton]: the "+" button is over the list, which ends with
+ * room for it ([NEW_BUTTON_SPACE]); [selected]: the room open beside the list, marked.
+ */
 @Composable
-fun RoomListScreen(core: AppCore, entry: AccountEntry, timed: TimedSnapshot, listState: LazyListState, padding: PaddingValues) {
+fun RoomListScreen(
+    core: AppCore,
+    entry: AccountEntry,
+    timed: TimedSnapshot,
+    listState: LazyListState,
+    padding: PaddingValues,
+    newButton: Boolean,
+    selected: String?,
+) {
+    val bottom = if (newButton) NEW_BUTTON_SPACE else 0.dp
     val view by entry.view.collectAsStateWithLifecycle()
     val search by entry.search.collectAsStateWithLifecycle()
     Column(
@@ -95,13 +110,13 @@ fun RoomListScreen(core: AppCore, entry: AccountEntry, timed: TimedSnapshot, lis
         HeldList(view, filter, listState) { content ->
             when {
                 // The search's own rows, then the people and rooms the server adds.
-                filter.isNotBlank() -> SearchRooms(core, entry, content, filter, listState)
+                filter.isNotBlank() -> SearchRooms(core, entry, content, filter, listState, bottom, selected)
                 else -> when (content) {
                 ListContent.Searching -> LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 ListContent.Loading -> Centered { Progress(str(R.string.app_loading_rooms)) }
                 ListContent.NoRooms -> Centered { Quiet(str(R.string.sidebar_no_rooms)) }
                 ListContent.NothingFound -> Centered { Quiet(str(R.string.sidebar_no_results)) }
-                is ListContent.Rooms -> Rooms(core, entry, content.view, listState)
+                is ListContent.Rooms -> Rooms(core, entry, content.view, listState, bottom, selected)
                 }
             }
         }
@@ -174,13 +189,19 @@ private fun HeldList(
 }
 
 @Composable
-private fun Rooms(core: AppCore, entry: AccountEntry, view: RoomListView, listState: LazyListState) {
+private fun Rooms(core: AppCore, entry: AccountEntry, view: RoomListView, listState: LazyListState, bottom: Dp, selected: String?) {
     val (roomTime, now) = rememberRoomTime()
-    LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
-        items(view.items, key = { it.key }, contentType = { if (it is RoomItem.Header) 0 else 1 }) { item ->
-            when (item) {
-                is RoomItem.Header -> SectionHeader(item) { core.toggleSection(entry.serverId, item.sectionId) }
-                is RoomItem.Room -> RoomLine(core, entry.serverId, item, roomTime, now)
+    BoundedRows(Widths.List) { side ->
+        LazyColumn(
+            state = listState,
+            contentPadding = PaddingValues(start = side, end = side, bottom = bottom),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            items(view.items, key = { it.key }, contentType = { if (it is RoomItem.Header) 0 else 1 }) { item ->
+                when (item) {
+                    is RoomItem.Header -> SectionHeader(item) { core.toggleSection(entry.serverId, item.sectionId) }
+                    is RoomItem.Room -> RoomLine(core, entry.serverId, item, roomTime, now, selected = item.row.rid == selected)
+                }
             }
         }
     }
@@ -191,7 +212,15 @@ private fun Rooms(core: AppCore, entry: AccountEntry, view: RoomListView, listSt
  * people and rooms of `Account.find` for the same text ([SearchLines]).
  */
 @Composable
-private fun SearchRooms(core: AppCore, entry: AccountEntry, content: ListContent, filter: String, listState: LazyListState) {
+private fun SearchRooms(
+    core: AppCore,
+    entry: AccountEntry,
+    content: ListContent,
+    filter: String,
+    listState: LazyListState,
+    bottom: Dp,
+    selected: String?,
+) {
     val (roomTime, now) = rememberRoomTime()
     val find by entry.find.state.collectAsStateWithLifecycle()
     val latest by entry.view.collectAsStateWithLifecycle()
@@ -200,20 +229,26 @@ private fun SearchRooms(core: AppCore, entry: AccountEntry, content: ListContent
     val lines = remember(content, find, filter, shown) {
         SearchLines.of(content, find, filter, partner = shown::directWith) { shown.row(it) != null }
     }
-    LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
-        items(lines, key = { it.key }, contentType = { it::class.simpleName }) { line ->
-            when (line) {
-                is SearchItem.Own -> when (val item = line.item) {
-                    is RoomItem.Header -> SectionHeader(item) { core.toggleSection(entry.serverId, item.sectionId) }
-                    is RoomItem.Room -> RoomLine(core, entry.serverId, item, roomTime, now)
+    BoundedRows(Widths.List) { side ->
+        LazyColumn(
+            state = listState,
+            contentPadding = PaddingValues(start = side, end = side, bottom = bottom),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            items(lines, key = { it.key }, contentType = { it::class.simpleName }) { line ->
+                when (line) {
+                    is SearchItem.Own -> when (val item = line.item) {
+                        is RoomItem.Header -> SectionHeader(item) { core.toggleSection(entry.serverId, item.sectionId) }
+                        is RoomItem.Room -> RoomLine(core, entry.serverId, item, roomTime, now, selected = item.row.rid == selected)
+                    }
+                    SearchItem.Waiting -> LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    is SearchItem.Title -> FoundTitle(tr(line.text))
+                    is SearchItem.Found -> FoundRow(core, entry.serverId, line.line)
+                    SearchItem.Asking -> FindAsking()
+                    is SearchItem.Partial -> FindPartial(line.canRetry) { entry.find.retry() }
+                    SearchItem.Nothing -> FindNothing()
+                    is SearchItem.Messages -> SearchMessagesRow(core, entry.serverId, line.text)
                 }
-                SearchItem.Waiting -> LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                is SearchItem.Title -> FoundTitle(tr(line.text))
-                is SearchItem.Found -> FoundRow(core, entry.serverId, line.line)
-                SearchItem.Asking -> FindAsking()
-                is SearchItem.Partial -> FindPartial(line.canRetry) { entry.find.retry() }
-                SearchItem.Nothing -> FindNothing()
-                is SearchItem.Messages -> SearchMessagesRow(core, entry.serverId, line.text)
             }
         }
     }
@@ -285,7 +320,7 @@ private fun SectionHeader(header: RoomItem.Header, onToggle: () -> Unit) {
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-private fun RoomLine(core: AppCore, serverId: String, item: RoomItem.Room, roomTime: RoomTime, now: Long) {
+private fun RoomLine(core: AppCore, serverId: String, item: RoomItem.Room, roomTime: RoomTime, now: Long, selected: Boolean) {
     val row = item.row
     val look = item.look
     val colors = MaterialTheme.colorScheme
@@ -294,16 +329,23 @@ private fun RoomLine(core: AppCore, serverId: String, item: RoomItem.Room, roomT
     // Small icons grow with the font size, as the text next to them does.
     val iconSize = with(LocalDensity.current) { 14.sp.toDp() }
     val unread = RowRules.unreadText(look)?.let { tr(it) }
+    // Beside another screen (two panes) the list asks it first ([ListGate]).
+    val gate = LocalListGate.current
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .semantics(mergeDescendants = true) { unread?.let { stateDescription = it } }
+            // The room open beside the list: Material's selected row.
+            .then(if (selected) Modifier.background(colors.secondaryContainer, MaterialTheme.shapes.large) else Modifier)
+            .semantics(mergeDescendants = true) {
+                unread?.let { stateDescription = it }
+                if (selected) this.selected = true
+            }
             // A long press: the room's actions (favourite, hide, leave) in a sheet.
             .combinedClickable(
                 onLongClickLabel = str(R.string.mobile_details_actions),
                 onLongClick = { core.openRoomSheet(serverId, row) },
-                onClick = { core.openRoom(serverId, row) },
+                onClick = { gate.openRoom(row.rid) { core.openRoom(serverId, row) } },
             )
             .padding(horizontal = 16.dp, vertical = 8.dp),
     ) {
@@ -422,3 +464,6 @@ private fun Centered(content: @Composable () -> Unit) {
 private fun Quiet(text: String) {
     Text(text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
 }
+
+/** The room list's room at its end for the "+" button (56 dp and its 16 dp margin, and a gap), so that the last row's time and badge scroll clear of it. */
+private val NEW_BUTTON_SPACE = 88.dp
