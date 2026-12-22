@@ -206,6 +206,41 @@ calling thread, made once per `Rustket`: calling it on the main thread at
 application start is fine. It creates no file and no directory, moves no
 broken file aside (`start` does that) and logs nothing of the file.
 
+#### Terms of use
+
+The person accepts the app's terms before anything else, as on the desktop
+(one version for all apps: `rustket_core::legal::TERMS_VERSION`, stored as the
+config's `accepted_terms`). The facade only answers and records; the gate is
+the host's:
+
+- `Rustket.terms_pending()`: true until the terms of this build are accepted
+  (never accepted, or an older version: a raised version asks again). Also
+  before `start`, from the same early read of the config file as
+  `app_settings()` (a missing, unreadable or broken file reads as pending).
+- `Rustket.accept_terms()` (async): records the acceptance through the config
+  writer and returns once the file is saved; `terms_pending()` is false after
+  it. A save that fails or does not finish within 10 s leaves the terms
+  pending and gives `Storage` (say so and let the person try again).
+  `NotInitialized` before `start`. A stored newer version stays. No snapshot
+  changes.
+- `legal_links()` (a plain function): `LegalLinks { privacy, terms, support }`,
+  the public pages, the desktop's addresses.
+
+The host's duty, which the facade does not enforce (no call refuses because
+of the terms): while `terms_pending()` it shows the terms first and, until
+`accept_terms()` has returned, calls no `resume`, no sign-in, no
+`add_server` and no `handle_url`, and hands nothing that comes from outside
+the app (a link, a notification's tap, a share) to the facade: it drops it
+(a link can carry a credential). Android keeps the core suspended
+(`begin_suspended()`, no `resume`) until the acceptance, so a signed-in
+account of an earlier version neither connects nor shows the person online
+(`mobile/android/README.md`, Terms of use), and it starts the push token's
+flow (Firebase) and asks for the notification permission only after it.
+Suspended is not silent: `start` still reads, without authentication, the
+login options of a saved server that has no signed-in user (or whose token is
+missing), as before any sign-in. The iOS prototype does not show the terms
+yet.
+
 #### Adding and removing a server
 
 - `probe_server(url)`: normalises user input, reads `/api/info`, the public
@@ -5276,10 +5311,14 @@ encrypted with a key that never leaves the device.
   the lock is released (its deinit or finalizer may call back in).
   Synchronous locks guard only short sections: no `.await`, no logging (the
   sink itself runs on `rustket-log`; the rule keeps the sections short) and
-  no host call inside them. The one async lock
+  no host call inside them. The async lock `secret_writes`
   serialises a token write and the purge around their secret-store calls;
-  besides it, each account's download gate (an async semaphore, Downloads)
-  orders the disk work of its downloads, taken with no other lock held.
+  the async lock `terms_accept` serialises `accept_terms` from its first
+  read of the config until its save is confirmed or reverted (taken with no
+  other lock held, the config only inside it, never together with
+  `secret_writes`); besides them, each account's download gate (an async
+  semaphore, Downloads) orders the disk work of its downloads, taken with
+  no other lock held.
   The offline cache's list of directories busy with a deletion
   (`OfflineShared`) is a leaf lock, held only for the list's own short
   operations: nothing else is taken under it, and nothing under it awaits,

@@ -4,7 +4,8 @@
 //! Before `start` has loaded the config, the read answers from one bounded
 //! read of `<config_dir>/config.toml` with the core's parser, made once and
 //! cached; after it the loaded config answers. The early read creates
-//! nothing, writes nothing and fails into the defaults.
+//! nothing, writes nothing and fails into the defaults. `Rustket.terms_pending`
+//! (`legal`) answers from the same read.
 
 use std::io::Read;
 use std::path::Path;
@@ -19,21 +20,41 @@ use crate::dto::app_settings::AppSettings;
 /// core's loader has no bound; a config file is a few KiB.
 pub(crate) const MAX_EARLY_READ: u64 = 4 * 1024 * 1024;
 
-/// The settings read from the file before `start`, once per `Rustket`.
+/// What the file says before `start`, read once per `Rustket`.
 #[derive(Default)]
-pub(crate) struct EarlySettings(OnceLock<AppSettings>);
+pub(crate) struct EarlySettings(OnceLock<Early>);
 
-impl EarlySettings {
-    fn get(&self, config_dir: &str) -> AppSettings {
-        *self.0.get_or_init(|| read_early(Path::new(config_dir)))
+#[derive(Clone, Copy)]
+struct Early {
+    settings: AppSettings,
+    terms_pending: bool,
+}
+
+impl Default for Early {
+    fn default() -> Self {
+        Self {
+            settings: AppSettings::default(),
+            terms_pending: true,
+        }
     }
 }
 
-/// The three settings of `dir/config.toml`, or the defaults when the file
-/// is missing, not a plain file, longer than [`MAX_EARLY_READ`], not UTF-8
-/// or not TOML. The parser's own warnings are not logged: they may quote the
-/// file.
-fn read_early(dir: &Path) -> AppSettings {
+impl EarlySettings {
+    fn get(&self, config_dir: &str) -> Early {
+        *self.0.get_or_init(|| read_early(Path::new(config_dir)))
+    }
+
+    /// Whether the terms are pending by the early read.
+    pub(crate) fn terms_pending(&self, config_dir: &str) -> bool {
+        self.get(config_dir).terms_pending
+    }
+}
+
+/// The settings of `dir/config.toml` and whether its terms are pending, or
+/// the defaults (pending) when the file is missing, not a plain file, longer
+/// than [`MAX_EARLY_READ`], not UTF-8 or not TOML. The parser's own warnings
+/// are not logged: they may quote the file.
+fn read_early(dir: &Path) -> Early {
     let path = dir.join(CONFIG_FILE);
     let text = (|| {
         if !std::fs::metadata(&path).ok()?.is_file() {
@@ -51,12 +72,15 @@ fn read_early(dir: &Path) -> AppSettings {
         String::from_utf8(bytes).ok()
     })();
     let Some(text) = text else {
-        return AppSettings::default();
+        return Early::default();
     };
     tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
         AppConfig::parse(&text)
     })
-    .map(|c| AppSettings::from(&c.ui))
+    .map(|c| Early {
+        settings: AppSettings::from(&c.ui),
+        terms_pending: rustket_core::legal::terms_pending(&c),
+    })
     .unwrap_or_default()
 }
 
@@ -69,7 +93,7 @@ impl Rustket {
         self.shared
             .config
             .read(|c| AppSettings::from(&c.ui))
-            .unwrap_or_else(|_| self.early_settings.get(&self.dirs.config_dir))
+            .unwrap_or_else(|_| self.early_settings.get(&self.dirs.config_dir).settings)
     }
 
     /// Saves the app's theme, language, clock and notifications; only those that differ

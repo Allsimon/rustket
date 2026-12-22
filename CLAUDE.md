@@ -131,11 +131,15 @@ need moves from `crates/rustket` into `rustket-core` in separate desktop-first c
   never `.await` (requests run in spawned tasks that post a `Done` back), so no call waits
   behind a slow server. Under a synchronous facade lock: no `.await`, no logging (these
   sections stay short; the sink itself runs on `rustket-log`), no host or secret-store call, no
-  drop of a foreign object (its finalizer may call back in). The one async lock, `AppShared::secret_writes`, exists to be held across the
+  drop of a foreign object (its finalizer may call back in). The async lock `AppShared::secret_writes` exists to be held across the
   secret-store calls (on blocking threads) of a token write (`login::store_token`) and a purge
   (`signout::purge_once`), so that a purge never deletes a token written after it read its list;
   it is taken with no other lock held, and the config and the secret store are taken inside it,
-  never the other way round. Lock order: `secret_writes`, then the app's `accounts`, then an
+  never the other way round. The async lock `AppShared::terms_accept` is held by one
+  `accept_terms` from its first read of the config until its save is confirmed or reverted (a
+  blocking flush included); it is taken with no other lock held, the config only inside it, and
+  never together with `secret_writes`. Lock order: `secret_writes` (or `terms_accept`), then the
+  app's `accounts`, then an
   account's actor link, then the config and the snapshot slots (a message search's room lists,
   `SearchShared::rooms`, before its snapshot slot); `removing`, `purge`, `links`, the network
   debounce, the value mutexes of `AccountShared` (`filter`, `server_version`, `profile`), the

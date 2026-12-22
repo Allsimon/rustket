@@ -33,6 +33,7 @@ mod cleartext;
 mod config;
 pub mod dto;
 mod error;
+mod legal;
 mod links;
 mod logging;
 pub mod message_search;
@@ -109,6 +110,7 @@ pub use dto::timeline::{
 };
 pub use dto::upload::{FileOptions, FileToSend, UploadRow, UploadState};
 pub use error::{AuthRejection, ErrorInfo, ErrorKind, FfiError, Refusal, StorageFailure};
+pub use legal::{LegalLinks, legal_links};
 pub use logging::{LogLevel, LogSink, set_log_sink};
 pub use message_search::{MessageSearch, MessageSearchObserver};
 pub use room::{Room, RoomObserver};
@@ -227,6 +229,11 @@ pub(crate) struct AppShared {
     /// deletes a token written after it read its list. An async lock: it is
     /// held across the store calls on blocking threads.
     pub(crate) secret_writes: Arc<tokio::sync::Mutex<()>>,
+    /// Held by `accept_terms` from its first read of the config until its
+    /// save is confirmed or reverted, so that a second call waits for the
+    /// first's outcome. An async lock taken with no other lock held; the
+    /// config's mutex is taken only inside it.
+    pub(crate) terms_accept: tokio::sync::Mutex<()>,
     /// Actors started (the orphan tests).
     #[cfg(test)]
     pub(crate) actors_started: AtomicU64,
@@ -277,6 +284,7 @@ impl Rustket {
             closed: AtomicBool::new(false),
             purge: Mutex::default(),
             secret_writes: Arc::default(),
+            terms_accept: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             actors_started: AtomicU64::new(0),
             prefs_rev: AtomicU64::new(0),
