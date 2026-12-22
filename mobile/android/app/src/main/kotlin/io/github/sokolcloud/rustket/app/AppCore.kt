@@ -161,6 +161,9 @@ class AccountEntry internal constructor(
     internal lateinit var encryptionCalls: EncryptionCalls
     internal val jobs = mutableListOf<Job>()
 
+    /** Takes the facade's states into [timedFlow] (a test that sets one of its own ends it first). */
+    internal lateinit var watcher: Job
+
     /** Whether the last login this app started here was a browser login (for its timeout). */
     @Volatile
     internal var lastLoginInBrowser = false
@@ -2605,7 +2608,8 @@ class AppCore(
         // The search starts closed: a filter the facade kept (a search open when the process
         // ended) is cleared.
         entry.filter.now("")
-        entry.jobs += scope.launch { watchState(entry) }
+        entry.watcher = scope.launch { watchState(entry) }
+        entry.jobs += entry.watcher
         entry.jobs += scope.launch { entry.flows.notices.collect { onNotice(entry, it) } }
         // The encryption screens follow the account's state, never ahead of it.
         entry.jobs += scope.launch {

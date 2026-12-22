@@ -4,6 +4,7 @@ import io.github.sokolcloud.rustket.HostLibrary
 import io.github.sokolcloud.rustket.RestStub
 import io.github.sokolcloud.rustket.await
 import io.github.sokolcloud.rustket.ffi.AccountPhase
+import io.github.sokolcloud.rustket.ffi.AccountSnapshot
 import io.github.sokolcloud.rustket.ffi.HostDirs
 import io.github.sokolcloud.rustket.ffi.PushNoteKind
 import io.github.sokolcloud.rustket.ffi.PushState
@@ -18,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -110,6 +112,16 @@ class PushCoreTest {
             pushStartWaitMs = waitMs,
             pushRoomWaitMs = roomWaitMs,
         )
+    }
+
+    /**
+     * Gives [entry] a state the facade never sent. The entry takes the facade's states no more:
+     * one still on its way (the first one, on a slow machine) would replace it.
+     */
+    private suspend fun setState(entry: AccountEntry, change: (AccountSnapshot) -> AccountSnapshot) {
+        entry.watcher.cancelAndJoin()
+        val t = entry.timedFlow.value
+        entry.timedFlow.value = TimedSnapshot(change(t.snapshot), t.receivedAtMs)
     }
 
     /** A started core with one (never signed-in) account; its id. */
@@ -382,10 +394,7 @@ class PushCoreTest {
         val sid = withAccount(core)
         core.toForeground()
         val entry = core.accounts.value.single()
-        // The last state before the removal: the stub knows no login options.
-        entry.timed.await("the options answered") { it.snapshot.login?.let { l -> l.options != null || l.optionsError != null } == true }
-        val t = entry.timedFlow.value
-        entry.timedFlow.value = TimedSnapshot(t.snapshot.copy(phase = AccountPhase.SignedIn), t.receivedAtMs)
+        setState(entry) { it.copy(phase = AccountPhase.SignedIn) }
         core.pushTokenRenewed()
         waitUntil("the token given") { calls.given.isNotEmpty() }
         core.removeServer(sid)
@@ -539,8 +548,7 @@ class PushCoreTest {
         val sid = withAccount(core)
         val entry = core.accounts.value.single()
         assertTrue(core.pushSection.first().accounts.isEmpty())
-        val t = entry.timedFlow.value
-        entry.timedFlow.value = TimedSnapshot(t.snapshot.copy(phase = AccountPhase.SignedIn, push = PushState(PushStatus.REGISTERED, true)), t.receivedAtMs)
+        setState(entry) { it.copy(phase = AccountPhase.SignedIn, push = PushState(PushStatus.REGISTERED, true)) }
         val line = withTimeout(10_000) { core.pushSection.first { it.accounts.isNotEmpty() } }.accounts.single()
         assertEquals(sid, line.serverId)
         assertEquals("mobile.push.state_registered", line.state.key)
