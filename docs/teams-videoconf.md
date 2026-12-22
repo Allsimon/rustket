@@ -773,6 +773,12 @@ Instructions returned by `start` (`DirectCallInstructions | ConferenceInstructio
 `{type:"direct", callId, calleeId}`, `{type:"videoconference", callId, rid}`, `{type:"livechat", callId}`,
 each plus `providerName`.
 
+An ordinary call that nobody ends expires: the server's cron job
+(`RC:apps/meteor/server/cron/videoConferences.ts`) runs at its start and every 3 hours and ends
+calls older than 24 hours with the status EXPIRED, whether people talked in them or not. A call
+everybody left can therefore stand as ongoing for up to about 27 hours, and an expired one is not
+necessarily unanswered. The expiry sends no `{rid}/videoconf` **[code]**.
+
 ### 7.3 REST endpoints
 
 Handler `SRV:api/v1/videoConference.ts`, params `RC:packages/rest-typings/src/v1/videoConference/*.ts`,
@@ -796,6 +802,13 @@ disabled on the dev server, active in production by default — cache `providers
 | `GET video-conference.info?callId=` | — | `VideoConference` (no `providerData`) + `capabilities` + `chatAccess` | 15/3 s | unknown/inaccessible → 400 `invalid-params`; missing `callId` → 400 `error-invalid-params` **[live]** |
 | `GET video-conference.joinable` | — | `{calls: JoinableVideoConference[]}` | 30/60 s | running calls with somebody in them, in rooms the user is subscribed to or where they are a member; `{calls:[]}` on dev **[live]** |
 | `GET video-conference.list?roomId&offset&count` | — | `{data: VideoConference[], offset, count, total}` | 3/1 s | history of a room, newest first; also returns calls whose `discussionRid` is that room (`VideoConference.findPaginatedByRoomId`); unknown/inaccessible room → 400 `invalid-params`; empty on dev **[live]** |
+
+A failed `join` does not say that the call ended. The service throws `invalid-call` for an ended
+call. The endpoint's `catch` answers what the service throws with `VideoConf.diagnoseProvider`: a
+provider code when the provider is the reason (with the ephemeral message of §7.4), else a **bare
+400 without `error`**. An ended call gets that bare 400, and so does any other internal failure;
+`video-conference.info` tells them apart. A provider app that fails to make the address does not
+throw (`AppVideoConfProvider.runTheCode` swallows its errors): 400 `failed-to-get-url` **[code]**.
 
 Access rule for the 404 family and `info`: `Authorization.canAccessConference(call, uid)` =
 conference membership or access to the room / discussion the chat lives in
@@ -838,8 +851,8 @@ browser page that runs an embedded call reports its own presence).
 | `video-conf-provider-not-configured` (app not fully configured) | same as above | same as above |
 
 Other errors seen through `start`/`join`: `video-conf-provider-unavailable`, `apps-engine-not-loaded`,
-`invalid-call`, `failed-to-get-url`; web client-side codes `error-videoconf-unexpected`,
-`error-videoconf-join-failed`, `error-videoconf-missing-url`,
+`failed-to-get-url` (the service's `invalid-call` never leaves `join`, §7.3); web client-side codes
+`error-videoconf-unexpected`, `error-videoconf-join-failed`, `error-videoconf-missing-url`,
 `error-videoconf-cant-start-call-with-manager-busy`, `error-videoconf-direct-call-accept-timeout`
 (en only upstream).
 
@@ -937,6 +950,9 @@ Callee rules (`onVideoConfNotification`): `call` → new incoming call (rejectin
 call from the same user) or refresh; ignored if the call id was dismissed. `canceled`/`end` → drop
 the incoming call (an in-flight accept fails with `error-videoconf-direct-call-accept-canceled|ended`).
 `join` with `params.uid == me` → the user joined from another device: dismiss locally.
+A callee's plain `video-conference.join` of a ringing call answers it without the handshake: the
+status becomes STARTED, and the caller's client takes the callee's `join` signal for an accepted
+call and joins too (`onDirectCallJoined`; `CallManager::on_signal`) **[code]**.
 "Mute and dismiss" only silences locally (no event). Accept-timeout without `confirmed` →
 `error-videoconf-direct-call-accept-timeout`. The user can be busy with only one outgoing call
 (`isBusy`); starting another fails locally (`error-videoconf-cant-start-call-with-manager-busy`).
@@ -996,7 +1012,10 @@ final (web stops refetching on mount, `useVideoConfData`).
 - `url` non-empty: open it with the system browser (`Effect::OpenUrl`). Accept only absolute
   `https:` URLs, plus `http:` when the server itself is `http:` (dev); refuse other schemes. The URL
   is per user (`customizeUrl` adds name/mic/cam/title, e.g. Jitsi config fragments), so never cache
-  it across users or reuse `call.url` from `info`. The web opens it in a new tab, severing
+  it across users or reuse `call.url` from `info`. It can carry a token (a Jitsi JWT) and the user's
+  name: whoever has it may be let in as the user. Rustket's own code never logs it, the `Debug` output
+  of `JoinResult` leaves it out, and the desktop's log filter keeps the `webbrowser` crate, which
+  prints the command it runs, at `info`. The web opens it in a new tab, severing
   `window.opener` (`WEB:views/room/contextualBar/VideoConference/hooks/useVideoConfOpenCall.tsx`);
   the Electron desktop app instead opens an internal window
   (`window.RocketChatDesktop.openInternalVideoChatWindow`) — not applicable to Rustket.
@@ -1338,8 +1357,10 @@ Deviations from §10, kept small for the parallel merge:
   `rustket-core/src/teams.rs` (`perms::*` ids, `can_*`, `video_call_button` → `CallButton`), not in
   `permissions.rs`. `videoconf.rs` has `VideoConfStore` (block info cache with interior-mutable
   "wanted" set, capabilities cache, license modules) kept in `Workspace::videoconf()`, and the
-  `CallManager`. The license modules are not fetched yet (`licenses.info`), so the Calls history
-  panel (§7.11) and the joinable list (§7.12) are not built.
+  `CallManager`; `videoconf/card.rs` has the rules every host shares: the call id of a message, what
+  a call's block shows (`CallCard`), which address may be opened (`call_url`), what a failure of
+  `info` or `capabilities` means. The license modules are not fetched yet (`licenses.info`), so the
+  Calls history panel (§7.11) and the joinable list (§7.12) are not built.
 - UI: `crates/rustket/src/teams/` hosts the panel bodies of `Kind::{TeamInfo, TeamChannels,
   TeamMembers, Discussions}` (one `Body::Team` variant in `room/panel.rs`); "Create new" is an
   inline dialog in the channels panel (name + private), not the create-room dialog. Team members

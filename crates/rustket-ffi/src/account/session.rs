@@ -390,6 +390,7 @@ fn on_event(actor: &mut Actor, ev: &SessionEvent) {
     }
     // A room key request goes to the manager (the workspace keeps none).
     super::e2e::key_request(actor, ev);
+    super::calls::on_event(actor, ev);
     let own = actor
         .session
         .handle

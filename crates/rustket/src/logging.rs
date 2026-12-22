@@ -41,10 +41,15 @@ const REOPEN_EVERY: u32 = 64;
 /// [`QUIET_DEPS`] (more specific directives win, so `RUST_LOG=debug` keeps the
 /// toolkit quiet unless it names those crates) and always followed by
 /// `rocketchat::LOG_FILTER_PINS` so transport crates that log credentials at
-/// TRACE (tungstenite logs the resume token) stay at `info`.
+/// TRACE (tungstenite logs the resume token) stay at `info`, as does
+/// `webbrowser`, which logs the command it runs at DEBUG, the address of a
+/// login or a call included.
 pub fn filter(user: Option<&str>) -> String {
     match user.map(str::trim).filter(|f| !f.is_empty()) {
-        Some(f) => format!("{QUIET_DEPS},{f},{}", rocketchat::LOG_FILTER_PINS),
+        Some(f) => format!(
+            "{QUIET_DEPS},{f},webbrowser=info,{}",
+            rocketchat::LOG_FILTER_PINS
+        ),
         None => format!("{},{QUIET_DEPS}", rocketchat::RECOMMENDED_LOG_FILTER),
     }
 }
@@ -1042,6 +1047,7 @@ mod tests {
         tracing::debug!(target: "tungstenite::protocol", "debug frame");
         tracing::info!(target: "tungstenite::protocol", "info frame");
         tracing::trace!(target: "rustls::client", "trace handshake");
+        tracing::debug!(target: "webbrowser::common", "foreground exec: the-address");
     }
 
     /// The level of a line in the fmt format (`<time> <LEVEL> …`).
@@ -1079,6 +1085,8 @@ mod tests {
             assert!(text.contains("info event"));
             assert!(!text.contains("trace event") && !text.contains("debug event"));
             let out = strip_ansi(&String::from_utf8(stdout.0.lock().unwrap().clone()).unwrap());
+            assert!(!text.contains("the-address"), "{user:?}: {text}");
+            assert!(!out.contains("the-address"), "{user:?}: {out}");
             assert_eq!(out.contains("trace event"), user == Some("trace"));
             // A more specific `RUST_LOG` target beats a pin on standard
             // output; the file still drops it.

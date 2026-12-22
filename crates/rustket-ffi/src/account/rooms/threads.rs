@@ -53,6 +53,7 @@ use rustket_core::Workspace;
 use rustket_core::e2e::shown::Shown;
 use rustket_core::timeline::{Timeline, TimelineItem};
 
+use crate::account::calls::cards::CallCards;
 use crate::dto::text::LocalizedText;
 use crate::error::is_message_gone;
 
@@ -279,6 +280,7 @@ struct ThreadKey {
     real_names: Option<bool>,
     scheme: IndicatorScheme,
     e2e_rev: u64,
+    calls_rev: u64,
 }
 
 /// The parts of a snapshot key every open thread of a room shares with it.
@@ -288,6 +290,9 @@ pub(super) struct Common<'a> {
     pub(super) e2e_rev: u64,
     /// The account's decryption of shown messages.
     pub(super) shown: &'a Shown,
+    /// `CallsState::rev` (the rows' call cards).
+    pub(super) calls_rev: u64,
+    pub(super) calls: &'a CallCards,
     pub(super) revisions: [u64; 5],
     pub(super) presence: u64,
     pub(super) real_names: Option<bool>,
@@ -1233,7 +1238,8 @@ fn shown_position(ws: &Workspace, rid: &str, tmid: &str, id: &str) -> Option<i64
 /// for a row it counts ([`shown_position`]): it raises the newest report and
 /// settles a fill-in. It never reaches the room's reading state. Ignored
 /// while the thread shows saved rows (`TimelineSnapshot::saved_rows`): the
-/// host reports again once the first page replaced them.
+/// host reports again once the first page replaced them. A report that
+/// counts asks for the row's call (`calls::shown`).
 pub(super) fn message_shown(actor: &mut Actor, handle: u64, id: &str) {
     let Some((rid, tmid)) = thread_of(actor, handle) else {
         return;
@@ -1268,6 +1274,7 @@ pub(super) fn message_shown(actor: &mut Actor, handle: u64, id: &str) {
     t.read.seen = t.read.seen.max(Some(at));
     t.read.fills.remove(id);
     tracing::trace!(server = %actor.sid, rid, tmid, handle, id, at, "thread row reported");
+    crate::account::calls::shown(actor, &rid, Some(&tmid), id);
 }
 
 /// `Room.mark_read` on a thread handle: `chat.readThread` now, answered
@@ -1853,6 +1860,7 @@ pub(super) fn publish(
             real_names: c.real_names,
             scheme: c.scheme,
             e2e_rev: c.e2e_rev,
+            calls_rev: c.calls_rev,
         };
         if t.key.as_ref() != Some(&key) {
             let parent = timeline.and_then(Timeline::parent);
@@ -1888,6 +1896,7 @@ pub(super) fn publish(
                 title,
                 also_send_default: also_send_default(ws, timeline, t.sent_here),
                 shown: c.shown,
+                calls: c.calls,
             });
             t.key = Some(key);
             if let Some(s) = snapshot

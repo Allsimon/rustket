@@ -1,6 +1,7 @@
 //! Video conferences: the `video-conference.info` cache behind the `video_conf`
-//! message blocks ([`VideoConfStore`]) and the pure direct-call ringing state
-//! machine ([`CallManager`]), docs/teams-videoconf.md §7.
+//! message blocks ([`VideoConfStore`]), the rules of what a call shows and may
+//! open (`card.rs`) and the pure direct-call ringing state machine
+//! ([`CallManager`]), docs/teams-videoconf.md §7.
 //!
 //! Everything here is synchronous and `Instant`-driven (no I/O): the app turns
 //! [`CallCommand`]s into REST calls, DDP publishes, popups and sounds.
@@ -12,6 +13,13 @@ use std::time::{Duration, Instant};
 use rocketchat::models::{
     ProviderCapabilities, StartInstructions, VideoConfAction, VideoConfKind, VideoConfSignal,
     VideoConfStatus, VideoConference,
+};
+
+mod card;
+
+pub use card::{
+    CallAgain, CallCard, CallFace, CallState, CallsProblem, FACES, MAX_CALL_ID, call_again,
+    call_id, call_id_among, call_state, call_url, capabilities_to_keep, verify_error,
 };
 
 /// Caller re-sends `call` this often (`CALL_INTERVAL`).
@@ -171,6 +179,17 @@ impl VideoConfStore {
         }
         self.sent.push_back(now);
         true
+    }
+
+    /// When the next [`Self::try_acquire`] can succeed; `None` when one can now.
+    pub fn refills_at(&self, now: Instant) -> Option<Instant> {
+        if self.sent.len() < INFO_RATE {
+            return None;
+        }
+        self.sent
+            .front()
+            .map(|at| *at + INFO_WINDOW)
+            .filter(|at| *at > now)
     }
 
     /// Call ids to fetch now: wanted by the view, invalidated, or due for a
@@ -1407,6 +1426,28 @@ mod tests {
         s.set_capabilities(now, Err("no-videoconf-provider-app".into()));
         assert!(s.capabilities(now).is_some());
         assert!(s.capabilities(now + CAPABILITIES_TTL).is_none());
+    }
+
+    /// `refills_at` names the instant `try_acquire` succeeds again.
+    #[test]
+    fn info_budget_refills() {
+        let t0 = Instant::now();
+        let step = Duration::from_millis(100);
+        let mut s = VideoConfStore::default();
+        for i in 0..INFO_RATE as u32 {
+            assert_eq!(s.refills_at(t0 + step * i), None);
+            assert!(s.try_acquire(t0 + step * i));
+        }
+        let now = t0 + step * 20;
+        assert_eq!(s.refills_at(now), Some(t0 + INFO_WINDOW));
+        assert!(!s.try_acquire(now));
+        let refill = t0 + INFO_WINDOW;
+        assert!(!s.try_acquire(refill - Duration::from_millis(1)));
+        assert_eq!(s.refills_at(refill), None);
+        assert!(s.try_acquire(refill));
+        // The next one waits for the second request to age.
+        assert_eq!(s.refills_at(refill), Some(refill + step));
+        assert_eq!(s.refills_at(refill + step), None);
     }
 
     #[test]

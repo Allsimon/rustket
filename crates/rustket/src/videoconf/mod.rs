@@ -16,16 +16,19 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use iced::{Subscription, Task};
+use rocketchat::RestClient;
 use rocketchat::models::{
     JoinResult, ProviderCapabilities, StartInstructions, VideoConfAction, VideoConfCapabilities,
     VideoConference,
 };
 use rocketchat::rest::videoconf::provider_error;
 use rocketchat::session::SessionEvent;
-use rocketchat::{RestClient, ServerUrl};
 use rust_i18n::t;
 use rustket_core::ServerId;
-use rustket_core::videoconf::{CallCommand, CallManager, CallNotice, VerifyError};
+use rustket_core::videoconf::{
+    CallCommand, CallManager, CallNotice, CallsProblem, call_url, capabilities_to_keep,
+    verify_error,
+};
 use rustket_ui::widget::BannerKind;
 
 use crate::app::App;
@@ -240,57 +243,24 @@ fn is_admin(app: &App, sid: &ServerId) -> bool {
 
 /// Localised text of a provider error code (`admin-` variants for admins).
 pub fn provider_error_text(code: &str, admin: bool) -> (String, String) {
-    let (title, body) = match (code, admin) {
-        ("no-videoconf-provider-app", false) => {
+    let (title, body) = match (CallsProblem::of(code), admin) {
+        (CallsProblem::NoApp, false) => {
             ("videoconf.no_provider_title", "videoconf.no_provider_body")
         }
-        ("no-videoconf-provider-app", true) => (
+        (CallsProblem::NoApp, true) => (
             "videoconf.admin_no_provider_title",
             "videoconf.admin_no_provider_body",
         ),
-        (_, false) => (
+        (CallsProblem::NotConfigured, false) => (
             "videoconf.not_configured_title",
             "videoconf.not_configured_body",
         ),
-        (_, true) => (
+        (CallsProblem::NotConfigured, true) => (
             "videoconf.admin_not_configured_title",
             "videoconf.admin_not_configured_body",
         ),
     };
     (t!(title).into_owned(), t!(body).into_owned())
-}
-
-/// The URL `join` gave, if Rustket may open it: absolute `https`, or `http`
-/// when the server itself is plain `http`. An empty URL (embedded provider)
-/// becomes the server's `/conference/<callId>` page.
-pub fn call_url(server: &ServerUrl, call_id: &str, url: &str) -> Option<String> {
-    let url = url.trim();
-    if url.is_empty() {
-        let mut u = url::Url::parse(&server.join("conference")).ok()?;
-        u.path_segments_mut().ok()?.push(call_id);
-        return Some(u.to_string());
-    }
-    let parsed = url::Url::parse(url).ok()?;
-    let server_http = server.as_str().starts_with("http:");
-    match parsed.scheme() {
-        "https" => Some(parsed.to_string()),
-        "http" if server_http => Some(parsed.to_string()),
-        _ => None,
-    }
-}
-
-/// Only a definite client-error answer (no such call, invalid params) makes
-/// an incoming signal count as forged; anything else is retried.
-fn verify_error(e: &rocketchat::Error) -> VerifyError {
-    use rocketchat::Error as E;
-    match e {
-        E::Api { status, .. } | E::Status { status, .. }
-            if (400..500).contains(status) && !matches!(status, 401 | 408 | 429) =>
-        {
-            VerifyError::Refused
-        }
-        _ => VerifyError::Transient,
-    }
 }
 
 /// Handles a call message for the app.
@@ -323,14 +293,10 @@ pub fn update(app: &mut App, msg: Message) -> Out {
         }
         Message::Capabilities(sid, rid, r) => {
             let now = Instant::now();
-            let cached = match &r {
-                Ok(c) => Ok(c.clone()),
-                Err(e) => Err(provider_error(e.error()).unwrap_or_default().to_owned()),
-            };
             if let Some(s) = app.servers.get_mut(&sid)
-                && (cached.is_ok() || cached.as_ref().is_err_and(|c| !c.is_empty()))
+                && let Some(keep) = capabilities_to_keep(r.as_ref().map_err(Failure::error))
             {
-                s.workspace.videoconf_mut().set_capabilities(now, cached);
+                s.workspace.videoconf_mut().set_capabilities(now, keep);
             }
             match r {
                 Ok(c) => {
@@ -923,57 +889,6 @@ pub fn fetch_wanted(app: &mut App) -> Task<crate::message::Message> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-
-    #[test]
-    fn only_definite_refusals_dismiss_a_call() {
-        let api = |status| rocketchat::Error::Api {
-            status,
-            error: Some("invalid-params".into()),
-            error_type: None,
-            message: None,
-            details: None,
-        };
-        assert_eq!(verify_error(&api(400)), VerifyError::Refused);
-        assert_eq!(
-            verify_error(&rocketchat::Error::Status {
-                status: 404,
-                body: String::new()
-            }),
-            VerifyError::Refused
-        );
-        assert_eq!(verify_error(&api(500)), VerifyError::Transient);
-        assert_eq!(verify_error(&api(429)), VerifyError::Transient);
-        assert_eq!(
-            verify_error(&rocketchat::Error::RateLimited {
-                retry_after: None,
-                message: None
-            }),
-            VerifyError::Transient
-        );
-    }
-
-    #[test]
-    fn only_safe_call_urls_open() {
-        let https = ServerUrl::parse("https://chat.example.org").unwrap();
-        let http = ServerUrl::parse("http://localhost:3000").unwrap();
-        assert_eq!(
-            call_url(
-                &https,
-                "c1",
-                "https://meet.example/x#config.startWithVideoMuted=true"
-            )
-            .as_deref(),
-            Some("https://meet.example/x#config.startWithVideoMuted=true")
-        );
-        assert_eq!(call_url(&https, "c1", "http://meet.example/x"), None);
-        assert_eq!(call_url(&https, "c1", "javascript:alert(1)"), None);
-        assert_eq!(call_url(&https, "c1", "meet.example/x"), None);
-        assert!(call_url(&http, "c1", "http://meet.local/x").is_some());
-        assert_eq!(
-            call_url(&https, "c 1", "").as_deref(),
-            Some("https://chat.example.org/conference/c%201")
-        );
-    }
 
     #[test]
     fn call_alerts_follow_prefs_and_busy() {

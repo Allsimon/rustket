@@ -23,13 +23,14 @@
 //! (reconnect, shutdown, suspend and resume), `signout` (signing out,
 //! a session the server ended, purging the secrets of signed-out accounts,
 //! removing a server), `session` (the session runner and sync), `view`
-//! (the room list and its filter) and `cache` (the offline cache: its open,
-//! writes and deletion).
+//! (the room list and its filter), `cache` (the offline cache: its open,
+//! writes and deletion) and `calls` (video calls).
 
 pub(crate) mod actions;
 pub(crate) mod actor;
 pub(crate) mod browser;
 pub(crate) mod cache;
+pub(crate) mod calls;
 pub(crate) mod credentials;
 pub(crate) mod deletion;
 pub(crate) mod download;

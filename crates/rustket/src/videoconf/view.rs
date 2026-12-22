@@ -6,7 +6,7 @@ use iced::{Alignment, Element, Length};
 use rocketchat::models::VideoConfCapabilities;
 use rust_i18n::t;
 use rustket_core::room_list::{self, Avatar};
-use rustket_core::videoconf::InfoState;
+use rustket_core::videoconf::{CallState, InfoState, call_state};
 use rustket_core::{ServerId, Workspace};
 use rustket_ui::icon::{self, Icon};
 use rustket_ui::style;
@@ -288,10 +288,10 @@ fn dialog_view<'a>(app: &'a App, sid: &'a ServerId, d: &'a Dialog) -> Element<'a
                         ]
                         .spacing(SPACE_2)
                     };
-                    let status = match block::shown(v) {
-                        block::Shown::Calling => t!("videoconf.calling"),
-                        block::Shown::Ongoing => t!("videoconf.ongoing"),
-                        block::Shown::Ended { .. } => t!("videoconf.ended"),
+                    let status = match call_state(v) {
+                        CallState::Calling => t!("videoconf.calling"),
+                        CallState::Ongoing => t!("videoconf.ongoing"),
+                        CallState::Ended { .. } => t!("videoconf.ended"),
                     };
                     if let Some(title) = v.title.clone().filter(|t| !t.is_empty()) {
                         c = c.push(line(t!("videoconf.info_title_label").into_owned(), title));

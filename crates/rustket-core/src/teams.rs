@@ -275,12 +275,21 @@ mod tests {
     use super::*;
     use crate::test_util::{me, room, sub, ts};
     use crate::workspace::Change;
-    use rocketchat::models::Permission;
+    use rocketchat::models::{Permission, Setting};
+    use serde_json::{Value, json};
 
     fn perm(id: &str, roles: &[&str]) -> Permission {
         Permission {
             id: id.into(),
             roles: roles.iter().map(|r| (*r).to_owned()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn setting(id: &str, value: Value) -> Setting {
+        Setting {
+            id: id.into(),
+            value,
             ..Default::default()
         }
     }
@@ -374,5 +383,75 @@ mod tests {
         ws.apply_subscription(Change::Inserted, sub("S", "me", RoomType::Direct));
         assert_eq!(video_call_button(&ws, "S"), CallButton::Hidden);
         assert_eq!(video_call_button(&ws, "nope"), CallButton::Hidden);
+
+        // Federated, read-only without and with `post-readonly`.
+        let mut r = room("O", "other", RoomType::Channel);
+        r.federated = Some(true);
+        ws.apply_room(Change::Updated, r.clone());
+        assert_eq!(video_call_button(&ws, "O"), CallButton::Disabled);
+        r.federated = None;
+        r.ro = Some(true);
+        ws.apply_room(Change::Updated, r.clone());
+        assert_eq!(video_call_button(&ws, "O"), CallButton::Disabled);
+        ws.apply_permission(Change::Inserted, perm("post-readonly", &["user"]));
+        assert_eq!(video_call_button(&ws, "O"), CallButton::Enabled);
+        r.ro = None;
+        ws.apply_room(Change::Updated, r);
+
+        // Each setting hides the button of its own kind of room only.
+        let mut dm = room("B", "bob", RoomType::Direct);
+        dm.uids = Some(vec!["me".into(), "bob".into()]);
+        ws.apply_room(Change::Inserted, dm);
+        ws.apply_subscription(Change::Inserted, sub("B", "bob", RoomType::Direct));
+        let mut team = room("P", "private team", RoomType::Private);
+        team.team_id = Some("T2".into());
+        team.team_main = Some(true);
+        ws.apply_room(Change::Inserted, team);
+        ws.apply_subscription(
+            Change::Inserted,
+            sub("P", "private team", RoomType::Private),
+        );
+        let rooms = ["B", "C", "O", "M", "P"];
+        let shown = |ws: &Workspace| rooms.map(|rid| video_call_button(ws, rid));
+        assert_eq!(shown(&ws), [CallButton::Enabled; 5]);
+        for (id, hidden) in [
+            ("VideoConf_Enable_DMs", &["B"][..]),
+            ("VideoConf_Enable_Groups", &["C"]),
+            ("VideoConf_Enable_Channels", &["O"]),
+            ("VideoConf_Enable_Teams", &["M", "P"]),
+        ] {
+            ws.apply_setting(Change::Updated, setting(id, json!(false)));
+            let expected = rooms.map(|rid| {
+                if hidden.contains(&rid) {
+                    CallButton::Hidden
+                } else {
+                    CallButton::Enabled
+                }
+            });
+            assert_eq!(shown(&ws), expected, "{id}");
+            ws.apply_setting(Change::Updated, setting(id, json!(true)));
+        }
+
+        // Livechat asks for its provider.
+        ws.apply_room(Change::Inserted, room("L", "guest", RoomType::Livechat));
+        ws.apply_subscription(Change::Inserted, sub("L", "guest", RoomType::Livechat));
+        assert_eq!(video_call_button(&ws, "L"), CallButton::Hidden);
+        for (provider, button) in [
+            ("default-provider", CallButton::Enabled),
+            ("none", CallButton::Hidden),
+        ] {
+            let s = setting("Omnichannel_call_provider", json!(provider));
+            ws.apply_setting(Change::Updated, s);
+            assert_eq!(video_call_button(&ws, "L"), button, "{provider}");
+        }
+
+        // `call-management` counts per room: the user owns `M` only.
+        ws.apply_permission(Change::Updated, perm("call-management", &["owner"]));
+        assert_eq!(video_call_button(&ws, "M"), CallButton::Enabled);
+        for rid in ["B", "C", "O", "P"] {
+            assert_eq!(video_call_button(&ws, rid), CallButton::Hidden, "{rid}");
+        }
+        ws.apply_permission(Change::Removed, perm("call-management", &[]));
+        assert_eq!(video_call_button(&ws, "M"), CallButton::Hidden);
     }
 }

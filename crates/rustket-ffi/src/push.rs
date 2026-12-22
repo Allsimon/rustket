@@ -169,8 +169,11 @@ impl Rustket {
     /// entry has no user, gets none; one waiting for a new sign-in after its
     /// stored token was missing keeps its user and does), or that two share when the push names no user (`userId`; an empty one
     /// counts as absent); a `userId` that the account's user is not; a map
-    /// without `ejson` that has neither a title nor a text. The note is
-    /// untrusted input even when it names an account: whoever holds the
+    /// without `ejson` that has neither a title nor a text; a video call's
+    /// push (`notificationType` `videoconf`) that says the ringing is over (a
+    /// `status` other than 0: somebody joined, or it was given up), which is
+    /// no news to show. A call that rings is an ordinary `Message` note. The
+    /// note is untrusted input even when it names an account: whoever holds the
     /// device token can send one.
     pub fn push_note(&self, data: HashMap<String, String>) -> Option<PushNote> {
         let servers = |url: &str| {
@@ -231,6 +234,11 @@ pub(crate) fn read_note(
         return None;
     };
     let field = |key: &str| e.get(key).and_then(Value::as_str);
+    // The end of a ringing (the call was joined or given up): not news.
+    let ended = |status: &Value| status.as_f64().is_some_and(|s| s != 0.0);
+    if field("notificationType") == Some("videoconf") && e.get("status").is_some_and(ended) {
+        return None;
+    }
     let host = field("host").filter(|h| h.len() <= MAX_URL_LEN)?;
     let url = ServerUrl::parse(host).ok()?;
     // An empty `userId` counts as absent.
@@ -408,6 +416,33 @@ mod tests {
             ("msgcnt", "1".to_owned()),
             ("soundname", "default".to_owned()),
         ]
+    }
+
+    /// The push of a ringing call is an ordinary note; the ones that say it
+    /// stopped ringing (joined, given up) are none.
+    #[test]
+    fn the_end_of_a_ringing_is_no_note() {
+        let call = |status: Value| {
+            let mut fields = json!({"rid": "r1", "type": "d", "notificationType": "videoconf",
+                                    "callId": "c1"});
+            if !status.is_null() {
+                fields["status"] = status;
+            }
+            let title = ("title", "bob".to_owned());
+            note(&[ejson(fields), title, ("message", "Video conference".into())])
+        };
+        for ringing in [json!(0), Value::Null, json!("4")] {
+            let n = call(ringing).unwrap();
+            assert_eq!(n.kind, PushNoteKind::Message);
+            assert_eq!(n.room_id.as_deref(), Some("r1"));
+        }
+        for ended in [1, 2, 3, 4] {
+            assert_eq!(call(json!(ended)), None, "{ended}");
+        }
+        // A `status` of another push says nothing.
+        let mut d = full();
+        d[0] = ejson(json!({"rid": "r1", "notificationType": "message", "status": 4}));
+        assert!(note(&d).is_some());
     }
 
     #[test]

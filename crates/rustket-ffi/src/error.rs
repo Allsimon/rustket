@@ -326,6 +326,27 @@ pub enum Refusal {
     /// Nothing was sent. Sentence: "Files cannot be sent unencrypted in an
     /// encrypted room" (`e2e.files_unencrypted_refused`).
     FilesMustBeEncrypted,
+    /// `Account.video_call_options`, `start_video_call`, `join_video_call`:
+    /// the server has no app for video calls (`no-videoconf-provider-app`); a
+    /// server that has just started says so too, until its apps run. Nothing
+    /// was started. Sentence: "Conference call apps can be installed
+    /// in the Rocket.Chat marketplace by a workspace admin."
+    /// (`videoconf.no_provider_body`).
+    CallsNoProvider,
+    /// The same calls: the server's app for video calls is not chosen, not
+    /// configured or not available, or, for a join, its apps are still
+    /// starting. Nothing was started. Sentence: "A workspace admin needs to
+    /// enable the conference call feature first."
+    /// (`videoconf.not_configured_body`).
+    CallsNotEnabled,
+    /// `Account.join_video_call`: the call ended, or the server does not
+    /// know it or does not show it to the user. Sentence: "This call has
+    /// ended or is no longer available."
+    CallOver,
+    /// `Account.join_video_call`: the address the call's provider gave is
+    /// not one this app opens (not `https://`, or too long). Sentence: "The
+    /// call link is not a secure web address." (`videoconf.bad_url`).
+    CallLinkRefused,
     /// Another refusal of the server, without a kind of its own;
     /// `Account.delete_own_account` while another deletion runs.
     Other,
@@ -650,23 +671,30 @@ pub(crate) fn never_sent(e: &rocketchat::Error) -> bool {
     matches!(e, rocketchat::Error::Http(h) if h.is_connect() && !h.is_timeout())
 }
 
-/// Rocket.Chat's own answer that a message does not exist: a REST failure
-/// of status 400 with neither `errorType`, `error` nor `message` (the bare
-/// `{"success":false}` of `API.v1.failure()` in `chat.getMessage`), or a
-/// code that names a missing message. Never a proxy's page or JSON body, a
-/// rate limit, a rejected session or the network.
-pub(crate) fn is_message_gone(e: &rocketchat::Error) -> bool {
-    match e {
+/// Rocket.Chat's failure without a reason: status 400 with neither
+/// `errorType`, `error` nor `message` (the bare `{"success":false}` of
+/// `API.v1.failure()`). Never a proxy's page or JSON body.
+pub(crate) fn is_bare_failure(e: &rocketchat::Error) -> bool {
+    matches!(
+        e,
         rocketchat::Error::Api {
             status: 400,
             error: None,
             error_type: None,
             message: None,
             ..
-        } => true,
-        rocketchat::Error::Api { .. } => refusal_of(e.api_error_code()) == Refusal::MessageGone,
-        _ => false,
-    }
+        }
+    )
+}
+
+/// Rocket.Chat's own answer that a message does not exist: a failure
+/// without a reason ([`is_bare_failure`], as `chat.getMessage` gives), or a
+/// code that names a missing message. Never a proxy's page or JSON body, a
+/// rate limit, a rejected session or the network.
+pub(crate) fn is_message_gone(e: &rocketchat::Error) -> bool {
+    is_bare_failure(e)
+        || matches!(e, rocketchat::Error::Api { .. })
+            && refusal_of(e.api_error_code()) == Refusal::MessageGone
 }
 
 /// The refusal a Rocket.Chat error code names (`errorType`, else `error`, of

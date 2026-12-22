@@ -3654,6 +3654,85 @@ fn live_report_and_block() {
     assert!(user.delete(), "the throwaway user deleted");
 }
 
+/// Video calls on a server without a call app (the dev server; that stays
+/// so): the header offers one, the options and a start are refused by the
+/// provider's code, and no message about it comes to the room (a hint only:
+/// the mock's test counts the requests). A call's message as any member can
+/// post it has a card, which the server does not know. A card of a real call
+/// needs a provider and cannot be made here.
+#[test]
+fn live_video_call_without_provider() {
+    use rustket_ffi::{FfiError, Refusal, VideoCallOffer, VideoCallState};
+    let Some(server) = server() else { return };
+    let rest = Rest::login(&server, "alice");
+    let room = rest.group("vc", &[]);
+    let device = Device::new(&server, "live-video-call");
+    let (alice, _rec) = device.signed_in("alice");
+    let (handle, obs) = open(&alice, &room.rid);
+    assert_eq!(
+        handle.snapshot().header.video_call,
+        Some(VideoCallOffer::Available)
+    );
+    let none = FfiError::Refused {
+        refusal: Refusal::CallsNoProvider,
+    };
+    let (a, rid) = (alice.clone(), room.rid.clone());
+    let options = call("video_call_options", async move {
+        a.video_call_options(rid).await
+    });
+    assert_eq!(options, Err(none.clone()));
+    let (a, rid) = (alice.clone(), room.rid.clone());
+    let started = call(
+        "start_video_call",
+        async move { a.start_video_call(rid).await },
+    );
+    assert_eq!(started, Err(none));
+
+    let call_id = unique("no-such-call");
+    let id = rocketchat::ids::random_id();
+    let body = serde_json::json!({"message": {
+        "_id": id, "rid": room.rid, "msg": "", "t": "videoconf",
+        "blocks": [{"type": "video_conf", "blockId": call_id, "callId": call_id,
+                    "appId": "videoconf-core"}],
+    }});
+    block(
+        "chat.sendMessage",
+        rest.0.post_ok("chat.sendMessage", &body),
+    )
+    .unwrap_or_else(|e| panic!("chat.sendMessage: {e}"));
+    let card = |t: &rustket_ffi::TimelineSnapshot| {
+        let row = t.rows.iter().find(|r| r.id == id)?;
+        row.call.clone()
+    };
+    let t = wait_timeline(&obs, "the call's row", |t| card(t).is_some());
+    let shown = card(&t).unwrap();
+    assert_eq!(shown.call_id, call_id);
+    assert_eq!(shown.state, VideoCallState::Loading);
+    assert!(
+        t.rows
+            .iter()
+            .all(|r| r.author.username.as_deref() != Some("rocket.cat")),
+        "a message about the missing provider"
+    );
+    handle.set_visible(true);
+    handle.message_shown(id.clone());
+    wait_timeline(&obs, "the card without its call", |t| {
+        card(t).is_some_and(|c| c.state == VideoCallState::Unavailable && !c.can_join)
+    });
+    let a = alice.clone();
+    let joined = call("join_video_call", async move {
+        a.join_video_call(call_id, false, false).await
+    });
+    assert_eq!(
+        joined,
+        Err(FfiError::Refused {
+            refusal: Refusal::CallOver
+        })
+    );
+    handle.detach();
+    assert_eq!(logout(&alice), Ok(()));
+}
+
 /// A room's settings on the dev server, as alice in a channel of her own
 /// (named `f11-`): its topic and description changed, made private (its
 /// handle goes on and gets a new message), made read-only, archived (not

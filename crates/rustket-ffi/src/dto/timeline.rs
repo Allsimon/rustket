@@ -27,12 +27,14 @@ use rustket_core::workspace::RoomEntry;
 
 use super::account::PresenceStatus;
 use super::attachment::{self, Attachment, AttachmentContext};
+use super::calls::{self, VideoCallCard, VideoCallOffer};
 use super::encryption::{self, EncryptedMark, EncryptedReason, EncryptionBlock, RoomEncryption};
 use super::rich::{MAX_TEXT_WEIGHT, MAX_URL_LEN, RichContext, RichText, rich_text_charged};
 use super::room_list::{AVATAR_PX, BadgeVariant, Indicator, RoomKind, avatar_url};
 use super::text::{
     LocalizedText, MAX_ID_LEN, MAX_LABEL, MAX_LINE, TextValue, cut_at, label, sanitize_bidi,
 };
+use crate::account::calls::cards::CallCards;
 use crate::error::{ErrorInfo, ErrorKind};
 
 /// Everything an open room shows, published whole on every change.
@@ -196,6 +198,12 @@ pub struct RoomHeader {
     /// The room's end-to-end encryption: its key mark, its key's state and
     /// what its body shows instead of messages.
     pub encryption: RoomEncryption,
+    /// Whether a video call can be started here: the "Video call" button,
+    /// `None` without one (also always on a thread handle: start on the
+    /// room's handle). Offered also in a preview of a room the user has not
+    /// joined, as the server allows it.
+    #[uniffi(default)]
+    pub video_call: Option<VideoCallOffer>,
 }
 
 /// How a previewed room may be joined (`RoomHeader.join`).
@@ -342,6 +350,13 @@ pub struct MessageRow {
     /// (never a system message, never the user's own message for a block).
     #[uniffi(default)]
     pub collapsed: Option<Collapsed>,
+    /// The video call a system row announces: draw its card under the
+    /// system line, which stays. The server is asked about the call once
+    /// the row is reported on screen (`Room.message_shown`), again when it
+    /// is reported later. `None` for every other row, whatever the message
+    /// holds.
+    #[uniffi(default)]
+    pub call: Option<VideoCallCard>,
 }
 
 /// Why a row is collapsed for its author (`MessageRow.collapsed`).
@@ -607,6 +622,8 @@ pub(crate) struct TimelineInput<'a> {
     pub scheme: IndicatorScheme,
     /// The account's decryption of shown messages.
     pub shown: &'a Shown,
+    /// What the account knows of the rows' calls.
+    pub calls: &'a CallCards,
 }
 
 /// The `in_thread` excerpts of a room's `tshow` rows by parent id, each
@@ -698,6 +715,7 @@ pub(crate) fn snapshot(input: &TimelineInput<'_>, kept: &mut Excerpts) -> Option
         room_view: true,
         excerpts: kept,
         shown: input.shown,
+        calls: input.calls,
     };
     // The newest rows, which a room shows first, draw on the pool first.
     let pool = Cell::new(PUBLISH_POOL);
@@ -756,6 +774,8 @@ pub(crate) struct ThreadInput<'a> {
     pub also_send_default: Option<bool>,
     /// The account's decryption of shown messages.
     pub shown: &'a Shown,
+    /// What the account knows of the rows' calls.
+    pub calls: &'a CallCards,
 }
 
 /// The snapshot of open thread `input.tmid`; `None` when the workspace has
@@ -780,6 +800,7 @@ pub(crate) fn thread_snapshot(input: &ThreadInput<'_>) -> Option<TimelineSnapsho
         room_view: false,
         excerpts: &none,
         shown: input.shown,
+        calls: input.calls,
     };
     let pool = Cell::new(PUBLISH_POOL);
     let mut rows: Vec<MessageRow> = t
@@ -810,6 +831,8 @@ pub(crate) fn thread_snapshot(input: &ThreadInput<'_>) -> Option<TimelineSnapsho
     let mut header = header(ws, input.url, input.rid, real_names, input.scheme);
     // A thread handle joins nothing (`Room.join` refuses it).
     header.join = None;
+    // Nor does it start a call.
+    header.video_call = None;
     let following = t
         .parent()
         .filter(|p| header.threads && p.t.as_deref() != Some("rm"))
@@ -1002,6 +1025,7 @@ pub(crate) fn header(
         None => SendAvailability::Allowed,
     };
     let encryption = encryption::room(ws, rid);
+    let video_call = calls::offer(ws, rid);
     let (threads, threads_unread, unread_threads) = thread_header(ws, rid, scheme);
     let upload = if send != SendAvailability::Allowed {
         UploadAvailability::Blocked
@@ -1053,6 +1077,7 @@ pub(crate) fn header(
             join,
             details_digest,
             encryption,
+            video_call,
         };
     };
     // Drawn as the room-list row is (`room_list::item`), without the row's
@@ -1101,6 +1126,7 @@ pub(crate) fn header(
         join,
         details_digest,
         encryption,
+        video_call,
     }
 }
 
@@ -1141,6 +1167,7 @@ struct RowContext<'a> {
     excerpts: &'a Excerpts,
     /// The account's decryption: whether a row is decrypted.
     shown: &'a Shown,
+    calls: &'a CallCards,
 }
 
 /// The thread summary of a room's row `m` (see [`MessageRow::thread`]).
@@ -1237,6 +1264,7 @@ fn row_of(
         ephemeral: cx.ws.is_ephemeral(&m.rid, &m.id),
         encrypted: encryption::mark(cx.shown, m),
         collapsed: author_mark(cx.ws, &m.rid, m).map(Collapsed::from),
+        call: calls::card(m, cx.ws, cx.url, cx.calls),
         delivery: match state {
             DeliveryState::Sent => Delivery::Sent,
             DeliveryState::Sending => Delivery::Sending,
@@ -1699,6 +1727,7 @@ mod tests {
         excerpts: std::cell::RefCell<Excerpts>,
         ws: &'a Workspace,
         shown: Shown,
+        calls: CallCards,
     }
 
     impl<'a> Snap<'a> {
@@ -1711,6 +1740,7 @@ mod tests {
                 excerpts: Default::default(),
                 ws,
                 shown: Shown::new(),
+                calls: CallCards::default(),
             }
         }
 
@@ -1729,6 +1759,7 @@ mod tests {
                     first_unread_id: None,
                     scheme: self.scheme,
                     shown: &self.shown,
+                    calls: &self.calls,
                 },
                 &mut self.excerpts.borrow_mut(),
             )
@@ -2477,6 +2508,7 @@ mod tests {
                 upload_max_bytes: Some(104_857_600),
                 join: None,
                 encryption: RoomEncryption::OFF,
+                video_call: None,
             }
         );
 
@@ -2606,6 +2638,7 @@ mod tests {
                 upload_max_bytes: Some(104_857_600),
                 join: None,
                 encryption: RoomEncryption::OFF,
+                video_call: None,
             }
         );
     }
@@ -3785,6 +3818,7 @@ mod tests {
             title: thread_title(ws.thread("early").and_then(Timeline::parent), &shown),
             also_send_default: Some(false),
             shown: &shown,
+            calls: &CallCards::default(),
         };
         let s = thread_snapshot(&input).unwrap();
         assert_eq!(
@@ -3981,6 +4015,7 @@ mod tests {
             title,
             also_send_default: Some(false),
             shown: &shown,
+            calls: &CallCards::default(),
         };
         let s = thread_snapshot(&input).unwrap();
         let info = s.thread.as_ref().unwrap();

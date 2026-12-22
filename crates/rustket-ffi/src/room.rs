@@ -257,6 +257,7 @@ impl Room {
                 join: None,
                 details_digest: 0,
                 encryption: crate::dto::encryption::RoomEncryption::OFF,
+                video_call: None,
             },
             rows: Vec::new(),
             has_more_before: false,
@@ -374,6 +375,9 @@ impl Room {
     /// `OlderMessages`). While the timeline shows saved rows (its
     /// `saved_rows`), reports are ignored: report the rows on screen again
     /// when it turns false. The guide (Rooms, Marking read) has the whole rule.
+    ///
+    /// A row with a video call (`MessageRow.call`) is asked about through the
+    /// same reports, in a room and in a thread.
     pub fn message_shown(&self, message_id: String) {
         self.post(RoomCmd::Shown {
             handle: self.handle,

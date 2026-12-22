@@ -858,6 +858,92 @@ fn switch_turned_off_stops_the_room_details() {
     room.detach();
 }
 
+/// Video calls: with the switch turned off while a session elsewhere runs,
+/// the three calls answer `CleartextNotAllowed` and a reported row asks for
+/// nothing; turned on again, the row is asked for. Seen to catch: the check
+/// removed from `calls::ready`.
+#[cfg(unix)]
+#[test]
+fn switch_turned_off_stops_the_video_calls() {
+    use serde_json::json;
+    use support::rooms::{BOB, QUIET, RoomRec, RoomsMock, T0, iso, message, open, row};
+
+    if proxied() || any_proxy() {
+        return;
+    }
+    let mock = MockRc::start();
+    let rooms = RoomsMock::install(&mock);
+    let ts = T0 + 1_000_000;
+    let mut m = message(QUIET, "m-call", ts, (BOB, "bob"), "");
+    m["t"] = json!("videoconf");
+    m["blocks"] = json!([{"type": "video_conf", "callId": "c1"}]);
+    let mut history = rooms.history.lock().unwrap();
+    history.get_mut(QUIET).unwrap().push((ts, m));
+    drop(history);
+    let list = json!([
+        {"_id": "call-management", "roles": ["user"], "_updatedAt": iso(T0)},
+        {"_id": "view-c-room", "roles": ["user"], "_updatedAt": iso(T0)},
+    ]);
+    mock.route(
+        "GET",
+        "/api/v1/permissions.listAll",
+        Reply::json(200, json!({"update": list, "remove": [], "success": true})),
+    );
+    let rk = start(&dirs("ct-calls"));
+    rk.set_allow_cleartext(true);
+    let account = rk
+        .add_server(probe(&rk, elsewhere(&mock)).unwrap())
+        .unwrap();
+    let rec = Recorder::new();
+    account.set_observer(Some(rec.clone()));
+    sign_in(&account, &rec);
+    let obs = RoomRec::new();
+    let room = open(&account, QUIET, &obs).unwrap();
+    let t = obs.wait_timeline("the call's message", |t| {
+        row(t, "m-call").is_some() && t.first_page_loaded
+    });
+    assert!(row(&t, "m-call").unwrap().call.is_some());
+    assert_eq!(
+        t.header.video_call,
+        Some(rustket_ffi::VideoCallOffer::Available)
+    );
+    room.set_visible(true);
+    let asked = || -> Vec<String> {
+        let all = mock.requests();
+        let paths = all.iter().map(|r| r.path.clone());
+        paths.filter(|p| p.contains("video-conference.")).collect()
+    };
+
+    rk.set_allow_cleartext(false);
+    let a = account.clone();
+    let r = call("video_call_options", async move {
+        a.video_call_options(QUIET.into()).await
+    });
+    assert!(refused(&r), "{r:?}");
+    let a = account.clone();
+    let r = call("start_video_call", async move {
+        a.start_video_call(QUIET.into()).await
+    });
+    assert!(refused(&r), "{r:?}");
+    let a = account.clone();
+    let r = call("join_video_call", async move {
+        a.join_video_call("c1".into(), true, true).await
+    });
+    assert!(refused(&r), "{r:?}");
+    room.message_shown("m-call".into());
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(asked().is_empty(), "{:?}", asked());
+
+    rk.set_allow_cleartext(true);
+    room.message_shown("m-call".into());
+    mock.wait_request(|r| r.path.contains("video-conference."));
+    let sent = asked();
+    assert!(
+        sent.len() == 1 && sent[0].contains("video-conference.info"),
+        "{sent:?}"
+    );
+}
+
 /// The rule is asked again before each later name of an invite: with the
 /// switch turned off while the first name's request runs (a session
 /// elsewhere), the invite stops `CleartextNotAllowed` before the second

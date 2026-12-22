@@ -538,6 +538,8 @@ struct Key {
     threads_rev: u64,
     /// `E2eState::rev`: the header's encryption and send state.
     e2e_rev: u64,
+    /// `CallsState::rev`: the rows' call cards.
+    calls_rev: u64,
 }
 
 /// An open room. One with no room handle is "kept": it stays open for its
@@ -1042,6 +1044,11 @@ pub(super) fn done(actor: &mut Actor, done: RoomDone) {
     }
 }
 
+/// Whether room `rid` is open (watched).
+pub(super) fn is_open(actor: &Actor, rid: &str) -> bool {
+    actor.rooms.rooms.contains_key(rid)
+}
+
 /// The rids of the open rooms (a resync brings their timelines up to date).
 pub(super) fn open_rids(actor: &Actor) -> Vec<String> {
     actor.rooms.rooms.keys().cloned().collect()
@@ -1518,6 +1525,7 @@ fn close_room(actor: &mut Actor, rid: &str) -> Option<OpenRoom> {
         lists::release(actor, l);
     }
     room.watch = None;
+    super::calls::room_closed(actor);
     actor.ws.close_room(rid);
     // A previewed room (never joined) leaves no trace in the workspace.
     actor.ws.forget_preview(rid);
@@ -2857,7 +2865,8 @@ fn set_visible(actor: &mut Actor, handle: u64, visible: bool) {
 /// room that waited for this is marked now, as `set_visible` marks it
 /// under rule A; rule A only records it. Ignored while the timeline shows
 /// saved rows ([`saved_rows`]): the host reports again once the first page
-/// replaced them.
+/// replaced them. A report that counts asks for the row's call
+/// (`calls::shown`).
 fn message_shown(actor: &mut Actor, handle: u64, id: &str) {
     let Some(HandleOf::Room(rid)) = actor.rooms.handles.get(&handle).cloned() else {
         return;
@@ -2901,6 +2910,7 @@ fn message_shown(actor: &mut Actor, handle: u64, id: &str) {
     {
         auto_read(actor, &rid, "report");
     }
+    super::calls::shown(actor, &rid, None, id);
 }
 
 /// The shared settings changed (`ViewCmd::PrefsChanged`): when the reading
@@ -3095,6 +3105,7 @@ fn publish(actor: &mut Actor) {
     let presence = actor.ws.revision(Dirty::PRESENCE);
     let list_names = actor.ws.use_real_names(real_names);
     let e2e_rev = actor.e2e.rev;
+    let calls_rev = actor.calls.rev;
     let empty = HashMap::new();
     let now = Instant::now();
     let ws = &actor.ws;
@@ -3108,6 +3119,8 @@ fn publish(actor: &mut Actor) {
             epoch: actor.epoch,
             e2e_rev,
             shown: &actor.e2e.shown,
+            calls_rev,
+            calls: &actor.calls.cards,
             revisions,
             presence: if direct { presence } else { 0 },
             real_names,
@@ -3141,6 +3154,7 @@ fn publish(actor: &mut Actor) {
             scheme,
             threads_rev: room.threads_rev,
             e2e_rev,
+            calls_rev,
         };
         if room.key.as_ref() != Some(&key) {
             let snapshot = dto::snapshot(
@@ -3156,6 +3170,7 @@ fn publish(actor: &mut Actor) {
                     first_unread_id: key.first_unread_id.clone(),
                     scheme,
                     shown: &actor.e2e.shown,
+                    calls: &actor.calls.cards,
                 },
                 &mut room.excerpts,
             );

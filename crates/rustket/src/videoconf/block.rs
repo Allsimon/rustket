@@ -9,11 +9,13 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Element, Length};
-use rocketchat::models::{Message, VideoConfKind, VideoConfStatus, VideoConference};
+use rocketchat::models::{Message, VideoConference};
 use rust_i18n::t;
 use rustket_core::Workspace;
 use rustket_core::room_list::Avatar;
-use rustket_core::videoconf::InfoState;
+use rustket_core::videoconf::{
+    CallAgain, CallCard, CallState, FACES, InfoState, call_again, call_id,
+};
 use rustket_ui::icon::{self, Icon};
 use rustket_ui::style;
 use rustket_ui::theme::{SPACE_1, SPACE_2, SPACE_3, TEXT_BODY, TEXT_CAPTION, font_semibold};
@@ -21,21 +23,6 @@ use rustket_ui::widget::{AvatarShape, avatar, icon_button_with, primary_button, 
 
 use super::CallAction;
 use crate::room::render::{RenderCtx, RenderMsg};
-
-/// Avatars shown in the footer.
-const FACES: usize = 3;
-
-/// The call id of the first `video_conf` block of `msg`.
-pub fn call_id(msg: &Message) -> Option<&str> {
-    msg.blocks
-        .as_ref()?
-        .as_array()?
-        .iter()
-        .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("video_conf"))?
-        .get("callId")?
-        .as_str()
-        .filter(|c| !c.is_empty() && c.len() <= 64)
-}
 
 /// Part of a row's `lazy` key: changes when the call's info changes.
 pub fn key(ws: &Workspace, msg: &Message) -> u64 {
@@ -46,31 +33,6 @@ pub fn key(ws: &Workspace, msg: &Message) -> u64 {
     id.hash(&mut h);
     ws.videoconf().version(id).hash(&mut h);
     h.finish()
-}
-
-/// What the block shows for a loaded call.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Shown {
-    Calling,
-    Ongoing,
-    Ended { not_answered: bool, direct: bool },
-}
-
-pub fn shown(v: &VideoConference) -> Shown {
-    let not_answered = matches!(
-        v.status,
-        VideoConfStatus::Expired | VideoConfStatus::Declined
-    );
-    if v.is_ended() {
-        return Shown::Ended {
-            not_answered,
-            direct: v.kind == VideoConfKind::Direct,
-        };
-    }
-    if v.kind == VideoConfKind::Direct && v.status == VideoConfStatus::Calling {
-        return Shown::Calling;
-    }
-    Shown::Ongoing
 }
 
 /// Names listed in the call information before "+N joined".
@@ -101,28 +63,25 @@ fn joined_text(n: usize) -> String {
     t!(format!("videoconf.joined_{form}"), count = n).into_owned()
 }
 
-fn faces(v: &VideoConference, rc: &RenderCtx<'_>) -> Element<'static, RenderMsg> {
-    let joined: Vec<_> = v.joined_users().collect();
+fn faces(call: &CallCard, rc: &RenderCtx<'_>) -> Element<'static, RenderMsg> {
     let mut r = row![].spacing(SPACE_1 / 2.0).align_y(Alignment::Center);
-    for u in joined.iter().take(FACES) {
-        let username = u.username.clone().unwrap_or_default();
-        let name = u.name.clone().unwrap_or_else(|| username.clone());
+    for u in &call.faces {
         let src = rc.images.avatar(
             rc.server_id,
             rc.server,
             &Avatar::User {
-                username: username.clone(),
+                username: u.username.clone(),
             },
-            &name,
+            &u.name,
         );
         r = r.push(avatar(src, 20.0, AvatarShape::Rounded));
     }
-    if !joined.is_empty() {
+    if call.joined > 0 {
         r = r.push(space().width(SPACE_1));
-        let label = if joined.len() > FACES {
-            t!("videoconf.joined_more", count = joined.len() - FACES).into_owned()
+        let label = if call.joined > FACES {
+            t!("videoconf.joined_more", count = call.joined - FACES).into_owned()
         } else {
-            joined_text(joined.len())
+            joined_text(call.joined)
         };
         r = r.push(text(label).size(TEXT_CAPTION).style(style::text_secondary));
     }
@@ -210,9 +169,9 @@ fn loaded(
             24.0,
         ));
     }
-    let me = rc.workspace.user_id().unwrap_or_default();
-    match shown(v) {
-        Shown::Calling => card(
+    let call = CallCard::of(v);
+    match call.state {
+        CallState::Calling => card(
             t!("videoconf.calling").into_owned(),
             Icon::Phone,
             actions,
@@ -223,14 +182,14 @@ fn loaded(
                     .into(),
             ),
         ),
-        Shown::Ongoing => {
+        CallState::Ongoing => {
             let footer = row![
                 primary_button(
                     t!("videoconf.join").into_owned(),
                     act(CallAction::Join(call_id.to_owned()))
                 )
                 .icon(Icon::Video),
-                faces(v, rc),
+                faces(&call, rc),
             ]
             .spacing(SPACE_3)
             .align_y(Alignment::Center);
@@ -241,18 +200,15 @@ fn loaded(
                 Some(footer.into()),
             )
         }
-        Shown::Ended {
+        CallState::Ended {
             not_answered,
             direct,
         } => {
             let mut footer = row![].spacing(SPACE_3).align_y(Alignment::Center);
-            let can_call = rustket_core::teams::video_call_button(rc.workspace, &msg.rid)
-                == rustket_core::teams::CallButton::Enabled;
-            if direct && can_call {
-                let label = if v.creator_id() == Some(me) {
-                    t!("videoconf.call_again")
-                } else {
-                    t!("videoconf.call_back")
+            if let Some(again) = call_again(rc.workspace, &msg.rid, &call) {
+                let label = match again {
+                    CallAgain::Again => t!("videoconf.call_again"),
+                    CallAgain::Back => t!("videoconf.call_back"),
                 };
                 footer = footer.push(
                     secondary_button(
@@ -269,7 +225,7 @@ fn loaded(
                         .style(style::text_secondary),
                 );
             } else if !direct {
-                footer = footer.push(faces(v, rc));
+                footer = footer.push(faces(&call, rc));
             }
             card(
                 t!("videoconf.ended").into_owned(),
@@ -285,19 +241,6 @@ fn loaded(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn call_id_from_blocks() {
-        let m: Message = serde_json::from_value(json!({
-            "_id": "m", "rid": "r", "t": "videoconf",
-            "blocks": [{"type": "section"}, {"type": "video_conf", "callId": "c1", "blockId": "c1"}]
-        }))
-        .unwrap();
-        assert_eq!(call_id(&m), Some("c1"));
-        let m: Message = serde_json::from_value(json!({"_id": "m", "rid": "r"})).unwrap();
-        assert_eq!(call_id(&m), None);
-    }
 
     /// The call information lists 20 joined names, then counts the other
     /// joined members it does not show (members that did not join count
@@ -326,25 +269,5 @@ mod tests {
         assert_eq!(participants_line(&v).unwrap(), "Name 0, Name 1, Name 2");
         v.users.clear();
         assert_eq!(participants_line(&v), None);
-    }
-
-    #[test]
-    fn states() {
-        let mut v = VideoConference {
-            kind: VideoConfKind::Direct,
-            ..Default::default()
-        };
-        assert_eq!(shown(&v), Shown::Calling);
-        v.status = VideoConfStatus::Started;
-        assert_eq!(shown(&v), Shown::Ongoing);
-        v.status = VideoConfStatus::Declined;
-        v.ended_at = rocketchat::RcDate::from_millis(1);
-        assert_eq!(
-            shown(&v),
-            Shown::Ended {
-                not_answered: true,
-                direct: true
-            }
-        );
     }
 }

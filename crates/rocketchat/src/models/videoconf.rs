@@ -1,6 +1,8 @@
 //! Video conferences (`IVideoConference`, docs/teams-videoconf.md §7.2) and the
 //! `{uid}/video-conference` signal (§7.5).
 
+use std::fmt;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
@@ -335,8 +337,9 @@ impl StartInstructions {
     }
 }
 
-/// `video-conference.join`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// `video-conference.join`. The address is made for one user and can carry a
+/// token, so it is in no `Debug` output.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct JoinResult {
     /// Empty for embedded providers (open `{server}/conference/<callId>`).
@@ -344,6 +347,16 @@ pub struct JoinResult {
     pub provider_name: String,
     pub call_id: Option<String>,
     pub rid: Option<String>,
+}
+
+impl fmt::Debug for JoinResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JoinResult")
+            .field("provider_name", &self.provider_name)
+            .field("call_id", &self.call_id)
+            .field("rid", &self.rid)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Entry of `video-conference.joinable`, gated under `bound::JOINABLE_CALL`.
@@ -510,6 +523,19 @@ mod tests {
         }))
         .unwrap();
         assert!(!u.ringing_now(12_000));
+    }
+
+    #[test]
+    fn no_join_address_in_debug() {
+        let j: JoinResult = serde_json::from_value(json!({
+            "url": "https://meet.example/x?jwt=SECRET", "providerName": "jitsi",
+            "callId": "c1", "rid": "r1"
+        }))
+        .unwrap();
+        assert!(j.url.contains("SECRET"));
+        let text = format!("{j:?} {j:#?}");
+        assert!(text.contains("jitsi") && text.contains("c1"), "{text}");
+        assert!(!text.contains("SECRET") && !text.contains("meet.example"));
     }
 
     #[test]

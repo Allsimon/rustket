@@ -3,7 +3,8 @@
 //! time (design 2.3).
 //!
 //! Inputs are commands from the handle ([`Cmd`]), results of work the actor
-//! spawned ([`Done`]), events of the session runner and the typing tick. After
+//! spawned ([`Done`]), events of the session runner, the typing tick and
+//! the calls' tick. After
 //! each batch of inputs, [`Actor::after_batch`] takes the workspace changes and
 //! publishes what changed, like the desktop's `after_update`.
 //!
@@ -24,6 +25,7 @@ use tokio::task::JoinSet;
 use super::AccountShared;
 use super::browser::{self, BrowserCmd, BrowserDone};
 use super::cache::{self, CacheDone, CacheState, OfflineShared};
+use super::calls::{self, CallCmd, CallDone, CallsState};
 use super::e2e::{self, E2eCmd, E2eDone, E2eState};
 use super::find::{self, FindCmd, FindDone, FindState};
 use super::lifecycle::{self, LifeCmd, LifeDone, LifeState};
@@ -61,6 +63,7 @@ pub(crate) enum Cmd {
     Restore(RestoreCmd),
     SignOut(SignOutCmd),
     E2e(E2eCmd),
+    Call(CallCmd),
     /// Makes the actor panic (the supervisor test).
     #[cfg(test)]
     Panic,
@@ -80,6 +83,7 @@ pub(crate) enum Done {
     Life(LifeDone),
     Cache(CacheDone),
     E2e(E2eDone),
+    Call(CallDone),
     // No sign-out work posts a result: the revoke answers its caller itself.
     #[allow(dead_code)]
     SignOut(SignOutDone),
@@ -91,6 +95,8 @@ enum Input {
     /// `None`: the runner's channel ended.
     Runner(Option<rustket_core::session::runner::RunnerEvent>),
     TypingTick,
+    /// A question about a call is due (`CallsState::wake`).
+    CallsTick,
     /// The command channel closed. Not expected: the account's shared state
     /// holds the sender for as long as the actor runs, and replaces it only
     /// after the actor is gone. Actors end on `Shutdown`, on removing their
@@ -136,6 +142,8 @@ pub(super) struct Actor {
     pub(super) cache: CacheState,
     /// The end-to-end encryption keys (`e2e`).
     pub(super) e2e: E2eState,
+    /// The video calls (`calls`).
+    pub(super) calls: CallsState,
     /// The app's offline caches, kept for `Drop` (the app may be gone).
     pub(super) offline: Arc<OfflineShared>,
     /// The last state published, without its revision.
@@ -198,6 +206,7 @@ pub(super) fn spawn(
         view: ViewState::new(shared.filter()),
         cache: CacheState::default(),
         e2e: E2eState::default(),
+        calls: CallsState::default(),
         offline: app.offline.clone(),
         last_state: None,
     };
@@ -282,6 +291,7 @@ impl Actor {
             Some(done) = self.done_rx.recv() => Input::Done(done),
             ev = recv_runner(&mut self.session.runner) => Input::Runner(ev),
             () = sleep_until(typing) => Input::TypingTick,
+            () = sleep_until(self.calls.wake) => Input::CallsTick,
         }
     }
 
@@ -321,6 +331,7 @@ impl Actor {
             Input::Cmd(Cmd::Restore(c)) => restore::handle(self, c),
             Input::Cmd(Cmd::SignOut(c)) => return signout::handle(self, c),
             Input::Cmd(Cmd::E2e(c)) => e2e::handle(self, c),
+            Input::Cmd(Cmd::Call(c)) => calls::handle(self, c),
             #[cfg(test)]
             Input::Cmd(Cmd::Panic) => panic!("test panic in the account actor"),
             Input::Done(Done::Login(d)) => login::done(self, d),
@@ -336,9 +347,12 @@ impl Actor {
             Input::Done(Done::Life(d)) => lifecycle::done(self, d),
             Input::Done(Done::Cache(d)) => cache::done(self, d),
             Input::Done(Done::E2e(d)) => e2e::done(self, d),
+            Input::Done(Done::Call(d)) => calls::done(self, d),
             Input::Runner(Some(ev)) => session::on_runner(self, ev),
             Input::Runner(None) => session::runner_closed(self),
             Input::TypingTick => self.ws.expire_typing(Instant::now()),
+            // The batch's end asks (`calls::after_batch`).
+            Input::CallsTick => self.calls.wake = None,
             Input::Closed => return ControlFlow::Break(()),
         }
         ControlFlow::Continue(())
@@ -358,6 +372,7 @@ impl Actor {
         self.publish_state();
         view::publish(self);
         search::after_batch(self, &changes);
+        calls::after_batch(self);
         while self.timers.try_join_next().is_some() {}
         rooms::flush(self);
         lifecycle::answer_suspends(self);
@@ -449,6 +464,7 @@ impl Actor {
         own::workspace_replaced(self);
         push::workspace_replaced(self);
         e2e::files::workspace_replaced(self);
+        calls::workspace_replaced(self);
         self.epoch += 1;
         self.ws = Workspace::new();
         self.timers.abort_all();
@@ -871,6 +887,7 @@ pub(super) mod tests {
             view: ViewState::new(shared.filter()),
             cache: CacheState::default(),
             e2e: E2eState::default(),
+            calls: CallsState::default(),
             offline: app.offline.clone(),
             last_state: None,
         };

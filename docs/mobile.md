@@ -1009,6 +1009,10 @@ the notice.
     counts there);
   - a mention's shown name (with real names on, the user's real name): one
     line of at most 300 characters, as other names;
+  - a call card (`MessageRow.call`): at most about 7 KiB. The call's id at
+    most 64 bytes (a message with a longer one has no card), three faces with
+    a name as other names and an avatar address of a user name of at most
+    255 bytes;
   - addresses: an integration's own avatar longer than 8 KiB is ignored
     (the user's picture instead); a user name longer than 255 bytes is
     never put into an avatar address: a row's author gets the user id's
@@ -4116,6 +4120,10 @@ that would hide one. `Refusal`, with the sentence each wants:
 | `SecondFactorRequired` | `change_password`, `change_email`: the change needs another second factor than the one passed (checked before sending), or the server asked for another one than the one sent (the user's factors or the server's settings changed meanwhile): read `profile()` again and ask for its factor | "Confirm the change again." |
 | `EncryptionNotWaiting` | an encryption call that does not fit `AccountSnapshot.encryption` (End-to-end encryption) | "Your encryption keys are not loaded" (follow the state) |
 | `EncryptionPassphraseWrong` | `encryption_unlock`: the passphrase is wrong | "Incorrect E2E password" |
+| `CallsNoProvider` | `video_call_options`, `start_video_call`, `join_video_call`: the server has no app for video calls (`no-videoconf-provider-app`; a server that has just started says so too, until its apps run); nothing was started | the desktop's "Conference call apps can be installed in the Rocket.Chat marketplace by a workspace admin." (`videoconf.no_provider_body`) |
+| `CallsNotEnabled` | the same calls: the server's call app is not chosen, not configured or not available (`no-active-video-conf-provider`, `video-conf-provider-not-configured`, `video-conf-provider-unavailable`), or, for a join, its apps are still starting (`apps-engine-not-loaded`); nothing was started | the desktop's "A workspace admin needs to enable the conference call feature first." (`videoconf.not_configured_body`) |
+| `CallOver` | `join_video_call`: the call ended, or the server does not know it or does not show it to the user (`invalid-params`) | "This call has ended or is no longer available." |
+| `CallLinkRefused` | `join_video_call`: the provider's address is not one this app opens | the desktop's "The call link is not a secure web address." (`videoconf.bad_url`) |
 | `Other` | any other refusal of the server (a code without a kind of its own); `open_target`: a user name nobody has; `delete_own_account` while another deletion of the account runs | "The server refused this." |
 
 Where it applies: the errors of a send (`Delivery::Failed`), of an upload
@@ -5140,6 +5148,117 @@ user panel's report form) without their dialogs. The rules are the core's
 5. A row with `collapsed` is drawn as one line until tapped
    (`room_timeline.message_ignored`, `moderation.message_blocked`).
 
+#### Video calls
+
+The server's video conferences (`docs/teams-videoconf.md`): a call's card in
+the timeline, starting one and joining one. A call opens outside the app, in
+the browser or in the provider's own app. The rules are the core's
+(`rustket_core::videoconf`, `teams::video_call_button`); the facade's part is
+`crates/rustket-ffi/src/account/calls.rs` and `calls/cards.rs`.
+
+- **The card.** `MessageRow.call` is set on a system message that announces a
+  call (its body, the system line, stays) and `None` on every other row, in a
+  room and in a thread (its parent included). `VideoCallCard.state`:
+
+  | State | Meaning | Draws |
+  |---|---|---|
+  | `Loading` | the server has not answered yet | a placeholder |
+  | `Unavailable` | the server does not know the call or does not show it, or the message names a call of another room (anybody can post a message that names any call) | no buttons |
+  | `Calling` | a direct call rings | "Join" when `can_join` (the user's own ringing call has none) |
+  | `Ongoing` | the call goes on | "Join", the faces, `joined` people |
+  | `Ended { not_answered }` | over; `not_answered` only for a direct call nobody took | `again` under a direct call (one that rang) while the room takes calls; under any other call the faces, in a direct room too |
+
+  `faces` are at most three people, `joined` counts those who joined among
+  the call's newest 1,000 members, the most this client reads.
+- **When the server is asked.** Nothing is asked for a row until it is
+  reported with `Room.message_shown` in a way that counts (a visible handle,
+  no saved rows). The same reports as for reading serve: a host reports every
+  row that comes on screen, and again when it comes back. An answer older
+  than 15 seconds, from before a room was closed, or that came while the
+  call's own room was closed, is asked for again at the next report; an ended
+  call never.
+  A room's `videoconf` event, a reconnect and a resume ask again about the
+  calls on screen lately (the last 32). At most 12 requests go out in
+  3 seconds for the whole account, the newest reports first; a passing
+  failure is repeated after 5, 20 and 60 seconds. Without a session nothing
+  is asked, and the card keeps what it had. Nothing is saved on the disk.
+- **The button.** `RoomHeader.video_call`: `None` no button, `Unavailable` a
+  greyed one, `Available`. It follows the server's settings per room kind,
+  the permission `call-management`, the room's state (read-only, archived,
+  federated, muted) and both sides of a block. Always `None` on a thread's
+  handle. A room the user has not joined offers it too, as the server does.
+- **Starting.** In this order: `Account.video_call_options(rid)` when the
+  button is tapped (its refusals say why the server has no calls, and are
+  asked for at every tap; a usable provider's answer is kept for five
+  minutes, until the server's apps change or a session starts or reconnects),
+  the sheet with the switches the options name,
+  `Account.start_video_call(rid)`, then
+  `Account.join_video_call(call_id, mic, cam)` with the id it answered. A
+  start posts a message everybody in the room sees and rings nobody. The
+  facade asks for the provider before every start whose answer it does not
+  keep: a server without one would show the user a message about it in the
+  room.
+  One start per room at a time.
+- **After a start that failed.** `NotConnected` and every `Refused` but
+  `Other` mean that no call was started. After `Refused { Other }`,
+  `Network`, `Timeout`, `Server` or `Internal` it may have been: never repeat
+  it automatically, the room's rows show it. A start that
+  went out runs to its end when the caller leaves or the app is suspended;
+  one that still waits for the provider's answer ends then with nothing sent
+  (`NotConnected`; `NotSignedIn` after a sign-out).
+- **Joining.** `join_video_call` answers `VideoCallLink { url, embedded }`,
+  a new address for every join. It needs no open room, only the call's id.
+  `Refused { CallOver }` means that the call ended or cannot be seen, and
+  its row says so when the join answers. The server refuses the join of an
+  ended call without a reason, as it does any failure of its own; the facade
+  then asks for the call itself: `CallOver` when it ended, else
+  `Refused { Other }` (also when that question failed). A provider that made
+  no address has a code of its own (`failed-to-get-url`): `Refused { Other }`
+  with nothing asked. Joining somebody else's ringing direct call answers it.
+- **The address is a secret.** With most providers it lets whoever holds it
+  into the call under the user's name. Open it at once with the system's
+  "view" intent and forget it: not in saved state, a log, a crash report or
+  a clipboard (the bindings' text form of `VideoCallLink` prints it, the Rust
+  `Debug` does not). It goes to whatever app the system hands it to: on
+  Android 8 to 11 any installed app that claims all `https` addresses may be
+  offered it, from Android 12 on only the browser and the site's own verified
+  app. The facade answers only `https://` addresses (`http://` too for an
+  account whose own server is `http://`) of at most 8 KiB, everything else is
+  `Refused { CallLinkRefused }`. `embedded`: the call has no address of its
+  own and runs in the server's web page, where the browser asks for a sign-in
+  if it has none.
+- **What a host cannot see.** A call everybody left can stand as `Ongoing`
+  for up to about 27 hours: the server ends one that is a day old, and looks
+  every three hours. A second call can be started beside a running one. On a
+  server that uses ringing calls (an experimental setting, off by default) a
+  call started from the phone in a direct room reaches the other person
+  without a push, because the server expects it to ring.
+- **Not there yet:** ringing (incoming and outgoing), call pushes (Push
+  notifications), a call's information (its title, everybody in it) and its
+  discussion.
+
+#### Changes for hosts in the video slice
+
+1. New calls on `Account`, all async: `video_call_options(rid)`,
+   `start_video_call(rid)`, `join_video_call(call_id, mic, cam)` (Kotlin
+   `videoCallOptions(rid)`, `startVideoCall(rid)`,
+   `joinVideoCall(callId, mic, cam)`).
+2. New records `VideoCallCard`, `VideoCallFace`, `VideoCallOptions`,
+   `VideoCallLink` and enums `VideoCallState`, `VideoCallAgain`,
+   `VideoCallOffer`.
+3. `MessageRow` has a new field `call` (`VideoCallCard?`, default `null`) and
+   `RoomHeader` a new field `video_call` (Kotlin `videoCall`,
+   `VideoCallOffer?`, default `null`).
+4. `Refusal` has four new kinds: `CallsNoProvider`, `CallsNotEnabled`,
+   `CallOver`, `CallLinkRefused` (Refusals). An exhaustive `when` over
+   `Refusal` needs them: the Android app does not compile against these
+   bindings until it has them.
+5. A row that is not reported with `message_shown` keeps its card at
+   `Loading`: report rows with a call as every other row, in threads too.
+6. The desktop's texts for all of it are under `videoconf.*` in the locale
+   files. "This call has ended or is no longer available." has no key yet.
+7. `push_note` answers `None` for a push that says a call stopped ringing.
+
 #### Signing out and removing a server
 
 - `logout(everywhere)`: allowed while `SignedIn`, `Suspended`, `Restoring`
@@ -5458,8 +5577,9 @@ encrypted with a key that never leaves the device.
 - **Nothing secret leaves Rust.** Passwords, two-factor codes, auth and
   credential tokens and login links never appear in a snapshot, an error
   text, a `Debug` output or a log line; asset downloads add the credentials
-  in Rust. The one exception is `BrowserLoginRequest.url`, which the host
-  must open: its Rust `Debug` omits it, the bindings' text forms do not.
+  in Rust. The exceptions are `BrowserLoginRequest.url` and the
+  address of a call (`VideoCallLink.url`), which the host must open: their
+  Rust `Debug` omits them, the bindings' text forms do not.
 - **DTOs live in `rustket-ffi`.** Records like `ServerInfo` and `HostDirs`
   are defined in the facade and converted there; `rustket-core` and
   `rocketchat` stay free of UniFFI.
@@ -5625,7 +5745,7 @@ request log, pushed stream events, killed sockets, a frozen reader):
 | `host_fields.rs` | What the first Android screens had to guess: the list's `loaded` (a held load, a server without rooms, a reconnect, a sign-out), folded marks under both schemes (a room that hides its unread state), `room_name` (a channel and a direct message shown by their full names), `AccountInfo.server_version` (probe, the first load, session, sign-out), the reading state and `first_unread_id` (each row, a mark, a new message, a state changed after a mark, a room unread by its threads, rule A also hidden), drafts, `AvatarChanged.discussions` (also by a subscription's `prid`), the debug lines of automatic marks, no address in a network or history error |
 | `threads.rs` | Threads (F4 part 1): opening by a parent, by a reply (the parent fetched after the answer) and by an unknown id (fetched before it), the refusals in their order (a 300-byte id or `tmid`, Rocket.Chat's bare 400, another room, `error-not-allowed`, a proxy's 403, a rate limit, a failed own message, an unknown room, threads off), the checks again after the fetch (threads turned off, the room removed, a sign-out), a cancelled open, the room kept open under a thread and after its last room handle, pages and their retry, parent fetch errors that keep the thread and the answers that end it, `load_older` retrying the parent, a live reply in the thread and the room row's summary, replies with and without `also_to_room` (and a quote of the parent), a failed reply retried from either handle and discarded, a deleted reply and a removed parent, L13b (an own parent kept when the delete's read-back fails), room ends and sign-outs ending threads, two handles on one thread, `mark_read` (one `chat.readThread` at a time), the read rule (each of rows (a) to (e), the state armed on a listing and re-armed on an `lr` move, accounted for only by a read sent after it: an ordinary reply costs one question and one mark, an unread thread opened costs only its first page (also with the parent's `tlm` ahead), a first page asked before the listing does not count, a reply with or before its listing and after a resume, a reply held back by the preview parser and overtaken by a later one, the own reply or live, the replies a question fills in below the report waiting for their report (each of two; not the user's own, one above the report, any with nothing reported; not settled by a hidden handle; dropped when deleted, when the thread is unlisted, at a suspension and at a new viewing), a first page below a live report not waited for, a `load_older` page no read, an answer before a re-arm, a pending reply's report, a parent's `tlm` ahead asked about once (also after the guard), the question: its spacing (a whole grace period, also after a failed one and after one its timer sent), at once when explained, one at a time, none while a mark is in flight, its grace period kept across re-arms, ended by its own timer, none while hidden or catching up, its answer kept to its thread, a failed one retried only at an occasion, the guard until the subscription changes, the retries of a failed mark, viewings that start over when shown again, at a reconnect and a suspension, reports of hidden handles, no room mark from a thread), the dev server's payloads (`tests/fixtures/f4/`), no reply text or name in logs (the rule's lines included) or errors; a page that added no reply (a server that repeats a page) asking nothing by itself, a page the core dropped (a loaded reply deleted while it was out, also the first page) asked again, and hidden replies asked at most 200 in a row, each call answered |
 | `thread_list.rs` | Following and the thread list (F4 part 2): `follow_thread` from a room, a thread and a list handle (one request, no read-back, the new state in every copy when it returns, also with the server's re-broadcast first; a reply's id; a removed parent, refused on a room or thread handle and followed from a list row whether the room holds its copy or not; an unlisted or over-long id, a rate limit; an open thread whose parent the room's page lacks shows the new state), a parent with its followers cut (`Unknown`: follow and unfollow), `Follow`/`Unfollow` in the message actions by state, the list's filters, search text, pages, end and its 500-row cap (a message of another room, a hidden type and a 300-byte id in an answer left out; a page that crosses 500 cut; a thread bumped between two pages listed once; a page that adds no row answered `true` with `has_more`; `load_more` with threads off refused before a request), rows kept live by parent changes, the subscription's marks and the real-names setting with no insertion, a listed thread opened with no request before the answer, the search text, a parent's text and its author's name never in a log line or an error (over 1,000 characters `InvalidArgument`), lists ended by detach, the room's end, a sign-out and a held page, the dev server's payloads (`tests/fixtures/f4b/`) |
-| `cleartext.rs` | `http://` refused except loopback unless allowed: the probe, configured and restored accounts, the switch turned off during a session (the client dropped by a suspension or a refused start, a sign-out's revoke; `Room.search`, `Room.locate`, the people's writes and the settings' writes sending nothing), a download's redirect |
+| `cleartext.rs` | `http://` refused except loopback unless allowed: the probe, configured and restored accounts, the switch turned off during a session (the client dropped by a suspension or a refused start, a sign-out's revoke; `Room.search`, `Room.locate`, the people's writes, the settings' writes and the video calls sending nothing), a download's redirect |
 | `lifecycle.rs` | Suspend, resume with a delta, re-watching, late results, network changes; the away said before a suspension's close (online only, not for a chosen status, a session not ready, a reconnect, a sign-out or the end; none while the socket reconnects, also when the account has not seen it leave yet; an unanswered away within its bound; each account its own); `live.rs` `live_suspend_says_away` (a throwaway user's `statusConnection` turns `away` after `suspend`, `online` after `resume`) |
 | `log_helper.rs` | The tests' log helper: a reading after the sink dropped lines fails and says so (a binary of its own: it drops lines on purpose) |
 | `stuck_writer.rs` | Suspend and resume with a close that hangs behind a DDP writer blocked on a full socket (8 MiB frames: a binary of its own, so that they do not slow the others) |
@@ -5641,6 +5761,7 @@ request log, pushed stream events, killed sockets, a frozen reader):
 | `details.rs` | The details slice's reads: `Room.details` with no request (a channel's names, kind, avatar, texts with their line breaks, count, marks and actions; a direct message's partner; a broadcast room; a thread's handle; `detach`), `leave` not offered without `leave-c`, a new topic, a favourite set elsewhere and a member count each publishing the timeline with a new `details_digest` and answered by `details`, hostile room texts (a megabyte, bidi and control characters: at most 2,000 characters); `Room.members` from the dev server's answer (`tests/fixtures/f8/`: the request, the owner's role, names by the real-names preference, `filter`, `status`, `offset`, `im.members` in a direct message) and a hostile one (10,000 members, a megabyte of name, long ids and user names, no user name, 42 roles: 25 rows, roles only the three), the refusals (a text over 256 characters with no request, a 403, a 404, a bare failure, a rate limit, `detach`); the three message lists from the dev server's answers equal to `Room.search`'s page of the same answer, 25 hits of 31 with the next offset; `Room.files` from the dev server's answer (every field of the row, `typeGroup`, `name`, `groups.files` in a private group) and a hostile one (10,000 files, a megabyte of name, a long id, another server's address, an address over 8 KiB, an encrypted upload); `Account.user_card` from the dev server's answers (bob in a channel with its roles, alice's own card, jonas's direct room and server roles, no roles asked in a direct message or without a room, an unknown user, an answer about another user, an unknown room and bad arguments with no request, the room's roles failing) and a hostile one (a megabyte of bio, of status text and of name, 10,000 roles, 10,000 role holders); a Kotlin cancellation of each of the four requests (the client closes it); a sign-out answering two reads in flight at once; no filter, name, bio or status text in a log line, an error or a `Debug` |
 | `room_actions.rs` | The details slice's writes, each server answer held behind the mock's gate where the order matters: `set_favorite` answering after the stream's change when the server answered first and after the server's answer when the change came first (one request; the row and `details` read when the call returns), the mark the room has with no request; `hide` out of the room list with its handle still open and its timeline going on, a hidden room with no request; `leave` out of the list with both handles of the room ended `Gone`; a change that never arrives applied by the account after the wait; the refusals with no request (no `leave-c`, a direct message, `Favorite_Rooms` off, `detach`) and the server's (the dev server's answers in `tests/fixtures/f8/`: the last owner, a favourite of a room the user is not in; a 401, a rate limit, a 500 without its text) with nothing changed, `error-room-already-hidden` and `error-user-not-in-room` counted as done; two favourites at once sharing one request and a hide waiting behind them; a Kotlin cancellation that does not stop the action; a suspension while the request runs and while the call waits for its change (applied at once), a sign-out while one call waits for its change and another's request runs (`NotSignedIn` at once); a thread's handle acting on its room |
 | `people.rs` | A room's people (`tests/fixtures/f11/`, the dev server's answers): what a card and a room offer by the user's role (owner, moderator, plain member, an administrator) and the room (a channel, a private group, a team's main room, a read-only room, a room where the member is muted and ignored, a direct message, no room, the user's own card); each action's request (the endpoint by the room's type, by id or by name, ignoring as a query, `teams.removeMember` in a team's main room, a thread's handle acting on its room); refusals with nothing asked (the rule, the user acting on themselves by id and by their own user name, bad ids, `detach`); the server's refusals by code (already owner, not a moderator, the last owner, not in the room, an unknown user, a 403, a 500 without its text, a rate limit), an answer lost after the request (asked once) and a connection never made (`NotConnected`, nothing sent); the room's queue (a member action behind a favourite, a leave behind a member action, in order); a Kotlin cancellation that stops neither a member action nor an invite; a suspension (the running request answered, the next call `NotConnected` with nothing asked, an invite stopped before its next name) and a sign-out (`NotSignedIn`, an invite's outcome with the name in flight unsure); `invite` (a refused name in the middle with the next one tried, an answer lost in the middle, a rate limit, an archived room ending at the first name, a group's endpoint, the bounds and the rule with nothing asked); `invite_link` (the record with expiry and uses, the desktop's defaults in the request, an address that is neither `https://` nor the server's refused without it, `not_authorized`, the rule; no link in a log line or a `Debug`) |
+| `calls.rs` | Video calls (the video slice): a card per state for reported rows only, in a room and as a thread's parent, one request per row, the row's revision and its unchanged system line; no request for a hidden handle or a saved row; twenty rows within the budget; a passing failure repeated; the room's event, a failure inside the server that leaves the card; a reconnect, a resume and a room opened again asking about running calls; a call of another room, an answer about another call, an over-long id and a plain message with a block; direct calls (join, again, back, a block); a thousand people with long names; `RoomHeader.video_call` by setting, permission, room state and both block marks, in a preview; the options asked once, kept, forgotten when the server's apps change and at a resume, each provider code asked again at every call; a start that asks for the provider first and rings nobody, its failures, one per room, a caller that leaves, a suspension, a sign-out or a room closed to calls during the wait; the addresses of a join, a refusal without a reason told apart by the call, one join per call, a suspension and a sign-out; no address in a log line, snapshot, error or `Debug`, a call's id only escaped; `live.rs` `live_video_call_without_provider` |
 | `moderation.rs` | Reports and blocks (the reports slice): the menu's `Report`/`ReportUser` by the core's rule and `report_max_chars`; one request each for a message, its author and the card's user, with the id and the trimmed description (the bound inclusive in characters); refusals with nothing sent (empty and over-long descriptions, ids, the user's own message and id, a system message, an unknown row, another room's message, a room message on a thread's handle); a second report of the same target in flight refused (a user from a message and from the card one target); a Kotlin cancellation that does not stop a report; a sign-out answering a running report `NotSignedIn` and the target free after signing in again; a suspension (`NotConnected`, nothing sent); the server's refusals by code against a lost answer and a 502; no description in a flushed log line, an error text or a `Debug`; the card's `block` and `can_report` (the user's own card, another room, no room); block and unblock by `im.blockUser` and, before 8.6, the methods (answered once the subscription shows it, a second block joining the first, the 5-second rule's settle); a failed block (`error-invalid-room` as `NotAllowed`, by REST and by the method) changing nothing; no offer in a direct room whose record has not come (of two or three) or for an id its `uids` lacks, `member_action` refused with nothing sent; `MessageRow.collapsed` on room and thread rows by the stream (`IgnoredAuthor`, `BlockedAuthor`, its revision, own and system rows, blocked by the partner); `live.rs` `live_report_and_block` |
 | `settings.rs` | A room's settings: what is offered and locked by role (owner, moderator, plain member, an administrator) and room (a channel, a private group, a direct message, a team's main room, a broadcast room, a default room, an archived room, a topic the facade shows cut), with nothing asked; each field alone and several together (the request's body, the answer only after the stream's room and, for the name and the type, the subscription; `settings` showing it; a type change keeping the handle); nothing sent for an unchanged field, a value the facade shows normalised, a locked field with its value, no field; a locked field that differs, archiving and deleting not offered, bad names and texts over the bounds refused with nothing asked; the dev server's refusals by code (`tests/fixtures/f11/`: name taken, name invalid, not allowed, not authorized, a room gone), a rate limit, a 500 without its text, an answer lost after the request (asked once), a connection never made (`NotConnected`, nothing sent); archive and unarchive (out of the room list and back, the handle going on); a delete ending every handle of the room once with `Gone` before its answer; the 5-second bound applying the change (also a delete) and a newer copy standing; the room's queue (a save behind a favourite, two archivings sharing one request, a delete behind them, a second save with nothing left to send); a Kotlin cancellation; a suspension and a sign-out |
 | `commands.rs` | `Room.run_command` (the input slice): a built-in command run as the desktop runs it (the list loaded once, `commands.run` with the name in lower case and without its slash, the parameters trimmed, the room, a fresh 17-character trigger id; the call answering only after the server, held behind the gate), on a thread's handle with `tmid`; every refusal with nothing sent (not a command, over 1 MiB, over the server's limit, unknown, an app's, without the permission, a 300-byte name, a read-only and an encrypted room, `detach`; an encrypted room whose server allows unencrypted messages and a room known only by its subscription, both `EncryptionRequired`; a room encrypted while the call waits for the list, `EncryptionRequired` at its turn; a thread's handle after threads were turned off, `Refused { ThreadsOff }`); the list loaded on demand, an empty list and a failed load as the call's error and tried again at once, a suggestion's load waited for; the server's refusals by code with no server text and no parameter in an error or a log line; a Kotlin cancellation that does not stop the command; two calls on one room in turn while another room's runs; a sign-out (`NotSignedIn` for a running, a queued and a list-waiting call) and a suspension (`NotConnected` for the queued call, the running one answered as usual) |
@@ -6370,7 +6491,10 @@ iOS code yet.
   server (two: `None`). `None` too for data over 8 KiB, an `ejson` that is
   not a JSON object or whose `host` is no server address (one with
   credentials in it included), a server no account has, and a map without
-  `ejson` that has neither a title nor a text. Every string is bounded where
+  `ejson` that has neither a title nor a text. `None` also for a video
+  call's push that says the ringing is over (`notificationType` `videoconf`
+  with a `status` other than 0); one that rings is an ordinary `Message`
+  until calls ring here (Video calls). Every string is bounded where
   the record is built (names and the title as labels of 300 characters, the
   text as one line of 1000, without the links of quoted messages, ids over
   255 bytes absent); an escaped lone
@@ -6793,6 +6917,13 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
   token and app name; a per-account app name would lift it). The record of
   an account removed without reaching the server stays until its login
   ends, and its pushes are dropped by `push_note` (no account matches).
+- Video calls: nothing rings (incoming and outgoing direct calls, call
+  pushes); the session's call signals reach the facade and are dropped
+  there. A call's information (title, everybody in it) and its discussion
+  are not shown. The card of a real call was seen only against the mock: the
+  dev server has no provider app. A member can make a call's document
+  megabytes long; each of its events is one download of it, at most one in
+  3 seconds per call.
 - Own password and e-mail: when the user's authenticator or e-mailed codes
   were switched off on another device and this device's own record is
   stale, the server answers "wrong code" for the method sent, and the
