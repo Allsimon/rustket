@@ -18,6 +18,7 @@ use rustket_core::login::{LoginMeta, fetch_meta};
 use rustket_core::secrets::{SecretStore as _, secret_key};
 use rustket_core::workspace::ConnectionState;
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 
 use super::actor::{Actor, Cmd, Done, Reply};
 use super::browser::{self, BrowserLogin, LinkLogin};
@@ -102,6 +103,15 @@ struct Round {
     resends_at_submit: u64,
 }
 
+/// A running fetch of the login options, aborted when dropped.
+struct OptionsFetch(AbortHandle);
+
+impl Drop for OptionsFetch {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Default)]
 pub(super) struct LoginState {
     /// The server's login options; `None` while loading.
@@ -110,12 +120,20 @@ pub(super) struct LoginState {
     /// (`AccountInfo.server_version` while signed out).
     pub(super) server_version: Option<String>,
     options_error: Option<ErrorInfo>,
-    /// Grows with every fetch of the options; only the newest one counts
-    /// (an older success also counts while no options are held).
+    /// Grows with every fetch of the options started and when they are
+    /// ended: an answer of an ended fetch that was already queued changes
+    /// nothing.
     options_seq: u64,
-    /// The newest fetch has not answered yet.
-    options_loading: bool,
-    /// Callers of `reload_login_options` waiting for the fetch that counts.
+    /// The newest fetch (number `options_seq`) while it has not answered.
+    options_fetch: Option<OptionsFetch>,
+    /// The oldest fetch still running, with its number, kept beside newer
+    /// ones while no options are held: on a slow server fetches started
+    /// again and again would otherwise never fill the login screen. Only its
+    /// success counts ([`options_done`]).
+    options_older: Option<(u64, OptionsFetch)>,
+    /// Callers of `reload_login_options` waiting for the options; they stay
+    /// when another fetch replaces the newest one. Empty while that one does
+    /// not run.
     options_waiters: Vec<Reply<LoginOptions>>,
     /// Grows with every login started anew or cancelled; results of older
     /// requests are dropped. A code submission keeps it (one request at a
@@ -190,18 +208,20 @@ impl LoginState {
     }
 
     /// The account signs in: the login in progress ends, and so do the
-    /// browser login and the wait for the options. Returns the callers to
-    /// answer `Cancelled` after the publish.
+    /// browser login, the fetches of the options and the wait for them.
+    /// Returns the callers to answer `Cancelled` after the publish.
     pub(super) fn end_for_sign_in(&mut self) -> Ended {
         let mut ended = self.end_all();
+        self.end_options_fetches();
         ended.options = std::mem::take(&mut self.options_waiters);
         ended
     }
 
-    /// The account signs out: the login in progress and the browser login
-    /// end; callers waiting for the options stay, for the fetch the
-    /// sign-out starts.
+    /// The account signs out: the login in progress, the browser login and
+    /// the fetches of the options end; callers waiting for the options stay,
+    /// for the fetch the sign-out starts.
     pub(super) fn end_for_sign_out(&mut self) -> Ended {
+        self.end_options_fetches();
         self.end_all()
     }
 
@@ -253,6 +273,13 @@ impl LoginState {
         self.two_factor = None;
     }
 
+    /// Ends the running fetches of the options; their callers stay.
+    fn end_options_fetches(&mut self) {
+        self.options_seq += 1;
+        self.options_fetch = None;
+        self.options_older = None;
+    }
+
     fn answer_options(&mut self, outcome: impl Fn() -> Result<LoginOptions, FfiError>) {
         for w in self.options_waiters.drain(..) {
             let _ = w.send(outcome());
@@ -284,7 +311,7 @@ pub(super) fn handle(actor: &mut Actor, cmd: LoginCmd) {
                 return;
             }
             actor.login.options_waiters.push(reply);
-            if !actor.login.options_loading {
+            if !options_loading(actor) {
                 reload_options(actor);
             }
         }
@@ -337,6 +364,10 @@ pub(super) fn done(actor: &mut Actor, done: LoginDone) {
     }
 }
 
+/// A fetch of the options answered. The newest one's outcome is shown. The
+/// older one's success fills a login screen without options, and the newest
+/// runs on, so that its answer replaces it; its failure says nothing, the
+/// newest one's outcome follows or is shown already.
 fn options_done(
     actor: &mut Actor,
     epoch: u64,
@@ -345,16 +376,20 @@ fn options_done(
 ) {
     let current = epoch == actor.epoch && !actor.is_signed_in();
     let l = &mut actor.login;
-    if seq != l.options_seq {
-        // An older fetch: its success still fills a screen without options
-        // (a newer fetch may hang); the newer fetch's result is then dropped.
-        if !(current && l.meta.is_none() && result.is_ok()) {
-            tracing::debug!(server = %actor.sid, "dropping the login options of an older fetch");
+    let older = l.options_older.as_ref().is_some_and(|(s, _)| *s == seq);
+    if older {
+        l.options_older = None;
+        if !current || l.meta.is_some() || result.is_err() {
+            tracing::debug!(server = %actor.sid, "dropping the outcome of an older fetch of the login options");
             return;
         }
-        l.options_seq += 1;
+    } else if seq == l.options_seq {
+        l.options_fetch = None;
+    } else {
+        // It answered just before it was ended.
+        tracing::debug!(server = %actor.sid, "dropping the login options of an ended fetch");
+        return;
     }
-    l.options_loading = false;
     if !current {
         if !l.options_waiters.is_empty() {
             actor.publish_state();
@@ -368,6 +403,8 @@ fn options_done(
             l.server_version = info.best_version().map(str::to_owned);
             l.meta = Some(meta);
             l.options_error = None;
+            // After the newest one's success; the older one's is over.
+            l.options_older = None;
             Ok(options)
         }
         Err(e) => {
@@ -408,24 +445,24 @@ pub(super) fn screen(actor: &Actor) -> Option<LoginScreen> {
 /// previous options may still be shown).
 pub(super) fn options_stale(actor: &Actor) -> bool {
     let l = &actor.login;
-    l.meta.is_none() || (l.options_error.is_some() && !l.options_loading)
+    l.meta.is_none() || (l.options_error.is_some() && l.options_fetch.is_none())
 }
 
 /// A fetch of the login options is running.
 pub(super) fn options_loading(actor: &Actor) -> bool {
-    actor.login.options_loading
+    actor.login.options_fetch.is_some()
 }
 
-/// Fetches the login options (`fetch_meta`) for the signed-out screen. The
-/// result of an earlier fetch still running is dropped when it comes (unless
-/// it is a success and no options are held then). When the fetch cannot
-/// start, the callers waiting for the options get the error at once.
+/// Fetches the login options (`fetch_meta`) for the signed-out screen. While
+/// none are held, the oldest fetch still running goes on beside this one;
+/// any other ends (on a server that never answers they would pile up). The
+/// callers waiting get the first success or this fetch's failure. When the
+/// fetch cannot start, all end and the callers get the error at once.
 pub(super) fn reload_options(actor: &mut Actor) {
-    actor.login.options_seq += 1;
-    actor.login.options_loading = false;
     let client = match session::client(actor) {
         Ok(c) => c,
         Err(e) => {
+            actor.login.end_options_fetches();
             actor.login.options_error = Some(ErrorInfo::from(&e));
             if !actor.login.options_waiters.is_empty() {
                 actor.publish_state();
@@ -434,12 +471,18 @@ pub(super) fn reload_options(actor: &mut Actor) {
             return;
         }
     };
-    let (tx, epoch, seq) = (actor.done_tx.clone(), actor.epoch, actor.login.options_seq);
-    actor.login.options_loading = true;
-    tokio::spawn(async move {
+    let l = &mut actor.login;
+    let running = l.options_fetch.take().map(|f| (l.options_seq, f));
+    if l.meta.is_none() && l.options_older.is_none() {
+        l.options_older = running;
+    }
+    l.options_seq += 1;
+    let (tx, epoch, seq) = (actor.done_tx.clone(), actor.epoch, l.options_seq);
+    let task = tokio::spawn(async move {
         let result = Box::new(fetch_meta(&client).await);
         let _ = tx.send(Done::Login(LoginDone::Options { epoch, seq, result }));
     });
+    actor.login.options_fetch = Some(OptionsFetch(task.abort_handle()));
 }
 
 /// An unauthenticated client for login requests to the account's server.
@@ -468,7 +511,7 @@ fn password_login(actor: &mut Actor, user: String, password: String, reply: Repl
     // Without the options it is unknown whether the form signs in through
     // LDAP (the desktop shows no form until they are in).
     let Some(ldap) = actor.login.meta.as_ref().map(|m| m.ldap) else {
-        if !actor.login.options_loading {
+        if !options_loading(actor) {
             reload_options(actor);
         }
         let _ = reply.send(Err(FfiError::NotConnected));
@@ -1075,6 +1118,141 @@ mod tests {
             self.0.lock().unwrap().send(notice).unwrap();
             Ok(())
         }
+    }
+
+    /// The answer `result` of the fetch number `seq`.
+    fn options_answer(
+        actor: &Actor,
+        seq: u64,
+        result: rocketchat::Result<(ServerInfo, LoginMeta)>,
+    ) -> LoginDone {
+        LoginDone::Options {
+            epoch: actor.epoch,
+            seq,
+            result: Box::new(result),
+        }
+    }
+
+    fn fetched() -> rocketchat::Result<(ServerInfo, LoginMeta)> {
+        Ok((ServerInfo::default(), LoginMeta::default()))
+    }
+
+    /// Answers queued when newer fetches started: the oldest one's success
+    /// fills the login screen and answers the caller while the newest runs
+    /// on, its failure changes nothing, and nothing of the one between, which
+    /// was ended, counts. Seen red with the older one's answer dropped, with
+    /// its failure applied, and without the check of the number.
+    #[test]
+    fn a_queued_answer_of_an_older_options_fetch_counts_if_it_is_the_oldest_ones_success() {
+        use crate::account::actor::tests::{app, bare_actor};
+
+        let (_rk, app, listener) = app();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let _rt = crate::runtime::runtime().unwrap().enter();
+        for oldest_succeeds in [true, false] {
+            let (mut actor, _cmd_tx) = bare_actor(&app, ServerId("s1".into()), &url);
+            let (reply, mut waiting) = oneshot::channel();
+            handle(&mut actor, LoginCmd::ReloadOptions { reply });
+            let oldest = actor.login.options_seq;
+            reload_options(&mut actor);
+            let between = actor.login.options_seq;
+            reload_options(&mut actor);
+            let newest = actor.login.options_seq;
+
+            let answer = options_answer(&actor, between, fetched());
+            done(&mut actor, answer);
+            assert!(actor.login.meta.is_none() && options_loading(&actor));
+            assert!(waiting.try_recv().is_err());
+
+            let failure = || Err(rocketchat::Error::Timeout("the test"));
+            let result = if oldest_succeeds {
+                fetched()
+            } else {
+                failure()
+            };
+            let answer = options_answer(&actor, oldest, result);
+            done(&mut actor, answer);
+            assert_eq!(actor.login.meta.is_some(), oldest_succeeds);
+            assert!(actor.login.options_error.is_none() && options_loading(&actor));
+            assert!(actor.login.options_older.is_none());
+            assert_eq!(waiting.try_recv().is_ok_and(|r| r.is_ok()), oldest_succeeds);
+
+            let answer = options_answer(&actor, newest, fetched());
+            done(&mut actor, answer);
+            assert!(actor.login.meta.is_some() && !options_loading(&actor));
+            if !oldest_succeeds {
+                assert!(waiting.try_recv().unwrap().is_ok());
+            }
+        }
+    }
+
+    /// The newest fetch fails while the oldest still runs: the caller gets the
+    /// failure and the screen shows it at once; the oldest one's success
+    /// then replaces it with the options. Seen red with the caller left
+    /// waiting, and with the error kept.
+    #[test]
+    fn the_newest_options_fetchs_failure_is_shown_until_the_oldest_succeeds() {
+        use crate::account::actor::tests::{app, bare_actor};
+
+        let (_rk, app, listener) = app();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let _rt = crate::runtime::runtime().unwrap().enter();
+        let (mut actor, _cmd_tx) = bare_actor(&app, ServerId("s1".into()), &url);
+        let (reply, mut waiting) = oneshot::channel();
+        handle(&mut actor, LoginCmd::ReloadOptions { reply });
+        let oldest = actor.login.options_seq;
+        reload_options(&mut actor);
+        let newest = actor.login.options_seq;
+
+        let failure = Err(rocketchat::Error::Timeout("the test"));
+        let answer = options_answer(&actor, newest, failure);
+        done(&mut actor, answer);
+        assert!(waiting.try_recv().unwrap().is_err());
+        assert!(actor.login.options_error.is_some() && !options_loading(&actor));
+
+        let answer = options_answer(&actor, oldest, fetched());
+        done(&mut actor, answer);
+        assert!(actor.login.meta.is_some() && actor.login.options_error.is_none());
+    }
+
+    /// A sign-out, a fetch that cannot start (the address is one the host does
+    /// not allow) and a sign-in (also a removal) end both running fetches;
+    /// the callers stay for the sign-out's fetch, get the refusal, and get
+    /// `Cancelled`. Seen red with each leaving them.
+    #[test]
+    fn both_options_fetches_end_with_a_sign_out_a_refusal_and_a_sign_in() {
+        use crate::account::actor::tests::{app, bare_actor};
+
+        let (_rk, app, listener) = app();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let _rt = crate::runtime::runtime().unwrap().enter();
+        let (mut actor, _cmd_tx) = bare_actor(&app, ServerId("s1".into()), &url);
+        let none_run =
+            |a: &Actor| a.login.options_fetch.is_none() && a.login.options_older.is_none();
+        let (reply, mut waiting) = oneshot::channel();
+        handle(&mut actor, LoginCmd::ReloadOptions { reply });
+        reload_options(&mut actor);
+        actor.login.end_for_sign_out().cancel();
+        assert!(none_run(&actor));
+        assert!(waiting.try_recv().is_err());
+
+        reload_options(&mut actor);
+        reload_options(&mut actor);
+        assert!(actor.login.options_older.is_some());
+        let allowed = actor.url.clone();
+        actor.url = rocketchat::ServerUrl::parse("http://chat.example.invalid").unwrap();
+        reload_options(&mut actor);
+        assert!(none_run(&actor));
+        assert!(waiting.try_recv().unwrap().is_err());
+
+        actor.url = allowed;
+        let (reply, mut waiting) = oneshot::channel();
+        handle(&mut actor, LoginCmd::ReloadOptions { reply });
+        reload_options(&mut actor);
+        assert!(actor.login.options_older.is_some());
+        actor.login.end_for_sign_in().cancel();
+        assert!(none_run(&actor));
+        assert_eq!(waiting.try_recv(), Ok(Err(FfiError::Cancelled)));
     }
 
     /// A token write whose login is older than the account's last sign-out

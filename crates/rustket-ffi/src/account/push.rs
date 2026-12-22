@@ -3,27 +3,42 @@
 //!
 //! The actor reads the app's token when told it changed and keeps it with
 //! what it registered under this login. Rules:
-//! - at every session start (the first sync of the session that completes,
-//!   when the server's settings are known), with a token and `Push_enable`
-//!   not off: register, unless this login registered the same token less
-//!   than an hour ago in this process (the monotonic clock);
-//! - a token that differs from the registered one: register at once with a
-//!   session, otherwise at the next session start;
-//! - one request in flight per account (a registration or a removal); a
-//!   token that changed meanwhile is registered after it; an answer of an
-//!   earlier login (another epoch) changes nothing;
-//! - a failure: one more attempt [`RETRY_DELAY`] later while the session
-//!   lives, then at the next session start; a 401 or 403 is not retried in
-//!   the session; a failure of a request sent in an earlier session changes
-//!   nothing;
+//! - with a token, a session whose start was handled (its first sync that
+//!   completes, when the server's settings are known) and `Push_enable` not
+//!   off, `push.info` is asked first, once per session; what it said holds
+//!   for the session, also for a token that changes in it;
+//! - the server sends through Rocket.Chat's own gateway, which delivers only
+//!   to Rocket.Chat's own apps ([`Gateway::Official`]): nothing is
+//!   registered. A token this login registered is removed, and once per
+//!   login the current token also without such a mark (an earlier process or
+//!   version may have registered it; again only after another registration
+//!   was sent). Best effort: a failed removal is not repeated;
+//! - any other gateway, an answer that does not say, or a server without the
+//!   endpoint (a 404): register, at the session start unless this login
+//!   registered the same token less than an hour ago in this process (the
+//!   monotonic clock); a token that differs from the registered one at once
+//!   with a session, otherwise at the next session start;
+//! - one request in flight per account (`push.info`, a registration or a
+//!   removal); a token that changed meanwhile is registered after it; an
+//!   answer of an earlier login (another epoch) changes nothing, nor does
+//!   one of `push.info` asked in an earlier session;
+//! - a failure of `push.info` or a registration: one more attempt
+//!   [`RETRY_DELAY`] later while the session lives (one in all, starting
+//!   with `push.info` while that is not answered), then at the next session
+//!   start; a 401 or 403 is not retried in the session; a failure of a
+//!   request sent in an earlier session changes nothing;
 //! - a cleared token: a registered one is removed from the server once, best
 //!   effort, with a session (none without: the server forgets it with the
 //!   login); a registration that succeeds for a token cleared or replaced
-//!   while it was in flight is removed again the same way;
+//!   while it was in flight is removed again the same way, and so is a token
+//!   cleared or replaced while the session's `push.info` has no answer yet
+//!   (an earlier process may have registered it), except after a 401 or 403.
+//!   Not removed: a token cleared before `push.info` or a registration was
+//!   answered when the app is suspended before that answer, and one cleared
+//!   after a registration that failed when an earlier process had registered
+//!   it;
 //! - a sign-out sends nothing (the server removes the login's record); the
-//!   registered mark goes with the login ([`workspace_replaced`]);
-//! - after a registration, once per session, `push.info` for the gateway
-//!   hint; its failure leaves the hint as it was.
+//!   registered mark goes with the login ([`workspace_replaced`]).
 //!
 //! Requests run in spawned tasks that post a [`PushDone`]; the client is the
 //! account's (`session::client`), used only with a session that completed a
@@ -45,7 +60,8 @@ use crate::error::ErrorInfo;
 use crate::push::DeviceToken;
 use crate::{Account, FfiError};
 
-/// The wait before the one retry of a failed registration in a session.
+/// The wait before the one retry in a session of a failed registration or
+/// `push.info`.
 pub(crate) const RETRY_DELAY: Duration = Duration::from_secs(60);
 /// A session start does not register again a token this login registered
 /// this recently.
@@ -80,6 +96,9 @@ pub(crate) enum PushDone {
     },
     Info {
         epoch: u64,
+        seq: u64,
+        /// The session generation it was asked in.
+        generation: u64,
         result: rocketchat::Result<PushInfo>,
     },
     Retry {
@@ -95,7 +114,17 @@ struct Mark {
     at: Instant,
 }
 
+/// What `push.info` said of the server's gateway.
+#[derive(Clone, Copy)]
+enum Gateway {
+    /// Rocket.Chat's own: nothing is registered.
+    Official,
+    /// Another one, or not known.
+    Other,
+}
+
 enum Job {
+    Info,
     Register(Arc<DeviceToken>),
     Remove,
 }
@@ -115,13 +144,19 @@ pub(super) struct PushAcct {
     due: bool,
     /// The request in flight.
     busy: Option<Busy>,
-    /// A token registered after it was cleared or replaced: removed from the
-    /// server with this session, or not at all.
+    /// A token registered after it was cleared or replaced, or one that went
+    /// before the gateway was known: removed from the server with this
+    /// session, or not at all.
     stale: Option<Arc<DeviceToken>>,
     /// Numbers the requests and the retry timers.
     next: u64,
     /// The session generation whose start was handled.
     session: Option<u64>,
+    /// What `push.info` said in this session; `None` until it answered.
+    gateway: Option<Gateway>,
+    /// The token was removed from a server on Rocket.Chat's own gateway
+    /// since this login began or last sent a registration.
+    swept: bool,
     /// The session's one retry was used.
     retried: bool,
     /// After a failure: nothing until the retry's timer or the next session
@@ -129,12 +164,12 @@ pub(super) struct PushAcct {
     held: bool,
     /// A 401 or 403 in this session: no more attempts in it.
     refused: bool,
-    /// The last attempt for the current token failed.
+    /// The last attempt (`push.info`, or the registration of the current
+    /// token) failed, or a refusal holds the session.
     failed: bool,
     /// The retry timer armed, by number.
     retry: Option<u64>,
-    /// The session generation `push.info` was asked in.
-    info_session: Option<u64>,
+    /// The last answer's `defaultPushGateway` under this login.
     official: Option<bool>,
     /// Added to the monotonic clock (the facade's tests).
     clock: Duration,
@@ -152,12 +187,13 @@ impl PushAcct {
             stale: None,
             next: 0,
             session: None,
+            gateway: None,
+            swept: false,
             retried: false,
             held: false,
             refused: false,
             failed: false,
             retry: None,
-            info_session: None,
             official: None,
             clock: Duration::ZERO,
             retry_delay: None,
@@ -204,11 +240,30 @@ fn token_changed(actor: &mut Actor) {
     if same {
         return;
     }
+    let known = sendable(actor).is_some() && !server_off(actor);
     let p = &mut actor.push;
-    p.token = token;
-    p.failed = false;
+    let gone = std::mem::replace(&mut p.token, token);
+    p.failed = p.refused;
     p.held = false;
     p.retry = None;
+    // The gateway is not known yet: an earlier process may have registered
+    // the token that goes, and no later answer removes it. Of several only
+    // the first can be such a one.
+    if let Some(gone) = gone
+        && known
+        && p.gateway.is_none()
+        && p.registered.is_none()
+        && !p.swept
+        && !p.refused
+    {
+        p.stale.get_or_insert(gone);
+    }
+    // Set again before its removal was sent: it is the current one.
+    if let (Some(stale), Some(token)) = (&p.stale, &p.token)
+        && stale.same(token)
+    {
+        p.stale = None;
+    }
     drive(actor);
 }
 
@@ -222,6 +277,7 @@ pub(super) fn session_synced(actor: &mut Actor) {
     let now = actor.push.now();
     let p = &mut actor.push;
     p.session = Some(generation);
+    p.gateway = None;
     p.retried = false;
     p.held = false;
     p.refused = false;
@@ -291,11 +347,26 @@ fn drive(actor: &mut Actor) {
             }
         }
         Some(token) => {
-            let p = &actor.push;
-            if p.held || p.refused || (p.current() && !p.due) || server_off(actor) {
+            if server_off(actor) {
                 return;
             }
-            register(actor, rest, token);
+            let p = &mut actor.push;
+            let on_hold = p.held || p.refused;
+            match p.gateway {
+                None if on_hold => {}
+                None => read_info(actor, rest),
+                Some(Gateway::Official) => {
+                    if let Some(mark) = p.registered.take() {
+                        p.swept |= mark.token.same(&token);
+                        remove(actor, rest, &mark.token);
+                    } else if !p.swept {
+                        p.swept = true;
+                        remove(actor, rest, &token);
+                    }
+                }
+                Some(Gateway::Other) if on_hold || (p.current() && !p.due) => {}
+                Some(Gateway::Other) => register(actor, rest, token),
+            }
         }
     }
 }
@@ -309,6 +380,8 @@ fn begin(actor: &mut Actor, job: Job) -> u64 {
 
 fn register(actor: &mut Actor, rest: RestClient, token: Arc<DeviceToken>) {
     actor.push.due = false;
+    // The server may take the token although the answer is a failure.
+    actor.push.swept = false;
     let seq = begin(actor, Job::Register(token.clone()));
     let (tx, epoch, generation) = (actor.done_tx.clone(), actor.epoch, actor.session.generation);
     tokio::spawn(async move {
@@ -335,17 +408,18 @@ fn remove(actor: &mut Actor, rest: RestClient, token: &Arc<DeviceToken>) {
     });
 }
 
-/// `push.info`, once per session.
+/// `push.info`: what it says decides whether anything is registered.
 fn read_info(actor: &mut Actor, rest: RestClient) {
-    let generation = actor.session.generation;
-    if actor.push.info_session == Some(generation) {
-        return;
-    }
-    actor.push.info_session = Some(generation);
-    let (tx, epoch) = (actor.done_tx.clone(), actor.epoch);
+    let seq = begin(actor, Job::Info);
+    let (tx, epoch, generation) = (actor.done_tx.clone(), actor.epoch, actor.session.generation);
     tokio::spawn(async move {
         let result = rest.push_info().await;
-        let _ = tx.send(Done::Push(PushDone::Info { epoch, result }));
+        let _ = tx.send(Done::Push(PushDone::Info {
+            epoch,
+            seq,
+            generation,
+            result,
+        }));
     });
 }
 
@@ -398,21 +472,20 @@ pub(super) fn done(actor: &mut Actor, done: PushDone) {
             }
             drive(actor);
         }
-        PushDone::Info { epoch, result } => {
-            if epoch != actor.epoch {
+        PushDone::Info {
+            epoch,
+            seq,
+            generation,
+            result,
+        } => {
+            if finish(actor, epoch, seq).is_none() {
                 return;
             }
-            match result {
-                Ok(info) => {
-                    if let Some(official) = info.default_push_gateway {
-                        actor.push.official = Some(official);
-                    }
-                }
-                Err(e) => {
-                    let kind = ErrorInfo::from(&FfiError::of_action(&e)).kind;
-                    tracing::debug!(server = %actor.sid, ?kind, "push info not read");
-                }
+            // One asked in an earlier session: the current one asks itself.
+            if generation == actor.session.generation {
+                info_read(actor, generation, result);
             }
+            drive(actor);
         }
         PushDone::Retry {
             epoch,
@@ -435,6 +508,34 @@ pub(super) fn done(actor: &mut Actor, done: PushDone) {
     }
 }
 
+/// The answer of this session's `push.info`.
+fn info_read(actor: &mut Actor, generation: u64, result: rocketchat::Result<PushInfo>) {
+    let official = match result {
+        Ok(info) => info.default_push_gateway,
+        // An older server, which cannot say.
+        Err(e) if e.is_endpoint_not_found() || e.is_method_not_found() => None,
+        Err(e) => {
+            let kind = ErrorInfo::from(&FfiError::of_action(&e)).kind;
+            tracing::debug!(server = %actor.sid, ?kind, "push info not read");
+            // A failure without a token (cleared meanwhile) holds back none
+            // set later, a refusal does.
+            let refused = refused(&e);
+            if refused || actor.push.token.is_some() {
+                failed(actor, generation, refused);
+            }
+            return;
+        }
+    };
+    let p = &mut actor.push;
+    p.failed = false;
+    p.official = official;
+    p.gateway = Some(if official == Some(true) {
+        Gateway::Official
+    } else {
+        Gateway::Other
+    });
+}
+
 fn registered(
     actor: &mut Actor,
     token: Arc<DeviceToken>,
@@ -454,17 +555,17 @@ fn registered(
                 let at = actor.push.now();
                 actor.push.registered = Some(Mark { token, at });
                 actor.push.failed = false;
-                if generation == actor.session.generation
-                    && let Some(rest) = sendable(actor)
-                {
-                    read_info(actor, rest);
-                }
             }
         }
         Err(e) => {
             let kind = ErrorInfo::from(&FfiError::of_action(&e)).kind;
             tracing::debug!(server = %actor.sid, ?kind, "push token registration failed");
             if still {
+                if generation == actor.session.generation {
+                    // The retry registers again also the token this login
+                    // registered.
+                    actor.push.due = true;
+                }
                 failed(actor, generation, refused(&e));
             }
         }
@@ -472,7 +573,8 @@ fn registered(
     drive(actor);
 }
 
-/// A registration of the current token sent in session `generation` failed.
+/// `push.info`, or a registration of the current token, sent in session
+/// `generation` failed.
 /// One of an earlier session changes nothing: the current session's start
 /// decides.
 fn failed(actor: &mut Actor, generation: u64, refused: bool) {
@@ -482,8 +584,6 @@ fn failed(actor: &mut Actor, generation: u64, refused: bool) {
     let p = &mut actor.push;
     p.failed = true;
     p.held = true;
-    // The retry registers again also the token this login registered.
-    p.due = true;
     if refused {
         p.refused = true;
         return;
@@ -514,6 +614,11 @@ pub(super) fn state(actor: &Actor) -> PushState {
         PushStatus::NoToken
     } else if actor.is_signed_in() && server_off(actor) {
         PushStatus::ServerOff
+    } else if p.official == Some(true) {
+        PushStatus::OfficialGateway
+    } else if p.current() && !p.due {
+        // Also when this session's question failed: nothing is due.
+        PushStatus::Registered
     } else if p.failed && p.busy.is_none() {
         PushStatus::Failed
     } else if p.current() {
@@ -536,7 +641,8 @@ impl Account {
         let _ = self.send(Cmd::Push(PushCmd::TestAdvanceClock(by)));
     }
 
-    /// Replaces the 60 s before a failed registration's retry.
+    /// Replaces the 60 s before the retry of a failed `push.info` or
+    /// registration.
     #[doc(hidden)]
     pub fn set_push_retry_delay_for_tests(&self, delay: Duration) {
         let _ = self.send(Cmd::Push(PushCmd::TestRetryDelay(delay)));

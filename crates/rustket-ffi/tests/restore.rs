@@ -10,8 +10,9 @@ mod support;
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
+use std::time::Duration;
 
 use rustket_core::ServerId;
 use rustket_core::secrets::secret_key;
@@ -19,6 +20,7 @@ use rustket_ffi::{
     Account, AccountNotice, AccountPhase, AccountSnapshot, Connection, FfiError, HostDirs,
     LoginOptions, LoginOutcome, Rustket, SecretsBackend, SignedOutReason,
 };
+use serde_json::json;
 use support::account::*;
 use support::mock_rc::{Gate, MockRc, Reply, TOKEN, UID, WAIT};
 use support::{block_on_foreign, dirs, proxied};
@@ -620,4 +622,318 @@ fn restored_token_cancels_a_login_in_flight() {
     assert!(online(&account.state()));
     assert_eq!(mock.ddp_connections(), connections + 1, "sessions");
     assert_token_hidden(&logs, &rec);
+}
+
+/// Bounds a window in which nothing may be asked of the server.
+const QUIET_WINDOW: Duration = Duration::from_millis(400);
+
+/// The requests without a login: the login options' (a request of the first
+/// run that arrives late carries its token).
+fn anonymous(mock: &MockRc) -> usize {
+    mock.requests()
+        .iter()
+        .filter(|r| r.header("x-auth-token").is_none())
+        .count()
+}
+
+/// The fetches of the login options (each reads `/api/info` once).
+fn option_fetches(mock: &MockRc) -> usize {
+    mock.requests_to("GET", "/api/info")
+        .iter()
+        .filter(|r| r.header("x-auth-token").is_none())
+        .count()
+}
+
+fn suspend(rk: &Arc<Rustket>) {
+    let rk = rk.clone();
+    block_on_foreign(async move { rk.suspend().await }).unwrap();
+}
+
+/// [`second_run`] in a process started for a push (`begin_suspended` before
+/// `start`).
+fn second_run_suspended(
+    dirs: &HostDirs,
+    store: &Arc<HostStore>,
+) -> (Arc<Rustket>, Arc<Account>, Arc<Recorder>) {
+    let rk = Rustket::with_host_secrets(dirs.clone(), store.clone()).unwrap();
+    rk.begin_suspended();
+    let r = rk.clone();
+    block_on_foreign(async move { r.start().await }).unwrap();
+    let sid = rk.accounts()[0].server_id.clone();
+    let account = rk.account(sid).unwrap();
+    let rec = Recorder::new();
+    account.set_observer(Some(rec.clone()));
+    (rk, account, rec)
+}
+
+/// Directories whose config has the mock server and no user.
+fn added_before(mock: &MockRc, name: &str, store: &Arc<HostStore>) -> HostDirs {
+    let (rk, account, dirs) = account_with_store(mock, name, store);
+    let id = ServerId(account.server_id());
+    wait_until("the saved config", || {
+        config(&dirs).is_some_and(|c| c.server(&id).is_some())
+    });
+    drop((rk, account));
+    dirs
+}
+
+/// The suspended login screen: signed out, no options and no error.
+fn blank_login(s: &AccountSnapshot) -> bool {
+    s.phase == (AccountPhase::SignedOut { reason: None })
+        && s.login
+            .as_ref()
+            .is_some_and(|l| l.options.is_none() && l.options_error.is_none())
+}
+
+/// The account of a run started suspended asks its server for nothing until
+/// `resume`, which fetches the options once; with them in, the next return to
+/// the foreground asks for nothing.
+fn assert_options_wait_for_the_resume(
+    mock: &MockRc,
+    (rk, account, rec): &(Arc<Rustket>, Arc<Account>, Arc<Recorder>),
+    before: usize,
+) {
+    wait_until("signed out", || blank_login(&account.state()));
+    std::thread::sleep(QUIET_WINDOW);
+    assert_eq!(anonymous(mock), before, "asked while suspended");
+    assert!(blank_login(&account.state()), "{:?}", account.state());
+    let fetches = option_fetches(mock);
+    rk.resume();
+    rec.wait_state("the login options", options_loaded);
+    let asked = anonymous(mock);
+    assert_eq!(option_fetches(mock), fetches + 1);
+    suspend(rk);
+    rk.resume();
+    std::thread::sleep(QUIET_WINDOW);
+    assert_eq!(option_fetches(mock), fetches + 1, "fetched again");
+    assert_eq!(anonymous(mock), asked, "asked again");
+}
+
+/// A saved server without a user is not asked for its login options while
+/// the app is suspended; the resume fetches them. Seen red with the
+/// suspension check left out of `restore::start`, (no options after the
+/// resume) with the fetch left out of `lifecycle::resume`, and (one more at
+/// the second resume) with it made whether they are missing or not.
+#[test]
+fn a_suspended_start_asks_no_login_options_until_the_resume() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    let store = Arc::new(HostStore::default());
+    let dirs = added_before(&mock, "restore-suspended", &store);
+    let before = anonymous(&mock);
+    let run = second_run_suspended(&dirs, &store);
+    assert_options_wait_for_the_resume(&mock, &run, before);
+}
+
+/// Likewise an account whose stored token is missing. Seen red with the
+/// suspension check left out of `restore::show_login`.
+#[test]
+fn a_missing_token_asks_no_login_options_while_suspended() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    let store = Arc::new(HostStore::default());
+    let (dirs, _sid) = signed_in_before(&mock, "restore-suspended-missing", &store);
+    store.map.lock().unwrap().clear();
+    let before = anonymous(&mock);
+    let run = second_run_suspended(&dirs, &store);
+    assert_options_wait_for_the_resume(&mock, &run, before);
+}
+
+/// Started in the foreground, the options are fetched at once, and an
+/// account that restores its token asks for none, also when the resume comes
+/// while the token is still being read. Seen red with `restore::start`
+/// never fetching, and with `lifecycle::resume` fetching in every phase that
+/// is not signed in.
+#[test]
+fn the_options_are_fetched_only_for_a_login_screen() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    let store = Arc::new(HostStore::default());
+    let dirs = added_before(&mock, "restore-foreground", &store);
+    let (_rk, _account, rec) = second_run(&dirs, &store);
+    rec.wait_state("the login options", options_loaded);
+
+    let store = Arc::new(HostStore::default());
+    let (dirs, _sid) = signed_in_before(&mock, "restore-resume-reading", &store);
+    let before = anonymous(&mock);
+    let (entered_tx, entered) = channel();
+    let (release, release_rx) = channel();
+    *store.get_gate.lock().unwrap() = Some((entered_tx, release_rx));
+    let (rk, account, rec) = second_run_suspended(&dirs, &store);
+    entered.recv_timeout(WAIT).unwrap();
+    rk.resume();
+    // Answered once the account has handled the resume, sent before it.
+    let r = rk.clone();
+    block_on_foreign(async move { r.clear_push_token().await });
+    assert_eq!(account.state().phase, AccountPhase::Restoring);
+    release.send(()).unwrap();
+    rec.wait_state("online", online);
+    assert_eq!(
+        anonymous(&mock),
+        before,
+        "asked for a login screen's options"
+    );
+}
+
+/// A fetch that failed is made again by the next resume. Seen red with
+/// `lifecycle::resume` fetching only without an error.
+#[test]
+fn a_resume_repeats_a_failed_fetch_of_the_login_options() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    let store = Arc::new(HostStore::default());
+    let dirs = added_before(&mock, "restore-resume-failed", &store);
+    let (rk, account, rec) = second_run_suspended(&dirs, &store);
+    wait_until("signed out", || blank_login(&account.state()));
+    mock.route("GET", "/api/info", Reply::json(500, json!({})));
+    rk.resume();
+    rec.wait_state("the failed fetch", |s| {
+        s.login.as_ref().is_some_and(|l| l.options_error.is_some())
+    });
+    suspend(&rk);
+    mock.route("GET", "/api/info", Reply::fixture(200, "info.json"));
+    rk.resume();
+    rec.wait_state("the login options", options_loaded);
+}
+
+/// A fetch still running from before the suspension may hang on a dead
+/// socket: the resume fetches again, and on a server that never answers two
+/// requests at most (the oldest and the newest) are open however often the
+/// app returns. The newest one's success ends the oldest. Seen red with the
+/// resume leaving a running fetch alone, with the fetch between not aborted,
+/// and with the oldest left running after the success.
+#[test]
+fn a_resume_does_not_wait_for_a_fetch_from_before_the_suspension() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    let store = Arc::new(HostStore::default());
+    let dirs = added_before(&mock, "restore-resume-hung", &store);
+    let before = option_fetches(&mock);
+    mock.route("GET", "/api/info", Reply::hang());
+    let (rk, _account, rec) = second_run(&dirs, &store);
+    wait_until("the first fetch", || option_fetches(&mock) == before + 1);
+    for returns in 1..=4 {
+        suspend(&rk);
+        rk.resume();
+        wait_until("the resume's fetch", || {
+            option_fetches(&mock) == before + 1 + returns
+        });
+        // All but the first and the newest are closed.
+        wait_until("the fetch between closed", || {
+            mock.abandoned() == returns - 1
+        });
+    }
+    suspend(&rk);
+    mock.route("GET", "/api/info", Reply::fixture(200, "info.json"));
+    rk.resume();
+    rec.wait_state("the login options", options_loaded);
+    assert_eq!(option_fetches(&mock), before + 6);
+    wait_until("the hung fetches closed", || mock.abandoned() == 5);
+}
+
+/// On a slow server the first fetch fills the login screen and answers a
+/// waiting caller however often the app returns meanwhile, and the newest one
+/// runs on: its options replace the first one's. Seen red with every resume
+/// ending the running fetch, with the previous fetch kept instead of the
+/// oldest, and with the first one's success ending the newest.
+#[test]
+fn a_slow_fetch_fills_the_login_screen_however_often_the_app_returns() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    let store = Arc::new(HostStore::default());
+    let dirs = added_before(&mock, "restore-resume-slow", &store);
+    let before = option_fetches(&mock);
+    let (first, newest) = (Gate::new(), Gate::new());
+    let calls = AtomicUsize::new(0);
+    let (g1, g2) = (first.clone(), newest.clone());
+    let info = |version: &str| Reply::json(200, json!({"success": true, "version": version}));
+    mock.route_fn("GET", "/api/info", move |_| {
+        match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => info("8.1").held(&g1),
+            3 => info("8.2").held(&g2),
+            _ => Reply::hang(),
+        }
+    });
+    let (rk, account, rec) = second_run(&dirs, &store);
+    wait_until("the first fetch", || option_fetches(&mock) == before + 1);
+    let a = account.clone();
+    let reload = begun(async move { a.reload_login_options().await });
+    for returns in 1..=3 {
+        suspend(&rk);
+        rk.resume();
+        wait_until("the resume's fetch", || {
+            option_fetches(&mock) == before + 1 + returns
+        });
+    }
+    wait_until("the fetches between closed", || mock.abandoned() == 2);
+    first.open();
+    let options = join_within(reload);
+    assert!(options.as_ref().is_ok_and(|o| o.form), "{options:?}");
+    rec.wait_state("the first fetch's options", options_loaded);
+    let version = || account.info().server_version;
+    assert_eq!(version().as_deref(), Some("8.1"));
+    newest.open();
+    wait_until("the newest fetch's options", || {
+        version().as_deref() == Some("8.2")
+    });
+    assert_eq!(option_fetches(&mock), before + 4);
+}
+
+/// A caller waiting for the options stays when a resume starts another
+/// fetch, and gets that one's answer when it comes first. Seen red with the
+/// new fetch answering the waiting callers `Cancelled`.
+#[test]
+fn a_caller_waiting_for_the_options_gets_the_newer_fetchs_answer() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    let store = Arc::new(HostStore::default());
+    let dirs = added_before(&mock, "restore-resume-waiter", &store);
+    let before = option_fetches(&mock);
+    mock.route("GET", "/api/info", Reply::hang());
+    let (rk, account, _rec) = second_run(&dirs, &store);
+    wait_until("the first fetch", || option_fetches(&mock) == before + 1);
+    let a = account.clone();
+    let reload = begun(async move { a.reload_login_options().await });
+    suspend(&rk);
+    // It joined the running fetch.
+    assert_eq!(option_fetches(&mock), before + 1);
+    mock.route("GET", "/api/info", Reply::fixture(200, "info.json"));
+    rk.resume();
+    let options = join_within(reload);
+    assert!(options.as_ref().is_ok_and(|o| o.form), "{options:?}");
+    assert!(options_loaded(&account.state()), "{:?}", account.state());
+    assert_eq!(option_fetches(&mock), before + 2);
+    wait_until("the older fetch closed", || mock.abandoned() == 1);
+}
+
+/// The host's own request for the options is served while suspended. Seen
+/// red with the suspension check moved into `login::reload_options`.
+#[test]
+fn a_host_reload_of_the_login_options_works_while_suspended() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    let store = Arc::new(HostStore::default());
+    let dirs = added_before(&mock, "restore-suspended-reload", &store);
+    let (_rk, account, _rec) = second_run_suspended(&dirs, &store);
+    wait_until("signed out", || blank_login(&account.state()));
+    let a = account.clone();
+    let reload = begun(async move { a.reload_login_options().await });
+    assert!(join_within(reload).is_ok());
+    assert!(options_loaded(&account.state()), "{:?}", account.state());
 }

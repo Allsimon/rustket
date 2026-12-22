@@ -92,7 +92,8 @@ impl Rustket {
     /// and `fetch_asset` fail with `CleartextNotAllowed`. `https://` and
     /// loopback addresses are never affected. An account configured with
     /// such an address stays listed and removable: signed out, its
-    /// `LoginScreen.options_error` is `CleartextNotAllowed`; signed in, its
+    /// `LoginScreen.options_error` is `CleartextNotAllowed` once the app is
+    /// not suspended; signed in, its
     /// `connection` is `Failed` with that error. Turned on later, the
     /// account connects on `Account.reconnect()`. Turned off, a running
     /// session goes on and requests already sent finish, but nothing new

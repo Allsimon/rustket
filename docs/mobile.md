@@ -235,11 +235,10 @@ the app (a link, a notification's tap, a share) to the facade: it drops it
 (`begin_suspended()`, no `resume`) until the acceptance, so a signed-in
 account of an earlier version neither connects nor shows the person online
 (`mobile/android/README.md`, Terms of use), and it starts the push token's
-flow (Firebase) and asks for the notification permission only after it.
-Suspended is not silent: `start` still reads, without authentication, the
-login options of a saved server that has no signed-in user (or whose token is
-missing), as before any sign-in. The iOS prototype does not show the terms
-yet.
+flow (Firebase) and asks for the notification permission only after it. A
+saved server without a signed-in user is not contacted until then either (its
+login options wait for the resume: Lifecycle, below). The iOS prototype does
+not show the terms yet.
 
 #### Adding and removing a server
 
@@ -282,7 +281,8 @@ HTTPS store included).
 
 An account configured with such an address (only a debug build's data can
 hold one) stays listed and removable. Signed out, its
-`LoginScreen.options_error` is `CleartextNotAllowed`, `login_password` and
+`LoginScreen.options_error` is `CleartextNotAllowed` (once the app is not
+suspended), `login_password` and
 `begin_browser_login` fail with it and nothing is sent. Restored from its
 token, it is `SignedIn` with `connection` `Failed { error }` of kind
 `CleartextNotAllowed` and no session; it has no REST client either, so
@@ -5498,7 +5498,7 @@ request log, pushed stream events, killed sockets, a frozen reader):
 |---|---|
 | `account_flow.rs` | The probe, adding a server, password login, the session, the room list and its settings, observers (slow, failing, replaced), token storage, ended sessions, sync retries, superseded logins |
 | `login_two_factor.rs` | The two-factor round (a refusal that mailed a new code, too many wrong codes), resending a code, cancelling, reloading the login options, no code in snapshots or logs |
-| `restore.rs` | Restoring at start, a token missing or unreadable (`WaitingForSecrets`), a rejected token, a login racing a token read |
+| `restore.rs` | Restoring at start, a token missing or unreadable (`WaitingForSecrets`), a rejected token, a login racing a token read, no login options asked for while suspended |
 | `browser_login.rs` | OAuth, SAML, CAS and the web-app login, every `LinkOutcome`, confirmations (also as `LoginScreen.confirmation`), polls (also across a suspension), no link or token in snapshots or logs |
 | `rooms.rs` | Opening, live messages, paging, sending, retry and discard, reading (rule A), room ends, two handles on a room, assets, what a resync's room sync asks from (messages written while the session was down or the app suspended, with a live message or an own send before the resync; a quiet reconnect asks from the last live message); pages that show nothing asked by themselves at most 200 in a row (a history of thread replies only, after a `load_older` and after the first page), each call answered, and runs of 60 such pages passed as before the bound (a room whose newest 60 pages are hidden opens with rows; one `load_older` passes 60 hidden pages under ten rows) |
 | `reading.rs` | Rule B of reading: the wait for the first unread message (forty unread in a list that opens at the bottom, rows on both sides of it, unread older than the page until `load_older` brought it, a hidden or deleted first unread), reports (pending rows, hidden handles, older rows), when the range starts over (hiding, a changed first unread, a suspension, a reconnect, a resync that filled in messages within it or replaced the timeline, also on both sides of the newest report, a reconnect while a resume is caught up; not for a second handle, at the end of a resync that brought nothing into it, nor at the ready event after a resume), a mark in flight across a restart that fails, a failed mark tried again after an unrelated subscription change or before the earlier mark's last seen time came, a "mark unread" made elsewhere (also from a first unread seen before), new messages (also during a mark, and a subscription change that comes before its message, as Rocket.Chat sends it), the wait while the room catches up after a reconnect or a resume (also for a room opened meanwhile, a first page in flight across it, a catch-up started during a sync, a `load_older` page meanwhile, an import during the reload after a failed message sync), a failed message sync (the timeline loaded again), the question to the server about an unread state no loaded row explains (a message deleted before the room was opened, an unread count with nothing behind it, the user's own rename, the message the answer brings, a failed question asked again at the next sync and not before, a second unread state while a question runs, the room hidden meanwhile, none for a mark sent from here, the user's own messages explaining nothing, an unread count answered with nothing and marked later (its message deleted after the answer, answered while hidden, during a catch-up or with a replaced timeline), a failed question asked again when shown and for a later state, none while hidden, an answer filling in below the newest report, an old answer after a reopen, a favourite toggled meanwhile; the three-second wait before it, with the tests' clock: a message within it, its end, a second state, hiding the room, a favourite, a busy room the user reads along), a resume, an explicit mark, rooms without a last seen time or a shown unread message, an empty open room in the resync's room syncs, the rule switched while a room is open, rule A not waiting for a catch-up |
@@ -6038,9 +6038,9 @@ Jobs (ubuntu-24.04):
   code expected (the workflow computes the code from the tag on its own, so a
   change to `AppVersion` that disagrees fails here), the checked-out commit
   as their revision, not debuggable, the same libraries with one build ID
-  each and matching symbol files, the same third-party notices, 16 KB
-  alignment and the
-  bundle's 16 KB page-alignment setting). Artifact
+  each and matching symbol files, the same third-party notices, no Firebase
+  start-up provider in either manifest, 16 KB alignment and the bundle's
+  16 KB page-alignment setting). Artifact
   `android-unsigned` (7 days, longer than a wait for the signing
   environment's reviewer).
 - `sign` (environment `android-signing`, tags and the dry-run branch only):
@@ -6136,9 +6136,10 @@ release:
 ### What is built (the client side in Rust)
 
 The facade registers the device's push token with every signed-in account's
-server and reads an incoming push for display: the host hands in the token
-and the push's data map. The Android app's side is below (Android); no iOS
-code yet.
+server that can deliver to this app (not one that sends through Rocket.Chat's
+own gateway) and reads an incoming push for display: the host hands in the
+token and the push's data map. The Android app's side is below (Android); no
+iOS code yet.
 
 - **`Rustket.set_push_token(kind, value, app_name)`**: `kind` is `Fcm` or
   `Apns`; `app_name` is the name the push gateway routes by (the APNs topic,
@@ -6149,59 +6150,92 @@ code yet.
   async: they store the token (or clear it) and tell every account's actor
   before they first wait, then return once every account has published the
   state that shows the call (`Waiting`; `Registered` or `Failed` unchanged
-  for the same token; `ServerOff`; `NoToken`), so `state()` matches a
-  returned call; with two calls at once it shows the token stored last.
-  Neither waits for a server; a cancelled call stops only its wait. The
-  token is treated as the auth token is: never in a snapshot, an error
-  text, a `Debug` output or a log line.
+  for the same token; `ServerOff`; `OfficialGateway`; `NoToken`), so `state()`
+  matches a returned call; with two calls at once it shows the token stored
+  last. Neither waits for a server; a cancelled call stops only its wait. The
+  token is treated as the auth token is: never in a snapshot, an error text, a
+  `Debug` output or a log line.
 - **`AccountSnapshot.push: PushState { status, official_gateway }`**:
   `status` is `NoToken` (no token given, or cleared), `ServerOff` (the
   server's public setting `Push_enable` is off: nothing is registered),
-  `Waiting` (a token, but no session yet, or a registration under way or
-  due), `Registered` or `Failed` (the last attempt failed; the next one as
-  below). `official_gateway` is a hint from `push.info`: `Some(true)` when
-  the server's gateway setting is Rocket.Chat's own gateway address, which
-  delivers only to Rocket.Chat's own apps, so the host can tell the user
-  that this server's pushes may not reach this app; `None` while not known.
-  It compares only the setting's text with the default address, so it can
-  be wrong: `Some(true)` on a server in native mode that left the default
-  address in the setting (no gateway is used), `Some(false)` for a
-  multi-line setting whose first line is the official gateway (only the
-  first line is used) or for the default address written another way.
-- **The rules of a registration** (`POST push.token`, per account, in its
-  actor): at every session start (the first sync of a session that
-  completes, when the server's settings are known), with a token and
-  `Push_enable` not off, the token is registered, unless this login
+  `OfficialGateway` (the server sends through Rocket.Chat's own gateway:
+  nothing is registered), `Waiting` (a token, but no session yet, or a
+  registration, or the question before it, under way or due), `Registered`
+  or `Failed` (the last attempt failed; the next one as below). A failed
+  question replaces neither `OfficialGateway` nor, while no registration is
+  due (the hour below), `Registered`; so an `official_gateway` of `Some(true)`
+  never stands beside `Failed`.
+  `official_gateway` is what `push.info` last said under this login, known
+  before a registration: `Some(true)` when the server's gateway setting is
+  Rocket.Chat's own gateway address, which delivers only to Rocket.Chat's
+  own apps, so the host can tell the user that this server's pushes do not
+  reach this app; `None` while not known (an older server cannot say).
+  `OfficialGateway` stays while suspended and while the next session asks
+  again. The server compares only the setting's text with the default address,
+  so it can be wrong: `Some(true)` on a server in native mode that left the
+  default address in the setting (no gateway is used), `Some(false)` for a
+  multi-line setting whose first line is the official gateway (only the first
+  line is used) or for the default address written another way. So a server in
+  native mode with the default address left in the setting gets no registration
+  from this app.
+- **The gateway is asked first** (`push.info`, per account, in its actor):
+  with a token, a session whose first sync completed (the server's settings
+  are known then) and `Push_enable` not off, once per session; the answer
+  holds for the session, also for a token that changes in it, and the next
+  session start asks again (an administrator can change the gateway).
+  - `defaultPushGateway` true: **the token is not registered**, since the
+    server would send this person's notification texts to Rocket.Chat's cloud
+    for an app it cannot deliver to. A token this login registered earlier in
+    this process is removed (`DELETE push.token`), and once per login in this
+    process the current token is removed without such a mark too: an earlier
+    version of the app or an earlier process may have registered it (a 404
+    is "none there"). Best effort: a removal is not repeated in the session
+    or after a failure; only a registration sent since makes another one due.
+  - false, no such field, or a server without the endpoint (a 404): the
+    token is registered by the rules below.
+  - Any other failure: nothing is registered, and the state is `Failed`. A
+    401 or 403 holds the rest of the session; after anything else (the
+    network, a time-out, a 5xx) it is asked once more 60 seconds later, then
+    at the next session start: one retry per session for the question and
+    the registration together. Another token is asked for at once, except
+    after a 401 or 403.
+- **The rules of a registration** (`POST push.token`): at every session
+  start, once the gateway is known not to be Rocket.Chat's own (or cannot be
+  known), the token is registered, unless this login
   registered the same token less than an hour ago in this process; a token
   that differs from the registered one is registered at once with a session,
-  otherwise at the next session start; one request in flight per account,
-  and a token that changed meanwhile is registered after it; an answer of an
-  earlier login changes nothing. A failure is tried once more 60 seconds
-  later while the session lives (also for the token this login had already
-  registered), then at the next session start; a 401 or 403 is not retried
-  in the session; the failure of a request sent in an earlier session
-  changes nothing. A cleared token is removed from the server once, best
-  effort, by an account with a session (`DELETE push.token`); without one
-  nothing is sent. A registration that succeeds for a token cleared or
-  replaced while it was in flight is removed again the same way. So a
-  clear does not always reach the server (a clear while suspended, or
-  before a resumed session's first sync, or an answer that failed although
-  the server took the token): when the person switches notifications off,
-  the host also deletes the device token at the platform (Firebase's
-  `deleteToken`, iOS's `unregisterForRemoteNotifications`): through
-  Rustket's gateway, which answers a send to a token it knows to be gone
-  with 406, the server then drops the record at the next push (on other
-  routes that depends on the platform's answer); and the host drops
-  incoming pushes while its own switch is off, which is what makes the
-  switch reliable.
-  A sign-out sends nothing (the server removes the login's record when the
-  revoke reaches it) and the next login registers again. A token call
-  still queued when the `Rustket` is gone changes nothing (an answer or a
-  sync already in the actor's batch may still send one request).
-  Nothing is sent while the app is suspended; the resume's session start
-  registers (within the hour only when the token or the login changed).
-  After a registration, once per session, `push.info` gives
-  `official_gateway`; its failure leaves it as it was.
+  otherwise at the next session start; one request in flight per account
+  (the question, a registration or a removal), and a token that changed
+  meanwhile is registered after it; an answer of an earlier login changes
+  nothing. A failure is tried once more 60 seconds later while the session
+  lives (also for the token this login had already registered), then at the
+  next session start; a 401 or 403 is not retried in the session; the failure
+  of a request sent in an earlier session changes nothing. A cleared token is
+  removed from the server once, best effort, by an account with a session
+  (`DELETE push.token`); without one nothing is sent. A registration that
+  succeeds for a token cleared or replaced while it was in flight is removed
+  again the same way. So is a token cleared or replaced before the session's
+  `push.info` was answered (in flight, or held after a failure): an earlier
+  process may have registered it under this login, and once it is gone no
+  later answer would remove it (a 404 is "none there"). So a clear does not
+  always reach the server (a clear while suspended, or before a session's
+  first sync, or after a 401 or 403 of `push.info` in the session, or an
+  answer that failed although the server took the token). Nor does a clear made
+  before `push.info` or a registration was answered when the app is suspended
+  before that answer, or one made after a registration that failed when an
+  earlier process had registered the token. So when the person switches
+  notifications off, the host also deletes the device token at the platform
+  (Firebase's `deleteToken`, iOS's `unregisterForRemoteNotifications`): through
+  Rustket's gateway, which answers a send to a token it knows to be gone with
+  406, the server then drops the record at the next push (on other routes that
+  depends on the platform's answer); and the host drops incoming pushes while
+  its own switch is off, which is what makes the switch reliable. A sign-out
+  sends nothing (the server removes the login's record when the revoke reaches
+  it) and the next login registers again. A token call still queued when the
+  `Rustket` is gone changes nothing (an answer or a sync already in the actor's
+  batch may still send one request). Nothing is sent while the app is
+  suspended; the resume's session start asks the gateway again and registers
+  (within the hour only when the token or the login changed).
 - **`Rustket.push_note(data) -> PushNote?`**: synchronous, no network, no
   session started; works while suspended and before the accounts are
   restored (after `start`: it reads the configured servers as `accounts()`
@@ -6289,22 +6323,49 @@ pieces and the emulator's debug hook):
   them from the repository variables of the same names (Releasing for
   Android); `mobile.yml` builds without them.
 - **What goes to Google, and when**: neither the app's code nor Firebase
-  contacts Google until notifications are on (the switch
-  `AppSettings.notifications`, on by default, and the system's permission)
-  in a build with a project: Firebase's start-up provider is removed and
-  its automatic token is off. Then a Firebase
-  installation id and the device token (asked at the start and at each
-  return to the foreground). The messages' titles and texts pass through
-  Firebase on their way from the gateway, unless the server sends ids only
-  (`message-id-only`). Switching notifications off (or the system blocking
-  them) clears the token (`clear_push_token`) and deletes it at Firebase
-  (`deleteToken`); the app also drops incoming pushes while its switch is
-  off. A token no longer wanted (the switch from on to off, the permission
-  lost) is always cleared, whatever the process gave. A clear is marked on
-  the device until Firebase's delete succeeded or a token was given again,
-  and tried again at the start and at each return to the foreground while
-  marked (the facade's `DELETE push.token` is best effort, the platform's
-  delete is what makes it stick); each Firebase call is bounded (30 s).
+  contacts Google until an account is signed in and notifications are on (the
+  switch `AppSettings.notifications`, on by default, and the system's
+  permission) in a build with a project, except to delete what an earlier
+  version of the app got: Firebase's start-up provider is removed and its
+  automatic token is off. Then a Firebase installation ID and the device token
+  (asked at the start, at the first sign-in, when the restored accounts become
+  known, when the switch is turned on or the permission given, at each return
+  to the foreground and when Firebase reports a new one; not on a device
+  without Google Play services, where no push could arrive). While no account
+  is signed in and one is still being restored, nothing is asked, and nothing
+  is deleted unless the switch is off or the system blocks notifications. The
+  messages' titles and texts
+  pass through Firebase on their way from the gateway, unless the server sends
+  ids only (`message-id-only`). A token no longer wanted (the last account
+  signed out or was removed, the switch off, the system blocking
+  notifications) is cleared (`clear_push_token`) and deleted at Firebase
+  (`deleteToken`), and then the installation ID is deleted too; the app also
+  drops incoming pushes while its switch is off. The device remembers that it
+  may hold a token (marked before the first request) and that a clear is not
+  finished, and clears again at the start and at each return to the foreground
+  until both deletes succeeded (the facade's `DELETE push.token` is best
+  effort, the platform's delete is what makes it stick). With no token wanted
+  and none held, Firebase is not contacted at all; an app updated from a
+  version without the mark clears once. Each Firebase call is waited for at
+  most 30 s; one given up still runs at Firebase, so the next waits for its
+  end (30 s more, else it is not made and the marks stay). When Firebase
+  reports a new token, the current one is asked for and given (the reported
+  one may have been deleted meanwhile), or cleared at once while none is
+  wanted.
+  What the app cannot delete, or not at once: without a connection the
+  deletion waits for the next start or return to the foreground; a block in
+  Android's settings is noticed only then too; after an uninstall or "clear
+  data" no code of the app runs, so the token and the ID stay at Google
+  (signing out of every account, or turning notifications off, **before**
+  that deletes them); and an installation ID whose registration reached
+  Google while its answer did not reach the phone, or arrived only after the
+  delete, stays when the person signs out before a later token request
+  succeeded, since Firebase sends a delete only for an installation it knows
+  as registered. On the phone Firebase's own file in the app's private folder
+  (`no_backup/PersistedInstallation…json`) keeps the deleted ID until a new
+  installation overwrites it.
+  A token is asked for at the first sign-in, before that server has said
+  which gateway it uses, so Google holds one also when no server can use it.
   One contact with Google Play services is not push's: AndroidX's emoji
   support (`androidx.emoji2`, which Compose brings in, started by
   `EmojiCompatInitializer` under `androidx.startup.InitializationProvider`)
@@ -6532,15 +6593,21 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
   REST. Results of a sync of the closed session are dropped; history pages,
   sends and read marks still apply. A search of all rooms that is not over
   stops (`Stopped { NotConnected }`) and starts no request, the provider's
-  lookup included, until the resume.
+  lookup included, until the resume. An account restored without a user, or
+  whose stored token is missing, does not fetch its login options: it is
+  `SignedOut` with no options and no error, and the resume fetches them. A
+  host's own request is served (`reload_login_options()`, `reconnect()`, a
+  login or browser login that finds no options), and a sign-out fetches them
+  as at any time.
 - **Begin suspended.** `begin_suspended()` before `start` sets the app's
   flag as `suspend` does, so every account that `start` sets up starts
-  suspended: a saved account reads its token and says `Suspended`, and no
+  suspended: a saved account reads its token and says `Suspended`, no
   account has or starts a session (one would show the user online on the
-  server, which then sends no push) until `resume`. `push_note` works
-  meanwhile. `resume` clears the flag also before `start` (an activity that
-  starts while the core is still starting), and once `start` has loaded the
-  config `begin_suspended` is ignored (`suspend` then).
+  server, which then sends no push), and none is asked for its login options,
+  until `resume`. `push_note` works meanwhile. `resume` clears the flag also
+  before `start` (an activity that starts while the core is still starting),
+  and once `start` has loaded the config `begin_suspended` is ignored
+  (`suspend` then).
 - **Resume.** Returns at once. Each signed-in account starts a new session
   (a closed DDP client cannot reconnect) once its old session has closed,
   never two at once. When it is ready, the account catches up with a delta
@@ -6550,8 +6617,18 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
   rooms are brought up to date, watched again, their failed first pages
   reloaded, and a room visible again (or never hidden) is marked read when
   it is unread (under rule B once nothing is left to wait for: Rooms,
-  above). Without a `suspend` before it, every live session reconnects now:
-  after a freeze the old socket may be silently dead while still reported
+  above). A signed-out account whose login options are missing, or whose last
+  fetch of them failed, fetches them, also when a fetch from before the
+  suspension still runs (its socket may be dead). While no options are held
+  the oldest running fetch goes on beside the newest and any between them
+  ends, so at most two run: on a slow server the login screen fills when the
+  first one succeeds, however often the app returns, and the newest one's
+  options then replace those (or its failure stands beside them as
+  `options_error`). The oldest one's failure is not shown. A caller waiting
+  gets the first success or the newest one's failure. `reconnect()` while
+  signed out does the same. An account still reading its token
+  fetches them only once it finds none. Without a `suspend` before it, every live session reconnects
+  now: after a freeze the old socket may be silently dead while still reported
   as connected. Does nothing before `start`.
 - **Network changes.** An offline report is ignored (the sessions notice by
   themselves), except that it drops a report still waiting for the end of

@@ -1314,42 +1314,42 @@ fn login_without_options_is_refused_and_fetches_them() {
     assert_eq!(login(&account, "alice", "pw"), Ok(LoginOutcome::SignedIn));
 }
 
-/// A slow first fetch of the options that fails after a retry succeeded does
-/// not put an error over the options.
+/// `reconnect` starts another fetch of the options beside one that hangs: its
+/// success ends that one, and its options are shown without an error.
+/// Removing the server ends a fetch too. Seen red with an ended fetch left
+/// running.
 #[test]
-fn late_failure_of_an_older_options_fetch_is_dropped() {
+fn a_retry_ends_a_hung_options_fetch() {
     if proxied() {
         return;
     }
-    let logs = logs();
     let mock = MockRc::start();
     let (rk, account, dirs) = account_on(&mock, "stale-options");
     drop((rk, account));
-    let gate = Gate::new();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let (c, g) = (calls.clone(), gate.clone());
-    mock.route_fn("GET", "/api/info", move |_| {
-        if c.fetch_add(1, Ordering::SeqCst) == 0 {
-            Reply::json(500, json!({"success": false})).held(&g)
-        } else {
-            Reply::fixture(200, "info.json")
-        }
-    });
-    let (_rk, account) = restart(&dirs);
-    let sid = account.server_id();
+    let infos = || mock.requests_to("GET", "/api/info").len();
+    let before = infos();
+    mock.route("GET", "/api/info", Reply::hang());
+    let (rk, account) = restart(&dirs);
     let rec = Recorder::new();
     account.set_observer(Some(rec.clone()));
-    // The first fetch is held; the retry starts after it.
-    wait_until("the first fetch", || calls.load(Ordering::SeqCst) == 1);
+    wait_until("the first fetch", || infos() == before + 1);
+    mock.route("GET", "/api/info", Reply::fixture(200, "info.json"));
     account.reconnect();
     rec.wait_state("the options", |s| {
         s.login.as_ref().is_some_and(|l| l.options.is_some())
     });
-    gate.open();
-    wait_log(&logs, &sid, "dropping the login options of an older fetch");
-    let screen = account.state().login.unwrap();
-    assert!(screen.options.is_some());
-    assert_eq!(screen.options_error, None);
+    wait_until("the first fetch closed", || mock.abandoned() == 1);
+    assert_eq!(account.state().login.unwrap().options_error, None);
+    assert_eq!(infos(), before + 2);
+
+    mock.route("GET", "/api/info", Reply::hang());
+    let a = account.clone();
+    let waiting = begun(async move { a.reload_login_options().await });
+    wait_until("the last fetch", || infos() == before + 3);
+    let sid = account.server_id();
+    block_on_foreign(async move { rk.remove_server(sid).await }).unwrap();
+    assert_eq!(join_within(waiting), Err(FfiError::Cancelled));
+    wait_until("the last fetch closed", || mock.abandoned() == 2);
 }
 
 // --- observers ------------------------------------------------------------------

@@ -160,7 +160,8 @@ need moves from `crates/rustket` into `rustket-core` in separate desktop-first c
   `login::revoke_queued`): a token nobody holds must not stay valid.
 - While the app is suspended no account has, starts or restarts a session: a runner starts
   only in `session::start`, which asks `lifecycle::may_start`. Keep it the one place: a session
-  started elsewhere would live through the suspension.
+  started elsewhere would live through the suspension. Nor does a restored account without a user or
+  a token fetch its login options then (the resume does; a host's own request is served).
 - Whether a text goes into a room plain, encrypted or not at all is decided only by the core's
   `e2e::outgoing::mode` (the facade's `rooms::send_how`, read at each send and retry); an
   encryption that fails fails the send, never a plain fallback. The typed text of an encrypted

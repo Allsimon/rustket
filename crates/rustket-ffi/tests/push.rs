@@ -39,8 +39,8 @@ fn registered_reply(value: &str) -> Reply {
 }
 
 /// Routes `push.token` (POST: the scripted answers, then a success that
-/// echoes the token; DELETE: a success) and `push.info` (the official
-/// gateway).
+/// echoes the token; DELETE: a success) and `push.info` (a gateway that is
+/// not Rocket.Chat's own; [`official_gateway`] changes it).
 fn push_routes(mock: &MockRc) -> Answers {
     let answers: Answers = Arc::default();
     let a = answers.clone();
@@ -53,15 +53,22 @@ fn push_routes(mock: &MockRc) -> Answers {
         TOKEN_PATH,
         Reply::json(200, json!({"success": true})),
     );
-    mock.route(
-        "GET",
-        INFO_PATH,
-        Reply::json(
-            200,
-            json!({"pushGatewayEnabled": true, "defaultPushGateway": true, "success": true}),
-        ),
-    );
+    mock.route("GET", INFO_PATH, info_reply(false));
     answers
+}
+
+/// The answer of `push.info`; `official`: the server sends through
+/// Rocket.Chat's own gateway.
+fn info_reply(official: bool) -> Reply {
+    Reply::json(
+        200,
+        json!({"pushGatewayEnabled": true, "defaultPushGateway": official, "success": true}),
+    )
+}
+
+/// From now on the server sends through Rocket.Chat's own gateway.
+fn official_gateway(mock: &MockRc) {
+    mock.route("GET", INFO_PATH, info_reply(true));
 }
 
 /// `set_push_token` as a host calls it (awaited on a foreign executor).
@@ -156,6 +163,20 @@ impl Setup {
             .collect()
     }
 
+    /// How often `push.info` was asked.
+    fn asked(&self) -> usize {
+        self.mock.requests_to("GET", INFO_PATH).len()
+    }
+
+    fn wait_asked(&self, n: usize) {
+        wait_until(&format!("{n} questions"), || self.asked() >= n);
+    }
+
+    /// `push.info` answers `reply` from now on.
+    fn info(&self, reply: Reply) {
+        self.mock.route("GET", INFO_PATH, reply);
+    }
+
     fn wait_posts(&self, n: usize) {
         wait_until(&format!("{n} registrations"), || self.posted().len() >= n);
     }
@@ -196,8 +217,8 @@ fn server_error(body: Value) -> Reply {
 }
 
 /// A token set while signed in is registered at once, with its kind, value
-/// and app name in the body; the gateway hint is read once afterwards.
-/// Seen red with `drive` not called from `token_changed`.
+/// and app name in the body; which gateway the server uses is asked once,
+/// before it. Seen red with `drive` not called from `token_changed`.
 #[test]
 fn a_token_is_registered_at_once_with_a_session() {
     let Some(s) = setup("push-at-once", true, |_| {}) else {
@@ -212,14 +233,14 @@ fn a_token_is_registered_at_once_with_a_session() {
         json!({"type": "gcm", "value": "tok-a", "appName": APP})
     );
     assert!(!post.query.contains("tok-a") && !post.path.contains("tok-a"));
-    wait_until("the gateway hint", || {
-        s.account.state().push.official_gateway == Some(true)
-    });
+    assert_eq!(s.account.state().push.official_gateway, Some(false));
+    let info = &s.mock.requests_to("GET", INFO_PATH)[0];
+    assert!(info.at <= post.at, "asked after the registration");
     // The same token again changes nothing.
     s.set("tok-a");
     quiet();
     assert_eq!(s.posted(), ["tok-a"]);
-    assert_eq!(s.mock.requests_to("GET", INFO_PATH).len(), 1);
+    assert_eq!(s.asked(), 1);
 }
 
 /// A token set while signed out waits (`Waiting`) and is registered at the
@@ -468,13 +489,15 @@ fn nothing_is_sent_while_suspended() {
     s.wait_status(PushStatus::Waiting);
     quiet();
     assert!(s.posted().is_empty());
+    assert_eq!(s.asked(), 0);
     s.resume();
     s.wait_status(PushStatus::Registered);
     assert_eq!(s.posted(), ["tok-a"]);
 }
 
 /// With `Push_enable` off nothing is registered: `ServerOff`.
-/// Seen red with `server_off` false.
+/// Seen red with `server_off` false, and (the clear) with a token that goes
+/// kept for a removal without asking `server_off`.
 #[test]
 fn a_server_without_push_registers_nothing() {
     let Some(s) = setup("push-off", true, |m| {
@@ -486,6 +509,10 @@ fn a_server_without_push_registers_nothing() {
     s.wait_status(PushStatus::ServerOff);
     quiet();
     assert!(s.posted().is_empty());
+    assert_eq!(s.asked(), 0);
+    s.clear();
+    quiet();
+    assert!(s.deleted().is_empty());
 }
 
 /// A clear with a session removes the token from the server once; without
@@ -546,8 +573,10 @@ fn bad_arguments_change_nothing() {
 
 /// The token never reaches a log line, a state, an error text or a
 /// `Debug` output: a registration that succeeds, one whose error answer
-/// echoes it, a removal, and refused arguments that carry it. Seen red
-/// with the token's value added to the success's log line.
+/// echoes it, a `push.info` whose error does, a removal (also from a server
+/// on Rocket.Chat's own gateway), and refused arguments that carry it. Seen
+/// red with the token's value added to the success's log line, and with the
+/// error's own text added to the line of a failed `push.info`.
 #[test]
 fn the_token_never_reaches_a_log_a_state_or_an_error() {
     const MARKER: &str = "push-marker-Zq81Xv";
@@ -567,6 +596,17 @@ fn the_token_never_reaches_a_log_a_state_or_an_error() {
     s.wait_status(PushStatus::Registered);
     s.clear();
     wait_until("the removal", || !s.deleted().is_empty());
+    let echo = json!({"success": false, "error": format!("bad token {MARKER}")});
+    s.info(Reply::json(500, echo));
+    s.suspend();
+    s.resume();
+    s.set(MARKER);
+    s.wait_status(PushStatus::Failed);
+    official_gateway(&s.mock);
+    s.suspend();
+    s.resume();
+    s.wait_status(PushStatus::OfficialGateway);
+    wait_until("the official gateway's removal", || s.deleted().len() == 2);
     let errors: Vec<String> = [
         set_token(
             &s.rk,
@@ -601,6 +641,7 @@ fn the_token_never_reaches_a_log_a_state_or_an_error() {
             .any(|l| l.contains("push token registration failed")),
         "the failure was not logged at all"
     );
+    assert!(lines.iter().any(|l| l.contains("push info not read")));
     for l in &lines {
         assert!(!l.contains(MARKER), "{l}");
     }
@@ -674,7 +715,7 @@ fn a_push_names_the_configured_account() {
 
 /// The retry after a failed registration of the token this login already
 /// registered (a session start after the hour) registers it again. Seen red
-/// with `due` not set by `failed`.
+/// with `due` not set by `registered`.
 #[test]
 fn a_failed_repeat_registration_is_retried() {
     let Some(s) = setup("push-repeat-retry", true, |_| {}) else {
@@ -738,17 +779,15 @@ fn a_refusal_holds_only_its_session() {
 /// Seen red with the hint kept by `workspace_replaced`.
 #[test]
 fn the_gateway_hint_goes_with_the_login() {
-    let Some(s) = setup("push-hint-login", true, |_| {}) else {
+    let Some(s) = setup("push-hint-login", true, official_gateway) else {
         return;
     };
     s.set("tok-a");
-    wait_until("the gateway hint", || {
-        s.account.state().push.official_gateway == Some(true)
-    });
+    s.wait_status(PushStatus::OfficialGateway);
+    assert_eq!(s.account.state().push.official_gateway, Some(true));
     s.logout();
-    wait_until("the hint forgotten", || {
-        s.account.state().push.official_gateway.is_none()
-    });
+    s.wait_status(PushStatus::Waiting);
+    assert_eq!(s.account.state().push.official_gateway, None);
 }
 
 /// A token set before the account exists is registered by its new actor.
@@ -794,6 +833,7 @@ fn no_registration_over_cleartext_the_host_switched_off() {
     set_token(&rk, PushTokenKind::Fcm, "tok-a".to_owned(), APP.to_owned()).unwrap();
     quiet();
     assert!(mock.requests_to("POST", TOKEN_PATH).is_empty());
+    assert!(mock.requests_to("GET", INFO_PATH).is_empty());
     assert_eq!(account.state().push.status, PushStatus::Waiting);
 }
 
@@ -947,4 +987,545 @@ fn a_stale_token_without_a_session_is_not_removed_later() {
     quiet();
     assert!(s.deleted().is_empty(), "removed in a later session");
     assert_eq!(s.status(), PushStatus::NoToken);
+}
+
+/// A server on Rocket.Chat's own gateway gets no registration, and one
+/// removal of the current token per login: an earlier process may have
+/// registered it. Not repeated in the session, for another token or in a
+/// later session, also when it failed; the next login sends its own. Seen
+/// red with an official gateway taken for another one (a registration), with
+/// `swept` never set (a removal after each answer), and, while the next
+/// session's question has no answer, with `official` cleared by
+/// `session_synced` (the state) and with a token that goes then kept without
+/// asking `swept` (a second removal).
+#[test]
+fn an_official_gateway_gets_no_registration_and_one_removal() {
+    let Some(s) = setup("push-official", true, official_gateway) else {
+        return;
+    };
+    s.mock.route(
+        "DELETE",
+        TOKEN_PATH,
+        server_error(json!({"success": false, "error": "boom"})),
+    );
+    s.set("tok-a");
+    s.wait_status(PushStatus::OfficialGateway);
+    assert_eq!(s.account.state().push.official_gateway, Some(true));
+    wait_until("the removal", || !s.deleted().is_empty());
+    quiet();
+    s.set("tok-b");
+    quiet();
+    assert_eq!(s.asked(), 1, "asked again within the session");
+    let gate = Gate::new();
+    s.info(info_reply(true).held(&gate));
+    s.suspend();
+    assert_eq!(s.status(), PushStatus::OfficialGateway);
+    s.resume();
+    s.wait_asked(2);
+    quiet();
+    assert_eq!(s.status(), PushStatus::OfficialGateway);
+    assert_eq!(s.account.state().push.official_gateway, Some(true));
+    s.set("tok-c");
+    gate.open();
+    quiet();
+    assert_eq!(s.deleted(), [json!({"token": "tok-a"})]);
+    assert_eq!(s.status(), PushStatus::OfficialGateway);
+
+    s.logout();
+    s.wait_status(PushStatus::Waiting);
+    sign_in(&s.account, &s.rec);
+    s.wait_status(PushStatus::OfficialGateway);
+    wait_until("the next login's removal", || s.deleted().len() == 2);
+    quiet();
+    assert_eq!(
+        s.deleted(),
+        [json!({"token": "tok-a"}), json!({"token": "tok-c"})]
+    );
+    assert!(s.posted().is_empty());
+}
+
+/// The server moved to Rocket.Chat's own gateway: the next session's start,
+/// also within the hour, removes the token this login registered, once; when
+/// it moves back, the one after registers it again, also when it can no
+/// longer say (the hint is then unknown). Seen red with the registered mark
+/// left alone under an official gateway, with the answer kept from session to
+/// session, and with `official` kept when the answer does not say.
+#[test]
+fn a_registered_token_is_removed_when_the_gateway_turns_official() {
+    let Some(s) = setup("push-turned", true, |_| {}) else {
+        return;
+    };
+    s.set("tok-a");
+    s.wait_status(PushStatus::Registered);
+    official_gateway(&s.mock);
+    s.suspend();
+    s.resume();
+    s.wait_status(PushStatus::OfficialGateway);
+    wait_until("the removal", || !s.deleted().is_empty());
+    quiet();
+    assert_eq!(s.deleted(), [json!({"token": "tok-a"})]);
+    assert_eq!(s.posted().len(), 1);
+    s.info(info_reply(false));
+    s.suspend();
+    s.resume();
+    s.wait_status(PushStatus::Registered);
+    assert_eq!(s.posted(), ["tok-a", "tok-a"]);
+    assert_eq!(s.deleted().len(), 1);
+
+    official_gateway(&s.mock);
+    s.suspend();
+    s.resume();
+    s.wait_status(PushStatus::OfficialGateway);
+    s.info(Reply::json(
+        404,
+        json!({"success": false, "error": "API endpoint not found"}),
+    ));
+    s.suspend();
+    s.resume();
+    s.wait_posts(3);
+    s.wait_status(PushStatus::Registered);
+    assert_eq!(s.account.state().push.official_gateway, None);
+}
+
+/// A registration whose answer was a failure may still have reached the
+/// server: when the gateway is official afterwards, the token is removed
+/// although this login's one removal was used before. Seen red with `swept`
+/// kept by `register`.
+#[test]
+fn a_failed_registration_is_swept_again() {
+    let Some(s) = setup("push-swept-again", true, official_gateway) else {
+        return;
+    };
+    s.set("tok-a");
+    wait_until("the removal", || s.deleted().len() == 1);
+    s.info(info_reply(false));
+    s.answer_next(server_error(json!({"success": false, "error": "boom"})));
+    s.suspend();
+    s.resume();
+    s.wait_status(PushStatus::Failed);
+    official_gateway(&s.mock);
+    s.suspend();
+    s.resume();
+    s.wait_status(PushStatus::OfficialGateway);
+    wait_until("the second removal", || s.deleted().len() == 2);
+    quiet();
+    assert_eq!(s.deleted().len(), 2);
+    assert_eq!(s.posted().len(), 1);
+}
+
+/// An answer that does not say, and a server without the endpoint: not
+/// known, so the token is registered. Seen red with an absent field taken
+/// for an official gateway, and with a 404 taken for a failure.
+#[test]
+fn an_unknown_gateway_is_registered_with() {
+    for reply in [
+        Reply::json(200, json!({"pushGatewayEnabled": true, "success": true})),
+        Reply::json(
+            404,
+            json!({"success": false, "error": "API endpoint not found"}),
+        ),
+        Reply::raw(404, "text/html", "<html>not found</html>"),
+    ] {
+        let Some(s) = setup("push-unknown", true, |m| {
+            m.route("GET", INFO_PATH, reply.clone());
+        }) else {
+            return;
+        };
+        s.set("tok-a");
+        s.wait_status(PushStatus::Registered);
+        assert_eq!(s.account.state().push.official_gateway, None);
+        assert_eq!(s.posted(), ["tok-a"]);
+        assert_eq!(s.asked(), 1);
+    }
+}
+
+/// A `push.info` that fails (an error status, a cut connection) registers
+/// nothing: `Failed`, asked once more after the retry delay, then at the
+/// next session start. Seen red with a failure taken for another gateway (a
+/// registration), and with `failed` not called for it (no retry).
+#[test]
+fn a_failed_question_registers_nothing_and_is_retried_once() {
+    for reply in [
+        server_error(json!({"success": false, "error": "boom"})),
+        Reply::cut(),
+    ] {
+        let Some(s) = setup("push-info-failure", true, |m| {
+            m.route("GET", INFO_PATH, reply.clone());
+        }) else {
+            return;
+        };
+        s.account
+            .set_push_retry_delay_for_tests(Duration::from_millis(50));
+        s.set("tok-a");
+        s.wait_asked(2);
+        s.wait_status(PushStatus::Failed);
+        quiet();
+        assert_eq!(s.asked(), 2, "asked more than twice");
+        s.wait_status(PushStatus::Failed);
+        assert!(s.posted().is_empty() && s.deleted().is_empty());
+        s.info(info_reply(false));
+        s.suspend();
+        s.resume();
+        s.wait_status(PushStatus::Registered);
+        assert_eq!(s.asked(), 3);
+        assert_eq!(s.posted(), ["tok-a"]);
+    }
+}
+
+/// The retry of a failed `push.info` goes on to the registration when it is
+/// answered; that one's failure has no retry of its own (one in all) and
+/// waits for the next session start. Seen red with `retried` cleared by the
+/// answer (a second registration), and with the retry's timer not armed.
+#[test]
+fn the_question_and_the_registration_share_one_retry() {
+    let Some(s) = setup("push-one-retry", true, |_| {}) else {
+        return;
+    };
+    s.account
+        .set_push_retry_delay_for_tests(Duration::from_millis(50));
+    fail_once(&s.mock);
+    s.answer_next(server_error(json!({"success": false, "error": "boom"})));
+    s.set("tok-a");
+    s.wait_posts(1);
+    s.wait_status(PushStatus::Failed);
+    quiet();
+    assert_eq!(s.asked(), 2);
+    assert_eq!(s.posted(), ["tok-a"], "a second retry");
+    assert_eq!(s.status(), PushStatus::Failed);
+    s.suspend();
+    s.resume();
+    s.wait_status(PushStatus::Registered);
+    assert_eq!(s.posted(), ["tok-a", "tok-a"]);
+}
+
+/// `push.info` fails once, then names another gateway.
+fn fail_once(mock: &MockRc) {
+    let failed = Mutex::new(false);
+    mock.route_fn("GET", INFO_PATH, move |_| {
+        if std::mem::replace(&mut *failed.lock().unwrap(), true) {
+            info_reply(false)
+        } else {
+            server_error(json!({"success": false, "error": "boom"}))
+        }
+    });
+}
+
+/// A question that fails says nothing against what is known: the token this
+/// login registered within the hour stays `Registered`, an official gateway
+/// `OfficialGateway`; with a registration due it is `Failed`. Seen red with
+/// `Failed` tested first in `state`, and (the last part) with `due` left out
+/// of it.
+#[test]
+fn a_failed_question_keeps_what_is_known() {
+    let failure = || server_error(json!({"success": false, "error": "boom"}));
+    for official in [false, true] {
+        let logs = logs();
+        let Some(s) = setup("push-info-known", true, |m| {
+            m.route("GET", INFO_PATH, info_reply(official));
+        }) else {
+            return;
+        };
+        let known = if official {
+            PushStatus::OfficialGateway
+        } else {
+            PushStatus::Registered
+        };
+        s.set("tok-a");
+        s.wait_status(known);
+        s.info(failure());
+        s.suspend();
+        s.resume();
+        wait_log(&logs, &s.account.server_id(), "push info not read");
+        quiet();
+        assert_eq!(s.status(), known);
+        assert_eq!(s.account.state().push.official_gateway, Some(official));
+        if !official {
+            s.account
+                .advance_push_clock_for_tests(Duration::from_secs(3600));
+            s.suspend();
+            s.resume();
+            s.wait_status(PushStatus::Failed);
+            assert_eq!(s.posted().len(), 1);
+        }
+    }
+}
+
+/// The retry of a failed `push.info` for a token this login registered
+/// within the hour registers nothing again. Seen red with `due` set by every
+/// failure.
+#[test]
+fn a_retried_question_keeps_the_hour() {
+    let Some(s) = setup("push-info-hour", true, |_| {}) else {
+        return;
+    };
+    s.set("tok-a");
+    s.wait_status(PushStatus::Registered);
+    s.account
+        .set_push_retry_delay_for_tests(Duration::from_millis(50));
+    fail_once(&s.mock);
+    s.suspend();
+    s.resume();
+    s.wait_asked(3);
+    quiet();
+    assert_eq!(s.posted().len(), 1, "registered again within the hour");
+    s.wait_status(PushStatus::Registered);
+}
+
+/// A 401 or a 403 of `push.info` holds the session: nothing is asked or
+/// registered in it, also for another token (which is `Failed` too); the
+/// next session asks again. Seen red with `refused` always false, and with
+/// `failed` cleared by another token.
+#[test]
+fn a_refused_question_holds_the_session() {
+    for (status, body) in [
+        (
+            401,
+            json!({"status": "error", "message": "You must be logged in to do this."}),
+        ),
+        (403, json!({"success": false, "error": "forbidden"})),
+    ] {
+        let Some(s) = setup("push-info-refused", true, |m| {
+            m.route("GET", INFO_PATH, Reply::json(status, body.clone()));
+        }) else {
+            return;
+        };
+        s.account
+            .set_push_retry_delay_for_tests(Duration::from_millis(20));
+        s.set("tok-a");
+        s.wait_status(PushStatus::Failed);
+        quiet();
+        s.set("tok-b");
+        assert_eq!(s.status(), PushStatus::Failed);
+        quiet();
+        assert_eq!(s.asked(), 1, "asked again after a {status}");
+        assert!(s.posted().is_empty());
+        s.info(info_reply(false));
+        s.suspend();
+        s.resume();
+        s.wait_status(PushStatus::Registered);
+        assert_eq!(s.posted(), ["tok-b"]);
+    }
+}
+
+/// A refusal that arrives once the token was cleared holds the session too.
+/// Seen red with a refusal without a token ignored as other failures are.
+#[test]
+fn a_refused_question_without_a_token_holds_the_session() {
+    let gate = Gate::new();
+    let logs = logs();
+    let Some(s) = setup("push-info-refused-cleared", true, |m| {
+        let body = json!({"status": "error", "message": "You must be logged in to do this."});
+        m.route("GET", INFO_PATH, Reply::json(401, body).held(&gate));
+    }) else {
+        return;
+    };
+    s.set("tok-a");
+    s.wait_asked(1);
+    s.clear();
+    gate.open();
+    wait_log(&logs, &s.account.server_id(), "push info not read");
+    s.set("tok-b");
+    s.wait_status(PushStatus::Failed);
+    quiet();
+    assert_eq!(s.asked(), 1, "asked again after a 401");
+    assert!(s.posted().is_empty());
+}
+
+/// The answer to a question of an earlier session changes nothing: the
+/// current session asks itself, after it. Seen red with the generation check
+/// left out of `done`.
+#[test]
+fn a_gateway_answer_of_an_earlier_session_changes_nothing() {
+    let gate = Gate::new();
+    let Some(s) = setup("push-info-old-session", true, |m| {
+        m.route("GET", INFO_PATH, info_reply(true).held(&gate));
+    }) else {
+        return;
+    };
+    s.set("tok-a");
+    s.wait_asked(1);
+    s.suspend();
+    s.resume();
+    quiet();
+    assert_eq!(s.asked(), 1, "two requests in flight");
+    s.info(info_reply(false));
+    gate.open();
+    s.wait_status(PushStatus::Registered);
+    assert_eq!(s.asked(), 2);
+    assert_eq!(s.posted(), ["tok-a"]);
+    assert!(s.deleted().is_empty());
+}
+
+/// Nor does the answer to a question of an earlier login, while the next
+/// login's own is not answered. Seen red only with the epoch and number
+/// checks of `finish` and the generation check of `done` removed together.
+#[test]
+fn a_gateway_answer_of_an_earlier_login_changes_nothing() {
+    let gate = Gate::new();
+    let Some(s) = setup("push-info-old-login", true, |m| {
+        m.route("GET", INFO_PATH, info_reply(true).held(&gate));
+    }) else {
+        return;
+    };
+    s.set("tok-a");
+    s.wait_asked(1);
+    s.logout();
+    s.mock.set_user("OtherUser1234567");
+    s.info(Reply::hang());
+    assert_eq!(login(&s.account, "bob", "pw"), Ok(LoginOutcome::SignedIn));
+    s.wait_asked(2);
+    gate.open();
+    quiet();
+    assert_eq!(s.status(), PushStatus::Waiting);
+    assert_eq!(s.account.state().push.official_gateway, None);
+    assert!(s.posted().is_empty() && s.deleted().is_empty());
+}
+
+/// A token cleared while `push.info` is in flight is not registered, but
+/// removed once: an earlier process may have registered it. One set then is
+/// registered without a second question. Seen red with a clear ignored while
+/// a request is in flight, and with the token that goes not kept by
+/// `token_changed`.
+#[test]
+fn a_token_cleared_during_the_question_is_not_registered() {
+    let gate = Gate::new();
+    let Some(s) = setup("push-info-cleared", true, |m| {
+        m.route("GET", INFO_PATH, info_reply(false).held(&gate));
+    }) else {
+        return;
+    };
+    s.set("tok-a");
+    s.wait_asked(1);
+    assert_eq!(s.status(), PushStatus::Waiting);
+    s.clear();
+    gate.open();
+    wait_until("the answer", || {
+        s.account.state().push.official_gateway == Some(false)
+    });
+    wait_until("the removal", || !s.deleted().is_empty());
+    quiet();
+    assert_eq!(s.status(), PushStatus::NoToken);
+    assert!(s.posted().is_empty());
+    assert_eq!(s.deleted(), [json!({"token": "tok-a"})]);
+    s.set("tok-b");
+    s.wait_status(PushStatus::Registered);
+    assert_eq!(s.posted(), ["tok-b"]);
+    assert_eq!(s.asked(), 1);
+    assert_eq!(s.deleted().len(), 1);
+}
+
+/// A registered token cleared while the next session's `push.info` is in
+/// flight is removed once. Seen red with the token that goes kept although
+/// the mark names it.
+#[test]
+fn a_registered_token_cleared_during_the_question_is_removed_once() {
+    let gate = Gate::new();
+    let Some(s) = setup("push-info-marked-clear", true, |_| {}) else {
+        return;
+    };
+    s.set("tok-a");
+    s.wait_status(PushStatus::Registered);
+    s.info(info_reply(false).held(&gate));
+    s.suspend();
+    s.resume();
+    s.wait_asked(2);
+    s.clear();
+    gate.open();
+    wait_until("the removal", || !s.deleted().is_empty());
+    quiet();
+    assert_eq!(s.deleted(), [json!({"token": "tok-a"})]);
+}
+
+/// Of the tokens replaced while `push.info` is in flight the first, which an
+/// earlier process may have registered, is removed whatever the gateway is; a
+/// token set again meanwhile is the current one and is not removed before its
+/// registration. Seen red with the token that goes not kept, with the last
+/// one kept instead of the first, and with one set again still removed.
+#[test]
+fn a_token_replaced_during_the_question_is_removed() {
+    let removed = |v: &str| json!({"token": v});
+    for (official, tokens, posted, deleted) in [
+        (
+            false,
+            &["tok-a", "tok-b", "tok-c"][..],
+            &["tok-c"][..],
+            &["tok-a"][..],
+        ),
+        (true, &["tok-a", "tok-b", "tok-c"], &[], &["tok-a", "tok-c"]),
+        (false, &["tok-a", "tok-b", "tok-a"], &["tok-a"], &[]),
+    ] {
+        let gate = Gate::new();
+        let Some(s) = setup("push-info-replaced", true, |m| {
+            m.route("GET", INFO_PATH, info_reply(official).held(&gate));
+        }) else {
+            return;
+        };
+        s.set(tokens[0]);
+        s.wait_asked(1);
+        for t in &tokens[1..] {
+            s.set(t);
+        }
+        gate.open();
+        s.wait_status(if official {
+            PushStatus::OfficialGateway
+        } else {
+            PushStatus::Registered
+        });
+        wait_until("the removals", || s.deleted().len() >= deleted.len());
+        quiet();
+        assert_eq!(s.posted(), posted);
+        let deleted: Vec<Value> = deleted.iter().map(|v| removed(v)).collect();
+        assert_eq!(s.deleted(), deleted);
+    }
+}
+
+/// A token cleared after `push.info` failed, while the retry is awaited, is
+/// removed at once; after a 401 nothing more is sent in the session. Seen red
+/// with the token that goes not kept, and with `refused` not asked for it.
+#[test]
+fn a_token_cleared_after_a_failed_question_is_removed() {
+    for (status, removals) in [(500, 1), (401, 0)] {
+        let Some(s) = setup("push-info-failed-clear", true, |m| {
+            let body = json!({"success": false, "error": "boom"});
+            m.route("GET", INFO_PATH, Reply::json(status, body));
+        }) else {
+            return;
+        };
+        s.set("tok-a");
+        s.wait_status(PushStatus::Failed);
+        s.clear();
+        wait_until("the removal", || s.deleted().len() >= removals);
+        quiet();
+        assert_eq!(s.deleted(), vec![json!({"token": "tok-a"}); removals]);
+        assert_eq!(s.status(), PushStatus::NoToken);
+        assert!(s.posted().is_empty());
+        assert_eq!(s.asked(), 1);
+    }
+}
+
+/// A `push.info` that fails after the token was cleared uses up nothing: a
+/// token set later in the session is asked for at once and has its retry.
+/// Seen red with `failed` called without a token.
+#[test]
+fn a_failed_question_without_a_token_holds_nothing_back() {
+    let gate = Gate::new();
+    let logs = logs();
+    let failure = || server_error(json!({"success": false, "error": "boom"}));
+    let Some(s) = setup("push-info-failed-cleared", true, |m| {
+        m.route("GET", INFO_PATH, failure().held(&gate));
+    }) else {
+        return;
+    };
+    s.account
+        .set_push_retry_delay_for_tests(Duration::from_millis(50));
+    s.set("tok-a");
+    s.wait_asked(1);
+    s.clear();
+    s.info(failure());
+    gate.open();
+    wait_log(&logs, &s.account.server_id(), "push info not read");
+    s.set("tok-b");
+    s.wait_asked(3);
+    s.wait_status(PushStatus::Failed);
+    assert!(s.posted().is_empty());
 }

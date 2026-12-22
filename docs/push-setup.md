@@ -13,8 +13,9 @@ Rocket.Chat ──► rustket-push-gateway
                                       (official Android and iOS apps, every iOS push)
 ```
 
-The server needs one changed setting (`Push_gateway`). The phones need nothing:
-the official apps keep working as before, Rustket registers its own token.
+The server needs one changed setting (`Push_gateway`). On the phones nothing is
+set up: the official apps keep working as before, Rustket registers its own token
+when it is next opened.
 
 This is the step-by-step guide. The reference of every key, bound, log line and
 answer is [push-gateway.md](push-gateway.md).
@@ -478,8 +479,9 @@ and the app fetches the text from the server itself.
 - **Rustket for Android**: version 0.5.2 (build 2) or later, from a build with
   push. Sign in, allow notifications when the system asks, and keep
   "Notifications" on in the app's settings. The app registers its token with the
-  server by itself; nothing is entered by hand. Google Play services must be on
-  the device.
+  server by itself; nothing is entered by hand. After the change of the gateway
+  every person opens Rustket once: while `Push_gateway` holds Rocket.Chat's own
+  address the app registers no token. Google Play services must be on the device.
 - **Official apps**: nothing changes.
 
 Test with the debug log level on: a message to a Rustket user whose app is in
@@ -498,7 +500,7 @@ the lines, restart).
 | Official apps get nothing, the gateway warns about an upstream 401 | Rocket.Chat's gateway does not accept the workspace: it is not registered with Rocket.Chat Cloud, or the registration is broken. The same would happen without Rustket's gateway. |
 | Official apps get nothing, upstream 5xx or 502 in the log | Rocket.Chat's gateway is failing or cannot be reached from the gateway's host (DNS, outbound HTTPS, a proxy that is required: the gateway ignores proxy variables on purpose). The server retries these after 1, 2, 4, 8 and 16 minutes. |
 | A Rustket phone gets nothing, its pushes log `route="probe+relay"` | The key is of another Firebase project, or the app is a build for another project. Run `--probe` with that phone's token. The hourly `info` line "ours=0" says the same. |
-| A Rustket phone gets nothing, no line at all for it | The server has no token for that user: notifications are off in the app or in the system's settings, the build has no push, or the user is signed out. The server also sends no push to a user who is reading that room. |
+| A Rustket phone gets nothing, no line at all for it | The server has no token for that user: notifications are off in the app or in the system's settings, the build has no push, or the user is signed out. Or Rustket was not opened since the gateway was changed: it registers no token while `Push_gateway` holds Rocket.Chat's own address, and asks again only when it comes back to the foreground. Open it once; if it was open during the change, leave it and open it again. The same holds for a server that sends without a gateway but still has Rocket.Chat's address in `Push_gateway`: it gets no token until that setting is changed. The server also sends no push to a user who is reading that room. |
 | A push comes two minutes late | Rocket.Chat holds a push for 120 s while the receiver counts as online, and a phone that has just left the app still counts as online for up to half a minute. A message sent later than that arrives in seconds. |
 | `route="probe+relay-unsure"` | Google could not be asked in time about a token the gateway did not know yet (slow, down, a revoked key). The push was relayed as a precaution; had Rocket.Chat's gateway asked to delete the token, the answer became 503 and the server tries again: nothing is deleted on a guess. Repeated lines: check outbound HTTPS to Google and the key. |
 | The service does not start, exit status 2 | A configuration error; the journal names the key and the rule (never a secret's value). Fix it and run `--check`. |

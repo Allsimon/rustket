@@ -1011,6 +1011,7 @@ fn reload_login_options_is_refused_when_signed_in() {
     );
 }
 
+/// The sign-in ends the fetch too. Seen red with it left running.
 #[test]
 fn reload_login_options_is_cancelled_by_a_sign_in() {
     if proxied() {
@@ -1018,24 +1019,27 @@ fn reload_login_options_is_cancelled_by_a_sign_in() {
     }
     let mock = MockRc::start();
     let (_rk, account, _dirs) = account_on(&mock, "options-cancelled");
-    let gate = Gate::new();
-    let calls = held_info(&mock, &gate);
+    let infos = || mock.requests_to("GET", "/api/info").len();
+    let before = infos();
+    mock.route("GET", "/api/info", Reply::hang());
     let a = account.clone();
     let waiting = spawn_polled(async move { a.reload_login_options().await });
-    wait_until("the fetch", || calls.load(Ordering::SeqCst) == 1);
+    wait_until("the fetch", || infos() == before + 1);
+    mock.route("GET", "/api/info", Reply::fixture(200, "info.json"));
     assert_eq!(login(&account, "alice", "pw"), Ok(LoginOutcome::SignedIn));
     assert_eq!(join_within(waiting), Err(FfiError::Cancelled));
-    gate.open();
+    wait_until("the fetch closed", || mock.abandoned() == 1);
 }
 
-/// The first fetch of the options succeeds after a retry started (which
-/// then fails): its options are shown, and the retry's failure is dropped.
+/// The first fetch of the options succeeds after a retry started: its
+/// options are shown at once and answer the caller. The retry runs on; its
+/// failure then stands beside the options. Seen red with the older fetch
+/// ended by the retry, and with its success ending the retry.
 #[test]
 fn success_of_an_older_options_fetch_is_applied_while_none_are_held() {
     if proxied() {
         return;
     }
-    let logs = logs();
     let mock = MockRc::start();
     let (rk, account, dirs) = account_on(&mock, "options-older");
     drop((rk, account));
@@ -1050,25 +1054,24 @@ fn success_of_an_older_options_fetch_is_applied_while_none_are_held() {
         }
     });
     let (_rk, account) = restart(&dirs);
-    let sid = account.server_id();
     let rec = Recorder::new();
     account.set_observer(Some(rec.clone()));
     wait_until("the first fetch", || calls.load(Ordering::SeqCst) == 1);
     account.reconnect();
     wait_until("the second fetch", || calls.load(Ordering::SeqCst) == 2);
-    // A caller waiting for the options is answered by the older fetch.
     let a = account.clone();
     let waiting = spawn_polled(async move { a.reload_login_options().await });
     first_gate.open();
     let options = join_within(waiting);
     assert!(options.as_ref().is_ok_and(|o| o.form), "{options:?}");
-    rec.wait_state("the options", |s| {
-        s.login.as_ref().is_some_and(|l| l.options.is_some())
-    });
-    second_gate.open();
-    wait_log(&logs, &sid, "dropping the login options of an older fetch");
     let screen = account.state().login.unwrap();
     assert!(screen.options.is_some());
     assert_eq!(screen.options_error, None);
+    second_gate.open();
+    rec.wait_state("the retry's failure beside the options", |s| {
+        s.login
+            .as_ref()
+            .is_some_and(|l| l.options.is_some() && l.options_error.is_some())
+    });
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

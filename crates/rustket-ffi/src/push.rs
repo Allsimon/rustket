@@ -112,17 +112,18 @@ async fn published(waits: Vec<oneshot::Receiver<()>>) {
 impl Rustket {
     /// The device's push token, from the platform's push service (`Fcm` on
     /// Android, `Apns` on iOS), and the app's name as the push gateway knows
-    /// it. Kept in memory only: give it again at every start, and whenever
-    /// the platform renews it. Every signed-in account registers it with its
-    /// server (`AccountSnapshot.push`): at once when it has a session, else
-    /// at its next session start; again at every session start (at most once
-    /// an hour for the same token and login). `InvalidArgument`, changing
-    /// nothing, for an empty value or app name, a value longer than 4096
-    /// bytes or an app name longer than 256. The token is stored and the
-    /// accounts are told before the call first waits; it returns once every
-    /// account's state shows the token (`Waiting`, `Registered`, `Failed`,
-    /// `ServerOff`),
-    /// never waiting for a server. A cancelled call stops only that wait.
+    /// it. Kept in memory only: give it again at every start, and whenever the
+    /// platform renews it. Every signed-in account registers it with its
+    /// server, unless that one sends through Rocket.Chat's own gateway
+    /// (`AccountSnapshot.push`): at once when it has a session, else at its
+    /// next session start; again at every session start (at most once an hour
+    /// for the same token and login). `InvalidArgument`, changing nothing, for
+    /// an empty value or app name, a value longer than 4096 bytes or an app
+    /// name longer than 256. The token is stored and the accounts are told
+    /// before the call first waits; it returns once every account's state
+    /// shows the token (`Waiting`, `Registered`, `Failed`, `ServerOff`,
+    /// `OfficialGateway`), never waiting for a server. A cancelled call stops
+    /// only that wait.
     pub async fn set_push_token(
         &self,
         kind: PushTokenKind,

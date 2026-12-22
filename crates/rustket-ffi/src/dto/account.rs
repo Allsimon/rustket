@@ -684,7 +684,9 @@ impl From<UserStatus> for PresenceStatus {
 pub struct LoginScreen {
     pub site_name: String,
     /// `None` while the options are first loaded, or after that failed
-    /// (`options_error`). After a sign-out it can hold
+    /// (`options_error`), or, without an error, while the app is suspended
+    /// and they were never fetched (the resume or
+    /// `Account.reload_login_options` fetches them). After a sign-out it can hold
     /// the previous options while a new fetch runs, or next to
     /// `options_error` after that fetch failed.
     pub options: Option<LoginOptions>,

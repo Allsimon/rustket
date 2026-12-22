@@ -5,6 +5,9 @@
 //!
 //! While the app is suspended no account has a session or starts one: a
 //! session starts only through `session::start`, which asks [`may_start`].
+//! Nor does a restored account without a user or a token fetch its login
+//! options then: the resume does ([`resume`]); a host's own request for them
+//! is served.
 //! The app's flag ([`NetState`]) is set before the accounts are told and read
 //! when an actor starts, so an account created or restarted meanwhile starts
 //! suspended too. Told to suspend or resume, an actor matches the flag as it
@@ -434,9 +437,10 @@ fn suspend(actor: &mut Actor) -> Option<Closing> {
 /// Design 4.2, for a suspended account: a new session once the old one has
 /// closed; it catches up with a delta when ready ([`resync_on_ready`]), and
 /// the open rooms get their watch back. Signed out, the poll of a pending
-/// browser login starts again (`browser::resume`). The catch-up counts from
-/// the earliest suspension not caught up yet. The last network action is
-/// forgotten: the monotonic clock stops while the device sleeps.
+/// browser login starts again (`browser::resume`) and missing login options
+/// are fetched. The catch-up counts from the earliest suspension not caught
+/// up yet. The last network action is forgotten: the monotonic clock stops
+/// while the device sleeps.
 fn resume(actor: &mut Actor) {
     let Some(at) = actor.life.suspended.take() else {
         return;
@@ -448,6 +452,13 @@ fn resume(actor: &mut Actor) {
         actor.life.resumed_from = Some(actor.life.resumed_from.map_or(at, |r| r.min(at)));
         actor.life.resume_ready = true;
         actor.ws.apply_connection(ConnectionState::Connecting);
+    } else if matches!(actor.phase, AccountPhase::SignedOut { .. }) {
+        // Not fetched while suspended (`restore`), and a fetch from before
+        // the suspension may hang on a dead socket. An account whose token
+        // is still being read fetches them only if it finds none.
+        if login::options_stale(actor) {
+            login::reload_options(actor);
+        }
     }
     match actor.life.closing.clone() {
         Some(closing) if !closing.is_done() => {
@@ -739,9 +750,10 @@ impl Rustket {
     /// process to deliver a push): call it before `start`. Every account
     /// then starts as after `suspend` (a signed-in one says `Suspended`):
     /// none has or starts a session, which would show the user online and
-    /// stop the server's pushes, until `resume`. `push_note` works
-    /// meanwhile. Ignored once `start` has loaded the config (use `suspend`
-    /// then).
+    /// stop the server's pushes, until `resume`; nor does a signed-out one
+    /// ask its server for the login options before that, unless the host
+    /// asks for them. `push_note` works meanwhile. Ignored once `start` has
+    /// loaded the config (use `suspend` then).
     pub fn begin_suspended(&self) {
         if self.shared.config.is_loaded() {
             return;

@@ -30,12 +30,21 @@ pub enum PushStatus {
     /// The server does not send pushes (`Push_enable` is off): nothing is
     /// registered.
     ServerOff,
-    /// A token, but no session yet, or a registration under way or due.
+    /// The server sends through Rocket.Chat's own gateway, which delivers
+    /// only to Rocket.Chat's own apps: nothing is registered, and this app
+    /// gets no push from it. As the server last said under this login; asked
+    /// again at every session start.
+    OfficialGateway,
+    /// A token, but no session yet, or a registration (or the question
+    /// before it, which gateway the server uses) under way or due.
     Waiting,
     /// The server holds the token for this login.
     Registered,
-    /// The last attempt failed; the next one comes 60 s later while the
-    /// session lives, otherwise at the next session start.
+    /// The last attempt failed (the registration, or the question before
+    /// it); the next one comes once, 60 s later, while the session lives,
+    /// otherwise at the next session start. A failed question replaces
+    /// neither `OfficialGateway` nor, while no registration is due,
+    /// `Registered`.
     Failed,
 }
 
@@ -46,8 +55,9 @@ pub struct PushState {
     pub status: PushStatus,
     /// `Some(true)`: the server sends through Rocket.Chat's own gateway,
     /// which delivers only to Rocket.Chat's own apps, so this app gets no
-    /// push from it. `None`: not known (read once per session after a
-    /// registration).
+    /// push from it and nothing is registered (`OfficialGateway`). `None`:
+    /// not known (asked once per session before a registration; an older
+    /// server cannot say).
     pub official_gateway: Option<bool>,
 }
 

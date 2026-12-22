@@ -19,7 +19,7 @@ use rustket_ffi::{
 use serde_json::{Value, json};
 use support::account::*;
 use support::mock_rc::{Gate, MockRc, Reply, TOKEN, UID, fixture};
-use support::{dirs, proxied};
+use support::{block_on_foreign, dirs, proxied};
 
 /// States and notices of an account in the order the observer got them.
 #[derive(Debug)]
@@ -131,7 +131,7 @@ fn suspend(rk: &Arc<Rustket>) -> Result<(), FfiError> {
 
 fn remove_server(rk: &Arc<Rustket>, sid: String) -> Result<(), FfiError> {
     let rk = rk.clone();
-    on_foreign(async move { rk.remove_server(sid).await })
+    block_on_foreign(async move { rk.remove_server(sid).await })
 }
 
 fn token_link(mock: &MockRc, uid: &str, token: &str) -> String {
@@ -696,7 +696,7 @@ fn offer_browser_continue_after_a_sign_out_follows_the_server() {
     sign_in(&account, &rec);
     mock.set_setting("Accounts_OAuth_Use_Modern_Flow", json!(true));
     let a = account.clone();
-    on_foreign(async move { a.logout(false).await }).unwrap();
+    block_on_foreign(async move { a.logout(false).await }).unwrap();
     rec.wait_state("the login options after the sign-out", |s| {
         s.login
             .as_ref()
@@ -1772,7 +1772,7 @@ fn confirmation_survives_suspend_and_resume() {
     assert_eq!(confirm(&account, c.id, true), Ok(LoginOutcome::SignedIn));
     rec.wait_state("online", online);
     let a = account.clone();
-    on_foreign(async move { a.logout(false).await }).unwrap();
+    block_on_foreign(async move { a.logout(false).await }).unwrap();
     wait_until("signed out", || {
         matches!(account.state().phase, AccountPhase::SignedOut { .. })
     });
@@ -1839,7 +1839,7 @@ fn no_confirmation_after_sign_in_and_sign_out() {
     assert_eq!(login(&account, "alice", "pw"), Ok(LoginOutcome::SignedIn));
     rec.wait_state("online", online);
     let a = account.clone();
-    on_foreign(async move { a.logout(false).await }).unwrap();
+    block_on_foreign(async move { a.logout(false).await }).unwrap();
     wait_until("signed out", || {
         matches!(account.state().phase, AccountPhase::SignedOut { .. })
     });

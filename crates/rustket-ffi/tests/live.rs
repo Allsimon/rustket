@@ -4813,12 +4813,14 @@ fn live_e2e_reads_an_encrypted_message() {
 }
 
 /// The device's push token against the real server, with a throwaway user
-/// (deleted at the end) and a made-up token: the facade's registration
-/// (`Registered`) and its removal by `clear_push_token`; a second login of
-/// the user that registers the same token takes the record over (the same
-/// record id); a logout removes its login's record; `push.info` as a normal
-/// user. No message is sent to the user and nothing is registered for a
-/// shared user.
+/// (deleted at the end) and a made-up token: the server's gateway setting is
+/// Rocket.Chat's own, so the facade registers nothing (`OfficialGateway`)
+/// and removes a record that is there already; a second login of the user
+/// that registers the same token takes the record over (the same record id);
+/// a logout removes its login's record; `push.info` as a normal user. With
+/// the dev server pushing through another gateway
+/// (`dev/setup-push-gateway.sh`) the test fails: switch it off. No message
+/// is sent to the user and nothing is registered for a shared user.
 #[test]
 fn live_push_token_registration() {
     use rocketchat::rest::{PushTokenKind as Kind, PushTokenRemoved};
@@ -4876,33 +4878,34 @@ fn live_push_token_registration() {
     wait_state(&rec, "online and loaded", online);
     let push = || account.state().push;
 
-    // The facade registers; the hint comes from push.info.
-    set_token(value.clone());
-    poll_until("registered", || push().status == PushStatus::Registered);
-    poll_until("the gateway hint", || push().official_gateway.is_some());
+    // The dev server's gateway is Rocket.Chat's own.
     let other = rest_login();
     let info = block("push.info", other.push_info()).unwrap();
-    eprintln!(
-        "push.info: {info:?}; the account's hint: {:?}",
-        push().official_gateway
-    );
+    eprintln!("push.info: {info:?}");
     assert_eq!(info.push_gateway_enabled, Some(true));
-    assert_eq!(push().official_gateway, info.default_push_gateway);
+    assert_eq!(info.default_push_gateway, Some(true));
 
-    // A clear removes it: another login of the user then finds none.
-    clear_token();
-    poll_until("no token", || push().status == PushStatus::NoToken);
+    // A record an earlier version of the app left under the account's login:
+    // the facade removes it and registers nothing.
     let sid = account.server_id();
+    let first = device.rest_as(&sid, &user.id);
+    register(&first);
+    set_token(value.clone());
+    poll_until("the official gateway", || {
+        push().status == PushStatus::OfficialGateway
+    });
+    assert_eq!(push().official_gateway, Some(true));
     support::account::wait_log(&logs, &sid, "push token removed");
     assert_eq!(remove(&other), PushTokenRemoved::NoneThere);
+    assert_eq!(
+        support::account::log_count(&logs, &sid, "push token registered"),
+        0
+    );
+    clear_token();
+    poll_until("no token", || push().status == PushStatus::NoToken);
 
-    // Registered again by the facade; the second login takes the record
-    // over: the same record, now its login's.
-    set_token(value.clone());
-    poll_until("registered again", || {
-        push().status == PushStatus::Registered
-    });
-    let first = device.rest_as(&sid, &user.id);
+    // The second login takes the record over: the same record, now its
+    // login's.
     let first_id = register(&first);
     let second_id = register(&other);
     assert_eq!(
@@ -4928,7 +4931,6 @@ fn live_push_token_registration() {
         "the record outlived the logout"
     );
 
-    clear_token();
     let _ = block("logout", other.logout());
     assert_eq!(logout(&account), Ok(()));
     assert!(user.delete(), "the test user is still there");

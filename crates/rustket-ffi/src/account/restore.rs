@@ -20,7 +20,7 @@ use rustket_core::secrets::{SecretBackend, SecretStore as _, secret_key};
 use rustket_core::workspace::ConnectionState;
 
 use super::actor::{Actor, Cmd, Done};
-use super::{cache, login, session};
+use super::{cache, lifecycle, login, session};
 use crate::dto::account::{AccountInfo, AccountPhase};
 use crate::secrets::{Secrets, SecretsBackend, SecretsStatus};
 use crate::{AppShared, FfiError};
@@ -141,7 +141,10 @@ pub(super) fn start(actor: &mut Actor, mode: StartMode) {
         StartMode::Restore if actor.phase == AccountPhase::Restoring => read_token(actor),
         StartMode::Restore => {
             cache::purge(actor);
-            login::reload_options(actor);
+            // Suspended, the resume fetches them.
+            if !lifecycle::is_suspended(actor) {
+                login::reload_options(actor);
+            }
         }
     }
 }
@@ -282,11 +285,15 @@ pub(super) fn forget(actor: &mut Actor) {
 }
 
 /// No token to restore: the login screen, with its options fetched unless
-/// they are in or on their way.
+/// they are in or on their way, or the app is suspended (the resume fetches
+/// them then).
 fn show_login(actor: &mut Actor) {
     actor.restore.uid = None;
     actor.phase = AccountPhase::SignedOut { reason: None };
-    if login::options_stale(actor) && !login::options_loading(actor) {
+    if !lifecycle::is_suspended(actor)
+        && login::options_stale(actor)
+        && !login::options_loading(actor)
+    {
         login::reload_options(actor);
     }
 }
