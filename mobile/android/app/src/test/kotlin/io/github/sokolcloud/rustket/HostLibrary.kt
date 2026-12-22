@@ -69,13 +69,27 @@ object HostLibrary {
         return checkNotNull(url)
     }
 
-    fun tempDirs(): HostDirs {
+    /**
+     * The stored acceptance of the terms in [tempDirs]: the highest the core reads, so that it
+     * stays accepted whatever version a later build asks for.
+     */
+    const val ACCEPTED_TERMS = 4_294_967_295L
+
+    /**
+     * New directories for a `Rustket`. With [acceptTerms] (the default) the config file holds
+     * an acceptance of the terms ([ACCEPTED_TERMS]): the tests act as a person who agreed, so
+     * that the app's gate ([io.github.sokolcloud.rustket.app.TermsRules]) holds nothing back;
+     * the terms' own tests pass false.
+     */
+    fun tempDirs(acceptTerms: Boolean = true): HostDirs {
         // deleteOnExit cannot remove a directory that is not empty: the shutdown hook above
         // deletes the whole tree.
         val base = Files.createTempDirectory("rustket-test").toFile()
         created += base
         fun dir(name: String) = File(base, name).apply { mkdirs() }.absolutePath
-        return HostDirs(configDir = dir("config"), dataDir = dir("data"), cacheDir = dir("cache"))
+        val dirs = HostDirs(configDir = dir("config"), dataDir = dir("data"), cacheDir = dir("cache"))
+        if (acceptTerms) File(dirs.configDir, "config.toml").writeText("accepted_terms = $ACCEPTED_TERMS\n")
+        return dirs
     }
 }
 

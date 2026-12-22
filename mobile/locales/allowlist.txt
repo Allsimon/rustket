@@ -200,6 +200,14 @@ room_panel.size_gb
 admin.not_allowed
 legal.privacy
 legal.third_party
+# The terms screen (mobile.terms.* for the points that differ on a phone) and the settings' link.
+legal.terms
+legal.support
+legal.terms_title
+legal.terms_intro
+legal.terms_point_content
+legal.terms_full
+legal.terms_accept
 
 # Acting on a message (A6): the menu, reactions, who reacted, edit, delete, links.
 room_timeline.act_react

@@ -263,6 +263,13 @@
     <string name="later_custom_set">ตั้งค่า</string>
     <string name="later_preset_custom">กำหนดเอง…</string>
     <string name="legal_privacy">นโยบายความเป็นส่วนตัว</string>
+    <string name="legal_support">ฝ่ายสนับสนุน</string>
+    <string name="legal_terms">ข้อกำหนดการใช้งาน</string>
+    <string name="legal_terms_accept">ฉันยอมรับ</string>
+    <string name="legal_terms_full">อ่านข้อกำหนดการใช้งานฉบับเต็ม</string>
+    <string name="legal_terms_intro">Rustket เชื่อมต่อคุณกับเวิร์กสเปซแชตที่องค์กรหรือชุมชนของคุณดูแล การใช้ Rustket หมายความว่าคุณยอมรับข้อกำหนดเหล่านี้:</string>
+    <string name="legal_terms_point_content">ไม่ยอมรับเนื้อหาที่ไม่เหมาะสมหรือผู้ใช้ที่ก่อความเดือดร้อนโดยเด็ดขาด ห้ามโพสต์เนื้อหาที่ผิดกฎหมาย สร้างความเกลียดชัง คุกคาม มีเนื้อหาทางเพศอย่างโจ่งแจ้ง หรือไม่เหมาะสมในรูปแบบอื่น และห้ามล่วงละเมิดผู้อื่น</string>
+    <string name="legal_terms_title">ก่อนเริ่มใช้งาน</string>
     <string name="legal_third_party">ประกาศของบุคคลที่สาม</string>
     <string name="login_back">ย้อนกลับ</string>
     <string name="login_browser">ลงชื่อเข้าใช้ผ่านเบราว์เซอร์</string>
@@ -653,6 +660,10 @@
     <string name="mobile_status_text_cut">ข้อความสถานะนี้ยาวเกินกว่าจะแก้ไขที่นี่</string>
     <string name="mobile_status_unsupported">เซิร์ฟเวอร์นี้ไม่รองรับการดำเนินการนี้</string>
     <string name="mobile_sync_idle">เป็นข้อมูลล่าสุดแล้ว</string>
+    <string name="mobile_terms_point_moderation">แต่ละเวิร์กสเปซดูแลโดยผู้ดูแลของเวิร์กสเปซนั้น รายงานที่คุณส่งจาก Rustket (รายงาน, รายงานผู้ใช้) จะส่งถึงผู้ดูแลของเวิร์กสเปซ ซึ่งสามารถลบเนื้อหาและระงับหรือลบบัญชีได้</string>
+    <string name="mobile_terms_point_privacy">ผู้พัฒนา Rustket ไม่ได้ดูแลเซิร์ฟเวอร์แชตของคุณ และแอปไม่ได้ส่งข้อความใดๆ ของคุณไปยังผู้พัฒนา ข้อความของคุณจะส่งไปยังเซิร์ฟเวอร์ที่คุณเพิ่ม ส่วนการแจ้งเตือนจะมาถึงอุปกรณ์นี้ผ่าน Firebase Cloud Messaging ของ Google</string>
+    <string name="mobile_terms_point_tools">คุณสามารถบล็อกผู้ใช้ในข้อความส่วนตัว และเพิกเฉยผู้ใช้ในห้อง</string>
+    <string name="mobile_terms_save_failed">ไม่สามารถบันทึกการยอมรับของคุณบนอุปกรณ์นี้ได้ ลองอีกครั้ง</string>
     <string name="mobile_text">%1$s</string>
     <string name="mobile_thread_closed_gone">เธรดนี้ไม่มีอยู่แล้ว</string>
     <string name="mobile_thread_follow_bell">การติดตามเธรด</string>

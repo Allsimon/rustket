@@ -53,6 +53,8 @@ class MainActivityTest {
     // with a marked copy once it has handed the link on.
     @Test
     fun aLinkIsHandedOnOnceAcrossRecreations() {
+        // Pending terms drop a link from outside before it is counted.
+        app.acceptTermsForTest()
         val before = app.core.linksTaken.get()
         var activity = instrumentation.startActivitySync(linkIntent())
         try {
@@ -68,6 +70,7 @@ class MainActivityTest {
 
     @Test
     fun aRecreationIsNotAMoveToTheBackground() {
+        app.acceptTermsForTest()
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             val before = app.core.lifecycle.backgroundMoves.get()
             scenario.recreate()

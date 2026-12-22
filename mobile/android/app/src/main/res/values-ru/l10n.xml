@@ -263,6 +263,13 @@
     <string name="later_custom_set">Готово</string>
     <string name="later_preset_custom">Другое время…</string>
     <string name="legal_privacy">Политика конфиденциальности</string>
+    <string name="legal_support">Поддержка</string>
+    <string name="legal_terms">Условия использования</string>
+    <string name="legal_terms_accept">Принимаю</string>
+    <string name="legal_terms_full">Полные условия использования</string>
+    <string name="legal_terms_intro">Rustket подключает вас к рабочим пространствам чата вашей организации или сообщества. Пользуясь Rustket, вы соглашаетесь с этими условиями:</string>
+    <string name="legal_terms_point_content">Недопустимы неприемлемый контент и оскорбительное поведение. Не публикуйте незаконный, разжигающий ненависть, оскорбительный, откровенно сексуальный или иной неприемлемый контент и не оскорбляйте других людей.</string>
+    <string name="legal_terms_title">Прежде чем начать</string>
     <string name="legal_third_party">Сторонние компоненты</string>
     <string name="login_back">Назад</string>
     <string name="login_browser">Войти через браузер</string>
@@ -689,6 +696,10 @@
     <string name="mobile_status_text_cut">Этот текст статуса слишком длинный, чтобы изменить его здесь.</string>
     <string name="mobile_status_unsupported">Этот сервер такое не поддерживает.</string>
     <string name="mobile_sync_idle">Данные актуальны</string>
+    <string name="mobile_terms_point_moderation">Каждым рабочим пространством управляют его администраторы. Жалобы из Rustket («Пожаловаться», «Пожаловаться на пользователя») получают модераторы рабочего пространства: они могут удалять контент и блокировать или удалять учётные записи.</string>
+    <string name="mobile_terms_point_privacy">Разработчик Rustket не управляет вашими серверами чата, и приложение не отправляет разработчику ваши сообщения. Ваши сообщения отправляются на добавленные вами серверы; уведомления приходят на это устройство через Firebase Cloud Messaging от Google.</string>
+    <string name="mobile_terms_point_tools">Вы можете блокировать пользователей в личных сообщениях и игнорировать их в комнатах.</string>
+    <string name="mobile_terms_save_failed">Не удалось сохранить ваше согласие на этом устройстве. Попробуйте ещё раз.</string>
     <string name="mobile_text">%1$s</string>
     <string name="mobile_thread_closed_gone">Этого треда больше нет.</string>
     <string name="mobile_thread_follow_bell">Подписка на тред</string>

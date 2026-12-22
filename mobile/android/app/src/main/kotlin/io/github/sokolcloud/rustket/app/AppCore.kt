@@ -11,6 +11,7 @@ import io.github.sokolcloud.rustket.ffi.AppSettings
 import io.github.sokolcloud.rustket.ffi.ClockMode
 import io.github.sokolcloud.rustket.ffi.Connection
 import io.github.sokolcloud.rustket.ffi.FfiException
+import io.github.sokolcloud.rustket.ffi.LegalLinks
 import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.LoginService
 import io.github.sokolcloud.rustket.ffi.MessagePlace
@@ -290,6 +291,8 @@ class AppCore(
     private val pushCalls: PushCalls = PushCalls.of(rustket, ""),
     /** The facade's lifecycle calls (tests record them). */
     private val lifeCalls: LifeCalls = LifeCalls.of(rustket),
+    /** The facade's terms calls (tests answer them). */
+    private val termsCalls: TermsCalls = TermsCalls.of(rustket),
     /** How long a push waits for the core's start before it is dropped. */
     private val pushStartWaitMs: Long = PUSH_START_WAIT_MS,
     /** How long a tapped notification's room may take to arrive in its account's list. */
@@ -396,7 +399,44 @@ class AppCore(
     /** Links handed to [handleLink] (for the instrumented tests). */
     internal val linksTaken = AtomicInteger()
 
-    val lifecycle = LifecycleDriver(
+    /**
+     * Whether the terms of use are pending (read here, before the first decision about
+     * resuming) and their acceptance (mobile/android/README.md, "Terms of use").
+     */
+    private val termsModel: TermsModel = TermsModel(
+        termsCalls,
+        scope,
+        started = { lifecycle.state.first { it == StartState.Started } },
+        accepted = { lifecycle.termsAccepted() },
+        log = log,
+    )
+
+    /** The terms screen's state; while [TermsState.pending] it is the only screen ([ScreenRules.decide]). */
+    val terms: StateFlow<TermsState> = termsModel.state
+
+    /** The public pages: the terms of use, the privacy policy, support (the facade's addresses). */
+    val legalLinks: LegalLinks = io.github.sokolcloud.rustket.ffi.legalLinks()
+
+    /** "I agree": records the acceptance; the core resumes once it is saved, if an activity is started. */
+    fun acceptTerms() = termsModel.accept()
+
+    /**
+     * The one check in front of everything that comes from outside the app (a `rocketchat://`
+     * link, a notification's tap): false while the terms are pending, and the caller then
+     * drops it (not kept for later: a link can carry a credential). [what] names the entry in
+     * the log, nothing of its content.
+     */
+    fun fromOutside(what: String): Boolean {
+        if (TermsRules.takesFromOutside(termsModel.pending)) return true
+        outsideDropped.incrementAndGet()
+        log("$what dropped: the terms are pending")
+        return false
+    }
+
+    /** What [fromOutside] dropped (for the tests). */
+    internal val outsideDropped = AtomicInteger()
+
+    val lifecycle: LifecycleDriver = LifecycleDriver(
         core = object : CoreLifecycle {
             override suspend fun start() {
                 // No session before an activity starts: a process started for a push stays
@@ -428,6 +468,7 @@ class AppCore(
             text("mobile.app.start_failed", "error" to error)
         },
         log = log,
+        termsPending = { termsModel.pending },
     )
 
     /**
@@ -547,6 +588,9 @@ class AppCore(
         lifecycle.launch()
         scope.launch {
             lifecycle.state.first { it == StartState.Started }
+            // No Firebase call (a token, a delete) before the terms of use are accepted: until
+            // `started` the token flow does nothing.
+            terms.first { !it.pending }
             pushTokens.started()
         }
         scope.launch {
@@ -702,6 +746,7 @@ class AppCore(
      */
     fun openPush(action: String?, account: String?, room: String?, thread: String?) {
         if (action != PushTap.ACTION) return
+        if (!fromOutside("notification tap")) return
         scope.launch {
             lifecycle.state.first { it == StartState.Started }
             val target = PushTap.target(action, account, room, thread, accountsFlow.value.map { it.serverId }) ?: return@launch
@@ -2337,6 +2382,7 @@ class AppCore(
 
     /** Hands a `rocketchat://` link to the core once it has started; the link is never logged. */
     fun handleLink(url: String) {
+        if (!fromOutside("link")) return
         linksTaken.incrementAndGet()
         scope.launch {
             lifecycle.state.first { it == StartState.Started }
@@ -2838,7 +2884,14 @@ class AppCore(
 
     /** Once after a sign-in while notifications are on, if the app never asked for the permission. */
     private fun askAfterSignIn() {
-        if (PermissionRules.askAfterSignIn(appSettings.value.notifications, push.configured && push.mayAsk(), push.prefs.permissionAsked())) askPermission()
+        if (PermissionRules.askAfterSignIn(appSettings.value.notifications, push.configured && push.mayAsk(), push.prefs.permissionAsked())) {
+            // Not over the terms of use: the ask waits for the acceptance (the channel keeps it
+            // until an activity takes it).
+            scope.launch {
+                terms.first { !it.pending }
+                askPermission()
+            }
+        }
     }
 
     companion object {

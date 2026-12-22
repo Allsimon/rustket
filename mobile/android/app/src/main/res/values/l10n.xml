@@ -263,6 +263,13 @@
     <string name="later_custom_set">Set</string>
     <string name="later_preset_custom">Custom…</string>
     <string name="legal_privacy">Privacy Policy</string>
+    <string name="legal_support">Support</string>
+    <string name="legal_terms">Terms of Use</string>
+    <string name="legal_terms_accept">I agree</string>
+    <string name="legal_terms_full">Read the full terms of use</string>
+    <string name="legal_terms_intro">Rustket connects you to chat workspaces run by your organization or community. By using Rustket you agree to these terms:</string>
+    <string name="legal_terms_point_content">There is no tolerance for objectionable content or abusive users. Do not post content that is illegal, hateful, harassing, sexually explicit or otherwise objectionable, and do not abuse other people.</string>
+    <string name="legal_terms_title">Before you start</string>
     <string name="legal_third_party">Third-party notices</string>
     <string name="login_back">Back</string>
     <string name="login_browser">Sign in with browser</string>
@@ -665,6 +672,10 @@
     <string name="mobile_status_text_cut">This status message is too long to edit here.</string>
     <string name="mobile_status_unsupported">This server does not support this.</string>
     <string name="mobile_sync_idle">Up to date</string>
+    <string name="mobile_terms_point_moderation">Each workspace is run by its administrators. Reports you send from Rustket (Report, Report user) go to the workspace\'s moderators, who can remove content and suspend or remove accounts.</string>
+    <string name="mobile_terms_point_privacy">The developer of Rustket does not run your chat servers, and the app sends none of your messages to the developer. Your messages go to the servers you add; notifications reach this device through Google\'s Firebase Cloud Messaging.</string>
+    <string name="mobile_terms_point_tools">You can block users in direct messages and ignore them in rooms.</string>
+    <string name="mobile_terms_save_failed">Your agreement could not be saved on this device. Try again.</string>
     <string name="mobile_text">%1$s</string>
     <string name="mobile_thread_closed_gone">This thread no longer exists.</string>
     <string name="mobile_thread_follow_bell">Thread following</string>

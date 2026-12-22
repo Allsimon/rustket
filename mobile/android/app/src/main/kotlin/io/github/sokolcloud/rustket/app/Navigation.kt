@@ -355,6 +355,12 @@ sealed interface Screen {
     data class Failed(val serverId: String, val error: ErrorInfo) : Screen
 
     data object Diagnostics : Screen
+
+    /**
+     * The terms of use, until they are accepted ([TermsRules]): a screen of the whole window,
+     * never beside the room list, before every other screen but the start's.
+     */
+    data object Terms : Screen
 }
 
 object ScreenRules {
@@ -669,7 +675,8 @@ object ScreenRules {
 
     /**
      * The screen for [nav], the configured [accounts] (ids, in order) and the phase of the
-     * selected account ([phase], null while its state is not known yet).
+     * selected account ([phase], null while its state is not known yet); [Screen.Terms] while
+     * [terms] (the terms of use are pending) once the core has started.
      */
     fun decide(
         start: StartState,
@@ -677,12 +684,15 @@ object ScreenRules {
         accounts: List<String>,
         phase: AccountPhase?,
         debug: Boolean,
+        terms: Boolean = false,
     ): Screen {
         when (start) {
             StartState.Starting -> return Screen.Starting
             is StartState.Failed -> return Screen.StartFailed(start.error)
             StartState.Started -> Unit
         }
+        // While the terms are pending ([terms]) nothing else shows, whatever the navigation holds.
+        if (terms) return Screen.Terms
         if (nav.diagnostics && debug) return Screen.Diagnostics
         val id = selected(nav, accounts)
             ?: return Screen.AddServer(nav.addServer ?: FIRST_SERVER, cancellable = false)
@@ -753,9 +763,10 @@ object ScreenRules {
         // Back to the app's settings when they are under the notices, else to the account screen.
         is Screen.Notices -> nav.copy(notices = null)
         is Screen.Viewer, is Screen.Video -> nav.copy(media = null)
-        // The account's own screens and the start: back leaves the app, as from a home screen.
+        // The account's own screens, the start and the terms: back leaves the app, as from a
+        // home screen.
         Screen.Starting, is Screen.StartFailed, is Screen.Restoring, is Screen.WaitingForSecrets,
-        is Screen.Login, is Screen.Home, is Screen.Failed,
+        is Screen.Login, is Screen.Home, is Screen.Failed, Screen.Terms,
         -> null
     }
 }

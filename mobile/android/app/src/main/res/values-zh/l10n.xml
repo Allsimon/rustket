@@ -263,6 +263,13 @@
     <string name="later_custom_set">设置</string>
     <string name="later_preset_custom">自定义…</string>
     <string name="legal_privacy">隐私政策</string>
+    <string name="legal_support">支持</string>
+    <string name="legal_terms">使用条款</string>
+    <string name="legal_terms_accept">我同意</string>
+    <string name="legal_terms_full">阅读完整的使用条款</string>
+    <string name="legal_terms_intro">Rustket 将你连接到你的组织或社区运营的聊天工作区。使用 Rustket 即表示你同意以下条款：</string>
+    <string name="legal_terms_point_content">对令人反感的内容和滥用行为零容忍。请勿发布违法、仇恨、骚扰、色情露骨或其他令人反感的内容，也不要辱骂他人。</string>
+    <string name="legal_terms_title">开始之前</string>
     <string name="legal_third_party">第三方声明</string>
     <string name="login_back">返回</string>
     <string name="login_browser">通过浏览器登录</string>
@@ -653,6 +660,10 @@
     <string name="mobile_status_text_cut">此状态消息太长，无法在此编辑。</string>
     <string name="mobile_status_unsupported">此服务器不支持此操作。</string>
     <string name="mobile_sync_idle">已是最新</string>
+    <string name="mobile_terms_point_moderation">每个工作区由其管理员运营。你在 Rustket 中发送的举报（举报、举报用户）会送达工作区的版主，他们可以删除内容并暂停或删除账号。</string>
+    <string name="mobile_terms_point_privacy">Rustket 的开发者不运营你的聊天服务器，应用也不会把你的任何消息发送给开发者。你的消息会发送到你添加的服务器；通知通过 Google 的 Firebase Cloud Messaging 送达此设备。</string>
+    <string name="mobile_terms_point_tools">你可以在私信中屏蔽用户，并在房间中忽略用户。</string>
+    <string name="mobile_terms_save_failed">无法在此设备上保存你的同意。请重试。</string>
     <string name="mobile_text">%1$s</string>
     <string name="mobile_thread_closed_gone">此讨论串已不存在。</string>
     <string name="mobile_thread_follow_bell">讨论串关注</string>

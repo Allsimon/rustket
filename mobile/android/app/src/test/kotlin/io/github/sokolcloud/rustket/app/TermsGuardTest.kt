@@ -1,0 +1,140 @@
+package io.github.sokolcloud.rustket.app
+
+import java.io.File
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Source guards of the terms' gate: every way into the app from outside goes through the one
+ * check ([AppCore.fromOutside]), no new way in exists unnoticed, the core's resume asks the
+ * rule, and the screen keeps its accessibility and its insets.
+ *
+ * The entries from outside, by name:
+ * - `MainActivity.takeLink` (a `VIEW` of a `rocketchat://` link, in `onCreate` and `onNewIntent`)
+ *   → `AppCore.handleLink`;
+ * - `MainActivity.takePush` (a notification's tap, likewise) → `AppCore.openPush`.
+ * A push that arrives (Firebase's service, the debug receiver) is receiving, not an entry: it
+ * is not gated (only its tap is).
+ */
+class TermsGuardTest {
+    private fun file(path: String): File =
+        listOf(File(path), File("app/$path")).firstOrNull { it.exists() } ?: error("$path not found")
+
+    private fun source(path: String) = SourceGuard.stripComments(file(path).readText())
+
+    private val main = "src/main/kotlin/io/github/sokolcloud/rustket/"
+
+    @Test
+    fun theManifestsOfferNoOtherWayIn() {
+        val actions = Regex("""<action android:name="([^"]+)"""")
+        val filters = Regex("""<intent-filter>([\s\S]*?)</intent-filter>""")
+        val manifest = file("src/main/AndroidManifest.xml").readText()
+        // What the app answers (not the <queries> it asks the system).
+        assertEquals(
+            listOf(
+                listOf("com.google.firebase.MESSAGING_EVENT"),
+                listOf("android.intent.action.MAIN"),
+                listOf("android.intent.action.VIEW"),
+            ),
+            filters.findAll(manifest).map { f -> actions.findAll(f.groupValues[1]).map { it.groupValues[1] }.toList() }.toList(),
+        )
+        // The VIEW filter takes only rocketchat:// links.
+        assertEquals(listOf("rocketchat"), Regex("""android:scheme="([^"]+)"""").findAll(manifest).map { it.groupValues[1] }.toList())
+        // One exported activity; the debug receiver only for the shell, with no filter.
+        assertEquals(1, Regex("""<activity\b""").findAll(manifest).count())
+        val debug = file("src/debug/AndroidManifest.xml").readText()
+        assertFalse(debug.contains("<intent-filter"))
+        assertTrue(debug.contains("android:permission=\"android.permission.DUMP\""))
+        for (m in listOf(manifest, debug)) assertFalse(m.contains("android.intent.action.SEND"))
+    }
+
+    @Test
+    fun theActivityHandsEveryIntentToTheTwoEntriesOnly() {
+        val activity = source("${main}MainActivity.kt")
+        // What reads an intent's content: the two entries' functions only.
+        assertEquals(3, Regex("""getStringExtra\(PushTap\.EXTRA_""").findAll(activity).count())
+        assertEquals(3, Regex("""getStringExtra\(""").findAll(activity).count())
+        for (absent in listOf("getParcelableExtra", "getSerializableExtra", "clipData", "EXTRA_STREAM", "EXTRA_TEXT", "ACTION_SEND", "getBundleExtra")) {
+            assertFalse(absent, activity.contains(absent))
+        }
+        assertEquals(1, Regex("""core\.handleLink\(""").findAll(activity).count())
+        assertEquals(1, Regex("""core\.openPush\(""").findAll(activity).count())
+        assertTrue(activity.contains("if (link != null) core.handleLink(link)"))
+        // Both in onCreate and onNewIntent, nowhere else.
+        assertEquals(3, Regex("""takeLink\(""").findAll(activity).count())
+        assertEquals(3, Regex("""takePush\(""").findAll(activity).count())
+        // Neither keeps what it took: the activity's intent is replaced either way.
+        assertTrue(activity.contains("setIntent(Intent(intent).setData(null).putExtra(LinkGate.EXTRA_HANDLED, true))"))
+        assertTrue(activity.contains("setIntent(Intent(this, MainActivity::class.java))"))
+    }
+
+    @Test
+    fun theEntriesAskTheCheckFirst() {
+        val core = source("${main}app/AppCore.kt")
+        assertTrue(core.contains("    fun handleLink(url: String) {\n        if (!fromOutside(\"link\")) return\n"))
+        assertTrue(
+            core.contains(
+                "    fun openPush(action: String?, account: String?, room: String?, thread: String?) {\n" +
+                    "        if (action != PushTap.ACTION) return\n" +
+                    "        if (!fromOutside(\"notification tap\")) return\n",
+            ),
+        )
+        assertTrue(core.contains("if (TermsRules.takesFromOutside(termsModel.pending)) return true"))
+        // The facade's link call has one caller: behind the check.
+        var count = 0
+        file(main).walk().filter { it.isFile && it.extension == "kt" }.forEach { f ->
+            count += Regex("""\.handleUrl\(""").findAll(SourceGuard.stripComments(f.readText())).count()
+        }
+        assertEquals(1, count)
+    }
+
+    @Test
+    fun theResumeAsksTheRule() {
+        val core = source("${main}app/AppCore.kt")
+        assertTrue(core.contains("termsPending = { termsModel.pending },"))
+        assertTrue(core.contains("accepted = { lifecycle.termsAccepted() },"))
+        val lifecycle = source("${main}app/Lifecycle.kt")
+        // The only resume of the driver follows the hold's answer.
+        assertEquals(1, Regex("""core\.resumeAll\(\)""").findAll(lifecycle).count())
+        assertTrue(lifecycle.contains("                if (resumes) {\n                    guarded(\"resume\") { core.resumeAll() }"))
+        // The facade's resume has two callers in the app's sources: the real LifeCalls and the
+        // driver's CoreLifecycle in AppCore, which only the line above reaches.
+        val resumes = mutableMapOf<String, Int>()
+        file(main).walk().filter { it.isFile && it.extension == "kt" }.forEach { f ->
+            val n = Regex("""\.resume\(\)""").findAll(SourceGuard.stripComments(f.readText())).count()
+            if (n > 0) resumes[f.name] = n
+        }
+        assertEquals(mapOf("AppCore.kt" to 1, "Lifecycle.kt" to 1), resumes)
+        assertTrue(core.contains("override fun resumeAll() {\n                lifeCalls.resume()\n            }"))
+        assertTrue(lifecycle.contains("override fun resume() = rustket.resume()"))
+        // The app makes its core with the facade's own answer, not a stand-in.
+        val app = source("${main}RustketApp.kt")
+        assertFalse(app.contains("termsCalls"))
+        assertTrue(core.contains("private val termsCalls: TermsCalls = TermsCalls.of(rustket),"))
+    }
+
+    @Test
+    fun theScreenKeepsItsInsetsAndItsAccessibility() {
+        val terms = source("${main}ui/TermsScreen.kt")
+        assertTrue(terms.contains("contentWindowInsets = WindowInsets.safeDrawing,"))
+        // The forms' column: the form width, centred, scrolling, above the keyboard.
+        assertTrue(terms.contains("ScreenColumn(padding) {"))
+        assertTrue(terms.contains("modifier = Modifier.semantics { heading() },"))
+        assertTrue(terms.contains("contentDescription = null,"))
+        assertFalse(terms.contains("contentDescription = str"))
+        // Links and the button are buttons with their texts; no Quit.
+        assertEquals(2, Regex("""TextButton\(onClick = \{ opener\.open\(links\.""").findAll(terms).count())
+        assertTrue(terms.contains("enabled = !state.saving,"))
+        assertFalse(terms.contains("terms_quit"))
+        val shell = source("${main}ui/AppShell.kt")
+        assertTrue(shell.contains("if (screen == Screen.Terms) {\n            TermsWindow(core) { snackbar -> Messages(core, snackbar) }\n            return@run\n        }"))
+        // The settings link to all three addresses from the facade; no literal address.
+        val settings = source("${main}ui/AppSettingsScreen.kt")
+        assertTrue(settings.contains("opener.open(links.terms)"))
+        assertTrue(settings.contains("opener.open(links.privacy)"))
+        assertTrue(settings.contains("opener.open(links.support)"))
+        assertFalse(settings.contains("https://"))
+    }
+}

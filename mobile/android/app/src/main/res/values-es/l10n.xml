@@ -263,6 +263,13 @@
     <string name="later_custom_set">Aplicar</string>
     <string name="later_preset_custom">Personalizado…</string>
     <string name="legal_privacy">Política de privacidad</string>
+    <string name="legal_support">Soporte</string>
+    <string name="legal_terms">Condiciones de uso</string>
+    <string name="legal_terms_accept">Acepto</string>
+    <string name="legal_terms_full">Leer las condiciones de uso completas</string>
+    <string name="legal_terms_intro">Rustket te conecta con espacios de trabajo de chat de tu organización o comunidad. Al usar Rustket aceptas estas condiciones:</string>
+    <string name="legal_terms_point_content">No se tolera el contenido inapropiado ni a los usuarios abusivos. No publiques contenido ilegal, de odio, acosador, sexualmente explícito o inapropiado de cualquier otro modo, y no abuses de otras personas.</string>
+    <string name="legal_terms_title">Antes de empezar</string>
     <string name="legal_third_party">Avisos de terceros</string>
     <string name="login_back">Atrás</string>
     <string name="login_browser">Iniciar sesión con el navegador</string>
@@ -677,6 +684,10 @@
     <string name="mobile_status_text_cut">Este mensaje de estado es demasiado largo para editarlo aquí.</string>
     <string name="mobile_status_unsupported">Este servidor no lo admite.</string>
     <string name="mobile_sync_idle">Actualizado</string>
+    <string name="mobile_terms_point_moderation">Cada espacio de trabajo lo gestionan sus administradores. Las denuncias que envías desde Rustket (Denunciar, Denunciar usuario) llegan a los moderadores del espacio de trabajo, que pueden eliminar contenido y suspender o eliminar cuentas.</string>
+    <string name="mobile_terms_point_privacy">El desarrollador de Rustket no gestiona tus servidores de chat, y la aplicación no envía ninguno de tus mensajes al desarrollador. Tus mensajes van a los servidores que añadas; las notificaciones llegan a este dispositivo a través de Firebase Cloud Messaging de Google.</string>
+    <string name="mobile_terms_point_tools">Puedes bloquear usuarios en los mensajes directos e ignorarlos en las salas.</string>
+    <string name="mobile_terms_save_failed">No se pudo guardar tu aceptación en este dispositivo. Inténtalo de nuevo.</string>
     <string name="mobile_text">%1$s</string>
     <string name="mobile_thread_closed_gone">Este hilo ya no existe.</string>
     <string name="mobile_thread_follow_bell">Seguimiento del hilo</string>

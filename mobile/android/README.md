@@ -413,7 +413,8 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   `serverInfo` against a live server only when one is given, and with the dev server
   (`AppSettingsLiveTest`: alice signed in if she is not, the settings screen switched to Dark and
   to Russian, the activity made again in Russian and dark, the room list's top bar in Russian,
-  everything put back):
+  everything put back). A fresh install starts with the terms pending, so the tests that need a
+  resumed core or hand a link on first accept them as "I agree" would (`acceptTermsForTest`):
 
   ```sh
   ./gradlew connectedDebugAndroidTest
@@ -1493,6 +1494,51 @@ foreground. The `host` must be the server address of a signed-in account as the 
 **Not built:** fetching an id-only push's text, decrypting an encrypted room's push, reply and
 mark-read actions, per-account switches, avatars in notifications, an app switch that hides the
 text in notifications (only the system's lock-screen setting does).
+
+## Terms of use
+
+Google Play asks that a person accepts the app's terms before they can create content; the
+desktop has done so since November. The terms' version and the public addresses live in the
+core (`rustket_core::legal`, shared with the desktop); the facade says whether they are pending
+and records the acceptance (`Rustket.terms_pending`, `accept_terms`, `legal_links`; docs/mobile.md,
+Terms of use). The gate is the app's:
+
+- **The screen.** `Screen.Terms` (`app/Navigation.kt`, `ScreenRules.decide`) comes after
+  `Starting` and `StartFailed` and before every other screen, whatever the navigation or the
+  accounts hold. `ui/TermsScreen.kt` draws it alone in the window (`TermsWindow`: its own
+  `Scaffold` with the safe-drawing insets and the app's messages; no list, no bar with the
+  workspaces, no account's sheet or dialog): the title (a heading), the introduction, four points
+  with decorative icons, "Read the full terms of use" and "Privacy Policy" (the browser, at the
+  facade's addresses), and "I agree" at the end of the form column (`ScreenColumn`, the form
+  width, centred and scrolling). While the acceptance is saved the button is disabled and shows
+  progress; a failed save shows a line and enables it again. No "Quit": Back leaves the app.
+- **Suspended while pending.** `AppCore` reads `terms_pending()` when it is made (the facade's
+  early read of the config, before the first decision about resuming) and again after an
+  acceptance (`app/Terms.kt`, `TermsModel`). The core starts suspended (`begin_suspended`);
+  `LifecycleDriver` resumes it at an activity's start only when `TermsHold` allows
+  (`app/Lifecycle.kt`): while pending the start is held, the acceptance resumes it once if an
+  activity is started, otherwise the next start does; every stop suspends as before. A
+  signed-in account of an earlier version therefore neither connects nor shows the person online
+  until they agree.
+- **Nothing from outside.** The entries from outside the app are `MainActivity.takeLink` (a
+  `VIEW` of a `rocketchat://` link) → `AppCore.handleLink` and `MainActivity.takePush` (a
+  notification's tap) → `AppCore.openPush`; the app takes no share. Both ask
+  `AppCore.fromOutside` first, which drops the entry while the terms are pending (the activity's
+  intent is replaced either way, so nothing is kept: a link can carry a credential).
+  `TermsGuardTest` names the entries and fails on a new intent filter, a new read of an intent's
+  content or an entry that skips the check. Pushes that arrive keep showing: receiving is not
+  gated, only the tap.
+- **No Firebase and no permission prompt.** The push token's flow (`PushTokens.started`) starts
+  only after the acceptance (`AppCore.launch`), so nothing asks Firebase for a token or deletes
+  one before it; and the notification permission asked after a sign-in (`askAfterSignIn`, from an
+  account's state turning signed in, a restored account of an earlier version included) waits for
+  the acceptance too (`TermsPushTest`).
+- **Strings.** The desktop's `legal.terms_*` where they fit the phone; the moderation, tools and
+  privacy points and the save failure are `mobile.terms.*` (the app's own report labels, no
+  hidden words, Firebase named).
+
+The JVM tests run as a person who agreed: `HostLibrary.tempDirs()` writes an acceptance into the
+config; the terms' own tests (`TermsCoreTest`, `TermsPushTest`) pass `acceptTerms = false`.
 
 ## Window sizes
 

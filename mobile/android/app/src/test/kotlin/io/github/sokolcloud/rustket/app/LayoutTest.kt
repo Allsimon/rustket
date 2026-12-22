@@ -39,6 +39,7 @@ class LayoutTest {
         Screen.Video(media.copy(kind = MediaKind.VIDEO)),
         Screen.Failed("S", ErrorInfo(ErrorKind.Internal, "x")),
         Screen.Diagnostics,
+        Screen.Terms,
     )
 
     private val beside = setOf(Screen.Home::class, Screen.Opening::class, Screen.Room::class, Screen.Thread::class, Screen.ThreadList::class, Screen.Search::class, Screen.Panel::class)
@@ -69,11 +70,12 @@ class LayoutTest {
         is Screen.Video -> 21
         is Screen.Failed -> 22
         Screen.Diagnostics -> 23
+        Screen.Terms -> 24
     }
 
     @Test
     fun everyKindIsListed() {
-        assertEquals((0..23).toList(), all.map(::kind))
+        assertEquals((0..24).toList(), all.map(::kind))
     }
 
     @Test

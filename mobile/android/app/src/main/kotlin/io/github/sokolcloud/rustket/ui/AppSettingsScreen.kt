@@ -49,9 +49,9 @@ private val INSET = 16.dp
 /**
  * The app's settings (shared by every account and kept in the core's config), over the account
  * screen of [serverId]: Appearance (mode, language, time format), the room list's choices (the
- * view sheet's), the rule for marking rooms read, and About (the privacy policy, the third-party
- * notices, the diagnostics in debug builds, the build line). Each change applies at once; a
- * language makes the activity again in it.
+ * view sheet's), the rule for marking rooms read, and About (the terms of use, the privacy
+ * policy, support, the third-party notices, the diagnostics in debug builds, the build line).
+ * Each change applies at once; a language makes the activity again in it.
  */
 @Composable
 fun AppSettingsScreen(core: AppCore, serverId: String, scroll: ScrollState, padding: PaddingValues) {
@@ -93,7 +93,7 @@ fun AppSettingsScreen(core: AppCore, serverId: String, scroll: ScrollState, padd
             Group(str(R.string.settings_notifications)) { Notifications(section, core::setNotifications) }
         }
         Group(str(R.string.settings_about)) {
-            PrivacyPolicy(core)
+            LegalPages(core)
             TextButton(onClick = { core.openNotices(serverId) }, modifier = Modifier.padding(horizontal = 4.dp)) {
                 Text(str(R.string.legal_third_party))
             }
@@ -187,17 +187,24 @@ private fun Caption(text: String) {
     )
 }
 
-/** The app's privacy policy (Google Play asks for it inside the app), opened as the room's links are. */
+/**
+ * The app's terms of use, privacy policy and support page (Google Play asks for the first two
+ * inside the app), at the facade's addresses ([AppCore.legalLinks]), opened as the room's links are.
+ */
 @Composable
-private fun PrivacyPolicy(core: AppCore) {
+private fun LegalPages(core: AppCore) {
     val opener = rememberLinkOpener(core)
-    TextButton(onClick = { opener.open(PRIVACY_POLICY_URL) }, modifier = Modifier.padding(horizontal = 4.dp)) {
+    val links = core.legalLinks
+    TextButton(onClick = { opener.open(links.terms) }, modifier = Modifier.padding(horizontal = 4.dp)) {
+        Text(str(R.string.legal_terms))
+    }
+    TextButton(onClick = { opener.open(links.privacy) }, modifier = Modifier.padding(horizontal = 4.dp)) {
         Text(str(R.string.legal_privacy))
     }
+    TextButton(onClick = { opener.open(links.support) }, modifier = Modifier.padding(horizontal = 4.dp)) {
+        Text(str(R.string.legal_support))
+    }
 }
-
-/** Where the app's privacy policy is published. */
-const val PRIVACY_POLICY_URL = "https://sokolcloud.github.io/rustket/privacy/"
 
 /**
  * The rule for marking rooms read (`mark_read_on_open`, shared with every account and the

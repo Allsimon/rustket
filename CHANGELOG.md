@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Android app: the terms of use, as on the desktop. At the first start the
+  app shows them before anything else, and again when their version
+  changes; until you agree it adds no server, signs nobody in, does not
+  connect a workspace signed in before, and ignores links and notification
+  taps that arrive meanwhile. The settings link to the terms of use, the
+  privacy policy and the support page.
 - Android app: on a tablet in landscape, a large foldable or a desktop
   window at least 840 dp wide the room list stays beside the open room (two
   panes, the open room marked in the list; the directory, search everywhere

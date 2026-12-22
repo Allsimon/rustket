@@ -80,6 +80,8 @@ class AppSettingsLiveTest {
         app.rustket.setAllowCleartext(true)
         val core = app.core
         withTimeout(20_000) { core.lifecycle.state.first { it == StartState.Started } }
+        // Pending terms keep the core suspended: no sign-in, no session.
+        app.acceptTermsForTest()
         val before = core.appSettings.value
         // The activity first: the core starts suspended (a process may be started for a push),
         // and only an activity's start lets an account sign in or its session start.

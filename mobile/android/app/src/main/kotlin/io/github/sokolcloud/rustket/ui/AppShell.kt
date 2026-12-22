@@ -113,7 +113,8 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
         val ids = accounts.map { it.serverId }
         val entry = ScreenRules.selectedEntry(nav, accounts) { it.serverId }
         val timed: TimedSnapshot? = entry?.let { e -> key(e) { e.timed.collectAsStateWithLifecycle().value } }
-        val screen = ScreenRules.decide(start, nav, ids, timed?.snapshot?.phase, core.debug)
+        val terms by core.terms.collectAsStateWithLifecycle()
+        val screen = ScreenRules.decide(start, nav, ids, timed?.snapshot?.phase, core.debug, terms = terms.pending)
         BackHandler(enabled = ScreenRules.back(nav, screen) != null) { core.backFrom(screen) }
         // The account screen keeps its place while the notices or the diagnostics are in front
         // (and across rotation); opened again, it starts at the top.
@@ -123,6 +124,12 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
 
         if (screen == Screen.Diagnostics) {
             diagnostics()
+            return@run
+        }
+        // The terms fill the window alone: no list, no bar with the workspaces, no sheet or
+        // dialog of an account over them.
+        if (screen == Screen.Terms) {
+            TermsWindow(core) { snackbar -> Messages(core, snackbar) }
             return@run
         }
 
@@ -638,7 +645,7 @@ private fun Body(
         is Screen.Viewer -> screen.media.serverId
         is Screen.Video -> screen.media.serverId
         is Screen.Failed -> screen.serverId
-        Screen.Starting, is Screen.StartFailed, is Screen.AddServer, Screen.Diagnostics -> null
+        Screen.Starting, is Screen.StartFailed, is Screen.AddServer, Screen.Diagnostics, Screen.Terms -> null
     }
     key(account) { Screens(core, screen, entry, timed, roomState, covered, accountScroll, settingsScroll, listState, newButton, padding, onRemove) }
 }
@@ -697,7 +704,8 @@ private fun Screens(
         is Screen.Notices -> NoticesScreen(padding)
         is Screen.Viewer -> key(screen.media) { ViewerScreen(core, screen, padding) }
         is Screen.Video -> key(screen.media) { VideoScreen(core, screen, padding) }
-        Screen.Diagnostics -> Unit
+        // Drawn by the shell alone (Shell).
+        Screen.Diagnostics, Screen.Terms -> Unit
     }
 }
 
