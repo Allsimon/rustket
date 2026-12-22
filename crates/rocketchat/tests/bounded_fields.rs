@@ -1208,6 +1208,7 @@ const WATCHED: &[&str] = &["DdpConfig", "DdpClient", "CallError", "Weigh", "valu
 const READERS: &[(&str, usize)] = &[
     ("get", 2),
     ("get_with", 3),
+    ("get_by_status", 2),
     ("post", 2),
     ("post_with", 3),
     ("put_with", 3),
@@ -4010,6 +4011,7 @@ const GENERIC_REST_FNS: &[(&str, Generic)] = &[
     ("RestClient::post_with", Generic::Reader),
     ("RestClient::delete", Generic::Reader),
     ("RestClient::get_with", Generic::Reader),
+    ("RestClient::get_by_status", Generic::Reader),
     ("RestClient::put_with", Generic::Reader),
     ("RestClient::delete_with", Generic::Reader),
     ("RestClient::method_call", Generic::Reader),

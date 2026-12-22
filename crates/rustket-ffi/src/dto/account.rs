@@ -152,8 +152,8 @@ pub struct LoginService {
     ///
     /// False for every other service and for SAML with the modern flow (also on 8.7 with
     /// the setting on, where whether SAML comes back is not known). It follows the login
-    /// options each time they are fetched; a fetch in which the server's public settings
-    /// fail counts the setting as off.
+    /// options each time they are fetched; a fetch whose public settings the server
+    /// answers with an error counts the setting as off.
     pub offer_browser_continue: bool,
 }
 
@@ -686,9 +686,10 @@ pub struct LoginScreen {
     /// `None` while the options are first loaded, or after that failed
     /// (`options_error`), or, without an error, while the app is suspended
     /// and they were never fetched (the resume or
-    /// `Account.reload_login_options` fetches them). After a sign-out it can hold
-    /// the previous options while a new fetch runs, or next to
-    /// `options_error` after that fetch failed.
+    /// `Account.reload_login_options` fetches them). They also stand
+    /// while another fetch runs, and beside `options_error` when that one
+    /// failed: an earlier fetch filled them (before a sign-out, or on a slow
+    /// server to which the app returned meanwhile).
     pub options: Option<LoginOptions>,
     pub options_error: Option<ErrorInfo>,
     /// A login request (a password or a two-factor code) is in flight.

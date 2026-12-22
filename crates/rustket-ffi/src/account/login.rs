@@ -1218,7 +1218,9 @@ mod tests {
     /// A sign-out, a fetch that cannot start (the address is one the host does
     /// not allow) and a sign-in (also a removal) end both running fetches;
     /// the callers stay for the sign-out's fetch, get the refusal, and get
-    /// `Cancelled`. Seen red with each leaving them.
+    /// `Cancelled`. Answers of both queued before the refusal count for
+    /// nothing after it. Seen red with each leaving them, and with
+    /// `end_options_fetches` keeping the number.
     #[test]
     fn both_options_fetches_end_with_a_sign_out_a_refusal_and_a_sign_in() {
         use crate::account::actor::tests::{app, bare_actor};
@@ -1237,13 +1239,20 @@ mod tests {
         assert!(waiting.try_recv().is_err());
 
         reload_options(&mut actor);
+        let oldest = actor.login.options_seq;
         reload_options(&mut actor);
+        let newest = actor.login.options_seq;
         assert!(actor.login.options_older.is_some());
         let allowed = actor.url.clone();
         actor.url = rocketchat::ServerUrl::parse("http://chat.example.invalid").unwrap();
         reload_options(&mut actor);
         assert!(none_run(&actor));
         assert!(waiting.try_recv().unwrap().is_err());
+        for seq in [oldest, newest] {
+            let answer = options_answer(&actor, seq, fetched());
+            done(&mut actor, answer);
+            assert!(actor.login.meta.is_none() && actor.login.options_error.is_some());
+        }
 
         actor.url = allowed;
         let (reply, mut waiting) = oneshot::channel();

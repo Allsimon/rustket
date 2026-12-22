@@ -88,6 +88,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   encryption passphrase, the password and e-mail sheets) no longer gives
   its value to accessibility services; they read dots, as for any password
   field, until it is shown. Password managers fill and save as before.
+- Desktop and Android apps: when the connection broke halfway through loading
+  a server's sign-in options, the sign-in screen showed only the password
+  form, without the sign-in services or LDAP and without an error, until the
+  app was restarted. It now says that the connection failed and offers to
+  try again, and adding a server fails with that error instead of adding it
+  under the name "Rocket.Chat".
 
 ## [0.5.3] - 2026-12-21
 

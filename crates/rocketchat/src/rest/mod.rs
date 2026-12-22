@@ -173,6 +173,13 @@ pub(crate) async fn error_body(mut resp: reqwest::Response) -> reqwest::Result<V
     Ok(out)
 }
 
+/// The error of a non-2xx answer, without its text when the body cannot be
+/// read to its end.
+async fn status_error(resp: reqwest::Response, status: u16, reset: Option<i64>) -> Error {
+    let body = error_body(resp).await.unwrap_or_default();
+    Error::from_response(status, reset, &body)
+}
+
 /// Same scheme, host and effective port.
 pub(crate) fn same_origin(a: &url::Url, b: &url::Url) -> bool {
     a.scheme() == b.scheme()
@@ -390,6 +397,18 @@ impl RestClient {
         &self,
         rb: RequestBuilder,
     ) -> Result<(reqwest::Response, u16, Option<i64>)> {
+        let (resp, status, reset) = self.answer(rb).await?;
+        if !(200..300).contains(&status) {
+            tracing::debug!(status, "REST error response");
+            let body = error_body(resp).await?;
+            return Err(Error::from_response(status, reset, &body));
+        }
+        Ok((resp, status, reset))
+    }
+
+    /// Sends `rb`: the answer of any status but a redirect (an error), with
+    /// its status and `x-ratelimit-reset`.
+    async fn answer(&self, rb: RequestBuilder) -> Result<(reqwest::Response, u16, Option<i64>)> {
         let resp = rb.send().await?;
         let status = resp.status().as_u16();
         let reset = resp
@@ -400,11 +419,6 @@ impl RestClient {
         if resp.status().is_redirection() {
             return Err(redirect_error(&resp));
         }
-        if !(200..300).contains(&status) {
-            tracing::debug!(status, "REST error response");
-            let body = error_body(resp).await?;
-            return Err(Error::from_response(status, reset, &body));
-        }
         Ok((resp, status, reset))
     }
 
@@ -413,6 +427,11 @@ impl RestClient {
     /// that hold records go through `record` instead.
     async fn send_value(&self, rb: RequestBuilder) -> Result<Value> {
         let (resp, status, reset) = self.respond(rb).await?;
+        Self::json_value(resp, status, reset).await
+    }
+
+    /// The body of a 2xx answer, for [`Self::send_value`].
+    async fn json_value(resp: reqwest::Response, status: u16, reset: Option<i64>) -> Result<Value> {
         let body = record::read_capped(resp, record::JSON_BODY_MAX).await?;
         if body.iter().all(u8::is_ascii_whitespace) {
             return Ok(Value::Object(Default::default()));
@@ -433,6 +452,26 @@ impl RestClient {
     pub async fn get<T: DeserializeOwned>(&self, path: &str, query: &Query) -> Result<T> {
         let url = self.inner.server.api(&query.apply(path));
         self.send(self.request(Method::GET, &url, None)).await
+    }
+
+    /// [`Self::get`] for a public endpoint whose caller tells the server's
+    /// refusal from the network's failure: a non-2xx answer whose body breaks
+    /// off or stalls is still the error of its status. Elsewhere that is a
+    /// network error, as the lost body may hold the code that matters
+    /// (`totp-required` comes with a 401).
+    pub(crate) async fn get_by_status<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &Query,
+    ) -> Result<T> {
+        let url = self.inner.server.api(&query.apply(path));
+        let (resp, status, reset) = self.answer(self.request(Method::GET, &url, None)).await?;
+        if !(200..300).contains(&status) {
+            tracing::debug!(status, "REST error response");
+            return Err(status_error(resp, status, reset).await);
+        }
+        let value = Self::json_value(resp, status, reset).await?;
+        Ok(serde_json::from_value(value)?)
     }
 
     /// `POST /api/v1/{path}` with a JSON body.
@@ -602,5 +641,31 @@ mod tests {
     fn credentials_debug_redacts() {
         let c = Credentials::new("u", "secret-token");
         assert!(!format!("{c:?}").contains("secret-token"));
+    }
+
+    /// The status stands when the body stalls: the request's time limit
+    /// passes in virtual time, once the head is there.
+    #[tokio::test]
+    async fn a_stalled_error_body_leaves_the_status() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = s.read(&mut [0; 4096]).await.unwrap();
+            let head = b"HTTP/1.1 500 Oops\r\ncontent-length: 500\r\n\r\noops";
+            s.write_all(head).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!("http://127.0.0.1:{port}/"))
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .unwrap();
+        tokio::time::pause();
+        let e = status_error(resp, 500, None).await;
+        assert!(matches!(e, Error::Status { status: 500, .. }), "{e:?}");
     }
 }

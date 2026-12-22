@@ -64,21 +64,19 @@ const META_SETTINGS: &[&str] = &[
     "API_Gitlab_URL",
 ];
 
-/// `/api/info` + public settings + login services.
+/// `/api/info` + public settings + login services. When the network kept the
+/// server's answer to either of the last two away ([`no_answer`]), that is
+/// the error (the settings' one when both failed): the defaults could hide
+/// the only way to sign in. An answer that is of no use gives the defaults,
+/// so that a server with a broken endpoint stays usable with a password.
 pub async fn fetch_meta(rest: &RestClient) -> rocketchat::Result<(ServerInfo, LoginMeta)> {
     let info = rest.info().await?;
     let (settings, services) = tokio::join!(
         rest.settings_public_by_ids(META_SETTINGS),
         rest.settings_oauth()
     );
-    let settings = settings.unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "public settings unavailable");
-        Vec::new()
-    });
-    let services = services.unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "login services unavailable");
-        Vec::new()
-    });
+    let settings = answer_or_default(settings, "public settings unavailable")?;
+    let services = answer_or_default(services, "login services unavailable")?;
     let get = |id: &str| settings.iter().find(|s| s.id == id);
     let cas_enabled = get("CAS_enabled").and_then(|s| s.as_bool()) == Some(true);
     let meta = LoginMeta {
@@ -112,6 +110,53 @@ pub async fn fetch_meta(rest: &RestClient) -> rocketchat::Result<(ServerInfo, Lo
         services: services.into_iter().filter(|s| s.is_visible()).collect(),
     };
     Ok((info, meta))
+}
+
+/// `result`, with an empty list in place of an answer of no use.
+fn answer_or_default<T>(
+    result: rocketchat::Result<Vec<T>>,
+    unavailable: &str,
+) -> rocketchat::Result<Vec<T>> {
+    result.or_else(|e| {
+        if no_answer(&e) {
+            return Err(e);
+        }
+        tracing::warn!(error = %e, "{unavailable}");
+        Ok(Vec::new())
+    })
+}
+
+/// Whether `e` says that the network, not the server, kept a usable answer
+/// away: the connection could not be made (TLS and certificates included),
+/// broke before or while the answer was read, or timed out; also a rate
+/// limit, which passes by itself. Any other error is the server's answer:
+/// an HTTP status (5xx too, unlike [`RcError::is_transient`]; also when the
+/// error's body broke off), an API error, a body that does not parse or
+/// decompress or whose chunks are misframed.
+fn no_answer(e: &RcError) -> bool {
+    match e {
+        RcError::Http(h) => {
+            h.is_timeout()
+                || h.is_connect()
+                || h.is_request()
+                || ((h.is_body() || h.is_decode()) && !is_garbled(h))
+        }
+        RcError::RateLimited { .. }
+        | RcError::Timeout(_)
+        | RcError::Certificate { .. }
+        | RcError::Tls(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether reading a body failed at its compression (`InvalidData`) or its
+/// chunk framing (`InvalidInput`), not at the connection (reqwest calls all
+/// of them decode errors).
+fn is_garbled(e: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind::{InvalidData, InvalidInput};
+    std::iter::successors(e.source(), |e| e.source())
+        .filter_map(|e| e.downcast_ref::<std::io::Error>())
+        .any(|e| matches!(e.kind(), InvalidData | InvalidInput))
 }
 
 /// Whether OAuth buttons use the server-side flow (`/oauth/{service}?loginClient=desktop`).
@@ -491,5 +536,42 @@ mod tests {
         ));
         // The modern flow needs no client id.
         assert!(start_service(&server, &modern, &svc(r#"{"name":"google"}"#)).is_ok());
+    }
+
+    /// The errors that need no connection; `tests/login_meta.rs` has the
+    /// transport's.
+    #[test]
+    fn no_answer_is_the_networks_failure_not_the_servers() {
+        let api =
+            |status| RcError::from_response(status, None, br#"{"success":false,"error":"e"}"#);
+        let raw = |status| RcError::from_response(status, None, b"text");
+        for e in [
+            raw(429),
+            api(429),
+            RcError::Timeout("the test"),
+            RcError::Tls("handshake".into()),
+            RcError::Certificate {
+                host: None,
+                reason: "expired".into(),
+            },
+        ] {
+            assert!(no_answer(&e), "{e:?}");
+        }
+        for e in [
+            raw(500),
+            raw(503),
+            api(500),
+            raw(404),
+            api(400),
+            raw(401),
+            RcError::Protocol("invalid JSON".into()),
+            RcError::BodyTooLarge,
+            RcError::Redirect {
+                location: "https://sso.example.com".into(),
+                cross_origin: true,
+            },
+        ] {
+            assert!(!no_answer(&e), "{e:?}");
+        }
     }
 }

@@ -148,7 +148,7 @@ impl RestClient {
 
     /// `GET /api/v1/settings.oauth` — enabled login services (public).
     pub async fn settings_oauth(&self) -> Result<Vec<LoginServiceConfig>> {
-        let v: Value = self.get("settings.oauth", &Query::new()).await?;
+        let v: Value = self.get_by_status("settings.oauth", &Query::new()).await?;
         field(v, "services")
     }
 

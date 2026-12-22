@@ -409,7 +409,18 @@ the notice.
 - A login needs the login options (`LoginScreen.options`): without them it
   fails with `NotConnected` and a fetch starts; `reload_login_options()`
   waits for them (it joins a fetch already running). A fetch that failed
-  shows as `LoginScreen.options_error`.
+  shows as `LoginScreen.options_error`, beside the options of an earlier
+  fetch when there are some. A fetch reads `/api/info`, then the public
+  settings and the login services; it fails when the network kept the answer
+  to any of them away (no connection, one that broke while the answer was
+  read, a time-out) or the server limits the rate. When the server does
+  answer for the settings or the services, but with an error (also
+  one whose body breaks off) or something unreadable, the defaults stand in (the password form, no LDAP, no
+  services), so that a server with a broken endpoint stays usable with a
+  password. `probe_server` fetches the same way and fails on the same errors
+  (`server_info` reads only `/api/info`). Nothing is repeated, so a server
+  that closes its connections right after an answer without announcing it
+  (no `Connection: close`) can fail nearly every fetch: a known limit.
 - `login_password(user, password)` signs in through LDAP when the server's
   form uses it. It returns `SignedIn` or `TwoFactorRequired { prompt }`;
   wrong credentials are `Unauthorized { rejection }`, a server that slows
@@ -555,8 +566,8 @@ the notice.
   answers 200), not the web app's script. The field follows the login
   options each time they are fetched (after a sign-out, by
   `reload_login_options`), so an administrator's change shows on the next
-  fetch; a fetch in which the public settings fail counts the setting as
-  off.
+  fetch; a fetch whose public settings the server answers with an error
+  counts the setting as off.
 - With `Accounts_OAuth_Use_Modern_Flow` on (and always from Rocket.Chat
   9.0, which removed the legacy flow: PR #42369, see `docs/protocol.md`) an
   OAuth login does not return by a redirect
@@ -5498,7 +5509,7 @@ request log, pushed stream events, killed sockets, a frozen reader):
 |---|---|
 | `account_flow.rs` | The probe, adding a server, password login, the session, the room list and its settings, observers (slow, failing, replaced), token storage, ended sessions, sync retries, superseded logins |
 | `login_two_factor.rs` | The two-factor round (a refusal that mailed a new code, too many wrong codes), resending a code, cancelling, reloading the login options, no code in snapshots or logs |
-| `restore.rs` | Restoring at start, a token missing or unreadable (`WaitingForSecrets`), a rejected token, a login racing a token read, no login options asked for while suspended |
+| `restore.rs` | Restoring at start, a token missing or unreadable (`WaitingForSecrets`), a rejected token, a login racing a token read, no login options asked for while suspended, two running fetches of the options with one losing its connection halfway |
 | `browser_login.rs` | OAuth, SAML, CAS and the web-app login, every `LinkOutcome`, confirmations (also as `LoginScreen.confirmation`), polls (also across a suspension), no link or token in snapshots or logs |
 | `rooms.rs` | Opening, live messages, paging, sending, retry and discard, reading (rule A), room ends, two handles on a room, assets, what a resync's room sync asks from (messages written while the session was down or the app suspended, with a live message or an own send before the resync; a quiet reconnect asks from the last live message); pages that show nothing asked by themselves at most 200 in a row (a history of thread replies only, after a `load_older` and after the first page), each call answered, and runs of 60 such pages passed as before the bound (a room whose newest 60 pages are hidden opens with rows; one `load_older` passes 60 hidden pages under ten rows) |
 | `reading.rs` | Rule B of reading: the wait for the first unread message (forty unread in a list that opens at the bottom, rows on both sides of it, unread older than the page until `load_older` brought it, a hidden or deleted first unread), reports (pending rows, hidden handles, older rows), when the range starts over (hiding, a changed first unread, a suspension, a reconnect, a resync that filled in messages within it or replaced the timeline, also on both sides of the newest report, a reconnect while a resume is caught up; not for a second handle, at the end of a resync that brought nothing into it, nor at the ready event after a resume), a mark in flight across a restart that fails, a failed mark tried again after an unrelated subscription change or before the earlier mark's last seen time came, a "mark unread" made elsewhere (also from a first unread seen before), new messages (also during a mark, and a subscription change that comes before its message, as Rocket.Chat sends it), the wait while the room catches up after a reconnect or a resume (also for a room opened meanwhile, a first page in flight across it, a catch-up started during a sync, a `load_older` page meanwhile, an import during the reload after a failed message sync), a failed message sync (the timeline loaded again), the question to the server about an unread state no loaded row explains (a message deleted before the room was opened, an unread count with nothing behind it, the user's own rename, the message the answer brings, a failed question asked again at the next sync and not before, a second unread state while a question runs, the room hidden meanwhile, none for a mark sent from here, the user's own messages explaining nothing, an unread count answered with nothing and marked later (its message deleted after the answer, answered while hidden, during a catch-up or with a replaced timeline), a failed question asked again when shown and for a later state, none while hidden, an answer filling in below the newest report, an old answer after a reopen, a favourite toggled meanwhile; the three-second wait before it, with the tests' clock: a message within it, its end, a second state, hiding the room, a favourite, a busy room the user reads along), a resume, an explicit mark, rooms without a last seen time or a shown unread message, an empty open room in the resync's room syncs, the rule switched while a room is open, rule A not waiting for a catch-up |
@@ -6623,8 +6634,9 @@ on screen again after `set_visible(true)` (`Room.message_shown`).
   the oldest running fetch goes on beside the newest and any between them
   ends, so at most two run: on a slow server the login screen fills when the
   first one succeeds, however often the app returns, and the newest one's
-  options then replace those (or its failure stands beside them as
-  `options_error`). The oldest one's failure is not shown. A caller waiting
+  options then replace those (or its failure, also of only the settings or
+  the services, stands beside them as `options_error`, and the next return
+  or `reload_login_options()` fetches again). The oldest one's failure is not shown. A caller waiting
   gets the first success or the newest one's failure. `reconnect()` while
   signed out does the same. An account still reading its token
   fetches them only once it finds none. Without a `suspend` before it, every live session reconnects

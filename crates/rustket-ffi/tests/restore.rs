@@ -806,7 +806,7 @@ fn a_resume_repeats_a_failed_fetch_of_the_login_options() {
 
 /// A fetch still running from before the suspension may hang on a dead
 /// socket: the resume fetches again, and on a server that never answers two
-/// requests at most (the oldest and the newest) are open however often the
+/// fetches at most (the oldest and the newest) are open however often the
 /// app returns. The newest one's success ends the oldest. Seen red with the
 /// resume leaving a running fetch alone, with the fetch between not aborted,
 /// and with the oldest left running after the success.
@@ -889,6 +889,159 @@ fn a_slow_fetch_fills_the_login_screen_however_often_the_app_returns() {
         version().as_deref() == Some("8.2")
     });
     assert_eq!(option_fetches(&mock), before + 4);
+}
+
+/// `settings.public` with the password form off and LDAP on: not the
+/// defaults of settings that are missing.
+fn ldap_settings() -> Reply {
+    let setting = |id: &str, value: bool| json!({"_id": id, "value": value});
+    Reply::json(
+        200,
+        json!({"success": true, "settings": [
+            setting("Accounts_ShowFormLogin", false),
+            setting("LDAP_Enable", true),
+        ]}),
+    )
+}
+
+/// The options of [`ldap_settings`] are shown.
+fn ldap_options(s: &AccountSnapshot) -> bool {
+    options_of(s).is_some_and(|o| !o.form && o.ldap)
+}
+
+fn options_of(s: &AccountSnapshot) -> Option<&LoginOptions> {
+    s.login.as_ref()?.options.as_ref()
+}
+
+fn options_failed(s: &AccountSnapshot) -> bool {
+    s.login.as_ref().is_some_and(|l| l.options_error.is_some())
+}
+
+/// A run with two fetches of the options, the second one a resume's, each
+/// held at `/api/info` until its gate opens; later ones are not held.
+struct HeldFetches {
+    rk: Arc<Rustket>,
+    account: Arc<Account>,
+    rec: Arc<Recorder>,
+    oldest: Gate,
+    newest: Gate,
+    /// The fetches before the two.
+    before: usize,
+}
+
+fn two_held_fetches(mock: &MockRc, name: &str) -> HeldFetches {
+    let store = Arc::new(HostStore::default());
+    let dirs = added_before(mock, name, &store);
+    let before = option_fetches(mock);
+    let (oldest, newest) = (Gate::new(), Gate::new());
+    let (g1, g2) = (oldest.clone(), newest.clone());
+    let calls = AtomicUsize::new(0);
+    mock.route_fn("GET", "/api/info", move |_| {
+        let info = Reply::fixture(200, "info.json");
+        match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => info.held(&g1),
+            1 => info.held(&g2),
+            _ => info,
+        }
+    });
+    let (rk, account, rec) = second_run(&dirs, &store);
+    wait_until("the first fetch", || option_fetches(mock) == before + 1);
+    suspend(&rk);
+    rk.resume();
+    wait_until("the resume's fetch", || option_fetches(mock) == before + 2);
+    HeldFetches {
+        rk,
+        account,
+        rec,
+        oldest,
+        newest,
+        before,
+    }
+}
+
+/// The newest fetch loses its connection after `/api/info`: the options of
+/// the oldest one stay on the screen with the error beside them, and a retry
+/// and the next return fetch again. Seen red with `fetch_meta` replacing the
+/// lost half by the defaults (the form on, LDAP off, no error).
+#[test]
+fn a_half_failed_newest_fetch_keeps_the_oldest_ones_options_beside_its_error() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    mock.route("GET", "/api/v1/settings.public", ldap_settings());
+    let HeldFetches {
+        rk,
+        account,
+        rec,
+        oldest,
+        newest,
+        before,
+    } = two_held_fetches(&mock, "restore-half-newest");
+    oldest.open();
+    rec.wait_state("the oldest fetch's options", ldap_options);
+    assert!(!options_failed(&account.state()), "{:?}", account.state());
+
+    mock.route("GET", "/api/v1/settings.public", Reply::cut());
+    newest.open();
+    rec.wait_state("the newest fetch's error", options_failed);
+    assert!(ldap_options(&account.state()), "{:?}", account.state());
+
+    let retried = reload_options(&account);
+    assert!(
+        matches!(retried, Err(FfiError::Network { .. })),
+        "{retried:?}"
+    );
+    assert_eq!(option_fetches(&mock), before + 3);
+    let state = account.state();
+    assert!(ldap_options(&state) && options_failed(&state), "{state:?}");
+
+    suspend(&rk);
+    mock.route("GET", "/api/v1/settings.public", ldap_settings());
+    rk.resume();
+    wait_until("the error gone", || !options_failed(&account.state()));
+    assert!(ldap_options(&account.state()), "{:?}", account.state());
+    assert_eq!(option_fetches(&mock), before + 4);
+}
+
+/// The oldest fetch loses its connection after `/api/info`: the screen stays
+/// empty, without an error, until the newest one answers. Seen red with
+/// `fetch_meta` replacing the lost half by the defaults (shown as options).
+#[test]
+fn a_half_failed_oldest_fetch_leaves_the_login_screen_to_the_newest() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    let settings = || mock.requests_to("GET", "/api/v1/settings.public").len();
+    let HeldFetches {
+        rk: _rk,
+        account,
+        rec,
+        oldest,
+        newest,
+        before,
+    } = two_held_fetches(&mock, "restore-half-oldest");
+    mock.route("GET", "/api/v1/settings.public", Reply::cut());
+    let asked = settings();
+    oldest.open();
+    wait_until("the settings' request", || settings() == asked + 1);
+    std::thread::sleep(QUIET_WINDOW);
+    assert!(blank_login(&account.state()), "{:?}", account.state());
+
+    mock.route("GET", "/api/v1/settings.public", ldap_settings());
+    newest.open();
+    rec.wait_state("the newest fetch's options", ldap_options);
+    assert_eq!(option_fetches(&mock), before + 2);
+    let seen = rec.seen.lock().unwrap();
+    assert!(!seen.states.iter().any(options_failed), "{:?}", seen.states);
+    assert!(
+        seen.states
+            .iter()
+            .all(|s| options_of(s).is_none() || ldap_options(s)),
+        "{:?}",
+        seen.states
+    );
 }
 
 /// A caller waiting for the options stays when a resume starts another

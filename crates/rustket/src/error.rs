@@ -74,7 +74,10 @@ pub fn user_text(e: &rocketchat::Error) -> String {
         E::Timeout(_) => t!("errors.timeout").into_owned(),
         E::RateLimited { .. } => t!("errors.rate_limited").into_owned(),
         E::Url(m) => t!("errors.bad_url", reason = m).into_owned(),
-        E::Http(_) if e.is_transient() => t!("errors.network").into_owned(),
+        // Also a connection that broke while the answer's body was read.
+        E::Http(h) if e.is_transient() || h.is_body() || h.is_decode() => {
+            t!("errors.network").into_owned()
+        }
         E::Status { status: 404, .. } => t!("errors.not_rocketchat").into_owned(),
         E::BodyTooLarge => t!("errors.response_too_large").into_owned(),
         E::Refused | E::ServiceDataUnreadable => t!("errors.response_too_large").into_owned(),
@@ -141,6 +144,32 @@ mod tests {
         assert_eq!(shown, t!("errors.response_too_large"));
         assert_ne!(shown, "errors.response_too_large", "a missing key");
         assert_eq!(user_text(&Error::Refused), t!("errors.response_too_large"));
+    }
+
+    /// A connection that breaks while the answer is read is the network's
+    /// failure, not reqwest's text with the request's address.
+    #[test]
+    fn an_answer_cut_short_is_a_network_failure() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{");
+        });
+        let rest = rocketchat::RestClient::new(
+            rocketchat::ServerUrl::parse(&url).unwrap(),
+            &rocketchat::TlsConfig::new().build().unwrap(),
+        )
+        .unwrap();
+        let e = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(rest.info())
+            .unwrap_err();
+        assert!(matches!(e, Error::Http(_)) && !e.is_transient(), "{e:?}");
+        assert_eq!(user_text(&e), t!("errors.network"));
     }
 
     /// The reason shows from the second failed attempt on; a refused

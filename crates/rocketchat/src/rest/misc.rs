@@ -51,7 +51,7 @@ impl RestClient {
             return Ok(Vec::new());
         }
         let v: Value = self
-            .get(
+            .get_by_status(
                 "settings.public",
                 &Query::new().push("_id", ids.join(",")).push("count", PAGE),
             )
