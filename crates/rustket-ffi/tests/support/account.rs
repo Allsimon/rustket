@@ -437,6 +437,8 @@ pub struct HostStore {
     pub delete_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     /// Reads of entries other than the probe and the E2E keys.
     pub token_gets: AtomicUsize,
+    /// Reads of the E2E keys' entries.
+    pub e2e_gets: AtomicUsize,
     /// Deletes of entries other than the probe, in order.
     pub deleted: Mutex<Vec<String>>,
     /// Deletes that failed (`fail_delete`).
@@ -483,6 +485,7 @@ impl HostSecretStore for HostStore {
             }
         }
         if e2e {
+            self.e2e_gets.fetch_add(1, Ordering::SeqCst);
             let gate = self.e2e_get_gate.lock().unwrap().take();
             if let Some((entered, release)) = gate {
                 entered.send(()).unwrap();

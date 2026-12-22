@@ -38,7 +38,7 @@ use tokio::task::AbortHandle;
 
 use super::actor::{Actor, Cmd, Done, Reply};
 use super::rooms::answer;
-use super::{Account, credentials, lifecycle, profile, view};
+use super::{Account, credentials, deletion, lifecycle, profile, view};
 use crate::FfiError;
 use crate::dto::account::PresenceStatus;
 use crate::dto::own::{
@@ -63,6 +63,8 @@ pub(crate) enum OwnCmd {
     TestMeBound(std::time::Duration),
     /// A write, queued.
     Write(OwnWrite),
+    /// `Account.delete_own_account` (`deletion`), not queued.
+    Delete(deletion::Asked),
 }
 
 /// A write of the own status, profile or avatar, as the host asked it, with
@@ -115,7 +117,8 @@ pub(crate) enum StatusWrite {
     Keep,
 }
 
-/// The end of a write's request, of a policy read or of a code request.
+/// The end of a write's request, of a policy read, of a code request or of
+/// the account's deletion.
 pub(crate) enum OwnDone {
     Ended {
         epoch: u64,
@@ -133,6 +136,8 @@ pub(crate) enum OwnDone {
         result: Result<(), FfiError>,
         reply: Reply<()>,
     },
+    /// The deletion of the own account answered (`deletion`).
+    Deleted(Box<deletion::Ended>),
 }
 
 /// What a write's request ended with, by kind of write.
@@ -163,6 +168,9 @@ pub(super) struct OwnState {
     /// Set by the facade's tests: the bound of a credential change's read
     /// of the own user (`credentials::ME_READ_BOUND` otherwise).
     pub(super) me_read_bound: Option<std::time::Duration>,
+    /// The session (its sign-out count) whose user's deletion is on the
+    /// server (`deletion`).
+    pub(super) deleting: Option<u64>,
 }
 
 struct Running {
@@ -278,6 +286,7 @@ pub(super) fn handle(actor: &mut Actor, cmd: OwnCmd) {
         OwnCmd::Profile { reply } => profile::read(actor, reply),
         OwnCmd::Policy { reply } => credentials::policy(actor, reply),
         OwnCmd::RequestCode { reply } => credentials::request_code(actor, reply),
+        OwnCmd::Delete(asked) => deletion::ask(actor, asked),
         OwnCmd::TestMeBound(bound) => actor.own.me_read_bound = Some(bound),
         OwnCmd::Write(write) => {
             if !actor.is_signed_in() {
@@ -535,6 +544,7 @@ pub(super) fn done(actor: &mut Actor, done: OwnDone) {
             result,
             reply,
         } => return credentials::code_sent(actor, epoch, result, reply),
+        OwnDone::Deleted(ended) => return deletion::ended(actor, *ended),
     };
     if epoch != actor.epoch || actor.own.running.as_ref().map(|r| r.seq) != Some(seq) {
         return;

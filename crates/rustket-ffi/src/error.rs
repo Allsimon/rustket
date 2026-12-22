@@ -51,13 +51,18 @@ pub enum FfiError {
     /// prompt stays.
     #[error("unauthorized ({rejection:?})")]
     Unauthorized { rejection: AuthRejection },
-    /// The two-factor code was wrong or expired; the prompt stays.
+    /// The two-factor code was wrong or expired, or the current password
+    /// that confirms a call was wrong (`Account.delete_own_account`: also
+    /// the user name typed by a user without a password); the prompt stays.
     #[error("invalid two-factor code")]
     TwoFactorInvalid,
     /// The server refused the request; `reason` is its message. For an
     /// action (a send, a history page, a read mark) only a failure of the
     /// server (HTTP 5xx), with the fixed reason "the server failed (HTTP
-    /// <status>)": its refusals are `Refused`.
+    /// <status>)": its refusals are `Refused`. `Account.delete_own_account`:
+    /// also any other failure the server reports (HTTP 400), with the fixed
+    /// reason "the server failed during the deletion"; the outcome is not
+    /// known.
     #[error("server error: {reason}")]
     Server { reason: String },
     /// A two-factor code or a confirmation came with no login waiting for it.
@@ -321,7 +326,8 @@ pub enum Refusal {
     /// Nothing was sent. Sentence: "Files cannot be sent unencrypted in an
     /// encrypted room" (`e2e.files_unencrypted_refused`).
     FilesMustBeEncrypted,
-    /// Another refusal of the server, without a kind of its own.
+    /// Another refusal of the server, without a kind of its own;
+    /// `Account.delete_own_account` while another deletion runs.
     Other,
 }
 
@@ -644,10 +650,6 @@ pub(crate) fn never_sent(e: &rocketchat::Error) -> bool {
     matches!(e, rocketchat::Error::Http(h) if h.is_connect() && !h.is_timeout())
 }
 
-/// The prefix of the server's answer to a request without a valid session
-/// (`authenticationHono.ts`, also before 8.x).
-const NOT_LOGGED_IN: &str = "You must be logged in";
-
 /// Rocket.Chat's own answer that a message does not exist: a REST failure
 /// of status 400 with neither `errorType`, `error` nor `message` (the bare
 /// `{"success":false}` of `API.v1.failure()` in `chat.getMessage`), or a
@@ -745,11 +747,8 @@ impl FfiError {
         use rocketchat::Error as E;
         let refused = |refusal| Self::Refused { refusal };
         match e {
-            E::Unauthorized { code, message } => {
-                let logged_out = [code, message]
-                    .iter()
-                    .any(|s| s.as_deref().is_some_and(|s| s.starts_with(NOT_LOGGED_IN)));
-                if logged_out || code.is_none() {
+            E::Unauthorized { code, .. } => {
+                if e.is_not_logged_in() || code.is_none() {
                     Self::from(e)
                 } else {
                     refused(Refusal::NotAllowed)
@@ -806,6 +805,49 @@ impl FfiError {
         }
         Self::of_action(e)
     }
+
+    /// The error of the deletion of the own account
+    /// (`users.deleteOwnAccount`): as [`Self::of_action`], except that
+    ///
+    /// - a connection never made is `NotConnected`, also one that timed out
+    ///   ([`never_sent`] leaves that out): reqwest calls only the connecting
+    ///   phase so, before the request is written;
+    /// - a wrong confirmation (`error-invalid-password`, or
+    ///   `error-invalid-username` of a user without a password) is
+    ///   `TwoFactorInvalid`;
+    /// - any other refusal of the server but `NotAllowed` is `Server`, the
+    ///   outcome not known: the server answers whatever fails in the middle
+    ///   of a deletion (rooms given away or erased, perhaps the user too)
+    ///   with the same HTTP 400, with or without a code. An answer of its
+    ///   own that did not parse (cut at the size an error is read to, an
+    ///   unexpected field) is told by its first bytes, as it writes them.
+    pub(crate) fn of_deletion(e: &rocketchat::Error) -> Self {
+        use rocketchat::Error as E;
+        const FAILURE: &str = r#"{"success":false"#;
+        if matches!(e, E::Http(h) if h.is_connect()) {
+            return Self::NotConnected;
+        }
+        let api = match e {
+            E::Api { status, .. } => *status < 500,
+            E::Status { status, body } => *status < 500 && body.starts_with(FAILURE),
+            _ => false,
+        };
+        let code = e.api_error_code();
+        if api
+            && matches!(
+                code,
+                Some("error-invalid-password" | "error-invalid-username")
+            )
+        {
+            return Self::TwoFactorInvalid;
+        }
+        match Self::of_action(e) {
+            Self::Refused { refusal } if api && refusal != Refusal::NotAllowed => Self::Server {
+                reason: "the server failed during the deletion".into(),
+            },
+            other => other,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -835,6 +877,26 @@ mod tests {
             info.reason.as_deref(),
             Some("WebSocket handshake answered with HTTP 404")
         );
+    }
+
+    /// A connection attempt that timed out sent nothing: a deletion says so,
+    /// the other writes leave it open. (A TLS handshake nobody answers.)
+    #[tokio::test]
+    async fn a_deletion_whose_connection_timed_out_was_not_sent() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let e = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(std::time::Duration::from_millis(100))
+            .build()
+            .unwrap()
+            .post(format!("https://{}/", silent.local_addr().unwrap()))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(e.is_connect() && e.is_timeout(), "{e:?}");
+        let e = E::from(e);
+        assert!(!never_sent(&e));
+        assert_eq!(FfiError::of_deletion(&e), FfiError::NotConnected);
     }
 
     fn challenge() -> TwoFactorChallenge {

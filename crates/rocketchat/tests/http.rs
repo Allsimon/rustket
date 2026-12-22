@@ -858,6 +858,18 @@ async fn delete_own_account_body_and_errors() {
     );
 }
 
+/// A 2xx that does not say `success: true` (a portal's, a proxy's) is no
+/// deletion.
+#[tokio::test]
+async fn delete_own_account_needs_a_success_answer() {
+    for body in ["", "{}", r#"{"ok":true}"#] {
+        let (pa, _log) = serve(move |_| Some(json_ok(body))).await;
+        let c = client(&format!("http://127.0.0.1:{pa}"));
+        let r = c.users_delete_own_account("pw", false).await;
+        assert!(matches!(r, Err(rocketchat::Error::Protocol(_))), "{body}");
+    }
+}
+
 #[tokio::test]
 async fn message_read_receipts_asks_one_param() {
     let (pa, log) = serve(|_| {

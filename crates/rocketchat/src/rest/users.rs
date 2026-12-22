@@ -196,17 +196,26 @@ impl RestClient {
     /// needs `Accounts_AllowDeleteOwnAccount`). `secret`: the password, or the
     /// username for accounts without one. Without `confirm_relinquish` a
     /// last owner of rooms gets `user-last-owner`
-    /// ([`crate::Error::last_owner_rooms`]).
+    /// ([`crate::Error::last_owner_rooms`]). Only an answer that says
+    /// `success: true` is a deletion (the caller then drops the account's
+    /// keys): any other answer is an error, never a deletion.
     pub async fn users_delete_own_account(
         &self,
         secret: &str,
         confirm_relinquish: bool,
     ) -> Result<()> {
-        self.post_ok(
-            "users.deleteOwnAccount",
-            &delete_own_account_body(secret, confirm_relinquish),
-        )
-        .await
+        let answer: Value = self
+            .post(
+                "users.deleteOwnAccount",
+                &delete_own_account_body(secret, confirm_relinquish),
+            )
+            .await?;
+        if answer.get("success").and_then(Value::as_bool) != Some(true) {
+            return Err(crate::Error::Protocol(
+                "the answer to users.deleteOwnAccount does not say it succeeded".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// `users.updateOwnBasicInfo` with `data` (only the changed fields). E-mail

@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::channel;
 
-use rustket_core::accounts::account_secret_keys;
-use rustket_core::config::TokenKind;
+use rustket_core::accounts::{account_e2e_pending_key, account_secret_keys};
+use rustket_core::config::{ServerEntry, TokenKind};
+use rustket_core::secrets::SERVICE;
 use rustket_core::{AppConfig, ServerId};
 use rustket_ffi::{
     Account, AccountNotice, AccountPhase, AccountSnapshot, Connection, FfiError, HostDirs,
@@ -540,6 +541,225 @@ fn logged_out_by_the_server_purges_the_token() {
     drop((rk, account));
     mock.accept_token(true);
     restart_shows_login(&mock, &dirs, &store);
+}
+
+// The users whose generated E2E passphrase a sign-out the person did not
+// choose keeps (`ServerEntry.e2e_kept_passphrases`): listed only while the
+// store holds one. Encryption is off on the mock: only the tests write these
+// entries.
+
+const OTHER_USER: &str = "otherUserId000001";
+
+fn passphrase_entry(sid: &str, uid: &str) -> (String, String) {
+    let key = account_e2e_pending_key(&ServerId(sid.to_owned()), uid);
+    (SERVICE.to_owned(), key)
+}
+
+fn store_passphrase(store: &HostStore, sid: &str, uid: &str) {
+    let entry = passphrase_entry(sid, uid);
+    store.map.lock().unwrap().insert(entry, b"words".to_vec());
+}
+
+fn listed(c: &AppConfig, sid: &str) -> Vec<String> {
+    c.server(&ServerId(sid.to_owned()))
+        .map(|e| e.e2e_kept_passphrases.clone())
+        .unwrap_or_default()
+}
+
+/// The listed users of `sid` in the saved config in which `user` is the
+/// saved one and nothing is left to delete: a purge clears its marks and
+/// takes users off the list in one edit.
+fn listed_after_the_purge(dirs: &HostDirs, sid: &str, user: Option<&str>) -> Vec<String> {
+    let id = ServerId(sid.to_owned());
+    wait_config(dirs, "the purge recorded", |c| {
+        c.pending_secret_deletions.is_empty()
+            && c.server(&id).is_some_and(|e| e.user_id.as_deref() == user)
+    });
+    listed(&config(dirs).unwrap(), sid)
+}
+
+fn ended_by_the_server(mock: &MockRc, rec: &Recorder) {
+    mock.accept_token(false);
+    mock.kill();
+    rec.wait_state("signed out", signed_out(SignedOutReason::SessionExpired));
+}
+
+/// The server ended the session and the store holds no passphrase: the user
+/// is not listed once the purge is through. Seen red without the purge's
+/// lookup.
+#[test]
+fn a_user_without_a_passphrase_does_not_stay_listed() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    let store = Arc::new(HostStore::default());
+    let (_rk, _account, rec, dirs, sid) = signed_in(&mock, "kept-none", &store);
+    ended_by_the_server(&mock, &rec);
+    assert!(listed_after_the_purge(&dirs, &sid, None).is_empty());
+}
+
+/// With a passphrase the user stays listed and the entry stored, users an
+/// older version left listed without one go, on another server too; a start
+/// with nothing to delete reads no entry, and the removal of the server
+/// deletes the passphrase. Seen red with every listed user taken out, without
+/// the lookup (the older entries) and with a lookup at every start.
+#[test]
+fn a_user_with_a_passphrase_stays_listed_until_the_removal() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    let store = Arc::new(HostStore::default());
+    let (rk, account, _rec, dirs, sid) = signed_in(&mock, "kept-one", &store);
+    drop((rk, account));
+    let mut c = config(&dirs).unwrap();
+    let elsewhere = c.add_server(ServerEntry::new("http://127.0.0.1:1", "Elsewhere"));
+    for id in [&ServerId(sid.clone()), &elsewhere] {
+        let e = c.server_mut(id).unwrap();
+        e.e2e_kept_passphrases = vec!["older-1".into(), "older-2".into()];
+    }
+    c.save(Path::new(&dirs.config_dir)).unwrap();
+    store_passphrase(&store, &sid, UID);
+    store_passphrase(&store, &elsewhere.0, "older-2");
+
+    let rk = start_with_store(&dirs, &store);
+    let account = rk.account(sid.clone()).unwrap();
+    let rec = Recorder::new();
+    account.set_observer(Some(rec.clone()));
+    rec.wait_state("online", online);
+    ended_by_the_server(&mock, &rec);
+    assert_eq!(listed_after_the_purge(&dirs, &sid, None), [UID]);
+    assert_eq!(listed(&config(&dirs).unwrap(), &elsewhere.0), ["older-2"]);
+    assert!(store.entries().contains_key(&passphrase_entry(&sid, UID)));
+    drop((rk, account));
+
+    let gets = store.e2e_gets.load(Ordering::SeqCst);
+    let rk = start_with_store(&dirs, &store);
+    // Bounds the window in which the start's purge must read nothing.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(store.e2e_gets.load(Ordering::SeqCst), gets, "read at start");
+
+    assert_eq!(remove(&rk, &sid), Ok(()));
+    wait_until("the passphrase deleted", || {
+        !store.entries().contains_key(&passphrase_entry(&sid, UID))
+    });
+    let other = passphrase_entry(&elsewhere.0, "older-2");
+    assert!(store.entries().contains_key(&other));
+}
+
+/// A store that cannot be used or read takes nobody off the list: the next
+/// purge that can read does. Seen red with an error taken for "no entry".
+#[test]
+fn an_unreadable_store_keeps_the_user_listed() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    let store = Arc::new(HostStore::default());
+    let (rk, account, rec, dirs, sid) = signed_in(&mock, "kept-unreadable", &store);
+    store.unavailable.store(true, Ordering::SeqCst);
+    ended_by_the_server(&mock, &rec);
+    secrets_not_deleted(&rec);
+    wait_config(&dirs, "the user listed", |c| listed(c, &sid) == [UID]);
+    assert_eq!(marked(&config(&dirs).unwrap(), &sid).len(), 2);
+
+    // Deletes work again, reads do not.
+    store.fail_e2e_get.store(true, Ordering::SeqCst);
+    store.unavailable.store(false, Ordering::SeqCst);
+    assert_eq!(status(&rk), SecretsBackend::Platform);
+    assert_eq!(listed_after_the_purge(&dirs, &sid, None), [UID]);
+
+    // Reads too: another user's sign-out is the next purge.
+    store.fail_e2e_get.store(false, Ordering::SeqCst);
+    mock.accept_token(true);
+    mock.set_user(OTHER_USER);
+    sign_in(&account, &rec);
+    assert_eq!(logout(&account, false), Ok(()));
+    wait_config(&dirs, "nobody listed", |c| listed(c, &sid).is_empty());
+}
+
+/// Secrets kept in memory while the platform store fails say nothing about
+/// its entries: a purge then takes nobody off the list, and with the store
+/// back the user, whose passphrase it holds, is still listed. Seen red with
+/// the memory's answer counted.
+#[test]
+fn secrets_in_memory_take_nobody_off_the_list() {
+    if proxied() {
+        return;
+    }
+    let mock = MockRc::start();
+    let store = Arc::new(HostStore::default());
+    let (rk, account, rec, dirs, sid) = signed_in(&mock, "kept-memory", &store);
+    store_passphrase(&store, &sid, UID);
+    store.fail_delete.store(true, Ordering::SeqCst);
+    ended_by_the_server(&mock, &rec);
+    secrets_not_deleted(&rec);
+    wait_config(&dirs, "the user listed", |c| listed(c, &sid) == [UID]);
+    drop((rk, account));
+
+    store.unavailable.store(true, Ordering::SeqCst);
+    let (rk, _account, _rec) = restart_with(&dirs, &store);
+    assert_eq!(status(&rk), SecretsBackend::Memory);
+    // Bounds the window in which the start's purge must change nothing.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(listed(&config(&dirs).unwrap(), &sid), [UID]);
+
+    store.fail_delete.store(false, Ordering::SeqCst);
+    store.unavailable.store(false, Ordering::SeqCst);
+    assert_eq!(status(&rk), SecretsBackend::Platform);
+    assert_eq!(listed_after_the_purge(&dirs, &sid, None), [UID]);
+}
+
+/// Another user signs in over the saved one: that one is listed only with a
+/// passphrase; also when its token and key were marked for deletion before.
+/// Seen red without the lookup, and with every listed
+/// user taken out.
+#[test]
+fn a_user_replaced_stays_listed_only_with_a_passphrase() {
+    if proxied() {
+        return;
+    }
+    for (name, passphrase, marked_before) in [
+        ("kept-replaced-none", false, false),
+        ("kept-replaced", true, false),
+        ("kept-replaced-marked", false, true),
+    ] {
+        let mock = MockRc::start();
+        let store = Arc::new(HostStore::default());
+        let (rk, account, _rec, dirs, sid) = signed_in(&mock, name, &store);
+        drop((rk, account));
+        // Signed out at the next start, the user still saved.
+        store.map.lock().unwrap().remove(&token_entry(&sid));
+        if passphrase {
+            store_passphrase(&store, &sid, UID);
+        }
+        if marked_before {
+            let mut c = config(&dirs).unwrap();
+            for key in account_secret_keys(&ServerId(sid.clone()), UID) {
+                c.mark_secret_deletion(&key);
+            }
+            c.save(Path::new(&dirs.config_dir)).unwrap();
+            store.fail_delete.store(true, Ordering::SeqCst);
+        }
+        mock.set_user(OTHER_USER);
+        let (_rk, account, rec) = restart_with(&dirs, &store);
+        rec.wait_state("the login options", |s| {
+            signed_out_plain(s) && s.login.as_ref().is_some_and(|l| l.options.is_some())
+        });
+        if marked_before {
+            wait_until("the purge at start failed", || {
+                store.failed_deletes.load(Ordering::SeqCst) >= 2
+            });
+            store.fail_delete.store(false, Ordering::SeqCst);
+        }
+        sign_in(&account, &rec);
+        let want: &[&str] = if passphrase { &[UID] } else { &[] };
+        let got = listed_after_the_purge(&dirs, &sid, Some(OTHER_USER));
+        assert_eq!(got, want, "{name}");
+        let kept = store.entries().contains_key(&passphrase_entry(&sid, UID));
+        assert_eq!(kept, passphrase, "{name}");
+    }
 }
 
 /// A login writes its token while a purge that read its list before the

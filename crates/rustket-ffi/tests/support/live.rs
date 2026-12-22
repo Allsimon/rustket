@@ -793,6 +793,105 @@ impl UserGuard {
             quietly(async move { c.users_info(rocketchat::rest::UserLookup::Id(&id)).await });
         self.deleted && matches!(gone, Some(Err(_)))
     }
+
+    /// The test had the user deleted: answers whether the server no longer
+    /// finds it by `users.info` (as `admin`); then nothing is left to delete.
+    pub fn is_gone(&mut self) -> bool {
+        let c = self.admin.0.clone();
+        let id = self.id.clone();
+        let info = block("users.info", async move {
+            c.users_info(rocketchat::rest::UserLookup::Id(&id)).await
+        });
+        // The server's own answer, not a failure to ask it.
+        self.deleted = matches!(&info, Err(e @ rocketchat::Error::Api { .. }) if !e.is_transient());
+        self.deleted
+    }
+}
+
+/// A boolean setting of the dev server switched for one test from its
+/// resting state, the opposite of what the test needs: set back on every
+/// exit but a kill (when dropped, also when the test failed); the next run
+/// repairs that, since what it reads first does not matter. Two runs at once
+/// can disturb each other. Never panics in `drop`.
+pub struct SettingSwitch {
+    admin: Rest,
+    id: &'static str,
+    resting: bool,
+    restored: bool,
+}
+
+impl SettingSwitch {
+    /// Sets setting `id` to `on`, until then `!on` at rest; says so when it
+    /// was found on `on` already (a killed run left it, or one is running).
+    pub fn set(server: &str, id: &'static str, on: bool) -> Self {
+        let admin = Rest::login(server, "admin");
+        let found = block("read the setting", Self::read(&admin.0, id))
+            .unwrap_or_else(|e| panic!("reading {id}: {e}"));
+        if found == on {
+            eprintln!("{id} was {on} already; it is set to {} at the end", !on);
+        }
+        let switch = Self {
+            admin,
+            id,
+            resting: !on,
+            restored: false,
+        };
+        block("switch the setting", Self::write(&switch.admin.0, id, on))
+            .unwrap_or_else(|e| panic!("setting {id}: {e}"));
+        switch
+    }
+
+    async fn read(admin: &RestClient, id: &str) -> rocketchat::Result<bool> {
+        let v: serde_json::Value = admin
+            .get(&format!("settings/{id}"), &Default::default())
+            .await?;
+        v["value"]
+            .as_bool()
+            .ok_or_else(|| rocketchat::Error::Protocol(format!("{id} is not a boolean")))
+    }
+
+    async fn write(admin: &RestClient, id: &str, on: bool) -> rocketchat::Result<()> {
+        let _: serde_json::Value = admin
+            .post_with(
+                &format!("settings/{id}"),
+                &serde_json::json!({ "value": on }),
+                Some(&rocketchat::auth::TwoFactorCode::password("adminpass")),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Sets the setting back; whether the server then reads so.
+    pub fn restore(&mut self) -> bool {
+        let (admin, id, resting) = (self.admin.0.clone(), self.id, self.resting);
+        let back = quietly(async move {
+            for _ in 0..5 {
+                if Self::write(&admin, id, resting).await.is_ok()
+                    && Self::read(&admin, id).await.is_ok_and(|v| v == resting)
+                {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            false
+        });
+        self.restored = back == Some(true);
+        self.restored
+    }
+}
+
+impl Drop for SettingSwitch {
+    fn drop(&mut self) {
+        if !self.restored && !self.restore() {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "could not set {} back to {}",
+                self.id,
+                self.resting
+            );
+        }
+    }
 }
 
 impl Drop for UserGuard {

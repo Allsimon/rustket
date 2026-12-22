@@ -168,8 +168,14 @@ pub struct OwnProfile {
     pub email: Option<OwnEmail>,
     pub avatar: AvatarRights,
     /// Whether the e-mail address and the password may change on this server
-    /// (not by this version: a later one).
+    /// (`Account.change_email`, `change_password`).
     pub credentials: CredentialRights,
+    /// Whether the user may delete the own account, and what confirms it
+    /// (`Account.delete_own_account`). Show the entry also when
+    /// `deletion.allowed` is false, saying that the workspace's
+    /// administrators delete accounts; the call is refused then with
+    /// nothing sent.
+    pub deletion: AccountDeletion,
 }
 
 impl fmt::Debug for OwnProfile {
@@ -183,6 +189,7 @@ impl fmt::Debug for OwnProfile {
             .field("email", &self.email)
             .field("avatar", &self.avatar)
             .field("credentials", &self.credentials)
+            .field("deletion", &self.deletion)
             .finish()
     }
 }
@@ -259,6 +266,114 @@ pub struct CredentialRights {
     /// in only through another service).
     pub password: FieldState,
     pub factor: CredentialFactor,
+}
+
+/// Whether the user may delete the own account, and what the person types to
+/// confirm it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct AccountDeletion {
+    /// The server lets users delete their account
+    /// (`Accounts_AllowDeleteOwnAccount`, off by default). When false its
+    /// administrators do it.
+    pub allowed: bool,
+    pub confirm: DeletionConfirm,
+}
+
+/// What confirms the deletion of the own account: the `secret` of
+/// `Account.delete_own_account`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum DeletionConfirm {
+    /// The current password (also while it is not known whether the user
+    /// has one).
+    Password,
+    /// The own user name: the user has no password on this server (signed
+    /// in only through another service).
+    Username,
+}
+
+/// How `Account.delete_own_account` ended. Its `Debug` prints counts, never
+/// a room's name.
+#[derive(Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum DeletionOutcome {
+    /// The account is gone on the server and signed out on this device.
+    Deleted,
+    /// Nothing was deleted: the user is the last owner of rooms. Show them
+    /// and call again with `relinquish` true when the person goes on.
+    /// Names are labels of at most 300 characters, at most 20 in each list;
+    /// each count is of the rooms its list leaves out: past the 20, or with
+    /// a name that has nothing to show. Always say that rooms are deleted
+    /// when `removed` is not empty or `more_removed` is not 0. All empty and
+    /// 0: the server did not name the rooms, or named more than the app
+    /// reads; say so without a list.
+    LastOwner {
+        /// Rooms another member becomes the owner of.
+        new_owner: Vec<String>,
+        more_new_owner: u32,
+        /// Rooms that are deleted, with their messages.
+        removed: Vec<String>,
+        more_removed: u32,
+    },
+}
+
+impl fmt::Debug for DeletionOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Deleted => f.write_str("Deleted"),
+            Self::LastOwner {
+                new_owner,
+                more_new_owner,
+                removed,
+                more_removed,
+            } => f
+                .debug_struct("LastOwner")
+                .field("new_owner", &new_owner.len())
+                .field("more_new_owner", more_new_owner)
+                .field("removed", &removed.len())
+                .field("more_removed", more_removed)
+                .finish(),
+        }
+    }
+}
+
+/// Most room names in each list of `DeletionOutcome::LastOwner`.
+const MAX_OWNER_ROOMS: usize = 20;
+
+impl DeletionOutcome {
+    /// The server's last-owner answer; `None` for any other error. A name is
+    /// read only as far as its label goes.
+    pub(crate) fn last_owner(e: &rocketchat::Error) -> Option<Self> {
+        if !e.is_last_owner() {
+            return None;
+        }
+        let details = match e {
+            rocketchat::Error::Api { details, .. } => details.as_ref(),
+            _ => None,
+        };
+        let names = |key: &str| -> (Vec<String>, u32) {
+            let (mut out, mut more) = (Vec::new(), 0u32);
+            let all = details.and_then(|d| d.get(key)).and_then(|v| v.as_array());
+            for name in all.into_iter().flatten() {
+                let name = name
+                    .as_str()
+                    .filter(|_| out.len() < MAX_OWNER_ROOMS)
+                    .map(|n| label(n, MAX_LABEL))
+                    .filter(|n| !n.is_empty());
+                match name {
+                    Some(n) => out.push(n),
+                    None => more = more.saturating_add(1),
+                }
+            }
+            (out, more)
+        };
+        let (new_owner, more_new_owner) = names("shouldChangeOwner");
+        let (removed, more_removed) = names("shouldBeRemoved");
+        Some(Self::LastOwner {
+            new_owner,
+            more_new_owner,
+            removed,
+            more_removed,
+        })
+    }
 }
 
 /// The second factor a change of the e-mail address or the password needs.
@@ -559,6 +674,10 @@ mod tests {
                 password: FieldState::Editable,
                 factor: CredentialFactor::Password,
             },
+            deletion: AccountDeletion {
+                allowed: false,
+                confirm: DeletionConfirm::Password,
+            },
         };
         let edits = ProfileEdits {
             name: Some("secret-a".into()),
@@ -569,5 +688,56 @@ mod tests {
             assert!(!shown.contains("secret"), "{shown}");
         }
         assert!(format!("{p:?}").contains("Locked"));
+    }
+
+    fn last_owner(details: serde_json::Value) -> DeletionOutcome {
+        let e = rocketchat::Error::Api {
+            status: 400,
+            error: Some("[user-last-owner]".into()),
+            error_type: Some("user-last-owner".into()),
+            message: None,
+            details: Some(details),
+        };
+        DeletionOutcome::last_owner(&e).unwrap()
+    }
+
+    /// The rooms of a last-owner answer: at most 20 names in each list, each
+    /// a label, the rest counted by its own list, a nameless one too, so
+    /// that rooms to be deleted never hide behind the others; details of
+    /// another shape list nothing.
+    #[test]
+    fn last_owner_rooms_are_bounded() {
+        let names = |p: &str, n: usize| (0..n).map(|i| format!("{p}{i}")).collect::<Vec<_>>();
+        let rooms = |new_owner, more_new_owner, removed, more_removed| DeletionOutcome::LastOwner {
+            new_owner,
+            more_new_owner,
+            removed,
+            more_removed,
+        };
+        let r = last_owner(json!({
+            "shouldChangeOwner": names("c", 25), "shouldBeRemoved": names("r", 2)
+        }));
+        assert_eq!(r, rooms(names("c", 20), 5, names("r", 2), 0));
+        let r = last_owner(json!({
+            "shouldChangeOwner": names("c", 20), "shouldBeRemoved": names("r", 300)
+        }));
+        assert_eq!(r, rooms(names("c", 20), 0, names("r", 20), 280));
+        assert_eq!(
+            last_owner(json!({"shouldChangeOwner": [], "shouldBeRemoved": [" "]})),
+            rooms(Vec::new(), 0, Vec::new(), 1)
+        );
+        let r = last_owner(json!({
+            "shouldChangeOwner": ["  \n ", 7, "x".repeat(1 << 20)],
+            "shouldBeRemoved": ["a\u{202e}\nb"]
+        }));
+        assert!(!format!("{r:?}").contains("xx"));
+        let DeletionOutcome::LastOwner { new_owner, .. } = &r else {
+            panic!("{r:?}")
+        };
+        assert_eq!(new_owner[0].chars().count(), MAX_LABEL);
+        assert_eq!(r, rooms(new_owner.clone(), 2, vec!["a b".to_owned()], 0));
+        let nothing = rooms(Vec::new(), 0, Vec::new(), 0);
+        assert_eq!(last_owner(json!("x")), nothing);
+        assert_eq!(last_owner(json!({"shouldChangeOwner": "x"})), nothing);
     }
 }

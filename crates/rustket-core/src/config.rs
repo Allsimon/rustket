@@ -177,7 +177,8 @@ pub struct ServerEntry {
     /// Users of this server whose generated E2E passphrase (not saved yet)
     /// stays in the secret store after the server ended their session or
     /// another user signed in here, each once: the removal of the server
-    /// deletes those entries too. Read and written only by the mobile facade.
+    /// deletes those entries too. A purge takes out the users the store
+    /// holds no such entry of. Read and written only by the mobile facade.
     #[serde(
         skip_serializing_if = "Vec::is_empty",
         deserialize_with = "lenient_vec"

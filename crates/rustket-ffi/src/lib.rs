@@ -78,9 +78,10 @@ pub use dto::find::{
     FindResults, FoundPerson, FoundRoom, NameCheck, NewRoom, RoomTarget, UserRow,
 };
 pub use dto::own::{
-    AvatarRights, ClearAfter, CredentialFactor, CredentialRights, CustomStatus, FieldError,
-    FieldState, OwnEmail, OwnProfile, PasswordCheck, PasswordPolicy, PasswordRule, ProfileCheck,
-    ProfileEdits, ProfileField, StatusClear, StatusOptions,
+    AccountDeletion, AvatarRights, ClearAfter, CredentialFactor, CredentialRights, CustomStatus,
+    DeletionConfirm, DeletionOutcome, FieldError, FieldState, OwnEmail, OwnProfile, PasswordCheck,
+    PasswordPolicy, PasswordRule, ProfileCheck, ProfileEdits, ProfileField, StatusClear,
+    StatusOptions,
 };
 pub use dto::people::{
     BlockAction, IgnoreAction, InviteFailure, InviteLink, InviteOutcome, InviteStop, MAX_INVITES,
@@ -224,10 +225,14 @@ pub(crate) struct AppShared {
     closed: AtomicBool,
     /// The purge of pending secret deletions (`account::signout`).
     pub(crate) purge: Mutex<account::signout::PurgeState>,
-    /// Held by a purge from reading the pending deletions until its deletes
-    /// are done, and by a token write around its `set`, so that a purge never
-    /// deletes a token written after it read its list. An async lock: it is
-    /// held across the store calls on blocking threads.
+    /// Held by a purge from reading the pending deletions until its config
+    /// edit is done, and by a write of a token or of an encryption key or
+    /// passphrase around its `set`. So a purge never deletes a token written
+    /// after it read its list, and never takes a user off the list of kept
+    /// passphrases (`ServerEntry.e2e_kept_passphrases`) whose passphrase was
+    /// written after its lookup: released between the deletes and the edit,
+    /// it would. An async lock: it is held across the store calls on blocking
+    /// threads.
     pub(crate) secret_writes: Arc<tokio::sync::Mutex<()>>,
     /// Held by `accept_terms` from its first read of the config until its
     /// save is confirmed or reverted, so that a second call waits for the

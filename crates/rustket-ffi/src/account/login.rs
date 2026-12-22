@@ -896,6 +896,7 @@ pub(super) fn logged_in(actor: &mut Actor, client: RestClient, r: LoginResult) -
     // No E2E manager runs before a sign-in; were one left, it stops before
     // the sign-out of the user replaced is counted below.
     super::e2e::stop(actor);
+    let signouts = actor.shared.signouts.clone();
     let edited = actor.with_app(|app| {
         app.config.edit(|c| {
             let old = c.server_mut(&sid).and_then(|e| {
@@ -911,37 +912,36 @@ pub(super) fn logged_in(actor: &mut Actor, client: RestClient, r: LoginResult) -
             c.clear_secret_deletions(&[account_e2e_pending_key(&sid, &uid)]);
             signout::unkeep_passphrase(c, &sid, &uid);
             let same = old.as_deref() == Some(uid.as_str());
-            let mut marked = Vec::new();
-            let replaced = old.as_ref().is_some_and(|o| *o != uid);
-            if let Some(old) = old.filter(|o| *o != uid) {
+            let replaced = old.filter(|o| *o != uid).map(|old| {
+                let mut marked = Vec::new();
                 for key in signout::secret_keys(&sid, &old, false) {
                     if c.mark_secret_deletion(&key) {
                         marked.push(key);
                     }
                 }
+                // Another user's sign-out: a write still running for the
+                // user replaced (its token, a key of its manager) stores
+                // nothing from now on. Counted before this login's token
+                // write takes its count below, and with the listing
+                // (`signout::purge_once`).
+                signouts.fetch_add(1, Ordering::SeqCst);
                 signout::keep_passphrase(c, &sid, &old);
-            }
-            (same, replaced, marked)
+                marked
+            });
+            (same, replaced)
         })
     });
     match &edited {
         Some(Err(e)) => {
             tracing::warn!(server = %sid, error = %e, "the account was not recorded in the config");
         }
-        Some(Ok((_, replaced, marked))) => {
-            if *replaced {
-                // Another user's sign-out: a write still running for the
-                // user replaced (its token, a key of its manager) stores
-                // nothing from now on. Counted before this login's token
-                // write takes its count below.
-                actor.shared.signouts.fetch_add(1, Ordering::SeqCst);
-            }
-            if !marked.is_empty() {
-                let keys = marked.clone();
-                actor.with_app(|app| signout::request_purge(app, Some((&actor.shared, keys))));
-            }
+        // Also with nothing newly marked: the purge looks up whether the
+        // user replaced has a passphrase to keep.
+        Some(Ok((_, Some(marked)))) => {
+            let keys = marked.clone();
+            actor.with_app(|app| signout::request_purge(app, Some((&actor.shared, keys))));
         }
-        None => {}
+        _ => {}
     }
     // The downloads and the saved data of another user (or of a user not
     // known to be this one) are not this user's to read: removed, as at a

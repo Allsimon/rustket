@@ -94,6 +94,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   app was restarted. It now says that the connection failed and offers to
   try again, and adding a server fails with that error instead of adding it
   under the name "Rocket.Chat".
+- Desktop app: "Delete my account" reports the account as deleted only when
+  the server says so. A person who alone owns more rooms than the app can
+  read from the server's answer is asked to confirm without their names
+  instead of seeing an error. The app also notices sooner that the server
+  has ended the session because the account was deleted elsewhere. The
+  Russian line about rooms that get a new owner says that plainly.
 
 ## [0.5.3] - 2026-12-21
 

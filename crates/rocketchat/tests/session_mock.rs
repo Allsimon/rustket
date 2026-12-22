@@ -47,6 +47,8 @@ struct State {
     name: String,
     /// `GET /api/v1/me` requests served.
     me_calls: usize,
+    /// `GET /api/v1/me` is answered 401 with this body.
+    me_refused: Option<&'static str>,
     /// Drop every new socket (server unreachable).
     refuse: bool,
     /// `(connection index, client frame)`.
@@ -89,6 +91,7 @@ impl Mock {
                 username: "alice".into(),
                 name: "Alice A".into(),
                 me_calls: 0,
+                me_refused: None,
                 refuse: false,
                 log: Vec::new(),
                 conns: Vec::new(),
@@ -131,18 +134,25 @@ impl Mock {
                 }
                 req.extend_from_slice(&buf[..n]);
             }
+            let mut status = "200 OK";
             let body = if head.starts_with("GET /api/v1/me") {
                 let mut st = self.state.lock().unwrap();
                 st.me_calls += 1;
-                json!({"_id": UID, "username": st.username, "name": st.name, "success": true})
+                if let Some(body) = st.me_refused {
+                    status = "401 Unauthorized";
+                    body.to_owned()
+                } else {
+                    json!({"_id": UID, "username": st.username, "name": st.name, "success": true})
+                        .to_string()
+                }
             } else {
                 let real = self.state.lock().unwrap().real_name;
                 json!({"settings": [{"_id": "UI_Use_Real_Name", "value": real}],
                        "count": 1, "offset": 0, "total": 1, "success": true})
-            }
-            .to_string();
+                .to_string()
+            };
             let resp = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
             let _ = stream.write_all(resp.as_bytes()).await;
@@ -1181,6 +1191,9 @@ fn me_calls(mock: &Mock) -> usize {
     mock.state.lock().unwrap().me_calls
 }
 
+/// Rocket.Chat's answer to a dead token (`authenticationHono.ts`).
+const NOT_LOGGED_IN: &str = r#"{"status":"error","message":"You must be logged in to do this."}"#;
+
 /// Any member of a shared room can publish `{rid}/userData`, which the server
 /// relays to the user's `{uid}/userData`: its fields are never applied.
 #[tokio::test]
@@ -1247,6 +1260,126 @@ async fn user_data_hints_refresh_me_rate_limited() {
     );
     assert!(matches!(ev, SessionEvent::MeChanged(me) if me.name.as_deref() == Some("Alice C")));
     assert_eq!(me_calls(&mock), before + 2);
+    session.close().await;
+}
+
+/// A `/me` answered 401 after a hint (a deleted user's socket stays open)
+/// asks for one resync. More hints while it is still refused re-read `/me`
+/// but ask for no other within the interval, and a `/me` that answers again
+/// is picked up at the next hint.
+#[tokio::test]
+async fn a_refused_me_asks_for_one_resync() {
+    let mock = Mock::start().await;
+    let (session, mut events) = start(&mock).await;
+    let before = me_calls(&mock);
+    let hint = |change: Value| {
+        mock.event(
+            "stream-notify-user",
+            &format!("{UID}/userData"),
+            json!([change]),
+        );
+    };
+    mock.state.lock().unwrap().me_refused = Some(NOT_LOGGED_IN);
+    hint(json!({"id": UID, "type": "removed"}));
+    let ev = expect(&mut events, is_resync).await;
+    assert_eq!(
+        ev,
+        SessionEvent::Resync {
+            reason: ResyncReason::TokenRefused,
+            complete: true,
+        }
+    );
+    assert_eq!(me_calls(&mock), before + 1);
+
+    for n in 2..=3 {
+        hint(json!({"id": UID, "type": "updated", "diff": {}}));
+        tokio::time::timeout(WAIT, async {
+            while me_calls(&mock) < before + n {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("no re-read of /me");
+    }
+    let seen = collect_for(&mut events, Duration::from_millis(500)).await;
+    assert!(!seen.iter().any(is_resync), "{seen:?}");
+
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.me_refused = None;
+        st.name = "Alice B".into();
+    }
+    hint(json!({"id": UID, "type": "updated", "diff": {}}));
+    let ev = expect(&mut events, |e| {
+        is_resync(e) || matches!(e, SessionEvent::MeChanged(_))
+    })
+    .await;
+    assert!(matches!(ev, SessionEvent::MeChanged(_)), "{ev:?}");
+    session.close().await;
+}
+
+/// A 401 that is not Rocket.Chat's own (a proxy's page or JSON) says nothing
+/// of the token: no resync, and `/me` is not asked again until the next hint.
+#[tokio::test]
+async fn a_proxys_401_to_me_asks_for_no_resync() {
+    let mock = Mock::start().await;
+    let (session, mut events) = start(&mock).await;
+    let event = format!("{UID}/userData");
+    for body in [
+        "<html><h1>401 Authorization Required</h1></html>",
+        "",
+        r#"{"success":false,"error":"Unauthorized","message":"Unauthorized"}"#,
+    ] {
+        let before = me_calls(&mock);
+        mock.state.lock().unwrap().me_refused = Some(body);
+        mock.event("stream-notify-user", &event, user_data(json!({})));
+        tokio::time::timeout(WAIT, async {
+            while me_calls(&mock) == before {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("no re-read of /me");
+        let seen = collect_for(&mut events, Duration::from_millis(500)).await;
+        assert!(!seen.iter().any(is_resync), "{body}: {seen:?}");
+        assert_eq!(me_calls(&mock), before + 1, "{body}");
+    }
+    // The server's own answer still asks for one.
+    mock.state.lock().unwrap().me_refused = Some(NOT_LOGGED_IN);
+    mock.event("stream-notify-user", &event, user_data(json!({})));
+    expect(&mut events, is_resync).await;
+    session.close().await;
+}
+
+/// A 401 within the interval is not lost: without another hint `/me` is
+/// asked again at its end, and a second resync follows; then nothing more is
+/// asked while no hint comes.
+#[tokio::test]
+async fn a_me_refused_again_resyncs_at_the_end_of_the_interval() {
+    let interval = Duration::from_secs(3);
+    let mock = Mock::start().await;
+    let opts = SessionOptions {
+        token_refused_interval: interval,
+        ..options()
+    };
+    let (session, mut events) = start_with(&mock, opts).await.unwrap();
+    expect(&mut events, |e| matches!(e, SessionEvent::Ready { .. })).await;
+    let before = me_calls(&mock);
+    mock.state.lock().unwrap().me_refused = Some(NOT_LOGGED_IN);
+    let event = format!("{UID}/userData");
+    // The session starts its interval after this, however late the events
+    // are read here.
+    let sent = std::time::Instant::now();
+    mock.event("stream-notify-user", &event, user_data(json!({})));
+    expect(&mut events, is_resync).await;
+    mock.event("stream-notify-user", &event, user_data(json!({})));
+    expect(&mut events, is_resync).await;
+    assert!(sent.elapsed() >= interval, "{:?}", sent.elapsed());
+    let asked = me_calls(&mock);
+    assert!(asked > before + 1);
+    let seen = collect_for(&mut events, interval + Duration::from_millis(500)).await;
+    assert!(!seen.iter().any(is_resync), "{seen:?}");
+    assert_eq!(me_calls(&mock), asked);
     session.close().await;
 }
 

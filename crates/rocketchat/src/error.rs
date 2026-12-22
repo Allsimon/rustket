@@ -276,18 +276,31 @@ impl Error {
     }
 
     /// `user-last-owner` of `users.deleteOwnAccount`: the user is the last
-    /// owner of rooms (names) that would change owner or be removed.
+    /// owner of rooms and the call did not say to go on. Also an answer
+    /// whose room list is longer than the client reads of an error (the
+    /// body is cut and no longer parses): told by its first bytes, as the
+    /// server writes them.
+    pub fn is_last_owner(&self) -> bool {
+        const HEAD: &str = r#"{"success":false,"error":"[user-last-owner]""#;
+        match self {
+            Error::Api { error_type, .. } => error_type.as_deref() == Some("user-last-owner"),
+            Error::Method(m) => m.code().as_deref() == Some("user-last-owner"),
+            Error::Status { status: 400, body } => body.starts_with(HEAD),
+            _ => false,
+        }
+    }
+
+    /// The rooms (names) of [`Self::is_last_owner`] that would change owner
+    /// or be removed; both lists empty when the server's list was too long
+    /// to read.
     pub fn last_owner_rooms(&self) -> Option<LastOwnerRooms> {
+        if !self.is_last_owner() {
+            return None;
+        }
         let details = match self {
-            Error::Api {
-                error_type,
-                details,
-                ..
-            } if error_type.as_deref() == Some("user-last-owner") => details.as_ref(),
-            Error::Method(m) if m.code().as_deref() == Some("user-last-owner") => {
-                m.details.as_ref()
-            }
-            _ => return None,
+            Error::Api { details, .. } => details.as_ref(),
+            Error::Method(m) => m.details.as_ref(),
+            _ => None,
         };
         Some(details.map_or_else(LastOwnerRooms::default, |d| {
             serde_json::from_value(d.clone()).unwrap_or_default()
@@ -296,6 +309,14 @@ impl Error {
 
     pub fn is_unauthorized(&self) -> bool {
         matches!(self, Error::Unauthorized { .. })
+    }
+
+    /// Rocket.Chat's own answer to a request without a valid session
+    /// ("You must be logged in…"): never a proxy's 401 page or a missing
+    /// permission, which [`Self::is_unauthorized`] takes in too.
+    pub fn is_not_logged_in(&self) -> bool {
+        let says = |s: &Option<String>| s.as_deref().is_some_and(|s| s.starts_with(NOT_LOGGED_IN));
+        matches!(self, Error::Unauthorized { message, code } if says(message) || says(code))
     }
 
     /// A DDP method the server does not have (Meteor error `404`, "Method
@@ -405,10 +426,8 @@ impl Error {
                 message: message.or(error),
             };
         }
-        let not_logged_in = |s: &Option<String>| {
-            s.as_deref()
-                .is_some_and(|m| m.starts_with("You must be logged in"))
-        };
+        let not_logged_in =
+            |s: &Option<String>| s.as_deref().is_some_and(|m| m.starts_with(NOT_LOGGED_IN));
         if status == 401 || not_logged_in(&error) || not_logged_in(&message) {
             return Error::Unauthorized {
                 code: b.error_type.clone().or_else(|| error.clone()),
@@ -424,6 +443,10 @@ impl Error {
         }
     }
 }
+
+/// The prefix of the server's answer to a request without a valid session
+/// (`authenticationHono.ts`, also before 8.x).
+const NOT_LOGGED_IN: &str = "You must be logged in";
 
 /// Characters of an error answer's text fields kept.
 const ERROR_TEXT_MAX: usize = 512;
@@ -502,6 +525,24 @@ fn details_fit(d: Option<&Value>) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A last owner's room list past what is read of an error body is still
+    /// the last-owner answer, without names; another cut answer is not.
+    #[test]
+    fn a_cut_last_owner_answer_is_still_one() {
+        let answer = |code: &str| {
+            let mut b = format!(
+                r#"{{"success":false,"error":"[{code}]","errorType":"{code}","details":{{"shouldBeRemoved":[],"shouldChangeOwner":["{}"#,
+                "x".repeat(70_000)
+            );
+            b.truncate(crate::rest::ERROR_BODY_MAX);
+            Error::from_response(400, None, b.as_bytes())
+        };
+        let e = answer("user-last-owner");
+        assert!(matches!(e, Error::Status { .. }));
+        assert_eq!(e.last_owner_rooms(), Some(LastOwnerRooms::default()));
+        assert!(answer("error-not-allowed").last_owner_rooms().is_none());
+    }
 
     /// A `method.call` or DDP error is cut like an HTTP error body.
     #[test]

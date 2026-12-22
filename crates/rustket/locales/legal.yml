@@ -169,7 +169,7 @@ legal.delete_last_owner:
   zh: "你是某些房间的最后一位所有者。"
 legal.delete_rooms_new_owner:
   en: "Another member becomes the owner of: %{rooms}"
-  ru: "Владельцем станет другой участник: %{rooms}"
+  ru: "Эти комнаты перейдут к другому участнику: %{rooms}"
   es: "Otro miembro pasará a ser propietario de: %{rooms}"
   th: "สมาชิกคนอื่นจะเป็นเจ้าของ: %{rooms}"
   zh: "以下房间将由其他成员成为所有者：%{rooms}"

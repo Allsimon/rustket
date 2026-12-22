@@ -31,6 +31,7 @@ pub(crate) mod actor;
 pub(crate) mod browser;
 pub(crate) mod cache;
 pub(crate) mod credentials;
+pub(crate) mod deletion;
 pub(crate) mod download;
 pub(crate) mod e2e;
 pub(crate) mod find;

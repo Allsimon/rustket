@@ -109,6 +109,14 @@ pub enum ResyncReason {
     /// A stream subscription that the server had stopped (e.g. rate limited) is
     /// back; events in between were missed.
     StreamsRestored,
+    /// The `/me` re-read after a `userData` hint got Rocket.Chat's own 401
+    /// ([`Error::is_not_logged_in`](crate::Error::is_not_logged_in)): the
+    /// token may be gone while the socket lives (the server closes none when
+    /// it deletes the user). Nothing was missed: the sync's own answer tells.
+    /// May come while reconnecting: the re-read goes on over REST.
+    /// At most one per
+    /// [`SessionOptions::token_refused_interval`](super::SessionOptions::token_refused_interval).
+    TokenRefused,
 }
 
 /// `inserted` / `updated` / `removed` of `*-changed` streams. Rocket.Chat also
@@ -286,16 +294,17 @@ pub enum SessionEvent {
     /// Re-synchronise over REST (`subscriptions.get`/`rooms.get` with
     /// `updatedSince`, `chat.syncMessages` for open rooms). Sent after every
     /// reconnect (once every subscription is renewed, or after `resync_wait` and
-    /// then again once they are), when a stopped stream is back, and when events
-    /// were dropped. Only sent while connected.
+    /// then again once they are), when a stopped stream is back, when events
+    /// were dropped, and when `/me` was refused. Only sent while connected, but
+    /// for [`ResyncReason::TokenRefused`].
     Resync {
         reason: ResyncReason,
         /// `false` only for the `Resync` sent after `resync_wait` while some
         /// stream subscriptions are not renewed yet (down or still pending):
         /// events of those streams may still be missed until the next
         /// `Resync`, which follows once they are. A `Lagged` or `Overflow`
-        /// `Resync` reports dropped events and says nothing about the
-        /// subscriptions; it is always `true`.
+        /// `Resync` (dropped events) and a `TokenRefused` one say nothing
+        /// about the subscriptions; they are always `true`.
         complete: bool,
     },
     /// The token was rejected (revoked, expired, user deactivated). The session

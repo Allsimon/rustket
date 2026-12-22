@@ -4201,6 +4201,92 @@ fn live_password_change_keeps_this_session() {
     assert!(user.delete(), "the test user is still there");
 }
 
+/// Proves the deletion of the own account against the real server: a fresh
+/// user reads the right, is refused with a wrong password (nothing
+/// changed), is told of the group it alone owns, and is deleted with the
+/// right password once it gives the group up: signed out here without its
+/// token, unknown to the server, which refuses the old token. The setting
+/// `Accounts_AllowDeleteOwnAccount` is switched on meanwhile and set back to
+/// off on every exit but a kill, which the next run repairs; it only adds a
+/// right, so tests running beside this one do not notice it.
+#[test]
+fn live_delete_own_account() {
+    use rustket_ffi::{AccountDeletion, DeletionConfirm, DeletionOutcome};
+
+    let Some(server) = server() else { return };
+    let mut setting = SettingSwitch::set(&server, "Accounts_AllowDeleteOwnAccount", true);
+    let password = format!("Del-{}-pw#7a", rocketchat::ids::random_id_len(6));
+    let user = UserGuard::create(&server, &unique("del").to_lowercase(), &password);
+    let device = Device::new(&server, "live-delete-account");
+    let (account, rec) = device.add();
+    assert_eq!(
+        login(&account, &user.username, &password),
+        Ok(LoginOutcome::SignedIn)
+    );
+    wait_state(&rec, "online and loaded", online);
+    let sid = account.server_id();
+    let token = device.token(&sid, &user.id).expect("this session's token");
+
+    // A group with another member and no other owner.
+    let c = client(&server);
+    block(
+        "REST login",
+        c.login_password(&user.username, &password, None),
+    )
+    .unwrap();
+    let name = unique("del-owner");
+    let group = rocketchat::rest::CreateRoom {
+        name: name.clone(),
+        members: vec!["alice".to_owned()],
+        ..Default::default()
+    };
+    let group = block("groups.create", c.groups_create(&group)).unwrap();
+    // alice becomes its owner with the user's deletion, also by the guard
+    // when the test fails: the user goes first, then the group.
+    let alice = Rest::login(&server, "alice");
+    let mut made = (user, alice.guard(group.id.clone(), name.clone()));
+    let user = &mut made.0;
+
+    let a = account.clone();
+    let profile = call("profile", async move { a.profile().await }).unwrap();
+    assert_eq!(
+        profile.deletion,
+        AccountDeletion {
+            allowed: true,
+            confirm: DeletionConfirm::Password
+        }
+    );
+    let delete = |secret: &str, relinquish: bool| {
+        let (a, secret) = (account.clone(), secret.to_owned());
+        call("delete_own_account", async move {
+            a.delete_own_account(secret, relinquish).await
+        })
+    };
+    assert_eq!(delete("not-it", false), Err(FfiError::TwoFactorInvalid));
+    assert_eq!(account.state().phase, AccountPhase::SignedIn);
+    assert_eq!(
+        delete(&password, false),
+        Ok(DeletionOutcome::LastOwner {
+            new_owner: vec![name.clone()],
+            more_new_owner: 0,
+            removed: Vec::new(),
+            more_removed: 0,
+        })
+    );
+    assert_eq!(account.state().phase, AccountPhase::SignedIn);
+
+    assert_eq!(delete(&password, true), Ok(DeletionOutcome::Deleted));
+    let phase = account.state().phase;
+    eprintln!("after the deletion: {phase:?}");
+    assert!(matches!(phase, AccountPhase::SignedOut { .. }));
+    poll_until("the token deleted", || {
+        device.token(&sid, &user.id).is_none()
+    });
+    assert!(user.is_gone(), "the server still knows the user");
+    assert_eq!(me_status(&server, &user.id, &token), 401);
+    assert!(setting.restore(), "the setting was not set back");
+}
+
 // --- end-to-end encryption (opt-in: RUSTKET_TEST_E2E=1) ----------------------
 
 /// Key generation and PBKDF2 run unoptimised in the test build.

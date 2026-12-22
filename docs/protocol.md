@@ -134,7 +134,8 @@ Verified against the dev server (Rocket.Chat 8.9.1) with curl and the live tests
   `stream-room-messages` or room
   `deleteMessage`/`deleteMessageBulk`/`messagesImported` stream down in the last `Degraded`
   (other streams, such as typing or user notifications, do not hold the rooms). A pump's
-  `Lagged`/`Overflow` `Resync` says nothing about the subscriptions and does not end a loss.
+  `Lagged`, `Overflow` or `TokenRefused` `Resync` says nothing about the subscriptions and does not
+  end a loss.
   The hold ends for a room when a resync whose room times were read after the last sign, while
   the streams were whole, applies its room sync, or when its first page, asked under the same
   condition, arrives. A room whose room sync failed keeps its time for the next resync; the
@@ -611,7 +612,14 @@ test cannot trigger without changing global server state).
   stream events are dropped and a `Resync { Overflow }` is queued. `Resync { Reconnected }` is
   emitted only while connected, once every subscription (global and watched rooms) is renewed;
   if that takes longer than `resync_wait` (15 s) it is emitted anyway (`complete: false`) and
-  again once they are (`complete: true`).
+  again once they are (`complete: true`). `Resync { TokenRefused }` follows Rocket.Chat's own 401
+  ("You must be logged in…") to the `/me` re-read after a `userData` hint, also while reconnecting
+  (the re-read goes over REST): the server closes a user's sockets when it removes login tokens or
+  forces a logout, but not when it deletes the user (it only broadcasts `userData` `removed`), so
+  the token can be dead while the socket lives. Nothing was missed; the sync's own 401 signs the
+  account out. At most one per 60 s: a 401 before that is asked again at the end of the interval, or
+  at the next hint. Any other 401 (a proxy's page) says nothing of the token: it ends the re-read
+  without a `Resync`, since the same proxy would answer the sync alike.
   The terminal event (`Connection(Closed)` or `LoggedOut`) is always the last one.
 - Limits: DDP frames are capped at 16 MiB. A frame is parsed once, into a `Value` (`meteor-ddp`
   `ServerMessage::from_value`): each message moves its fields out of it, so the payload

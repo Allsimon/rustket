@@ -55,6 +55,18 @@ pub enum Factor {
     Email,
 }
 
+/// Whether the user has a password on this server (the web client's
+/// `hasLocalPassword`); a user who signs in only through another service has
+/// none. `None` while the own record or its `services` is not known. `/me`
+/// is the one source (`services.password.exists`, sent for every user with
+/// services): the `userData` stream's payload only makes the session read
+/// `/me` again.
+pub fn has_local_password(ws: &Workspace) -> Option<bool> {
+    let services = ws.me()?.services.as_ref()?;
+    let exists = services.password.as_ref().and_then(|p| p.get("exists"));
+    Some(exists.and_then(Value::as_bool) == Some(true))
+}
+
 /// Which profile changes the server allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Allowed {
@@ -65,8 +77,8 @@ pub struct Allowed {
     pub status_text: bool,
     pub password: bool,
     pub avatar: bool,
-    /// The user has a password on this server (`services.password`); a user
-    /// signed in only through another service has none to confirm with.
+    /// The user is known to have a password on this server
+    /// ([`has_local_password`]).
     pub has_password: bool,
 }
 
@@ -82,10 +94,7 @@ impl Allowed {
             status_text: profile && s.allow_status_message_change(),
             password: profile && s.allow_password_change(),
             avatar: s.allow_avatar_change(),
-            has_password: ws
-                .me()
-                .and_then(|m| m.services.as_ref())
-                .is_some_and(|s| s.password.is_some()),
+            has_password: has_local_password(ws) == Some(true),
         }
     }
 }
@@ -758,11 +767,19 @@ mod tests {
     #[test]
     fn has_password_reads_the_services() {
         let mut ws = ws();
-        assert!(!Allowed::from(&ws).has_password);
-        assert!(!Allowed::from(&Workspace::new()).has_password);
-        let mut me = me();
-        me.services = Some(serde_json::from_value(json!({"password": {}})).unwrap());
-        ws.apply_me(me);
-        assert!(Allowed::from(&ws).has_password);
+        let read = |ws: &Workspace| (has_local_password(ws), Allowed::from(ws).has_password);
+        assert_eq!(read(&ws), (None, false), "no services");
+        assert_eq!(read(&Workspace::new()), (None, false), "no record");
+        for (services, has) in [
+            (json!({}), false),
+            (json!({"password": {}}), false),
+            (json!({"password": {"exists": false}}), false),
+            (json!({"password": {"exists": true}}), true),
+        ] {
+            let mut me = me();
+            me.services = Some(serde_json::from_value(services.clone()).unwrap());
+            ws.apply_me(me);
+            assert_eq!(read(&ws), (Some(has), has), "{services}");
+        }
     }
 }

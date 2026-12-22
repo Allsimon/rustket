@@ -3305,7 +3305,7 @@ user name, e-mail and password changes. The rules are the core's
 queue in `account/own.rs`.
 
 - `Account.profile() -> OwnProfile { can_send, name, nickname, bio,
-  username, email, avatar, credentials }`: read from what the account
+  username, email, avatar, credentials, deletion }`: read from what the account
   holds, nothing asked; `NotSignedIn` signed out, `NotConnected` before the
   own record arrived. `name`, `nickname` and `bio` are
   `ProfileField { value, state, max_chars }`: `value` as shown (the name a
@@ -3332,7 +3332,9 @@ queue in `account/own.rs`.
   active method: `Totp` when the server's TOTP setting is on and the user
   has an authenticator, `Email` when the server's e-mail-code setting is on,
   the user has e-mail codes and a verified address (and, for an OAuth user,
-  the server allows e-mail codes to them), else `Password`). The `Debug` of `OwnProfile` and `ProfileEdits` prints
+  the server allows e-mail codes to them), else `Password`). `deletion` is
+  `AccountDeletion { allowed, confirm }` (Deleting the own account, below).
+  The `Debug` of `OwnProfile` and `ProfileEdits` prints
   lengths and states, never a value.
 - `Account.check_profile(edits) -> ProfileCheck { name, nickname, bio,
   changes }`, synchronous: no request and no waiting on the account (it
@@ -3536,6 +3538,93 @@ queue in `account/own.rs`.
   needs both); new calls `password_policy`, `check_password`,
   `request_profile_code`, `change_password`, `change_email` on `Account`.
 
+#### Deleting the own account
+
+The desktop's "Delete my account"
+(`crates/rustket/src/screens/account/delete.rs`) for a phone; the facade's
+part is `crates/rustket-ffi/src/account/deletion.rs`, records in
+`dto/own.rs`. Google Play asks this of apps whose users have accounts.
+
+- `OwnProfile.deletion` is `AccountDeletion { allowed, confirm }`. `allowed`:
+  the server's `Accounts_AllowDeleteOwnAccount` (off by default). `confirm`:
+  what the person types, `DeletionConfirm::Password`, or `Username` for a
+  user without a password on this server (signed in only through another
+  service: the core's `profile::has_local_password`, `/me`'s
+  `services.password.exists`; `Password` while that is not known).
+  `credentials.password` is `Locked` for such a user, and also while it is
+  not known.
+- `Account.delete_own_account(secret, relinquish) -> DeletionOutcome`: one
+  `users.deleteOwnAccount` with the SHA-256 of `secret` (the password as
+  typed, the user name trimmed), `confirmRelinquish` only when `relinquish`.
+  No second factor: the server asks for none. The outcomes:
+  - `LastOwner { new_owner, more_new_owner, removed, more_removed }`:
+    nothing was deleted. The user is the last owner of rooms, which another
+    member takes over (`new_owner`) or which are deleted with their messages
+    (`removed`). Names are labels of at most 300 characters, at most 20 in
+    each list; `more_new_owner` and `more_removed` count what their list
+    leaves out (past the 20, or a name with nothing to show). A host always
+    says that rooms are deleted when `removed` is not empty or
+    `more_removed` is not 0. All empty and 0 when the server named none or
+    its list was longer than an error answer is read (64 KiB): ask without a
+    list. When the person agrees, call again with `relinquish` true and the
+    secret.
+  - `Deleted`: the account is gone on the server, and signed out here as by
+    `logout(false)` without a request (the token is dead): the token, the
+    E2E private key and a generated passphrase marked and purged, the
+    downloads and the saved data deleted, the login options fetched. The
+    server stays in the list. `state()` shows it when the call returns:
+    `SignedOut` without a reason, or with one when the server's end of the
+    session came first (its `SignedOut` notice was raised then); take
+    either as the deletion's end. Signed in again meanwhile as the same
+    user, that session is signed out too (its token is as dead); as another
+    user, it is left as it is. The answer is `Deleted` in every case.
+- Refused with nothing sent, in this order: `NotSignedIn`; `NotConnected`
+  (suspended, before the first load); `CleartextNotAllowed`; `Refused
+  { NotAllowed }` when not `allowed`; `Refused { Other }` while another
+  deletion of this account runs; `InvalidArgument` for an empty secret or
+  one over 1024 bytes. Nothing was sent either with `NotConnected` when no
+  connection could be made (an attempt nobody answers ends after 20 s), and
+  with `Certificate` (the server's was not accepted).
+- From the server, nothing changed: `TwoFactorInvalid` (a wrong password or
+  user name: keep the prompt), `Refused { NotAllowed }`, `RateLimited` with
+  its wait, `Refused { Other }` (a 4xx page that is not Rocket.Chat's: a
+  gateway in front of it refused the request).
+- `Network`, `Timeout`, `Tls`, `Server` and `Internal`: the outcome is not
+  known. Say "may have been deleted". `Server` is also any other refusal of
+  Rocket.Chat's own: it answers whatever fails in the middle of a deletion
+  (rooms given away or erased, perhaps the user too) with the same HTTP 400.
+  A 2xx without `success: true` is `Internal` or `Server`, not a deletion.
+  `Unauthorized`: the session's token is no longer valid, perhaps because an
+  earlier deletion of unknown outcome happened, or a gateway in front of the
+  server asked for a sign-in of its own (then the facade asks nothing: that
+  401 says nothing about the token). After any of these the
+  answer itself signs nothing out and the facade does not send again; a
+  deletion that happened ends the session, with a reason (`Rejected` or
+  `SessionExpired`): normally within seconds while connected, at the latest at
+  the next reconnect, resume or sync. The server closes no socket of a user it
+  deleted: the facade syncs once after any other such answer, and the session asks
+  for a sync when the server refuses `/me` after its `userData` event (`Resync
+  { TokenRefused }`, `docs/protocol.md`); the sync's own 401 signs out.
+- What confirms the call can change under an open prompt (the saved data
+  knows no `services`, so it says `Password` until `/me` arrives). Open the
+  prompt only while `can_send`; after `TwoFactorInvalid` read `profile()`
+  again and ask for what `confirm` names now.
+- It runs to its end when the caller stops waiting. It is no write of the
+  own-write queue: it waits for none and holds none back; a profile, status
+  or password write running or waiting when the account goes answers
+  `NotSignedIn`.
+- The typed text is held in a zeroizing buffer until its one request ended,
+  and it (and its hash) reaches no state, error text, `Debug` output or log
+  line. Clear the field when the call returns, except after `LastOwner`,
+  whose second call needs it; never keep it in a saved instance state.
+- For a host: an entry in the account screen, also when `allowed` is false:
+  then say that the workspace's administrators delete accounts, with no
+  call. Otherwise a warning that it cannot be undone, the field `confirm`
+  names, a button disabled while the call runs, the rooms of `LastOwner`
+  with a second confirmation. New records and enums: `AccountDeletion`,
+  `DeletionConfirm`, `DeletionOutcome`; new call `delete_own_account`; no
+  new error or refusal kind.
+
 #### End-to-end encryption
 
 Each signed-in account runs the core's E2E manager (`rustket_core::e2e`,
@@ -3614,7 +3703,22 @@ does another user's sign-in over a saved account for the user it replaces
 (its token and key deleted). The config's server entry lists the users
 whose passphrase is kept this way (`e2e_kept_passphrases`, the store
 cannot list its entries): the removal of the server deletes theirs too; the
-user's own sign-in, or explicit sign-out, takes them off the list. A
+user's own sign-in, or explicit sign-out, takes them off the list. The user
+is listed without reading the store; the purge that follows
+(`signout::purge_once`: each of these sign-outs asks for one, and it looks
+also when an earlier purge left it nothing to delete) looks up the entry of
+every listed user, of all servers, and takes those out for whom the store
+has none (encryption off, the passphrase saved before). A store that fails
+or is not usable takes nobody out, and after a failed delete nothing is
+looked up: the next purge that a sign-out asks for or that has something to
+delete tries again (also for users an older version left listed; a start
+with nothing to delete reads nothing). A user whose passphrase does exist stays listed, and
+the passphrase stored, until that person signs in again, saves it, or
+removes the server, also when their account was deleted meanwhile: the app
+cannot tell, and it is the only copy. The lookup and the edit happen under
+the lock of the passphrase's writes, and a sign-out is counted no later than
+its user is listed, so no passphrase can be written for a user the edit
+takes out. A
 sign-out stops the keys' manager before it counts the sign-out, so a key
 write it refuses is never followed by an upload of that key. A key write of
 a manager made before a sign-out is refused (it takes the lock of the token
@@ -3979,7 +4083,7 @@ that would hide one. `Refusal`, with the sentence each wants:
 
 | Kind | When | Sentence |
 |---|---|---|
-| `NotAllowed` | a permission is missing or a server rule forbids it: `error-not-allowed`, `error-action-not-allowed`, `error-not-authorized`, `[error-unauthorized]`, an HTTP 403, an HTTP 401 that is not about the session; the own status: a status, custom status or text the server does not offer (checked first by the facade, then `error-status-not-allowed`); the own profile: `set_avatar`, `reset_avatar` without `Accounts_AllowUserAvatarChange` | "You are not allowed to do this here." |
+| `NotAllowed` | a permission is missing or a server rule forbids it: `error-not-allowed`, `error-action-not-allowed`, `error-not-authorized`, `[error-unauthorized]`, an HTTP 403, an HTTP 401 that is not about the session; the own status: a status, custom status or text the server does not offer (checked first by the facade, then `error-status-not-allowed`); the own profile: `set_avatar`, `reset_avatar` without `Accounts_AllowUserAvatarChange`; `delete_own_account` without `Accounts_AllowDeleteOwnAccount` | "You are not allowed to do this here." |
 | `MessageLocked` | the edit time limit passed (`error-message-editing-blocked`); a delete past it is answered as `NotAllowed` (the server does not tell them apart) | "This message can no longer be changed." |
 | `RoomNotWritable` | the room does not take the user's messages: refused by the facade from the room's state (also when the user is not a member), or by the server (read-only, archived, muted, blocked; the server answers a send of a non-member with `error-not-allowed`, which is `NotAllowed`) | the header's `send` reason, else "You cannot write in this room." |
 | `CommandNotSent` | the text is a slash command (`send`, `retry_send`, `edit`) | none for a `send` without quotes: run it with `Room.run_command`; else "Commands cannot be sent as a message." (keep the text) |
@@ -4012,7 +4116,7 @@ that would hide one. `Refusal`, with the sentence each wants:
 | `SecondFactorRequired` | `change_password`, `change_email`: the change needs another second factor than the one passed (checked before sending), or the server asked for another one than the one sent (the user's factors or the server's settings changed meanwhile): read `profile()` again and ask for its factor | "Confirm the change again." |
 | `EncryptionNotWaiting` | an encryption call that does not fit `AccountSnapshot.encryption` (End-to-end encryption) | "Your encryption keys are not loaded" (follow the state) |
 | `EncryptionPassphraseWrong` | `encryption_unlock`: the passphrase is wrong | "Incorrect E2E password" |
-| `Other` | any other refusal of the server (a code without a kind of its own); `open_target`: a user name nobody has | "The server refused this." |
+| `Other` | any other refusal of the server (a code without a kind of its own); `open_target`: a user name nobody has; `delete_own_account` while another deletion of the account runs | "The server refused this." |
 
 Where it applies: the errors of a send (`Delivery::Failed`), of an upload
 (`UploadState::Failed`), of a history
@@ -5061,6 +5165,9 @@ user panel's report form) without their dialogs. The rules are the core's
 - A session the server ends (a token rejected at start or by a sync, a
   forced logout, an expiry) does the same local part without a revoke and
   raises the `SignedOut { reason }` notice.
+- A deletion of the own account and a reset of the own encryption keys do
+  the local part of `logout` once the server confirmed them, without a
+  revoke (the server dropped every token) and without a notice.
 - The purge deletes the marked keys from the secret store. When the store
   fails, the keys stay marked, the account whose keys remain gets
   `SecretsNotDeleted`, and the purge runs again at every `start` and whenever
@@ -5323,7 +5430,8 @@ encrypted with a key that never leaves the device.
   Synchronous locks guard only short sections: no `.await`, no logging (the
   sink itself runs on `rustket-log`; the rule keeps the sections short) and
   no host call inside them. The async lock `secret_writes`
-  serialises a token write and the purge around their secret-store calls;
+  serialises a token write and the purge around their secret-store calls
+  (the purge until its config edit is done);
   the async lock `terms_accept` serialises `accept_terms` from its first
   read of the config until its save is confirmed or reverted (taken with no
   other lock held, the config only inside it, never together with

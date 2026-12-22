@@ -279,15 +279,19 @@ pub(crate) mod tests {
     use crate::logging::{LogLevel, LogSink, SinkLayer};
 
     /// A host store in memory. `unavailable` fails every call; `fail_get` fails
-    /// reads with that reason; `gate` makes `set` wait for the test.
+    /// reads with that reason, `fail_delete` deletes; `gate` makes the next
+    /// `set` wait for the test, `get_gate` the next `get`.
     #[derive(Default)]
     pub(crate) struct TestStore {
         pub map: Mutex<BTreeMap<(String, String), Vec<u8>>>,
         pub written: Mutex<Vec<Vec<u8>>>,
         pub sets: AtomicUsize,
+        pub gets: AtomicUsize,
         pub unavailable: AtomicBool,
         pub fail_get: Option<String>,
+        pub fail_delete: AtomicBool,
         pub gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+        pub get_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     }
 
     impl TestStore {
@@ -308,6 +312,12 @@ pub(crate) mod tests {
             account: String,
         ) -> Result<Option<Vec<u8>>, HostSecretStoreError> {
             self.check()?;
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            let gate = self.get_gate.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                entered.send(()).unwrap();
+                release.recv().unwrap();
+            }
             if let Some(reason) = &self.fail_get {
                 return Err(HostSecretStoreError::Failure {
                     reason: reason.clone(),
@@ -336,6 +346,11 @@ pub(crate) mod tests {
 
         fn delete(&self, service: String, account: String) -> Result<bool, HostSecretStoreError> {
             self.check()?;
+            if self.fail_delete.load(Ordering::SeqCst) {
+                return Err(HostSecretStoreError::Failure {
+                    reason: "keystore delete failed".into(),
+                });
+            }
             Ok(self
                 .map
                 .lock()

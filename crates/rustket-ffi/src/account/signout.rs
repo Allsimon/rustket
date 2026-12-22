@@ -13,6 +13,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError, Weak};
 use std::time::Duration;
 
+use rocketchat::e2e::Zeroizing;
 use rocketchat::session::log_safe;
 use rocketchat::{Credentials, RestClient};
 use rustket_core::ServerId;
@@ -20,12 +21,13 @@ use rustket_core::accounts::{
     SecretPurge, account_e2e_pending_key, account_secret_keys, purge_secrets,
 };
 use rustket_core::config::{AppConfig, ServerEntry, TokenKind};
-use rustket_core::secrets::SecretBackend;
+use rustket_core::secrets::{SecretBackend, SecretStore};
 use rustket_core::session::SessionHandle;
 
 use super::actor::{Actor, Cmd, Reply};
 use super::{Account, AccountShared, cache, download, login, restore, session};
 use crate::dto::account::{AccountNotice, AccountPhase, SignedOutReason};
+use crate::dto::own::DeletionOutcome;
 use crate::error::{ErrorInfo, ErrorKind};
 use crate::{AppShared, FfiError, Rustket, runtime};
 
@@ -123,7 +125,15 @@ pub(super) fn secret_keys(sid: &ServerId, uid: &str, pending: bool) -> Vec<Strin
 /// Records that `uid`'s generated E2E passphrase stays in the secret store
 /// (a sign-out the server ended, another user's sign-in), so that the
 /// removal of the server deletes it and `encryption_pending_passphrase`
-/// sees it.
+/// sees it. Listed without reading the store; the purge the same sign-out
+/// asks for takes the user out again when the store holds no such entry
+/// ([`purge_once`]). With one the user stays listed until they sign in
+/// again (or save it then) or the server is removed, also when their
+/// account was deleted meanwhile: it may still live, and this is the only
+/// copy.
+///
+/// The account's sign-out count is raised before this edit or inside it,
+/// never after: [`purge_once`] relies on it.
 pub(super) fn keep_passphrase(c: &mut AppConfig, sid: &ServerId, uid: &str) {
     if let Some(e) = c.server_mut(sid)
         && !e.e2e_kept_passphrases.iter().any(|u| u == uid)
@@ -247,6 +257,21 @@ pub(super) fn keys_reset(actor: &mut Actor, uid: &str, signouts: u64, reply: Rep
     super::rooms::answer(actor, reply, Ok(()));
 }
 
+/// The server deleted user `uid`, and with it every login token of theirs:
+/// locally what [`keys_reset`] does for the session of now. Signed in as
+/// `uid` (also again, since the deletion was asked): that session is dead
+/// too and signed out; as another user: not touched. `reply` gets `Deleted`
+/// once that is published, whatever the local part met: the account is gone.
+pub(super) fn account_deleted(actor: &mut Actor, uid: &str, reply: Reply<DeletionOutcome>) {
+    let (local, done) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _ = done.await;
+        let _ = reply.send(Ok(DeletionOutcome::Deleted));
+    });
+    let signouts = actor.shared.signouts.load(Ordering::SeqCst);
+    keys_reset(actor, uid, signouts, local);
+}
+
 /// What the server part of a sign-out does.
 enum ServerPart {
     /// Revoke the token through the live session.
@@ -271,7 +296,8 @@ enum ServerPart {
 /// itself).
 /// Once the `Rustket` is gone the account goes with it: nothing changes and
 /// `reply` gets `AccountStopped`. `token_dead`: the server revoked the token
-/// already (the own keys' reset), nothing is asked with it.
+/// already (the own keys' reset, the account's deletion), nothing is asked
+/// with it.
 fn logout(actor: &mut Actor, everywhere: bool, reply: Reply<()>, removing: bool, token_dead: bool) {
     // Held for the whole local part, so that the marks reach the config.
     let Some(app) = actor.app.upgrade() else {
@@ -491,7 +517,7 @@ async fn purge_loop(app: Weak<AppShared>, writes: Arc<tokio::sync::Mutex<()>>) {
             st.again = false;
             std::mem::take(&mut st.requesters)
         };
-        if let Some(error) = purge_once(&app, &writes).await {
+        if let Some(error) = purge_once(&app, &writes, !requesters.is_empty()).await {
             tracing::warn!(error = %error, "the secrets of signed-out accounts were not deleted");
             // Only the accounts whose own keys are still pending.
             let failed: Vec<Arc<AccountShared>> = app
@@ -531,33 +557,107 @@ async fn purge_loop(app: Weak<AppShared>, writes: Arc<tokio::sync::Mutex<()>>) {
     }
 }
 
-/// One purge; the log-safe error of the first failed delete.
-async fn purge_once(app: &Weak<AppShared>, writes: &tokio::sync::Mutex<()>) -> Option<String> {
+/// The `kept` users ([`keep_passphrase`]) whose passphrase entry `store`
+/// answered not to hold (blocking). Stops at the first error (a blocked
+/// store makes every call wait for its timeout): those left stay listed
+/// until a later purge.
+fn without_passphrase(
+    store: &dyn SecretStore,
+    kept: Vec<(ServerId, String)>,
+) -> Vec<(ServerId, String)> {
+    let mut gone = Vec::new();
+    for (sid, uid) in kept {
+        match store
+            .get(&account_e2e_pending_key(&sid, &uid))
+            .map(|v| v.map(Zeroizing::new))
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => gone.push((sid, uid)),
+            Err(e) => {
+                tracing::debug!(error = %e, "cannot tell whether a kept passphrase is stored");
+                break;
+            }
+        }
+    }
+    gone
+}
+
+/// One purge; the log-safe error of the first failed delete. A purge with
+/// something to delete, or that a sign-out `asked` for (the purge before it
+/// may have cleared its marks, without having looked up its user), also
+/// takes the kept users without a stored passphrase out of every server's
+/// list ([`keep_passphrase`]), those an older version left included; any
+/// other reads nothing. After a failed delete nothing is looked up (each
+/// call of a blocked store waits for its timeout, under `writes`): the key
+/// stays marked, so a later purge does it. Only the platform store's answer
+/// counts: in memory an entry may be missing that the platform store holds.
+///
+/// `writes` is held from before the lookups until after the edit, and every
+/// write of a passphrase takes it and compares the sign-out count
+/// (`e2e::GuardedStore`). So a user this edit takes out has no passphrase
+/// written since the lookup: a write after the edit, by a session that ended
+/// and listed the user before it, finds the count raised and is refused.
+async fn purge_once(
+    app: &Weak<AppShared>,
+    writes: &tokio::sync::Mutex<()>,
+    asked: bool,
+) -> Option<String> {
     let _purging = writes.lock().await;
-    let (keys, store) = {
+    let (keys, kept, store) = {
         let a = app.upgrade()?;
         if a.is_closed() {
             return None;
         }
         let store = a.secrets.store()?;
-        let keys = a.config.read(|c| c.pending_secret_deletions.clone()).ok()?;
-        (keys, store)
+        let (keys, kept) = a
+            .config
+            .read(|c| {
+                let kept: Vec<(ServerId, String)> = c
+                    .servers
+                    .iter()
+                    .flat_map(|e| {
+                        let sid = &e.id;
+                        e.e2e_kept_passphrases
+                            .iter()
+                            .map(move |uid| (sid.clone(), uid.clone()))
+                    })
+                    .collect();
+                (c.pending_secret_deletions.clone(), kept)
+            })
+            .ok()?;
+        (keys, kept, store)
     };
-    if keys.is_empty() {
+    if keys.is_empty() && !asked {
         return None;
     }
     let durable = store.backend() == SecretBackend::Keyring;
-    let purge = tokio::task::spawn_blocking(move || purge_secrets(store.as_ref(), &keys, durable))
-        .await
-        .unwrap_or_else(|_| SecretPurge {
+    let (purge, gone) = tokio::task::spawn_blocking(move || {
+        let purge = purge_secrets(store.as_ref(), &keys, durable);
+        let gone = if durable && purge.error.is_none() {
+            without_passphrase(store.as_ref(), kept)
+        } else {
+            Vec::new()
+        };
+        (purge, gone)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let purge = SecretPurge {
             cleared: Vec::new(),
             error: Some("deleting the secrets failed".to_owned()),
-        });
-    if !purge.cleared.is_empty()
+        };
+        (purge, Vec::new())
+    });
+    if !(purge.cleared.is_empty() && gone.is_empty())
         && let Some(a) = app.upgrade()
-        && let Err(e) = a.config.edit(|c| c.clear_secret_deletions(&purge.cleared))
+        && let Err(e) = a.config.edit(|c| {
+            c.clear_secret_deletions(&purge.cleared);
+            for (sid, uid) in &gone {
+                unkeep_passphrase(c, sid, uid);
+            }
+        })
     {
-        tracing::warn!(error = %e, "the deleted secrets stay marked for deletion");
+        tracing::warn!(error = %e, "the outcome of a purge was not recorded");
     }
     purge.error.map(log_safe)
 }
@@ -886,6 +986,228 @@ mod tests {
             .read(|c| c.server(&sid).and_then(|e| e.user_id.clone()))
             .unwrap();
         assert_eq!(saved_user, None);
+    }
+
+    /// An account whose actor does not run, over an open platform store.
+    struct Kept {
+        _rk: Arc<Rustket>,
+        app: Arc<AppShared>,
+        store: Arc<crate::secrets::tests::TestStore>,
+        opened: Arc<rustket_core::secrets::SwitchableStore>,
+        sid: ServerId,
+        actor: Actor,
+        _cmds: tokio::sync::mpsc::UnboundedSender<Cmd>,
+    }
+
+    impl Kept {
+        const URL: &str = "http://127.0.0.1:1";
+
+        fn new() -> Self {
+            let store = Arc::new(crate::secrets::tests::TestStore::default());
+            let rk = Rustket::with_host_secrets(dirs(), store.clone()).unwrap();
+            let app = rk.shared.clone();
+            let rt = runtime::runtime().unwrap();
+            rt.block_on(app.config.load()).unwrap();
+            rt.block_on(app.secrets.status()).unwrap();
+            let opened = app.secrets.store().unwrap();
+            assert_eq!(opened.backend(), SecretBackend::Keyring);
+            let sid = app
+                .config
+                .edit(|c| c.add_server(ServerEntry::new(Self::URL, "Chat")))
+                .unwrap();
+            let (actor, cmds) =
+                crate::account::actor::tests::bare_actor(&app, sid.clone(), Self::URL);
+            Self {
+                _rk: rk,
+                app,
+                store,
+                opened,
+                sid,
+                actor,
+                _cmds: cmds,
+            }
+        }
+
+        fn edit(&self, f: impl FnOnce(&mut AppConfig, &ServerId)) {
+            self.app.config.edit(|c| f(c, &self.sid)).unwrap();
+        }
+
+        fn listed(&self) -> Vec<String> {
+            let read = |c: &AppConfig| c.server(&self.sid).unwrap().e2e_kept_passphrases.clone();
+            self.app.config.read(read).unwrap()
+        }
+
+        fn wait_idle(&self) {
+            wait_until("the purges' end", || !purge_lock(&self.app).running);
+        }
+
+        /// Makes the next read of the store wait: told on the receiver, let
+        /// go by the sender.
+        fn hold_lookup(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+            let (entered_tx, entered) = std::sync::mpsc::channel();
+            let (release, release_rx) = std::sync::mpsc::channel();
+            *self.store.get_gate.lock().unwrap() = Some((entered_tx, release_rx));
+            (entered, release)
+        }
+
+        /// The store as a keys' manager of the session of now has it.
+        fn guarded(&self) -> crate::account::e2e::GuardedStore {
+            crate::account::e2e::GuardedStore::new(
+                self.opened.clone(),
+                self.app.secret_writes.clone(),
+                self.actor.shared.signouts.clone(),
+            )
+        }
+
+        /// The server ends `uid`'s session.
+        fn end_session(&mut self, uid: &str) {
+            self.actor.credentials = Some(Credentials::new(uid, "token-1"));
+            // It fetches the login options in a task.
+            let _rt = runtime::runtime().unwrap().enter();
+            logged_out(&mut self.actor, "rejected");
+        }
+
+        /// `uid`'s login succeeded.
+        fn log_in(&mut self, uid: &str) {
+            let _rt = runtime::runtime().unwrap().enter();
+            let client = session::client(&self.actor).unwrap();
+            let result = rocketchat::rest::LoginResult {
+                user_id: uid.into(),
+                auth_token: "token-2".into(),
+                me: None,
+            };
+            // Nobody waits for the login's outcome.
+            drop(login::logged_in(&mut self.actor, client, result));
+        }
+    }
+
+    const HELD: Duration = Duration::from_secs(10);
+
+    /// While a purge's lookup of a listed user is held, that user signs in
+    /// again, a passphrase is generated and its write begins, and the server
+    /// ends that session too, which lists the user again: whatever the purge
+    /// then edits, a stored passphrase has its user listed. Here the write
+    /// waits for the purge and is refused, and nobody stays listed. Seen red:
+    /// without the lock over the lookup, and without the count's check in
+    /// `GuardedStore::set`, the passphrase was stored and its user not
+    /// listed. That the lock is held over the edit too is not tested here:
+    /// `purge_once` says why it is needed.
+    #[test]
+    fn a_passphrase_written_around_a_purge_is_never_unlisted() {
+        let mut k = Kept::new();
+        let (entered, release) = k.hold_lookup();
+        k.end_session("u1");
+        assert_eq!(k.listed(), ["u1"]);
+        entered.recv_timeout(HELD).expect("nothing looked up");
+
+        // What the next sign-in does to the config, and its keys' manager.
+        k.edit(|c, sid| unkeep_passphrase(c, sid, "u1"));
+        let guarded = k.guarded();
+        let key = account_e2e_pending_key(&k.sid, "u1");
+        let (entry, sets) = (key.clone(), k.store.sets.load(Ordering::SeqCst));
+        let writer = std::thread::spawn(move || guarded.set(&entry, "generated words"));
+        // Only gives a write that does not wait the time to pass its check
+        // before the sign-out is counted.
+        std::thread::sleep(Duration::from_millis(200));
+        k.end_session("u1");
+        assert_eq!(k.listed(), ["u1"]);
+        release.send(()).unwrap();
+
+        wait_until("the write's end", || writer.is_finished());
+        let written = writer.join().unwrap();
+        k.wait_idle();
+        let stored = k.opened.get(&key).unwrap().is_some();
+        assert_eq!(k.listed().contains(&"u1".to_owned()), stored, "{written:?}");
+        assert!(written.is_err() && !stored);
+        assert_eq!(k.store.sets.load(Ordering::SeqCst), sets);
+    }
+
+    /// Another user signs in over the saved one, whose keys' manager still
+    /// writes a passphrase while the purge looks that user up: the login
+    /// counted the sign-out, the write is refused. Seen red without the count
+    /// in `login::logged_in`: stored, and the user not listed.
+    #[test]
+    fn a_passphrase_of_a_user_replaced_is_never_unlisted() {
+        let mut k = Kept::new();
+        k.edit(|c, sid| c.server_mut(sid).unwrap().user_id = Some("u0".into()));
+        let guarded = k.guarded();
+        let (entered, release) = k.hold_lookup();
+        k.log_in("u1");
+        assert_eq!(k.listed(), ["u0"]);
+        entered.recv_timeout(HELD).expect("nothing looked up");
+
+        let key = account_e2e_pending_key(&k.sid, "u0");
+        let entry = key.clone();
+        let writer = std::thread::spawn(move || guarded.set(&entry, "generated words"));
+        release.send(()).unwrap();
+        wait_until("the write's end", || writer.is_finished());
+        let written = writer.join().unwrap();
+        k.wait_idle();
+        let stored = k.opened.get(&key).unwrap().is_some();
+        assert_eq!(k.listed().contains(&"u0".to_owned()), stored, "{written:?}");
+        assert!(written.is_err() && !stored);
+    }
+
+    /// A user signed out while a purge runs that read its lists before, with
+    /// their keys still marked from an earlier sign-out: that purge clears
+    /// the marks and the next one has nothing to delete, but looks the user
+    /// up all the same. Seen red with that purge returning early (the first
+    /// case), and with a login asking for a purge only when it marked a key
+    /// (the second).
+    #[test]
+    fn a_user_whose_marks_another_purge_cleared_is_looked_up() {
+        for replaced in [false, true] {
+            let mut k = Kept::new();
+            k.edit(|c, sid| {
+                for key in secret_keys(sid, "u0", false) {
+                    c.mark_secret_deletion(&key);
+                }
+                keep_passphrase(c, sid, "older");
+                c.server_mut(sid).unwrap().user_id = Some("u0".into());
+            });
+            let (entered, release) = k.hold_lookup();
+            request_purge(&k.app, None);
+            entered.recv_timeout(HELD).expect("nothing looked up");
+            if replaced {
+                k.log_in("u1");
+            } else {
+                k.end_session("u0");
+            }
+            assert_eq!(k.listed(), ["older", "u0"]);
+            release.send(()).unwrap();
+            k.wait_idle();
+            let marks = |c: &AppConfig| c.pending_secret_deletions.len();
+            assert_eq!(k.app.config.read(marks).unwrap(), 0);
+            assert!(
+                k.listed().is_empty(),
+                "replaced {replaced}: {:?}",
+                k.listed()
+            );
+        }
+    }
+
+    /// A purge whose delete failed looks nobody up (a blocked store would
+    /// make it wait once more under the lock); the next one does. Seen red
+    /// with the lookup after a failed delete.
+    #[test]
+    fn a_failed_delete_looks_nobody_up() {
+        let k = Kept::new();
+        k.edit(|c, sid| {
+            c.mark_secret_deletion(&account_secret_keys(sid, "u0")[0]);
+            keep_passphrase(c, sid, "u0");
+        });
+        k.store.fail_delete.store(true, Ordering::SeqCst);
+        let gets = k.store.gets.load(Ordering::SeqCst);
+        request_purge(&k.app, None);
+        k.wait_idle();
+        assert_eq!(k.store.gets.load(Ordering::SeqCst), gets, "looked up");
+        assert_eq!(k.listed(), ["u0"]);
+
+        k.store.fail_delete.store(false, Ordering::SeqCst);
+        request_purge(&k.app, None);
+        k.wait_idle();
+        assert_eq!(k.store.gets.load(Ordering::SeqCst), gets + 1);
+        assert!(k.listed().is_empty());
     }
 
     /// Between taking the account out and removing the config entry, a

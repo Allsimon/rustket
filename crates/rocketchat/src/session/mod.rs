@@ -147,7 +147,8 @@ pub const ME_REFRESH_RETRIES: u32 = 6;
 
 /// Wait before retry `failure` (1-based) of a failed `/me` re-read: the
 /// server's rate-limit reset when known, else 2 s doubling; at most 60 s.
-/// `None` once the retries are used up or for errors a retry cannot fix.
+/// `None` once the retries are used up or for a 401 (see
+/// `Core::hint_me_changed`).
 fn me_retry_delay(e: &crate::Error, failure: u32) -> Option<Duration> {
     if failure > ME_REFRESH_RETRIES || e.is_unauthorized() {
         return None;
@@ -248,6 +249,9 @@ pub struct SessionOptions {
     pub stream_retry_min: Duration,
     /// Upper bound of the stream retry delay.
     pub stream_retry_max: Duration,
+    /// At most one [`ResyncReason::TokenRefused`] per this interval: a server
+    /// that refuses `/me` alone costs no resync per `userData` hint.
+    pub token_refused_interval: Duration,
     /// Largest accepted DDP frame. Rocket.Chat stream payloads are small.
     pub max_message_size: usize,
     /// Raw weight (`bound::value_weight`) up to which a DDP frame is built
@@ -278,6 +282,7 @@ impl Default for SessionOptions {
             resync_wait: Duration::from_secs(15),
             stream_retry_min: Duration::from_secs(2),
             stream_retry_max: Duration::from_secs(300),
+            token_refused_interval: Duration::from_secs(60),
             max_message_size: 16 << 20,
             max_frame_weight: crate::bound::ELEMENT_HARD_CAP as u64,
             legacy_typing: false,
@@ -361,6 +366,8 @@ struct Core {
     me_refresh: Mutex<MeRefresh>,
     /// Wakes a backing-off `/me` refresh when a new `userData` hint arrives.
     me_wake: Arc<tokio::sync::Notify>,
+    /// [`SessionOptions::token_refused_interval`].
+    token_refused_interval: Duration,
 }
 
 /// State of the `/me` refreshes triggered by `userData` hints.
@@ -372,6 +379,8 @@ struct MeRefresh {
     last: Option<Instant>,
     /// A failed refresh is backing off and a new hint may wake it early.
     wakeable: bool,
+    /// When the last [`ResyncReason::TokenRefused`] was sent.
+    refused: Option<Instant>,
 }
 
 impl Core {
@@ -465,7 +474,11 @@ impl Core {
 
     /// A `userData` event arrived: re-read `/me` (debounced, at most once per
     /// [`ME_REFRESH_INTERVAL`]) and send [`SessionEvent::MeChanged`] when the
-    /// user differs from the cached one. The event's own fields are never used.
+    /// user differs from the cached one. Rocket.Chat's own 401 asks for a
+    /// resync ([`ResyncReason::TokenRefused`]); within
+    /// `token_refused_interval` of the last one `/me` is asked again at its
+    /// end, or at the next hint. Any other 401 (a proxy's) says nothing of
+    /// the token and ends the re-read. The event's own fields are never used.
     fn hint_me_changed(self: &Arc<Self>) {
         let delay = {
             let mut r = self
@@ -549,9 +562,30 @@ impl Core {
                     }
                     Err(e) => {
                         tracing::debug!(error = %e, "refreshing the user after userData failed");
-                        failures += 1;
-                        let Some(wait) = me_retry_delay(&e, failures) else {
-                            return;
+                        let wait = if e.is_not_logged_in() {
+                            let mut r = core
+                                .me_refresh
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            let left = r.refused.map_or(Duration::ZERO, |t| {
+                                core.token_refused_interval.saturating_sub(t.elapsed())
+                            });
+                            if left.is_zero() {
+                                r.refused = Some(Instant::now());
+                                drop(r);
+                                core.emit(SessionEvent::Resync {
+                                    reason: ResyncReason::TokenRefused,
+                                    complete: true,
+                                });
+                                return;
+                            }
+                            left
+                        } else {
+                            failures += 1;
+                            let Some(wait) = me_retry_delay(&e, failures) else {
+                                return;
+                            };
+                            wait
                         };
                         // A newer `userData` already scheduled a re-read.
                         let mut r = core
@@ -745,6 +779,7 @@ impl Session {
             registry: Arc::new(Registry::new()),
             me_refresh: Mutex::new(MeRefresh::default()),
             me_wake: Arc::new(tokio::sync::Notify::new()),
+            token_refused_interval: options.token_refused_interval,
         });
 
         let mut config = DdpConfig::new(url)

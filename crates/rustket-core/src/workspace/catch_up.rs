@@ -25,8 +25,8 @@ pub(super) struct CatchUp {
     /// The connection was lost and its subscriptions are not all renewed
     /// yet: set by the loss and by a `Resync` sent before they are
     /// (`complete: false`), cleared by the session's `Resync` once they are
-    /// (or a new session's `Ready`). A `Lagged` or `Overflow` `Resync` leaves
-    /// it as it is.
+    /// (or a new session's `Ready`). A `Lagged`, `Overflow` or `TokenRefused`
+    /// `Resync` leaves it as it is.
     renewing: bool,
     /// The session's last `Degraded` named a stream that brings timeline
     /// changes ([`feeds_timelines`]); cleared by one that names none (or a
@@ -58,8 +58,8 @@ impl Workspace {
 
     /// A `Resync`: events may have been missed. The streams are whole from
     /// now on unless the connection's subscriptions are not all renewed
-    /// (`complete: false`, or none since the loss for a `Lagged` or
-    /// `Overflow` one) or a timeline stream is down.
+    /// (`complete: false`, or none since the loss for a `Lagged`, `Overflow`
+    /// or `TokenRefused` one) or a timeline stream is down.
     pub(crate) fn resync_sign(&mut self, reason: &ResyncReason, complete: bool) {
         if !complete {
             self.catch_up.renewing = true;

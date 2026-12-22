@@ -51,15 +51,7 @@ pub fn available(ws: &Workspace) -> bool {
 /// Whether the user signs in with a local password (else the username
 /// confirms), like the web client's `hasLocalPassword`. Unknown: yes.
 pub fn has_local_password(ws: &Workspace) -> bool {
-    let Some(services) = ws.me().and_then(|m| m.services.as_ref()) else {
-        return true;
-    };
-    services
-        .password
-        .as_ref()
-        .and_then(|p| p.get("exists"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
+    rustket_core::profile::has_local_password(ws).unwrap_or(true)
 }
 
 /// User-facing text of a failed deletion.

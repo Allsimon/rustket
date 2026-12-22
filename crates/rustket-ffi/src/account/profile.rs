@@ -33,12 +33,12 @@ use rustket_core::{Dirty, Workspace};
 use super::actor::{Actor, Cmd, Reply};
 use super::own::{self, Job, Outcome, OwnCmd, OwnWrite};
 use super::rooms::answer;
-use super::{Account, download};
+use super::{Account, deletion, download};
 use crate::FfiError;
 use crate::dto::account::AccountNotice;
 use crate::dto::own::{
-    AvatarRights, CredentialRights, FieldError, FieldState, OwnEmail, OwnProfile, ProfileCheck,
-    ProfileEdits, ProfileField,
+    AccountDeletion, AvatarRights, CredentialRights, FieldError, FieldState, OwnEmail, OwnProfile,
+    ProfileCheck, ProfileEdits, ProfileField,
 };
 use crate::dto::text::{MAX_ID_LEN, MAX_LABEL, label, paragraphs};
 use crate::dto::upload::FileToSend;
@@ -140,6 +140,10 @@ impl ProfileBase {
                 email: state(allowed.email, false),
                 password: state(allowed.password && allowed.has_password, false),
                 factor: profile::factor(ws, &credential).into(),
+            },
+            deletion: AccountDeletion {
+                allowed: ws.settings().allow_delete_own_account(),
+                confirm: deletion::confirm(ws),
             },
         };
         Some(Self {
