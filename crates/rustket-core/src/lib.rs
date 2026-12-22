@@ -41,6 +41,7 @@ pub mod highlight;
 pub mod inbox;
 pub mod indicators;
 pub mod later;
+pub mod legal;
 pub mod link_preview;
 pub mod login;
 pub mod markdown;

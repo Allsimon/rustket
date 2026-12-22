@@ -1,38 +1,23 @@
 //! Legal and support details shown in the app: the About page, the Help
-//! tab, the first-launch terms screen and (on macOS) the Help menu. The URLs
-//! live only here.
+//! tab, the first-launch terms screen and (on macOS) the Help menu. The
+//! public addresses and the terms' version live in `rustket_core::legal`,
+//! shared with the mobile apps.
 
 use std::path::{Path, PathBuf};
 
-use rustket_core::config::AppConfig;
+pub use rustket_core::legal::{
+    PRIVACY_URL, SUPPORT_URL, TERMS_URL, TERMS_VERSION, accept_terms, terms_pending,
+};
 
 /// Developer and seller of Rustket.
 pub const LEGAL_ENTITY: &str = "SOKOL CLOUD & PRODUCTION COMPANY LIMITED";
 pub const COPYRIGHT: &str = "Copyright © 2026 Sergey Sokolov. MIT License.";
-pub const PRIVACY_URL: &str = "https://sokolcloud.github.io/rustket/privacy/";
-pub const TERMS_URL: &str = "https://sokolcloud.github.io/rustket/terms/";
-pub const SUPPORT_URL: &str = "https://sokolcloud.github.io/rustket/support/";
 /// Rocket.Chat's own documentation: a neutral secondary link only.
 pub const ROCKET_CHAT_DOCS_URL: &str = "https://docs.rocket.chat";
 /// The non-affiliation sentence (`legal.disclaimer` translates it).
 pub const DISCLAIMER: &str = "Independent client for Rocket.Chat servers; not affiliated with or \
      endorsed by Rocket.Chat Technologies Corp. Rocket.Chat is a trademark of Rocket.Chat \
      Technologies Corp.";
-
-/// Version of the in-app terms (`legal.terms_*`). Bump it when their
-/// meaning changes: everyone accepts them again.
-pub const TERMS_VERSION: u32 = 1;
-
-/// Whether the terms screen must be shown (never accepted, or an older
-/// version).
-pub fn terms_pending(cfg: &AppConfig) -> bool {
-    cfg.accepted_terms < TERMS_VERSION
-}
-
-/// Records the acceptance of the current terms.
-pub fn accept_terms(cfg: &mut AppConfig) {
-    cfg.accepted_terms = TERMS_VERSION;
-}
 
 /// Links of the Help menu and the Help tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,21 +125,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let missing = tmp.path().join("missing.txt");
         assert!(viewer_copy(&missing, &tmp.path().join("out")).is_err());
-    }
-
-    #[test]
-    fn terms_are_gated_by_version() {
-        let mut cfg = AppConfig::default();
-        assert!(terms_pending(&cfg), "never accepted");
-        accept_terms(&mut cfg);
-        assert!(!terms_pending(&cfg));
-        assert_eq!(cfg.accepted_terms, TERMS_VERSION);
-        // An older acceptance asks again after a bump.
-        cfg.accepted_terms = TERMS_VERSION - 1;
-        assert!(terms_pending(&cfg));
-        // A newer one (config from a later build) does not.
-        cfg.accepted_terms = TERMS_VERSION + 1;
-        assert!(!terms_pending(&cfg));
     }
 
     #[test]
