@@ -47,6 +47,10 @@ const THREAD_PREVIEW_LINES: usize = 2;
 /// lines of it).
 const THREAD_PREVIEW_MAX_CHARS: usize = 400;
 
+/// Characters of a root read to tell whether it has a text, as the sidebar's
+/// preview reads them.
+const TEXT_SOURCE_CHARS: usize = 8192;
+
 /// Plain-text preview of a thread root for the Threads panel: the root's text
 /// (see [`thread_preview_text`]), else the sidebar's label for what it
 /// carries ("Image: shot.png", "Attachment: quoted text", "Encrypted
@@ -60,9 +64,14 @@ fn thread_preview(ws: &Workspace, m: &RcMessage, use_real: bool, clock_24h: bool
         let mut p = room_list::preview(ws, m, RoomType::Direct, false, use_real);
         p.own = false;
         p.author = None;
-        (p.kind != PreviewKind::Text).then(|| crate::workspace::sidebar::preview_text(&p))
+        (p.kind != PreviewKind::Text).then(|| (p.kind, crate::workspace::sidebar::preview_text(&p)))
     };
-    if let Some(l) = label(m) {
+    // A quote-only root has no text for the sidebar either: its label is made
+    // below, from the flattened quote.
+    let blank = || m.plain_text_prefix(TEXT_SOURCE_CHARS).trim().is_empty();
+    if let Some((kind, l)) = label(m)
+        && (kind == PreviewKind::Encrypted || blank())
+    {
         return l;
     }
     thread_preview_text(m, clock_24h).unwrap_or_else(|| {
@@ -84,7 +93,7 @@ fn thread_preview(ws: &Workspace, m: &RcMessage, use_real: bool, clock_24h: bool
                 _ => flatten(&crate::e2e::markdown::parse(raw), quotes, clock_24h),
             };
         }
-        label(&bare).unwrap_or_else(|| t!("preview.text").into_owned())
+        label(&bare).map_or_else(|| t!("preview.text").into_owned(), |(_, l)| l)
     })
 }
 

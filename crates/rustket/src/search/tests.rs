@@ -135,6 +135,18 @@ fn highlights_index_the_text_shown() {
     }
 }
 
+/// The link of a quoted message is not in the snippet of the reply; any
+/// other address is.
+#[test]
+fn snippets_leave_quote_links_out() {
+    let words = ["agreed".to_owned()];
+    let of = |text: &str| hit_snippet(text, &words, 220);
+    let quote = "[ ](https://chat.example.com/channel/x?msg=abc) agreed";
+    assert_eq!(of(quote), of("agreed"));
+    let other = "[ ](https://example.com/x) agreed";
+    assert_eq!(of(other).0, other);
+}
+
 /// A result's snippet is made of the text's first 16 KiB: a match past
 /// them is not looked for, and a short text gives what it gave before.
 #[test]

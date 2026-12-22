@@ -719,10 +719,12 @@ impl Walker {
 
     /// The light `md` (design §3.3.5): the tree bounded by `md::normalize`
     /// and read once, as the model reads it, for the first
-    /// [`PREVIEW_SOURCE_CHARS`] of its plain text; kept as one paragraph of
-    /// one plain text holding the first `r.bound` characters of that text with
-    /// whitespace runs as one space. An empty tree stays empty (the model then
-    /// reads `msg`); a tree the model would drop is absent.
+    /// [`PREVIEW_SOURCE_CHARS`] of its plain text, without the quote links in
+    /// it (once it is cut to plain text they cannot be told from an address
+    /// someone wrote); kept as one paragraph of one plain text holding the
+    /// first `r.bound` characters of that text with whitespace runs as one
+    /// space. An empty tree stays empty (the model then reads `msg`); a tree
+    /// the model would drop is absent.
     fn md_preview(&mut self, r: &'static Rule, src: Src<'_>) -> Out {
         let tree = match src {
             Src::Own(mut v) => crate::models::md::normalize(&mut v).then_some(v),
@@ -738,7 +740,7 @@ impl Walker {
         if root.is_empty() {
             return Out::Keep(Value::Array(Vec::new()), false);
         }
-        let raw = crate::models::md::to_plain_text_prefix(&root, PREVIEW_SOURCE_CHARS);
+        let raw = crate::models::md::to_preview_text(&root, PREVIEW_SOURCE_CHARS);
         let words = raw
             .split_whitespace()
             .enumerate()

@@ -449,6 +449,21 @@ impl Message {
         }
     }
 
+    /// [`Message::plain_text_prefix`] without its quote links (`[ ](address
+    /// of a message)`, see [`super::without_quote_links`]) and the white
+    /// space character after each: what previews and titles are made of. It
+    /// reads no further than that prefix.
+    pub fn preview_text(&self, max_chars: usize) -> String {
+        match &self.md {
+            Some(md) if !md.is_empty() => super::md::to_preview_text(md, max_chars),
+            _ => {
+                let end = self.msg.char_indices().nth(max_chars);
+                let read = end.map_or(self.msg.as_str(), |(cut, _)| &self.msg[..cut]);
+                super::without_quote_links(read).into_owned()
+            }
+        }
+    }
+
     /// [`Message::plain_text_prefix`] without the links of the `md` tree
     /// that `skip` names (by target and label); a message without a usable
     /// tree is its `msg` as there.

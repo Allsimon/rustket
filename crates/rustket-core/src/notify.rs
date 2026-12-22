@@ -14,7 +14,7 @@
 //! `{title, text, duration?, payload: {_id, rid, tmid?, sender: {_id, username, name},
 //! type, name, message: {msg, t?}, senderId?}}`.
 
-use rocketchat::models::{RoomType, UserRef, UserStatus};
+use rocketchat::models::{RoomType, UserRef, UserStatus, without_quote_links};
 use serde::{Deserialize, Serialize};
 
 pub mod large_room;
@@ -178,14 +178,20 @@ pub fn evaluate(n: &IncomingNotification, ctx: &NotifyContext<'_>) -> Option<Not
         n.title.clone()
     };
     let body = ctx.prefs.show_preview.then(|| {
-        if n.text.is_empty() {
-            p.message
-                .as_ref()
-                .map(|m| m.msg.clone())
-                .unwrap_or_default()
+        let text = if n.text.is_empty() {
+            p.message.as_ref().map_or("", |m| m.msg.as_str())
         } else {
-            n.text.clone()
-        }
+            n.text.as_str()
+        };
+        // The server sends the message's source, in most rooms after "name: ":
+        // a link right after that begins the message.
+        let said = p.sender.iter().flat_map(|s| [&s.name, &s.username]);
+        let said = said
+            .flatten()
+            .find_map(|n| text.strip_prefix(n.as_str())?.strip_prefix(": "))
+            .unwrap_or(text);
+        let who = &text[..text.len() - said.len()];
+        format!("{who}{}", without_quote_links(said))
     });
     Some(NotificationSpec {
         title,
@@ -237,6 +243,25 @@ mod tests {
             mute_focused: true,
             reply_in_room: false,
         }
+    }
+
+    /// A reply that quotes a message comes with its source: the quote's
+    /// link is not shown, any other address is.
+    #[test]
+    fn the_link_of_a_quote_is_not_in_the_body() {
+        let body = |text: &str, msg: &str| {
+            let mut n = sample();
+            n.text = text.into();
+            n.payload.message.as_mut().unwrap().msg = msg.into();
+            evaluate(&n, &ctx()).unwrap().body.unwrap()
+        };
+        let quote = "[ ](https://chat.example.com/channel/x?msg=abc) agreed";
+        assert_eq!(body(&format!("bob: {quote}"), quote), "bob: agreed");
+        assert_eq!(body("", quote), "agreed");
+        let below = quote.replace(") ", ")\n");
+        assert_eq!(body(&format!("bob: {below}"), &below), "bob: agreed");
+        let other = "[ ](https://example.com/x) agreed";
+        assert_eq!(body(other, other), other);
     }
 
     #[test]

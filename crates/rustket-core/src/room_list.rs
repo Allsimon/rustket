@@ -5,7 +5,9 @@
 //! `ThreadIndex::indexing`).
 
 use rocketchat::RcDate;
-use rocketchat::models::{Message, RoomType, UserStatus};
+use rocketchat::models::{
+    Message, MessageAttachment, RoomType, UserStatus, quote_link_address, without_quote_links,
+};
 
 use crate::config::{SidebarSort, UiPrefs};
 use crate::flags::FlagColor;
@@ -625,6 +627,25 @@ fn is_encrypted_shown(m: &Message) -> bool {
     m.is_encrypted() && (!crate::e2e::shown::is_decrypted(m) || crate::e2e::shown::is_stub(m))
 }
 
+/// What is shown of a message `m` whose text is only links with a blank
+/// label: the address in its quote link, else its source. Nothing when `m`
+/// has an attachment; without one it has no quote either (the quoted message
+/// is gone, or the link leads elsewhere), and a blank line would hide the
+/// link. Read from the source, which a last message keeps.
+fn blank_link_source(m: &Message) -> Option<String> {
+    if m.attachments.as_ref().is_some_and(|a| !a.is_empty()) {
+        return None;
+    }
+    let source = char_prefix(&m.msg, PREVIEW_SOURCE_CHARS);
+    let shown = truncate(quote_link_address(source).unwrap_or(source));
+    Some(shown).filter(|s| !s.trim().is_empty())
+}
+
+/// The first `max` characters of `s`.
+fn char_prefix(s: &str, max: usize) -> &str {
+    s.char_indices().nth(max).map_or(s, |(end, _)| &s[..end])
+}
+
 /// Structured last-message preview.
 pub fn preview(
     ws: &Workspace,
@@ -651,7 +672,7 @@ pub fn preview(
         let arg = (!m.msg.is_empty()).then(|| truncate(&m.msg));
         (PreviewKind::System, key, arg)
     } else if let Some(text) =
-        Some(m.plain_text_prefix(PREVIEW_SOURCE_CHARS)).filter(|t| !t.trim().is_empty())
+        Some(m.preview_text(PREVIEW_SOURCE_CHARS)).filter(|t| !t.trim().is_empty())
     {
         (
             PreviewKind::Text,
@@ -692,15 +713,20 @@ pub fn preview(
             PreviewKind::Audio => "preview.audio",
             _ => "preview.attachment",
         };
+        // A quoted message's text is its source: it may quote as well.
         let text = a
             .title
             .as_deref()
             .or(a.text.as_deref())
             .or(a.description.as_deref())
-            .map(truncate);
+            .map(|t| truncate(&without_quote_links(char_prefix(t, PREVIEW_SOURCE_CHARS))));
         (kind, key.into(), text)
     } else {
-        (PreviewKind::Text, "preview.text".into(), None)
+        (
+            PreviewKind::Text,
+            "preview.text".into(),
+            blank_link_source(m),
+        )
     };
     Preview {
         kind,
@@ -1104,30 +1130,24 @@ pub fn thread_title(m: &Message) -> ThreadTitle {
     if is_encrypted_shown(m) {
         return ThreadTitle::Encrypted;
     }
-    let text = m.plain_text_prefix(PREVIEW_SOURCE_CHARS);
+    let text = m.preview_text(PREVIEW_SOURCE_CHARS);
     let first = text
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .map(truncate);
+    let name = |a: &MessageAttachment| {
+        [&a.title, &a.text, &a.description]
+            .into_iter()
+            .flatten()
+            .map(|t| without_quote_links(char_prefix(t, TITLE_FIELD_CHARS)))
+            .find(|t| !t.trim().is_empty())
+            .map(|t| truncate(&t))
+    };
     let att = || {
-        m.attachments
-            .as_ref()
-            .and_then(|a| a.first())
-            .and_then(|a| {
-                [&a.title, &a.text, &a.description]
-                    .into_iter()
-                    .flatten()
-                    .map(|t| {
-                        let end = t
-                            .char_indices()
-                            .nth(TITLE_FIELD_CHARS)
-                            .map_or(t.len(), |(i, _)| i);
-                        &t[..end]
-                    })
-                    .find(|t| !t.trim().is_empty())
-            })
-            .map(truncate)
+        let quote = m.attachments.as_ref()?.first()?;
+        // A quoted message that only quotes is named by what it quotes.
+        name(quote).or_else(|| name(quote.attachments.as_ref()?.first()?))
     };
     let file = || {
         m.file
@@ -1135,7 +1155,8 @@ pub fn thread_title(m: &Message) -> ThreadTitle {
             .or(m.files.as_ref().and_then(|f| f.first()))
             .map(|f| truncate(&f.name))
     };
-    ThreadTitle::Text(first.or_else(att).or_else(file).unwrap_or_default())
+    let text = first.or_else(att).or_else(file);
+    ThreadTitle::Text(text.or_else(|| blank_link_source(m)).unwrap_or_default())
 }
 
 /// Unread state of thread `tmid` in a room (`None`: read or hidden), in
@@ -2020,7 +2041,7 @@ mod tests {
                 PreviewKind::System,
                 (!m.msg.is_empty()).then(|| whole_truncate(&m.msg)),
             )
-        } else if let Some(t) = Some(m.plain_text()).filter(|t| !t.trim().is_empty()) {
+        } else if let Some(t) = Some(m.preview_text(usize::MAX)).filter(|t| !t.trim().is_empty()) {
             (PreviewKind::Text, Some(whole_truncate(&t)))
         } else if let Some(f) = m.file.as_ref().or(m.files.as_ref().and_then(|f| f.first())) {
             let p = preview(&Workspace::new(), m, RoomType::Channel, false, false);
@@ -2032,10 +2053,14 @@ mod tests {
                 .as_deref()
                 .or(a.text.as_deref())
                 .or(a.description.as_deref())
-                .map(whole_truncate);
+                .map(|t| whole_truncate(&without_quote_links(t)));
             (p.kind, text)
         } else {
-            (PreviewKind::Text, None)
+            let shown = quote_link_address(&m.msg).unwrap_or(&m.msg);
+            (
+                PreviewKind::Text,
+                Some(whole_truncate(shown)).filter(|s| !s.trim().is_empty()),
+            )
         }
     }
 
@@ -3572,6 +3597,109 @@ mod tests {
         assert_eq!((s[0].threads.len(), s[0].threads_hidden), (5, 0));
         let s = compute(&ws, &with(1, None), "text");
         assert_eq!((s[0].threads.len(), s[0].threads_hidden), (4, 0));
+    }
+
+    /// A reply that quotes a message, as the server sends it: `link` before
+    /// ` text`, the quote in the attachments.
+    fn quoting(link: &str, text: &str) -> serde_json::Value {
+        use serde_json::json;
+        json!({"_id": "m", "rid": "r", "msg": format!("[ ]({link}){text}"),
+            "ts": "2026-01-01T00:00:00.000Z", "u": {"_id": "bob", "username": "bob"},
+            "md": [{"type": "PARAGRAPH", "value": [
+                {"type": "LINK", "value": {"src": {"type": "PLAIN_TEXT", "value": link},
+                                           "label": [{"type": "PLAIN_TEXT", "value": " "}]}},
+                {"type": "PLAIN_TEXT", "value": text}]}],
+            "attachments": [{"text": "the quoted text", "author_name": "alice",
+                             "message_link": link, "ts": "2026-01-01T00:00:00.000Z"}]})
+    }
+
+    /// The link of a quote is in no preview and no title: of a last message
+    /// (cut on arrival), a whole one and one without its tree. A reply of
+    /// nothing else is named by its attachment, a file by its name. Any other
+    /// blank link shows its address.
+    #[test]
+    fn previews_and_titles_leave_quote_links_out() {
+        use rocketchat::bound;
+        let q = "https://chat.example.com/channel/x?msg=abc";
+        let ws = Workspace::new();
+        let of = |v: &serde_json::Value| {
+            let light: Message = bound::from_value(v.clone(), &bound::LAST_MESSAGE).unwrap();
+            let whole: Message = bound::from_value(v.clone(), &bound::MESSAGE).unwrap();
+            let mut raw = whole.clone();
+            raw.md = None;
+            let title = thread_title(&whole);
+            assert_eq!(thread_title(&raw), title);
+            let p = preview(&ws, &whole, RoomType::Direct, false, false);
+            for m in [&light, &raw] {
+                assert_eq!(preview(&ws, m, RoomType::Direct, false, false), p);
+            }
+            let ThreadTitle::Text(title) = title else {
+                panic!("{title:?}")
+            };
+            (p.kind, p.text.unwrap_or_default(), title)
+        };
+        let same = |kind, t: &str| (kind, t.to_owned(), t.to_owned());
+        assert_eq!(
+            of(&quoting(q, " the text")),
+            same(PreviewKind::Text, "the text")
+        );
+        assert_eq!(
+            of(&quoting(q, "")),
+            same(PreviewKind::Attachment, "the quoted text")
+        );
+        let mut file = quoting(q, "");
+        file["file"] = serde_json::json!({"_id": "f", "name": "a.zip", "type": "application/zip"});
+        assert_eq!(
+            of(&file),
+            (
+                PreviewKind::File,
+                "a.zip".to_owned(),
+                "the quoted text".to_owned()
+            )
+        );
+        // The quoted message quotes as well, with a text and without one: its
+        // source is in the attachment.
+        let mut nested = quoting(q, "");
+        nested["attachments"][0]["text"] = serde_json::json!(format!("[ ]({q}2)\nagreed"));
+        assert_eq!(of(&nested), same(PreviewKind::Attachment, "agreed"));
+        nested["attachments"][0]["text"] = serde_json::json!(format!("[ ]({q}2)"));
+        assert_eq!(of(&nested), same(PreviewKind::Attachment, ""));
+        // A title goes one quote further; the list has its own word.
+        nested["attachments"][0]["attachments"] =
+            serde_json::json!([{"text": format!("[ ]({q}3)\nthe first text")}]);
+        assert_eq!(
+            of(&nested),
+            (
+                PreviewKind::Attachment,
+                String::new(),
+                "the first text".to_owned()
+            )
+        );
+        // The server found no message to quote: the address is all there is.
+        let mut gone = quoting(q, "");
+        gone.as_object_mut().unwrap().remove("attachments");
+        assert_eq!(of(&gone), same(PreviewKind::Text, q));
+        gone["attachments"] = serde_json::json!([]);
+        assert_eq!(of(&gone), same(PreviewKind::Text, q));
+        // The tree knows more spellings of a blank link than the source's
+        // reading: the source is shown then, never a blank line.
+        let odd = "https://example.com/login_(x)?msg=1";
+        let mut gone = quoting(odd, "");
+        gone.as_object_mut().unwrap().remove("attachments");
+        let whole: Message = bound::from_value(gone.clone(), &bound::MESSAGE).unwrap();
+        let light: Message = bound::from_value(gone, &bound::LAST_MESSAGE).unwrap();
+        for m in [&whole, &light] {
+            let p = preview(&ws, m, RoomType::Direct, false, false);
+            assert_eq!(p.text, Some(format!("[ ]({odd})")));
+        }
+        assert_eq!(
+            thread_title(&whole),
+            ThreadTitle::Text(format!("[ ]({odd})"))
+        );
+        let other = "https://example.com/msg=abc";
+        let m: Message = serde_json::from_value(quoting(other, " the text")).unwrap();
+        let p = preview(&ws, &m, RoomType::Direct, false, false);
+        assert_eq!(p.text, Some(format!("{other} the text")));
     }
 
     #[test]

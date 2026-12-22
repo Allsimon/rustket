@@ -109,6 +109,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of seeing an error. The app also notices sooner that the server
   has ended the session because the account was deleted elsewhere. The
   Russian line about rooms that get a new owner says that plainly.
+- Desktop and Android apps: a reply that quotes a message showed the address
+  of the quoted message before its text in the room list, in thread titles
+  and excerpts, in notifications and reminders. Only its text is shown now,
+  and a reply that only quotes is listed by what it quotes.
 
 ## [0.5.3] - 2026-12-21
 

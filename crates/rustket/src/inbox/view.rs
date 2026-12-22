@@ -13,7 +13,7 @@ use rustket_core::config::UiPrefs;
 use rustket_core::inbox::feeds::FeedState;
 use rustket_core::inbox::{ActivityFilter, ActivityItem, PendingMentions, Tier, UnreadRoom};
 use rustket_core::indicators::{IndicatorScheme, rc_badge};
-use rustket_core::room_list::{self, Avatar, ThreadListItem};
+use rustket_core::room_list::{self, Avatar, ThreadListItem, ThreadTitle};
 use rustket_core::{ServerId, Workspace};
 use rustket_ui::icon::{self, Icon};
 use rustket_ui::style;
@@ -934,11 +934,8 @@ impl InboxScreen {
     }
 }
 
-/// Characters of a parent's text [`thread_title`] reads: its first line is
-/// looked for only this far.
-const THREAD_TITLE_SOURCE_CHARS: usize = 8192;
-
-/// The first line of a thread's parent, if loaded.
+/// The name of a thread by its parent, if loaded, as the sidebar makes it
+/// (the first line, else what the parent carries), cut to 60 characters.
 fn thread_title(ws: &Workspace, tmid: &str) -> String {
     ws.thread_index()
         .parent(tmid)
@@ -948,14 +945,11 @@ fn thread_title(ws: &Workspace, tmid: &str) -> String {
             if crate::e2e::shown::undecrypted(p) {
                 return t!("preview.encrypted").into_owned();
             }
-            p.plain_text_prefix(THREAD_TITLE_SOURCE_CHARS)
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or_default()
-                .chars()
-                .take(60)
-                .collect()
+            match room_list::thread_title(p) {
+                ThreadTitle::Text(t) if t.trim().is_empty() => t!("room_panel.thread").into_owned(),
+                ThreadTitle::Text(t) => t.chars().take(60).collect(),
+                _ => String::new(),
+            }
         })
         .unwrap_or_default()
 }
@@ -1005,6 +999,45 @@ mod rc_tests {
             );
         }
         ws
+    }
+
+    /// A thread whose parent quotes a message is named by the parent's text.
+    #[test]
+    fn thread_titles_leave_quote_links_out() {
+        let mut ws = ws();
+        ws.set_thread_config(
+            rustket_core::config::ThreadsMode::UnreadKept,
+            [("hot", "p")],
+        );
+        ws.apply_thread_parents(vec![RcMessage {
+            id: "p".into(),
+            rid: "hot".into(),
+            msg: "[ ](https://chat.example.com/channel/x?msg=abc)\nagreed".into(),
+            tcount: Some(1),
+            ..Default::default()
+        }]);
+        assert_eq!(thread_title(&ws, "p"), "agreed");
+        // A parent that only quotes is named by what it quotes.
+        ws.apply_thread_parents(vec![RcMessage {
+            id: "p".into(),
+            rid: "hot".into(),
+            msg: "[ ](https://chat.example.com/channel/x?msg=abc)".into(),
+            tcount: Some(1),
+            attachments: Some(vec![rocketchat::models::MessageAttachment {
+                text: Some("the quoted text".into()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }]);
+        assert_eq!(thread_title(&ws, "p"), "the quoted text");
+        // One that says nothing at all has the panel's word, not a blank.
+        ws.apply_thread_parents(vec![RcMessage {
+            id: "p".into(),
+            rid: "hot".into(),
+            tcount: Some(1),
+            ..Default::default()
+        }]);
+        assert_eq!(thread_title(&ws, "p"), t!("room_panel.thread"));
     }
 
     /// The views' room header draws the RC counter of an unread room only,

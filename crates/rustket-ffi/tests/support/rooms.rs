@@ -569,8 +569,14 @@ impl RoomObserver for RoomRec {
     }
 }
 
+/// How long [`call`] waits for a sign-out or a server's removal: the facade
+/// itself may take about [`WAIT`] (it revokes the token and deletes the saved
+/// data side by side, each within that), so the limit is clearly above it.
+const SIGN_OUT_WAIT: Duration = Duration::from_secs(30);
+
 /// Polls `fut` as a foreign executor would (see `block_on_foreign`), and
-/// fails naming `what` when it does not finish within [`WAIT`].
+/// fails naming `what` when it does not finish within [`WAIT`] (a `logout`
+/// or a `remove_server`: [`SIGN_OUT_WAIT`]).
 pub fn call<F>(what: &str, fut: F) -> F::Output
 where
     F: std::future::Future + Send + 'static,
@@ -584,7 +590,11 @@ where
             .block_on(fut);
         let _ = tx.send(out);
     });
-    match rx.recv_timeout(WAIT) {
+    let limit = match what {
+        "logout" | "remove_server" => SIGN_OUT_WAIT,
+        _ => WAIT,
+    };
+    match rx.recv_timeout(limit) {
         Ok(out) => {
             thread.join().unwrap();
             out

@@ -594,9 +594,25 @@ pub fn char_prefix(s: &str, max_chars: usize) -> &str {
 }
 
 /// The first `max_chars` characters of [`plain_text`], read only as far
-/// as they go (excerpts and titles).
+/// as they go.
 pub fn plain_text_prefix(msg: &Message, max_chars: usize) -> String {
-    let s = msg.plain_text_prefix(max_chars);
+    or_attachment(msg, msg.plain_text_prefix(max_chars), max_chars)
+}
+
+/// [`plain_text_prefix`] without the links of quoted messages
+/// ([`Message::preview_text`]), also those in the source of a quoted message
+/// that quotes: excerpts and titles.
+pub fn excerpt(msg: &Message, max_chars: usize) -> String {
+    let s = msg.preview_text(max_chars);
+    if !s.trim().is_empty() {
+        return s;
+    }
+    let quoted = or_attachment(msg, s, max_chars);
+    rocketchat::models::without_quote_links(&quoted).into_owned()
+}
+
+/// `s`, or when it is blank the start of the first attachment's text.
+fn or_attachment(msg: &Message, s: String, max_chars: usize) -> String {
     if s.trim().is_empty()
         && let Some(a) = msg.attachments.as_ref().and_then(|a| a.first())
     {
@@ -852,5 +868,43 @@ mod key_tests {
             ..Default::default()
         };
         assert_eq!(plain_text_prefix(&long, 4096).len(), 4096);
+    }
+
+    /// An excerpt of a quote reply is its text, of a reply without one the
+    /// quoted text; `plain_text_prefix` (a reported message) shows the link.
+    #[test]
+    fn excerpts_leave_quote_links_out() {
+        use super::{excerpt, plain_text_prefix};
+        let link = "https://chat.example.com/channel/x?msg=abc";
+        let quoting = |msg: String, md: serde_json::Value| -> Message {
+            serde_json::from_value(serde_json::json!({
+                "_id": "m", "rid": "r", "msg": msg, "md": md,
+                "attachments": [{"text": "quoted", "message_link": link}],
+            }))
+            .unwrap()
+        };
+        let quote = serde_json::json!({"type": "LINK", "value": {
+            "src": {"type": "PLAIN_TEXT", "value": link},
+            "label": [{"type": "PLAIN_TEXT", "value": " "}]}});
+        let m = quoting(
+            format!("[ ]({link}) agreed"),
+            serde_json::json!([{"type": "PARAGRAPH", "value": [
+                quote.clone(), {"type": "PLAIN_TEXT", "value": " agreed"}]}]),
+        );
+        assert_eq!(excerpt(&m, 4096), "agreed");
+        assert_eq!(plain_text_prefix(&m, 4096), format!("{link} agreed"));
+        let raw = Message { md: None, ..m };
+        assert_eq!(excerpt(&raw, 4096), "agreed");
+        assert_eq!(plain_text_prefix(&raw, 4096), raw.msg);
+        let only = quoting(
+            format!("[ ]({link})"),
+            serde_json::json!([{"type": "PARAGRAPH", "value": [quote]}]),
+        );
+        assert_eq!(excerpt(&only, 4096), "quoted");
+        // The quoted message quotes as well: its source is the attachment's
+        // text.
+        let mut nested = only;
+        nested.attachments.as_mut().unwrap()[0].text = Some(format!("[ ]({link}2)\nagreed"));
+        assert_eq!(excerpt(&nested, 4096), "agreed");
     }
 }

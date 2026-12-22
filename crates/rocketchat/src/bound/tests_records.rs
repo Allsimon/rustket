@@ -311,6 +311,36 @@ fn light_last_message_shape() {
     assert_eq!(out["msg"], "hello");
 }
 
+/// The light `md` leaves out the links of quoted messages (their
+/// attachments' addresses are not kept, so no reader could) and only them; a
+/// second walk changes nothing.
+#[test]
+fn light_md_leaves_quote_links_out() {
+    let link = |src: &str, label: &str| json!({"type": "LINK", "value": {"src": plain(src), "label": [plain(label)]}});
+    let q = "https://chat.example.com/channel/x?msg=abc";
+    let other = "https://example.com/x";
+    for (nodes, want) in [
+        (json!([link(q, " "), plain(" the text")]), "the text"),
+        (json!([plain("a "), link(q, ""), plain(" b")]), "a b"),
+        (json!([link(q, " ")]), ""),
+        (json!([link(q, "see"), plain(" it")]), "see it"),
+        (
+            json!([link(other, " "), plain(" it")]),
+            "https://example.com/x it",
+        ),
+    ] {
+        let md = json!([{"type": "PARAGRAPH", "value": nodes}]);
+        let (out, marks, _) = light(&with(base_msg(), "md", md));
+        assert!(marks.is_empty());
+        assert_eq!(
+            out["md"],
+            json!([{"type": "PARAGRAPH", "value": [plain(want)]}])
+        );
+        let (again, ..) = light(&out);
+        assert_eq!(again, out);
+    }
+}
+
 /// The light `md` holds the same text the full message shows first.
 #[test]
 fn light_md_is_the_plain_text_of_the_full_tree() {

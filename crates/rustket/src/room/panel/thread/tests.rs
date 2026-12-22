@@ -1736,6 +1736,19 @@ fn message_menu_stays_open_under_the_pointer() {
     );
 }
 
+/// The title of a thread whose parent quotes a message is the parent's
+/// text, without the quote's link.
+#[test]
+fn the_title_leaves_quote_links_out() {
+    let mut env = Env::new(None);
+    let mut p = parent(1);
+    p.msg = "[ ](https://chat.example.com/channel/x?msg=abc) agreed".into();
+    env.ws.apply_message(p);
+    let mut t = Thread::new("R1", "P");
+    let _ = t.activate(&mut env.ctx());
+    assert_eq!(t.title(), "agreed");
+}
+
 /// The header title reads a bounded prefix of the parent and shows the
 /// same excerpt as before: 80 characters, whitespace runs as one space.
 #[test]

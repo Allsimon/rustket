@@ -87,7 +87,8 @@ pub enum PushNoteKind {
 
 /// An incoming push, read for display (`Rustket.push_note`). Every text is
 /// bounded: names and the title as labels of at most 300 characters, the
-/// text as one line of at most 1000; an id longer than 255 bytes is absent.
+/// text as one line of at most 1000, without the links of quoted messages
+/// (absent when nothing else is in it); an id longer than 255 bytes is absent.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PushNote {
     /// The account (`Account.server_id`) the push is for; absent for

@@ -784,7 +784,7 @@ impl Thread {
         let s = self
             .parent
             .as_ref()
-            .map(|p| render::plain_text_prefix(&p.message, TITLE_SOURCE_CHARS))
+            .map(|p| render::excerpt(&p.message, TITLE_SOURCE_CHARS))
             .unwrap_or_default();
         let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
         if s.is_empty() {

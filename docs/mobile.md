@@ -6372,7 +6372,8 @@ iOS code yet.
   credentials in it included), a server no account has, and a map without
   `ejson` that has neither a title nor a text. Every string is bounded where
   the record is built (names and the title as labels of 300 characters, the
-  text as one line of 1000, ids over 255 bytes absent); an escaped lone
+  text as one line of 1000, without the links of quoted messages, ids over
+  255 bytes absent); an escaped lone
   surrogate in `ejson` reads as U+FFFD. What a host does with each kind:
   - `Message`: show `title` and `text` (the server's, already shortened by
     it; for an encrypted room, `encrypted` is true and the text is the

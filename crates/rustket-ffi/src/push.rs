@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::oneshot;
 
 use rocketchat::ServerUrl;
+use rocketchat::models::without_quote_links;
 use serde_json::Value;
 
 use crate::account::Cmd;
@@ -203,7 +204,8 @@ pub(crate) fn read_note(
     }
     let top = |key: &str| data.get(key).map(String::as_str);
     let title = top("title").and_then(|t| some(label(t, MAX_LABEL)));
-    let text = top("message").and_then(|t| some(label(t, MAX_LINE)));
+    // The server sends the message's source: without the link of a quote.
+    let text = top("message").and_then(|t| some(label(&without_quote_links(t), MAX_LINE)));
     let group = top("notId").map_or(0, group_of);
     let Some(ejson) = top("ejson") else {
         if title.is_none() && text.is_none() {
@@ -487,6 +489,26 @@ mod tests {
         // Neither a message nor a title: nothing to show.
         assert_eq!(note(&[("msgcnt", "1".into())]), None);
         assert_eq!(note(&[("title", " \u{202e} ".into())]), None);
+    }
+
+    /// The text of a reply that quotes a message comes without the quote's
+    /// link; one that only quotes has none.
+    #[test]
+    fn the_link_of_a_quote_is_not_in_the_text() {
+        let text = |message: &str| {
+            let mut d = full();
+            d[2] = ("message", message.to_owned());
+            note(&d).unwrap().text
+        };
+        let quote = "[ ](https://chat.example.com/channel/x?msg=abc)";
+        assert_eq!(text(&format!("{quote} agreed")).as_deref(), Some("agreed"));
+        assert_eq!(
+            text(&format!("bob: {quote} agreed")).as_deref(),
+            Some("bob: agreed")
+        );
+        assert_eq!(text(quote), None);
+        let other = "[ ](https://example.com/x) agreed";
+        assert_eq!(text(other).as_deref(), Some(other));
     }
 
     #[test]

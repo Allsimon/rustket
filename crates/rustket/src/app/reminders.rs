@@ -31,6 +31,8 @@ pub const MAX_WAIT: Duration = Duration::from_secs(60);
 pub const SNOOZE: chrono::Duration = chrono::Duration::hours(1);
 /// Characters of the message shown in a notification.
 const BODY_CHARS: usize = 200;
+/// Characters of the message read for it.
+const BODY_SOURCE_CHARS: usize = 8192;
 /// Messages fetched at once per server for notification bodies
 /// (`chat.getMessage` allows 10 a minute per IP, shared with the thread
 /// loader and links): reminders due together beyond that show where they
@@ -119,14 +121,15 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// The notification body: the message's plain text, cut. An encrypted
-/// message shows its text only when this process decrypted it
-/// (`crate::e2e::shown`); the server's text of one is never shown.
+/// The notification body: the message's plain text without the links of the
+/// messages it quotes, cut. An encrypted message shows its text only when this
+/// process decrypted it (`crate::e2e::shown`); the server's text of one is
+/// never shown.
 fn body_of(m: &rocketchat::models::Message) -> Option<String> {
     if crate::e2e::shown::undecrypted(m) {
         return Some(rust_i18n::t!("desktop.encrypted_body").into_owned());
     }
-    let text = crate::room::render::plain_text(m);
+    let text = crate::room::render::excerpt(m, BODY_SOURCE_CHARS);
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.is_empty() {
         return None;
@@ -571,6 +574,12 @@ mod tests {
         let b = body_of(&m).unwrap_or_default();
         assert!(b.starts_with("line one line two"));
         assert_eq!(b.chars().count(), BODY_CHARS + 1);
+        // A quote reply is named by its text, not by the quote's link.
+        let quoting = rocketchat::models::Message {
+            msg: "[ ](https://chat.example.com/channel/x?msg=abc) agreed".into(),
+            ..Default::default()
+        };
+        assert_eq!(body_of(&quoting).as_deref(), Some("agreed"));
         let enc = rocketchat::models::Message {
             t: Some("e2e".into()),
             ..Default::default()

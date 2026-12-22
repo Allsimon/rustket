@@ -6,6 +6,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::quote::{names_a_message, space_to_drop};
+
 /// `md` root: a list of blocks (or a single `BIG_EMOJI`).
 pub type Root = Vec<Block>;
 
@@ -447,6 +449,12 @@ struct TextOut<'a> {
     visited: usize,
     /// Links (by their target and label) that are not written.
     skip: Option<&'a SkipLink<'a>>,
+    /// Leave out quote links (`super::quote`). Their addresses count as
+    /// written, so the walk goes no further than with them.
+    no_quotes: bool,
+    /// A quote link was left out: the white space character that follows it
+    /// goes too, as `space_to_drop` tells.
+    drop_space: bool,
 }
 
 /// Whether a link (its target, its label) is left out of the plain text.
@@ -459,6 +467,8 @@ impl<'a> TextOut<'a> {
             left: None,
             visited: 0,
             skip: None,
+            no_quotes: false,
+            drop_space: false,
         }
     }
 
@@ -466,7 +476,11 @@ impl<'a> TextOut<'a> {
         self.left == Some(0)
     }
 
-    fn push_str(&mut self, s: &str) {
+    fn push_str(&mut self, mut s: &str) {
+        if self.drop_space && !s.is_empty() {
+            self.drop_space = false;
+            s = &s[space_to_drop(self.out, s)..];
+        }
         match &mut self.left {
             None => self.out.push_str(s),
             Some(0) => {}
@@ -541,7 +555,13 @@ fn write_inline(i: &Inline, o: &mut TextOut<'_>) {
             if o.out[before..].trim().is_empty() && (!o.full() || !label.iter().any(has_text)) {
                 o.out.truncate(before);
                 o.left = left;
-                o.push_str(&value.src.value);
+                let src = value.src.value.as_str();
+                if o.no_quotes && names_a_message(src) {
+                    o.left = left.map(|n| n.saturating_sub(src.chars().count()));
+                    o.drop_space = true;
+                    return;
+                }
+                o.push_str(src);
             }
         }
         Inline::Image { value } => write_inlines(value.label.as_slice(), o),
@@ -710,6 +730,8 @@ pub fn to_plain_text_prefix(root: &[Block], max_chars: usize) -> String {
             left: Some(max_chars),
             visited: 0,
             skip: None,
+            no_quotes: false,
+            drop_space: false,
         },
     );
     out
@@ -730,6 +752,27 @@ pub fn to_plain_text_prefix_without(
             left: Some(max_chars),
             visited: 0,
             skip: Some(skip),
+            no_quotes: false,
+            drop_space: false,
+        },
+    );
+    out
+}
+
+/// [`to_plain_text_prefix`] without its quote links (blank links to a
+/// message, see `super::quote`) and the white space character after each:
+/// the text of a preview. It reads no further than that prefix.
+pub fn to_preview_text(root: &[Block], max_chars: usize) -> String {
+    let mut out = String::new();
+    write_root(
+        root,
+        &mut TextOut {
+            out: &mut out,
+            left: Some(max_chars),
+            visited: 0,
+            skip: None,
+            no_quotes: true,
+            drop_space: false,
         },
     );
     out
@@ -1145,6 +1188,98 @@ mod tests {
         assert_eq!(to_plain_text_prefix_without(&root, 2, &skip), " a");
     }
 
+    /// A preview's text leaves out blank links to a message, wherever they
+    /// stand, and nothing else.
+    #[test]
+    fn preview_text_leaves_quote_links_out() {
+        const Q: &str = "https://chat.example.com/channel/x?msg=abc";
+        let link = |src: &str, label: Value| serde_json::json!({"type": "LINK", "value": {"src": plain(src), "label": label}});
+        let quote = || link(Q, serde_json::json!([plain(" ")]));
+        let text = |md: Value| {
+            let root: Root = serde_json::from_value(md).unwrap();
+            to_preview_text(&root, 1_000)
+        };
+        assert_eq!(
+            text(paragraph(vec![quote(), plain(" the text")])),
+            "the text"
+        );
+        assert_eq!(
+            text(paragraph(vec![
+                quote(),
+                plain(" "),
+                quote(),
+                plain(" both")
+            ])),
+            "both"
+        );
+        assert_eq!(
+            text(paragraph(vec![plain("one "), quote(), plain(" two")])),
+            "one two"
+        );
+        assert_eq!(
+            text(paragraph(vec![plain("one"), quote(), plain(" two")])),
+            "one two"
+        );
+        // The text on the next line, and a link inside other nodes.
+        assert_eq!(
+            text(serde_json::json!([
+                {"type": "PARAGRAPH", "value": [link(Q, serde_json::json!([]))]},
+                {"type": "PARAGRAPH", "value": [plain("next")]},
+                {"type": "QUOTE", "value": [{"type": "PARAGRAPH", "value": [
+                    {"type": "BOLD", "value": [quote(), plain(" bold")]}]}]},
+            ])),
+            "next\nbold"
+        );
+        assert_eq!(text(paragraph(vec![quote()])), "");
+        // A line that ends with the link stays a line.
+        assert_eq!(
+            text(serde_json::json!([
+                {"type": "PARAGRAPH", "value": [plain("first "), quote()]},
+                {"type": "PARAGRAPH", "value": [plain("second")]},
+            ])),
+            "first \nsecond"
+        );
+        // A visible label, another address, `msg=` in a path.
+        for (src, label, want) in [
+            (Q, "see", "see it"),
+            ("https://e.org/x", " ", "https://e.org/x it"),
+            ("https://e.org/msg=abc", " ", "https://e.org/msg=abc it"),
+        ] {
+            let md = paragraph(vec![
+                link(src, serde_json::json!([plain(label)])),
+                plain(" it"),
+            ]);
+            assert_eq!(text(md), want);
+        }
+    }
+
+    /// Quote links count as written: a wall of them is not walked past what
+    /// the prefix would have read with them.
+    #[test]
+    fn preview_text_stops_where_the_prefix_does() {
+        let src = "https://chat.example.com/channel/x?msg=abc";
+        let wall: Vec<Value> = (0..1_000)
+            .map(|_| {
+                serde_json::json!({"type": "LINK", "value": {
+                    "src": plain(src), "label": [plain(" ")]}})
+            })
+            .collect();
+        let root: Root = serde_json::from_value(paragraph(wall)).unwrap();
+        let mut out = String::new();
+        let mut o = TextOut {
+            out: &mut out,
+            left: Some(10 * src.len()),
+            visited: 0,
+            skip: None,
+            no_quotes: true,
+            drop_space: false,
+        };
+        write_root(&root, &mut o);
+        // The paragraph, ten links and their labels.
+        assert_eq!(o.visited, 21);
+        assert_eq!(out, "");
+    }
+
     /// The walk stops when the prefix is written: a long tree is not read
     /// to its end.
     #[test]
@@ -1163,6 +1298,8 @@ mod tests {
             left: Some(20),
             visited: 0,
             skip: None,
+            no_quotes: false,
+            drop_space: false,
         };
         write_root(&root, &mut o);
         assert!(o.visited < 20, "{}", o.visited);

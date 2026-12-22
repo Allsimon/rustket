@@ -270,17 +270,21 @@ pub struct ForwardRef {
     pub excerpt: String,
 }
 
+/// Characters of a message [`ForwardRef::of`] reads for its excerpt.
+const EXCERPT_SOURCE_CHARS: usize = 8192;
+
 impl ForwardRef {
     /// The author (username, else name) and the first line (80 characters)
-    /// of `m`, as quote bars show them.
+    /// of `m`, without the links of the messages it quotes, as quote bars
+    /// show them.
     pub fn of(m: &rocketchat::models::Message) -> Self {
         let author =
             m.u.username
                 .clone()
                 .or_else(|| m.u.name.clone())
                 .unwrap_or_default();
-        let excerpt: String = m
-            .msg
+        let read = render::char_prefix(&m.msg, EXCERPT_SOURCE_CHARS);
+        let excerpt: String = rocketchat::models::without_quote_links(read)
             .lines()
             .next()
             .unwrap_or_default()
@@ -1449,6 +1453,25 @@ mod tests {
     use rocketchat::models::{Message as RcMessage, Room, RoomType, Subscription as Sub, User};
     use rocketchat::{RcDate, ServerUrl};
     use rustket_core::sync::InitialData;
+
+    /// The line of a quote bar, of a reminder's dialog and of "Later" is the
+    /// message's first line without the links of the messages it quotes.
+    #[test]
+    fn excerpts_of_quote_replies_are_their_text() {
+        let of = |msg: &str| {
+            ForwardRef::of(&RcMessage {
+                msg: msg.into(),
+                ..Default::default()
+            })
+            .excerpt
+        };
+        let q = "[ ](https://chat.example.com/channel/x?msg=abc)";
+        assert_eq!(of(&format!("{q} agreed\nsecond")), "agreed");
+        assert_eq!(of(&format!("{q}\n{q}\nagreed")), "agreed");
+        assert_eq!(of(q), "");
+        let other = "[ ](https://example.com/x) agreed";
+        assert_eq!(of(other), other);
+    }
 
     fn workspace() -> Workspace {
         let mut ws = Workspace::new();

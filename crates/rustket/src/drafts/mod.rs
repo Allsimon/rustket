@@ -267,8 +267,10 @@ impl DraftsView {
     }
 }
 
-/// Text of a list row: one line, cut.
+/// Text of a list row: one line, cut, without the links of quoted messages
+/// (a message scheduled as a quote reply starts with them).
 pub fn preview(text: &str, max: usize) -> String {
+    let text = rocketchat::models::without_quote_links(text);
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out: String = line.chars().take(max).collect();
     if line.chars().count() > max {
@@ -531,5 +533,7 @@ mod tests {
     fn previews_are_one_cut_line() {
         assert_eq!(preview("a\n\n b   c", 10), "a b c");
         assert_eq!(preview("abcdef", 3), "abc…");
+        let quote = "[ ](https://chat.example.com/channel/x?msg=abc)\nagreed";
+        assert_eq!(preview(quote, 10), "agreed");
     }
 }

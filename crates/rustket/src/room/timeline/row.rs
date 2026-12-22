@@ -528,7 +528,7 @@ pub(crate) fn thread_parent_excerpt(env: &Env<'_>, m: &RcMessage) -> Option<Stri
         return Some(String::new());
     }
     let mut s = crate::format::md_one_line(
-        &render::plain_text_prefix(p, THREAD_EXCERPT_SOURCE_CHARS),
+        &render::excerpt(p, THREAD_EXCERPT_SOURCE_CHARS),
         env.prefs.clock_24h,
     );
     if let Some((cut, _)) = s.char_indices().nth(THREAD_EXCERPT_CHARS) {
@@ -1254,6 +1254,32 @@ mod tests {
                 collapse: &self.collapse,
             }
         }
+    }
+
+    /// The line above a reply also sent to the room names a parent that
+    /// quotes a message by its text, without the quote's link.
+    #[test]
+    fn thread_excerpts_leave_quote_links_out() {
+        let mut parts = Parts::new();
+        parts.ws.open_thread("r1", "p");
+        parts.ws.apply_message(RcMessage {
+            id: "p".into(),
+            rid: "r1".into(),
+            msg: "[ ](https://chat.example.com/channel/x?msg=abc) *agreed*".into(),
+            ts: Some(RcDate(Utc::now())),
+            ..Default::default()
+        });
+        let reply = RcMessage {
+            id: "m".into(),
+            rid: "r1".into(),
+            tmid: Some("p".into()),
+            tshow: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            thread_parent_excerpt(&parts.env(), &reply).as_deref(),
+            Some("agreed")
+        );
     }
 
     fn own(id: &str, msg: &str, state: DeliveryState) -> TimelineItem {

@@ -1822,6 +1822,8 @@ fn thread_row(t: &ThreadListItem, ctx: &SidebarCtx<'_>) -> Element<'static, Mess
 
 fn thread_title_text(t: &ThreadListItem) -> String {
     match (t.title.text(), t.title.i18n_key()) {
+        // As the thread's own panel names one whose parent says nothing.
+        (Some(s), _) if s.trim().is_empty() => t!("room_panel.thread").into_owned(),
         (Some(s), _) => s.to_owned(),
         (None, Some(k)) => t!(k).into_owned(),
         (None, None) => String::new(),
@@ -4826,6 +4828,15 @@ mod extracted_tests {
             collapsed_unread([Some(BadgeKind::GroupMention), Some(BadgeKind::Unread)]),
             Some((BadgeKind::GroupMention, 2))
         );
+    }
+
+    /// A thread whose parent says nothing has the panel's word, not a blank.
+    #[test]
+    fn a_thread_without_a_text_has_a_name() {
+        let mut t = thread_item();
+        assert_eq!(thread_title_text(&t), "t");
+        t.title = rustket_core::room_list::ThreadTitle::Text(" ".into());
+        assert_eq!(thread_title_text(&t), t!("room_panel.thread"));
     }
 
     fn thread_item() -> ThreadListItem {

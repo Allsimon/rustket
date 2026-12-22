@@ -26,6 +26,9 @@ pub(super) enum Source {
     StatusMenu,
 }
 
+/// Characters of a message read for the excerpt a discussion starts from.
+const EXCERPT_SOURCE_CHARS: usize = 8192;
+
 /// The create dialog for a discussion of `rid` (from message `pmid`), or
 /// `None` when the room is unknown. Inside a discussion the parent is the
 /// discussion's own parent (`room.prid || room._id`, as in the web client):
@@ -54,7 +57,7 @@ pub(super) fn discussion_dialog(
                 // The discussion name is plaintext on the server: never
                 // prefilled from an encrypted message.
                 .filter(|i| !crate::e2e::room::is_encrypted_message(&i.message))
-                .map(|i| crate::room::render::plain_text(&i.message))
+                .map(|i| crate::room::render::excerpt(&i.message, EXCERPT_SOURCE_CHARS))
                 .unwrap_or_default();
             let excerpt: String = excerpt.chars().take(200).collect();
             dialog.from_message(mid, &excerpt)
@@ -1102,5 +1105,38 @@ impl App {
                 },
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rocketchat::models::{Message as RcMessage, Room, RoomType};
+    use rustket_core::{Change, Workspace};
+
+    /// A discussion started from a quote reply is offered the reply's text
+    /// as its name, not the quote's link.
+    #[test]
+    fn a_discussion_of_a_quote_reply_is_named_by_its_text() {
+        let mut ws = Workspace::new();
+        ws.apply_room(
+            Change::Inserted,
+            Room {
+                id: "r1".into(),
+                t: RoomType::Channel,
+                name: Some("general".into()),
+                ..Default::default()
+            },
+        );
+        ws.open_room("r1");
+        ws.apply_message(RcMessage {
+            id: "p".into(),
+            rid: "r1".into(),
+            msg: "[ ](https://chat.example.com/channel/x?msg=abc) agreed".into(),
+            ts: Some(rocketchat::RcDate(chrono::Utc::now())),
+            ..Default::default()
+        });
+        let dialog = discussion_dialog(&ws, "r1", Some("p"), None);
+        assert_eq!(dialog.map(|d| d.name).as_deref(), Some("agreed"));
     }
 }
