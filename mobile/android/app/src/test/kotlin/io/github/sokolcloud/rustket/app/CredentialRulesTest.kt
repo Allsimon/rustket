@@ -1,8 +1,10 @@
 package io.github.sokolcloud.rustket.app
 
+import io.github.sokolcloud.rustket.ffi.AccountDeletion
 import io.github.sokolcloud.rustket.ffi.AuthRejection
 import io.github.sokolcloud.rustket.ffi.CredentialFactor
 import io.github.sokolcloud.rustket.ffi.CredentialRights
+import io.github.sokolcloud.rustket.ffi.DeletionConfirm
 import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.FieldState
 import io.github.sokolcloud.rustket.ffi.LocalizedText
@@ -189,6 +191,12 @@ class CredentialRulesTest {
         assertFalse(CredentialRules.offered(credProfile(email = FieldState.LOCKED), CredentialKind.EMAIL))
         assertEquals("account.password_locked", CredentialRules.lockedText(CredentialKind.PASSWORD).key)
         assertEquals("account.locked", CredentialRules.lockedText(CredentialKind.EMAIL).key)
+        // The server switched it off, or the person has no password there: each its own sentence.
+        val none = ownProfile(deletion = AccountDeletion(false, DeletionConfirm.USERNAME))
+        assertEquals("account.password_locked", CredentialRules.lockedText(ownProfile(), CredentialKind.PASSWORD).key)
+        assertEquals("mobile.profile.no_password", CredentialRules.lockedText(none, CredentialKind.PASSWORD).key)
+        assertEquals("account.locked", CredentialRules.lockedText(none, CredentialKind.EMAIL).key)
+        assertResolvable(text("mobile.profile.no_password"))
     }
 
     @Test

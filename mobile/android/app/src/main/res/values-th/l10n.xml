@@ -262,6 +262,21 @@
     <string name="later_custom_past">เลือกเวลาในอนาคต</string>
     <string name="later_custom_set">ตั้งค่า</string>
     <string name="later_preset_custom">กำหนดเอง…</string>
+    <string name="legal_delete_anyway">ลบต่อไป</string>
+    <string name="legal_delete_confirm">ลบบัญชี</string>
+    <string name="legal_delete_done">ลบบัญชีของคุณแล้ว</string>
+    <string name="legal_delete_failed">ลบบัญชีไม่ได้: %1$s</string>
+    <string name="legal_delete_help">ลบบัญชีของคุณในเวิร์กสเปซนี้อย่างถาวร สิ่งที่เกิดขึ้นกับข้อความของคุณขึ้นอยู่กับการตั้งค่าของเวิร์กสเปซ</string>
+    <string name="legal_delete_last_owner">คุณเป็นเจ้าของคนสุดท้ายของบางห้อง</string>
+    <string name="legal_delete_not_allowed">เวิร์กสเปซนี้ไม่อนุญาตให้ลบบัญชีของตนเอง โปรดติดต่อผู้ดูแล</string>
+    <string name="legal_delete_open">ลบบัญชีของฉัน…</string>
+    <string name="legal_delete_password">รหัสผ่านของคุณ</string>
+    <string name="legal_delete_rooms_new_owner">สมาชิกคนอื่นจะเป็นเจ้าของ: %1$s</string>
+    <string name="legal_delete_rooms_removed">ห้องเหล่านี้จะถูกลบ: %1$s</string>
+    <string name="legal_delete_title">ลบบัญชีของฉัน</string>
+    <string name="legal_delete_username">พิมพ์ชื่อผู้ใช้ของคุณเพื่อยืนยัน</string>
+    <string name="legal_delete_wrong_password">รหัสผ่านไม่ถูกต้อง</string>
+    <string name="legal_delete_wrong_username">นี่ไม่ใช่ชื่อผู้ใช้ของคุณ</string>
     <string name="legal_privacy">นโยบายความเป็นส่วนตัว</string>
     <string name="legal_support">ฝ่ายสนับสนุน</string>
     <string name="legal_terms">ข้อกำหนดการใช้งาน</string>
@@ -353,6 +368,14 @@
     </plurals>
     <string name="mobile_connection_online">เชื่อมต่อแล้ว</string>
     <string name="mobile_connection_suspended">ออฟไลน์: แอปหยุดชั่วคราวในเบื้องหลัง</string>
+    <string name="mobile_delete_more_rooms">%2$s และอีก %1$s ห้อง</string>
+    <string name="mobile_delete_notice">%1$s: %2$s</string>
+    <string name="mobile_delete_rooms_not_named">เซิร์ฟเวอร์ไม่ได้ระบุว่าเป็นห้องใด แต่ละห้องจะมีสมาชิกคนอื่นเป็นเจ้าของแทน หรือจะถูกลบพร้อมข้อความในห้อง</string>
+    <string name="mobile_delete_running">กำลังลบบัญชีของคุณ…</string>
+    <string name="mobile_delete_signed_out">เซิร์ฟเวอร์ได้นำคุณออกจากระบบแล้ว คุณได้ขอลบบัญชีของคุณ แต่ไม่ได้รับคำตอบที่ชัดเจน หากคุณลงชื่อเข้าใช้ไม่ได้อีก แสดงว่าบัญชีถูกลบแล้ว</string>
+    <string name="mobile_delete_unknown">ไม่ทราบว่าบัญชีของคุณถูกลบแล้วหรือไม่ หากถูกลบแล้ว คุณจะถูกออกจากระบบในไม่ช้า</string>
+    <string name="mobile_delete_unknown_signed_out">ไม่ทราบว่าบัญชีของคุณถูกลบแล้วหรือไม่ หากคุณลงชื่อเข้าใช้ไม่ได้อีก แสดงว่าบัญชีถูกลบแล้ว</string>
+    <string name="mobile_delete_unnamed_rooms">%1$s ห้อง (ไม่แสดงชื่อ)</string>
     <string name="mobile_details_actions">การดำเนินการของห้อง</string>
     <string name="mobile_details_archive">เก็บถาวรห้อง</string>
     <string name="mobile_details_busy">กำลังดำเนินการ…</string>
@@ -505,6 +528,7 @@
     <string name="mobile_profile_invalid">ไม่สามารถบันทึกโปรไฟล์ในลักษณะนี้ได้ โปรดตรวจสอบช่องต่างๆ</string>
     <string name="mobile_profile_maybe_saved">โปรไฟล์ของคุณอาจถูกบันทึกแล้ว โปรดตรวจสอบก่อนลองอีกครั้ง</string>
     <string name="mobile_profile_new_email">อีเมลใหม่</string>
+    <string name="mobile_profile_no_password">เซิร์ฟเวอร์นี้ไม่ได้เก็บรหัสผ่านสำหรับบัญชีของคุณ จึงไม่มีรหัสผ่านให้เปลี่ยนที่นี่</string>
     <string name="mobile_profile_password_changed">เปลี่ยนรหัสผ่านแล้ว</string>
     <string name="mobile_profile_password_failed_why">ไม่ได้เปลี่ยนรหัสผ่าน: %1$s</string>
     <string name="mobile_profile_password_maybe">รหัสผ่านของคุณอาจถูกเปลี่ยนแล้ว โปรดตรวจสอบก่อนลองอีกครั้ง</string>

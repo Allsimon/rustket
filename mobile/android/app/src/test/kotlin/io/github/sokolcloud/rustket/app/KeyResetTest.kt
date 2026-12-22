@@ -138,7 +138,7 @@ class KeyResetTest {
         val anywhere = Regex("""credentials\??\.open\(|\.open\(\s*CredentialKind\b""")
         val holders = Regex("""(\w+)\??\.open\(\s*[\w(]""")
         // Receivers that are known not to be a credential model (a new one is reviewed here).
-        val others = setOf("showSteps", "encryption", "report")
+        val others = setOf("showSteps", "encryption", "report", "deletion")
         val own = Regex("""(?<![.\w])open\(\s*[\w(]""")
         val sites = mutableListOf<String>()
         for (f in root.walkTopDown().filter { it.isFile && it.name.endsWith(".kt") }) {
@@ -233,6 +233,6 @@ class KeyResetTest {
         }
         assertFalse(source("ui/CredentialSheet.kt").contains("openCredentials("))
         val login = source("ui/LoginScreen.kt")
-        assertTrue(login.contains("KeyRules.signedOutLine(phase.reason, keysReset)?.let { Notice(tr(it)) }"))
+        assertTrue(login.contains("DeleteRules.signedOutLine(deleted, deleting, unsure, phase.reason, keysReset)?.let { Notice(tr(it)) }"))
     }
 }

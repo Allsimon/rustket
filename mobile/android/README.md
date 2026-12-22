@@ -375,7 +375,15 @@ its own room, a `rocketchat://room` link's message shown once its room is open),
   it while a change goes on and is said, with its account too, a late pass of the navigation not
   closing what the screen or the sheet opened since, a navigation change during a pass handled
   again, a sign-out and an account switch closing it, nothing of it in the saved navigation or a
-  new core), `EncryptionRulesTest` (the banner per state, its "Later" and Retry, the state in
+  new core), `DeleteAccountTest` (the own account's deletion: when its button takes a tap, each
+  error's sentence, the last owner's lines, the login screen's line; its model over a fake facade:
+  one call however often it is tapped, a wrong password or user name at the field, a last owner
+  asked again with the same text and never by a second tap, an unknown answer not sent again, the
+  background, a closed sheet's end as a notice, no secret in a state, a log line or a notice; the sheet's source: a
+  secure window that saves nothing), `DeleteCoreTest` (`AppCore`'s wiring: the sheet only over its
+  profile screen and closed with it, and after a deletion or an unknown outcome the login screen
+  saying it once, a notice naming its workspace),
+  `EncryptionRulesTest` (the banner per state, its "Later" and Retry, the state in
   words, each placeholder reason and row mark, the composer's line per block, the room's body,
   an unlock's outcomes, the copies' sensitive mark (the passphrase's, a decrypted row's), the
   short rows under a room's body, the warnings' texts, no
@@ -1308,7 +1316,8 @@ its snapshots say and decides nothing of it (`app/Encryption.kt`: `EncryptionRul
   second factor, `SecretField` in `ui/LoginScreen.kt`), the passphrase fields (`PassphraseField`
   in `ui/Encryption.kt`: the passphrase sheet, the change's new passphrase and its confirmation)
   and the secure fields of the credentials sheet (`Input` in `ui/CredentialSheet.kt`: new
-  password, confirmation, current password) all go through `Modifier.secretText`
+  password, confirmation, current password) and of the account's deletion (`ConfirmField` in
+  `ui/DeleteAccountSheet.kt`) all go through `Modifier.secretText`
   (`ui/SecretText.kt`). While a field is hidden its accessibility text (Compose's `EditableText`)
   is one bullet (U+2022) per character, as a platform password `EditText` gives; shown with its
   toggle, it is the text (the sign-in field has no toggle). Autofill reads other properties of
@@ -1826,7 +1835,53 @@ and decide in `LayoutRules.besideList` whether it belongs beside the list (then 
   cut), the facade's `check_profile` under each field as the user types; the user name and the
   e-mail shown; Save (one `save_profile` with the touched fields) and Discard; Back with changes
   asks first. One write at a time, never repeated by the app; an answer after leaving is a
-  snackbar. The app's settings (`ui/AppSettingsScreen`, `app/AppSettings`: `ThemeRules`,
+  snackbar. Where the password cannot be changed the screen says why: switched off on the server,
+  or, for a person without a password on the server (another service, LDAP), that it keeps none
+  (`CredentialRules.lockedText`).
+- Deleting the own account (docs/mobile.md, "Deleting the own account"; Google Play asks for it in
+  the app): the last part of the profile screen, "Delete my account". Where the server does not
+  allow it (`OwnProfile.deletion.allowed`) the part stays, without a button, and says to ask the
+  workspace's administrators. "Delete my account…" opens a sheet (`ui/DeleteAccountSheet`,
+  `app/DeleteAccount`: `DeleteRules`, `DeleteModel`) by the credentials sheet's rules for a secret: a secure window, the
+  typed text in the model only (kept over a rotation, gone with the sheet or the process), a
+  password emptied and hidden again in the background. One field: the current password, or the
+  user name of a person without a password; only the buttons delete, the keyboard's "Done" closes
+  the keyboard. One call per tap, in the profile screen's one write slot
+  (`ProfileWrite.DELETE`), never repeated by the app. Under its title the sheet names the server
+  and the user, in every state. The last owner of rooms reads which rooms another member takes
+  over and which are removed, each list with its own "and 5 more" (a room without a name to show
+  is counted; when the server named no room at all, a line says that each gets another owner or is
+  deleted), in place of the field. "Delete anyway" is a button of its own, off for the first
+  second (`ConfirmGate`, as "Sign in as …?"), so that a second tap on "Delete account" never
+  agrees to a warning not yet read (`DeleteModel.submit` also refuses a tap that does not fit the
+  sheet), and not where "Delete account" was, for a person who goes on tapping; a touch there
+  while it is off starts its wait again, and the sheet scrolls back to its start with the warning
+  (at a large font it is longer than the screen, and the two buttons can meet); it sends the same
+  text again with `relinquish`, "Cancel" goes back to the emptied field.
+  After a trip to the background the warning goes and the server is asked again; a password is
+  typed again. A wrong password
+  (emptied) or user name (kept; one that differs only in letter case or by spaces around it is
+  sent as the server spells it) is said at the field and the profile read again; when the profile
+  names the other text (the user's own record arrived under the open sheet), the field changes to
+  it, empty; an outcome that is not known (`Network`,
+  `Timeout`, `Server`, `Internal`, `Tls`, also `Unauthorized`) says so, and that the person is
+  signed out shortly if the account was deleted; a server that stopped allowing it says so and the profile is read
+  again. Closing the sheet does not stop the call: a failure is then a notice, which
+  names the workspace (another may be on screen), and the profile screen says "Deleting your
+  account…" above its button meanwhile. After a deletion the
+  account is signed out, its screens and drafts are gone, the server stays in the list, and its
+  login screen says "Your account was deleted" in place of any sign-out reason until somebody
+  signs in (`AccountEntry.deleted`); a notice says it only where that screen is not in front. While
+  the deletion's answer is awaited that screen says "Deleting your account…" instead of a sign-out
+  reason. When the outcome is not known and the server ends the session, before or after it, the
+  screen says both in one line (`AccountEntry.deletionUnsure`, until a sign-in or a confirmed
+  deletion: a later wrong password or last-owner answer does not end it, since the server removes
+  the user last, after the rooms' files; a resume is no sign-in, and a call that ends after a later
+  sign-in leaves no doubt on that session). When an outcome that is not known comes after the
+  sign-out (the person's own, or the server's with another workspace on screen), a notice says that
+  the account was deleted if signing in no longer works. "The room was closed because you were
+  signed out" is not said beside any of these.
+- The app's settings (`ui/AppSettingsScreen`, `app/AppSettings`: `ThemeRules`,
   `LanguageRules`, `ClockRules`, `AppSettingsModel`; docs/mobile.md, "App settings") are one
   screen over the account screen (`NavState.appSettings`, saved over a process death; Back
   returns to the account screen), shared by every account: Appearance (mode, language, time

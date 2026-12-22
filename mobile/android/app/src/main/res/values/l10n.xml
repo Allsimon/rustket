@@ -262,6 +262,21 @@
     <string name="later_custom_past">Pick a time in the future</string>
     <string name="later_custom_set">Set</string>
     <string name="later_preset_custom">Custom…</string>
+    <string name="legal_delete_anyway">Delete anyway</string>
+    <string name="legal_delete_confirm">Delete account</string>
+    <string name="legal_delete_done">Your account was deleted</string>
+    <string name="legal_delete_failed">Couldn\'t delete the account: %1$s</string>
+    <string name="legal_delete_help">Deletes your account on this workspace for good. What happens to your messages depends on the workspace\'s settings.</string>
+    <string name="legal_delete_last_owner">You are the last owner of some rooms.</string>
+    <string name="legal_delete_not_allowed">This workspace does not allow deleting your own account. Ask its administrators.</string>
+    <string name="legal_delete_open">Delete my account…</string>
+    <string name="legal_delete_password">Your password</string>
+    <string name="legal_delete_rooms_new_owner">Another member becomes the owner of: %1$s</string>
+    <string name="legal_delete_rooms_removed">These rooms are removed: %1$s</string>
+    <string name="legal_delete_title">Delete my account</string>
+    <string name="legal_delete_username">Type your username to confirm</string>
+    <string name="legal_delete_wrong_password">Wrong password.</string>
+    <string name="legal_delete_wrong_username">That is not your username.</string>
     <string name="legal_privacy">Privacy Policy</string>
     <string name="legal_support">Support</string>
     <string name="legal_terms">Terms of Use</string>
@@ -355,6 +370,14 @@
     </plurals>
     <string name="mobile_connection_online">Connected</string>
     <string name="mobile_connection_suspended">Offline: the app is paused in the background</string>
+    <string name="mobile_delete_more_rooms">%2$s and %1$s more</string>
+    <string name="mobile_delete_notice">%1$s: %2$s</string>
+    <string name="mobile_delete_rooms_not_named">The server did not say which ones. Another member takes over each of them, or it is deleted with its messages.</string>
+    <string name="mobile_delete_running">Deleting your account…</string>
+    <string name="mobile_delete_signed_out">The server ended your session. You asked to delete your account and no clear answer came: if you can no longer sign in, it was deleted.</string>
+    <string name="mobile_delete_unknown">It is not known whether your account was deleted. If it was, you will be signed out shortly.</string>
+    <string name="mobile_delete_unknown_signed_out">It is not known whether your account was deleted. If you can no longer sign in, it was.</string>
+    <string name="mobile_delete_unnamed_rooms">%1$s (names not shown)</string>
     <string name="mobile_details_actions">Room actions</string>
     <string name="mobile_details_archive">Archive room</string>
     <string name="mobile_details_busy">Working…</string>
@@ -510,6 +533,7 @@
     <string name="mobile_profile_invalid">The profile cannot be saved as it is. Check the fields.</string>
     <string name="mobile_profile_maybe_saved">Your profile may have been saved. Check it before you try again.</string>
     <string name="mobile_profile_new_email">New e-mail</string>
+    <string name="mobile_profile_no_password">This server keeps no password for your account, so there is none to change here.</string>
     <string name="mobile_profile_password_changed">Your password was changed.</string>
     <string name="mobile_profile_password_failed_why">Password not changed: %1$s</string>
     <string name="mobile_profile_password_maybe">Your password may have been changed. Check it before you try again.</string>

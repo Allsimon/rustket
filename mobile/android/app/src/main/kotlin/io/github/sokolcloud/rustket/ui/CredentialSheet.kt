@@ -150,7 +150,7 @@ private fun ReadFailure(why: LocalizedText, loading: Boolean, retry: () -> Unit)
 @Composable
 private fun SheetBody(model: CredentialModel, s: CredentialState, kind: CredentialKind, profile: OwnProfile, screen: ProfileState, canSubmit: Boolean, retry: () -> Unit) {
     if (CredentialRules.rights(profile, kind) != FieldState.EDITABLE) {
-        Quiet(tr(CredentialRules.lockedText(kind)))
+        Quiet(tr(CredentialRules.lockedText(profile, kind)))
         return
     }
     val enabled = !s.sending
@@ -323,7 +323,7 @@ private fun Input(
 
 /** Shows or hides a secret field's text: says what it does, and whether it is on. */
 @Composable
-private fun ShowToggle(shown: Boolean, onChange: (Boolean) -> Unit) {
+internal fun ShowToggle(shown: Boolean, onChange: (Boolean) -> Unit) {
     IconToggleButton(checked = shown, onCheckedChange = onChange) {
         Icon(if (shown) AppIcons.Hide else AppIcons.Visibility, contentDescription = tr(EncryptionRules.toggleLabel(shown)))
     }

@@ -147,6 +147,25 @@ class AccountEntry internal constructor(
     lateinit var credentials: CredentialModel
         internal set
 
+    /** The profile screen's sheet that deletes the account ([DeleteModel]): in memory only. */
+    lateinit var deletion: DeleteModel
+        internal set
+
+    /** This account was deleted from here and is signed out since: the login screen says so (in memory). */
+    internal val deletedFlow = MutableStateFlow(false)
+    val deleted: StateFlow<Boolean> get() = deletedFlow
+
+    /** A deletion of this account ended without a clear answer: should the server end the session, the login screen says both (in memory). */
+    internal val deletionUnsureFlow = MutableStateFlow(false)
+    val deletionUnsure: StateFlow<Boolean> get() = deletionUnsureFlow
+
+    /** The sign-ins seen here, and how many there were when the last deletion was sent. */
+    @Volatile
+    internal var signIns = 0
+
+    @Volatile
+    internal var signInsAtDeletion = 0
+
     /** The account's end-to-end encryption screens ([EncryptionModel]): in memory only. */
     lateinit var encryption: EncryptionModel
         internal set
@@ -279,6 +298,10 @@ class AppCore(
     private val profileCalls: (Account) -> ProfileCalls = ProfileCalls::of,
     /** The facade's own password and e-mail calls of an account (tests answer them). */
     private val credentialCalls: (Account) -> CredentialCalls = CredentialCalls::of,
+    /** The facade's deletion of an own account (tests answer it). */
+    private val deleteCalls: (Account) -> DeleteCalls = DeleteCalls::of,
+    /** The facade's own phase of an account, asked at the end of a deletion (tests give a reason of the server). */
+    private val accountPhase: (Account) -> AccountPhase = { it.state().phase },
     /** The facade's end-to-end encryption calls of an account (tests answer them). */
     private val encryptionCalls: (Account) -> EncryptionCalls = EncryptionCalls::of,
     private val keyCalls: (Account) -> KeyCalls = KeyCalls::of,
@@ -1765,9 +1788,15 @@ class AppCore(
 
     // The open room
 
-    /** Whether the closing of a room of [serverId] with [why] is to be said: a sign-out's once. */
-    private fun firstSaid(serverId: String, why: LocalizedText): Boolean =
-        why != text("mobile.room.closed_signed_out") || synchronized(signedOutSaid) { signedOutSaid.add(serverId) }
+    /**
+     * Whether the closing of a room of [serverId] with [why] is to be said: a sign-out's once, and
+     * not when the account's deletion signed it out, or may have: that is said itself.
+     */
+    private fun firstSaid(serverId: String, why: LocalizedText): Boolean = when {
+        why != text("mobile.room.closed_signed_out") -> true
+        entry(serverId)?.let { it.deletion.running.value || it.deleted.value || it.deletionUnsure.value } == true -> false
+        else -> synchronized(signedOutSaid) { signedOutSaid.add(serverId) }
+    }
 
     /**
      * Ends the session of the room left, or keeps it while its room stays on the stack ([stack]:
@@ -2074,6 +2103,7 @@ class AppCore(
             if (!ProfileRules.onScreen(nav, e.serverId)) {
                 // Its sheet goes with it (what was typed there too); a change under way goes on.
                 e.credentials.closeUnless { ProfileRules.onScreen(navFlow.value, e.serverId) }
+                e.deletion.closeUnless { ProfileRules.onScreen(navFlow.value, e.serverId) }
                 e.profile.closeUnless { ProfileRules.onScreen(navFlow.value, e.serverId) }
             }
         }
@@ -2102,6 +2132,67 @@ class AppCore(
     fun closeCredentials(serverId: String) {
         entry(serverId)?.credentials?.close()
     }
+
+    /** "Delete my account…" of [serverId]: the sheet over its profile screen, where the server allows it. */
+    fun openDeletion(serverId: String) {
+        val entry = entry(serverId) ?: return
+        val profile = entry.profile.state.value.profile ?: return
+        val deletion = profile.deletion
+        if (profile.canSend && deletion.allowed && ProfileRules.onScreen(navFlow.value, serverId)) entry.deletion.open(deletion.confirm)
+    }
+
+    fun closeDeletion(serverId: String) {
+        entry(serverId)?.deletion?.close()
+    }
+
+    /**
+     * The own account of [entry] was deleted. Said once: by the login screen, in place of any
+     * sign-out reason, until somebody signs in; by a notice where that screen is not in front (or
+     * the workspace is gone, or in use again). The drafts go as with a sign-out of the user's own.
+     */
+    private fun accountDeleted(entry: AccountEntry) {
+        val signedOut = phaseNow(entry) is AccountPhase.SignedOut
+        entry.deletionUnsureFlow.value = false
+        if (signedOut) {
+            dropDrafts(entry.serverId)
+            entry.deletedFlow.value = true
+        }
+        if (!signedOut || !showsLogin(entry)) postOf(entry, text("legal.delete_done"))
+    }
+
+    /**
+     * The deletion of [entry] ended with [end], not deleted or not known; true when it is said
+     * already: the outcome is not known and the account is signed out by now. The login screen says
+     * it where the server ended the session and that screen is in front; else a notice, which does
+     * not promise a sign-out that has happened.
+     */
+    private fun deletionEnded(entry: AccountEntry, end: DeleteEnd): Boolean {
+        // Signed in again since the call began: that clears the doubt, as any sign-in does, and the
+        // session may be another person's.
+        if (entry.signIns != entry.signInsAtDeletion) return false
+        entry.deletionUnsureFlow.update { DeleteRules.unsure(it, end) }
+        if ((end as? DeleteEnd.Failed)?.unsure != true) return false
+        val signedOut = phaseNow(entry) as? AccountPhase.SignedOut ?: return false
+        if (signedOut.reason == null || !showsLogin(entry)) postOf(entry, text("mobile.delete.unknown_signed_out"))
+        return true
+    }
+
+    /** The facade's phase of [entry] as an answer left it (the flow's may lag); null for a removed account. */
+    private fun phaseNow(entry: AccountEntry): AccountPhase? = if (entry(entry.serverId) !== entry) {
+        null
+    } else {
+        try {
+            accountPhase(entry.account)
+        } catch (_: IllegalStateException) {
+            null
+        }
+    }
+
+    private fun showsLogin(entry: AccountEntry): Boolean =
+        DeleteRules.showsLogin(navFlow.value, accountsFlow.value.map { it.serverId }, entry.serverId)
+
+    /** Posts [text] about the account of [entry], named: another workspace may be on screen. */
+    private fun postOf(entry: AccountEntry, text: LocalizedText) = post(text("mobile.delete.notice", "server" to label(entry), "text" to text))
 
     /** "Choose a picture" answered with [item]: copied and sent as the avatar of [serverId]. */
     fun pickAvatar(serverId: String, item: PickedItem) {
@@ -2510,12 +2601,13 @@ class AppCore(
         entry(serverId)?.keys?.cancelReset()
     }
 
-    /** The app's screens went to the background: the encryption screens drop their passphrases, the credentials sheet its secret fields. */
+    /** The app's screens went to the background: the encryption screens drop their passphrases, the credentials and deletion sheets their secret fields. */
     fun appHidden() {
         accountsFlow.value.forEach {
             it.encryption.background()
             it.keys.background()
             it.credentials.background()
+            it.deletion.background()
         }
     }
 
@@ -2602,6 +2694,19 @@ class AppCore(
             // flow's, which may lag): a sign-in since the reset is a new session.
             keysReset = { if (account.state().phase is AccountPhase.SignedOut) entry.keysResetFlow.value = true },
         )
+        val deletion = deleteCalls(account)
+        entry.deletion = DeleteModel(
+            { secret, relinquish ->
+                entry.signInsAtDeletion = entry.signIns
+                deletion.delete(secret, relinquish)
+            },
+            entry.profile,
+            actionScope = scope,
+            post = { postOf(entry, it) },
+            log = log,
+            deleted = { accountDeleted(entry) },
+            ended = { deletionEnded(entry, it) },
+        )
         entry.encryptionCalls = encryptionCalls(account)
         entry.encryption = EncryptionModel(entry.encryptionCalls, scope, actionScope = scope, log = log)
         entry.keys = KeysModel(keyCalls(account), actionScope = scope, post = ::post, log = log)
@@ -2619,10 +2724,19 @@ class AppCore(
             entry.timedFlow.map { it.snapshot.encryption to KeyRules.signedIn(it.snapshot.phase) }.distinctUntilChanged()
                 .collect { (e, signedIn) -> entry.keys.stateChanged(e, signedIn) }
         }
-        // The reset's words on the login screen last until the account is signed in again.
+        // The reset's and the deletion's words on the login screen last until the account is signed
+        // in again. A resume is no sign-in: the session it starts may be the one the server ends.
         entry.jobs += scope.launch {
-            entry.timedFlow.map { it.snapshot.phase == AccountPhase.SignedIn }.distinctUntilChanged().collect { if (it) entry.keysResetFlow.value = false }
+            entry.timedFlow.map { KeyRules.signedIn(it.snapshot.phase) }.distinctUntilChanged().collect {
+                if (it) {
+                    entry.keysResetFlow.value = false
+                    entry.deletedFlow.value = false
+                    entry.signIns++
+                    entry.deletionUnsureFlow.value = false
+                }
+            }
         }
+        entry.jobs += scope.launch { entry.deletion.followProfile() }
         // The own-account screens write only while the account is connected; they follow it.
         entry.jobs += scope.launch {
             entry.timedFlow.map { connected(it.snapshot) }.distinctUntilChanged().collect { c ->
@@ -2661,6 +2775,7 @@ class AppCore(
         entry.status.close()
         entry.report.close()
         entry.credentials.close()
+        entry.deletion.close()
         entry.encryption.closeScreens()
         entry.keys.closeScreens()
         entry.profile.close()

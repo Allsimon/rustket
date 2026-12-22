@@ -796,8 +796,8 @@ class MessageActionsTest {
         assertFalse("a save under way is not unsaved", a.holdLeave())
         // The edit ended meanwhile (the bar's cancel is disabled now; the composer still allows it).
         composer.cancelEdit()
-        a.beginEdit("m")
-        composer.state.await("editing again") { it.editing != null }
+        // Asked until it takes: the first beginEdit may still be ending, and a second one is dropped then.
+        waitUntil("editing again") { a.beginEdit("m"); composer.state.value.editing != null }
         composer.type("second")
         first.complete(Unit)
         // The first save's answer came, and its coroutine (the composer told) ended.

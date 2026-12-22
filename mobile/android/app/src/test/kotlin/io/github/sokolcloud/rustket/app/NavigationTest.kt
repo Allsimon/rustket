@@ -173,6 +173,28 @@ class NavigationTest {
     }
 
     @Test
+    fun touchesDuringTheWaitStartItAgain() {
+        val gate = ConfirmGate(delayMs = 1_000)
+        gate.shown(1u, 0)
+        // Steady taps for ten seconds: the button under them stays off.
+        for (t in 300L..10_000 step 300) {
+            assertFalse("at $t", gate.acceptEnabled(1u, t))
+            gate.touched(t)
+            assertEquals(1_000, gate.msUntilEnabled(1u, t))
+        }
+        val last = 9_900L
+        assertFalse(gate.acceptEnabled(1u, last + 999))
+        assertTrue(gate.acceptEnabled(1u, last + 1_000))
+        // The tap that answers does not put it off.
+        gate.touched(last + 1_000)
+        assertTrue(gate.acceptEnabled(1u, last + 1_000))
+        // Not on screen: no wait to start.
+        gate.hidden()
+        gate.touched(20_000)
+        assertFalse(gate.acceptEnabled(1u, 30_000))
+    }
+
+    @Test
     fun theDialogTakesAnAcceptanceOnlyAfterTheWait() {
         val gate = ConfirmGate(delayMs = 1_000)
         gate.shown(1u, 0)

@@ -3,6 +3,7 @@ package io.github.sokolcloud.rustket.app
 import io.github.sokolcloud.rustket.ffi.Account
 import io.github.sokolcloud.rustket.ffi.AuthRejection
 import io.github.sokolcloud.rustket.ffi.CredentialFactor
+import io.github.sokolcloud.rustket.ffi.DeletionConfirm
 import io.github.sokolcloud.rustket.ffi.ErrorKind
 import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.FieldState
@@ -198,14 +199,17 @@ object CredentialRules {
         // The screen's own profile is gone (signed out, or reconnecting): its failure, or not connected.
         screen.profile == null -> screen.readFailure ?: if (screen.loading) null else text("mobile.invite.not_connected")
         screen.profile?.canSend == false || s.profile?.canSend == false -> text("mobile.invite.not_connected")
-        else -> when (screen.busy) {
-            ProfileWrite.SAVE -> text("mobile.profile.saving")
-            ProfileWrite.AVATAR, ProfileWrite.RESET -> text("mobile.profile.avatar_saving")
-            ProfileWrite.PASSWORD -> if (s.sending) null else text("mobile.profile.changing_password")
-            ProfileWrite.EMAIL -> if (s.sending) null else text("mobile.profile.changing_email")
-            ProfileWrite.KEYS -> if (s.sending) null else text("mobile.e2e.resetting")
-            null -> null
-        }
+        else -> screen.busy?.takeUnless { s.sending && it in setOf(ProfileWrite.PASSWORD, ProfileWrite.EMAIL, ProfileWrite.KEYS) }?.let(::busyText)
+    }
+
+    /** What the profile screen's one write slot is busy with. */
+    fun busyText(write: ProfileWrite): LocalizedText = when (write) {
+        ProfileWrite.SAVE -> text("mobile.profile.saving")
+        ProfileWrite.AVATAR, ProfileWrite.RESET -> text("mobile.profile.avatar_saving")
+        ProfileWrite.PASSWORD -> text("mobile.profile.changing_password")
+        ProfileWrite.EMAIL -> text("mobile.profile.changing_email")
+        ProfileWrite.KEYS -> text("mobile.e2e.resetting")
+        ProfileWrite.DELETE -> text("mobile.delete.running")
     }
 
     /** Whether [kind] may change on this server for this user. */
@@ -225,6 +229,14 @@ object CredentialRules {
         CredentialKind.EMAIL -> text("account.locked")
         CredentialKind.ENCRYPTION_RESET -> text("admin.not_allowed")
     }
+
+    /**
+     * The line of a locked section for this person: without a password on the server (signed in
+     * only through another service, whose deletion the user name confirms) nothing is switched
+     * off, there is none to change.
+     */
+    fun lockedText(profile: OwnProfile, kind: CredentialKind): LocalizedText =
+        if (kind == CredentialKind.PASSWORD && profile.deletion.confirm == DeletionConfirm.USERNAME) text("mobile.profile.no_password") else lockedText(kind)
 
     /** The write of the profile screen's one slot that [kind] takes. */
     fun write(kind: CredentialKind): ProfileWrite = when (kind) {

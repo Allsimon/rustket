@@ -842,6 +842,15 @@ class ConfirmGate(private val delayMs: Long = DEFAULT_DELAY_MS) {
         since = null
     }
 
+    /**
+     * A touch during the wait starts it again: a person who goes on tapping where another button
+     * was never wakes the one that now stands there. After the wait it changes nothing.
+     */
+    fun touched(nowMs: Long) {
+        val start = since ?: return
+        if (nowMs - start < delayMs) since = nowMs
+    }
+
     fun acceptEnabled(confirmationId: ULong, nowMs: Long): Boolean {
         val start = since ?: return false
         return id == confirmationId && nowMs - start >= delayMs

@@ -262,6 +262,21 @@
     <string name="later_custom_past">Выберите время в будущем</string>
     <string name="later_custom_set">Готово</string>
     <string name="later_preset_custom">Другое время…</string>
+    <string name="legal_delete_anyway">Всё равно удалить</string>
+    <string name="legal_delete_confirm">Удалить учётную запись</string>
+    <string name="legal_delete_done">Ваша учётная запись удалена</string>
+    <string name="legal_delete_failed">Не удалось удалить учётную запись: %1$s</string>
+    <string name="legal_delete_help">Безвозвратно удаляет вашу учётную запись в этом рабочем пространстве. Что станет с вашими сообщениями, зависит от настроек рабочего пространства.</string>
+    <string name="legal_delete_last_owner">Вы последний владелец некоторых комнат.</string>
+    <string name="legal_delete_not_allowed">Это рабочее пространство не разрешает удалять свою учётную запись. Обратитесь к администраторам.</string>
+    <string name="legal_delete_open">Удалить мою учётную запись…</string>
+    <string name="legal_delete_password">Ваш пароль</string>
+    <string name="legal_delete_rooms_new_owner">Эти комнаты перейдут к другому участнику: %1$s</string>
+    <string name="legal_delete_rooms_removed">Эти комнаты будут удалены: %1$s</string>
+    <string name="legal_delete_title">Удалить мою учётную запись</string>
+    <string name="legal_delete_username">Введите имя пользователя для подтверждения</string>
+    <string name="legal_delete_wrong_password">Неверный пароль.</string>
+    <string name="legal_delete_wrong_username">Это не ваше имя пользователя.</string>
     <string name="legal_privacy">Политика конфиденциальности</string>
     <string name="legal_support">Поддержка</string>
     <string name="legal_terms">Условия использования</string>
@@ -359,6 +374,14 @@
     </plurals>
     <string name="mobile_connection_online">Подключено</string>
     <string name="mobile_connection_suspended">Нет соединения: приложение приостановлено в фоне</string>
+    <string name="mobile_delete_more_rooms">%2$s и ещё %1$s</string>
+    <string name="mobile_delete_notice">%1$s: %2$s</string>
+    <string name="mobile_delete_rooms_not_named">Сервер не сообщил, каких именно. Каждую из них получит другой участник, или она будет удалена вместе с сообщениями.</string>
+    <string name="mobile_delete_running">Удаляем учётную запись…</string>
+    <string name="mobile_delete_signed_out">Сервер завершил ваш сеанс. Вы просили удалить учётную запись, но ясного ответа не пришло: если войти больше не удаётся, она удалена.</string>
+    <string name="mobile_delete_unknown">Неизвестно, удалена ли ваша учётная запись. Если да, ваш сеанс скоро завершится.</string>
+    <string name="mobile_delete_unknown_signed_out">Неизвестно, удалена ли ваша учётная запись. Если войти больше не удаётся, она удалена.</string>
+    <string name="mobile_delete_unnamed_rooms">%1$s (названия не показаны)</string>
     <string name="mobile_details_actions">Действия с комнатой</string>
     <string name="mobile_details_archive">Архивировать комнату</string>
     <string name="mobile_details_busy">Выполняется…</string>
@@ -520,6 +543,7 @@
     <string name="mobile_profile_invalid">Профиль нельзя сохранить в таком виде. Проверьте поля.</string>
     <string name="mobile_profile_maybe_saved">Возможно, профиль сохранён. Проверьте его, прежде чем пробовать снова.</string>
     <string name="mobile_profile_new_email">Новый адрес эл. почты</string>
+    <string name="mobile_profile_no_password">Этот сервер не хранит пароль вашей учётной записи, поэтому менять здесь нечего.</string>
     <string name="mobile_profile_password_changed">Пароль изменён.</string>
     <string name="mobile_profile_password_failed_why">Пароль не изменён: %1$s</string>
     <string name="mobile_profile_password_maybe">Возможно, пароль изменён. Проверьте это, прежде чем пробовать снова.</string>

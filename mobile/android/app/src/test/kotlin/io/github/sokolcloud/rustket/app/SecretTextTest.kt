@@ -60,7 +60,7 @@ class SecretTextTest {
             }
             assertFalse(f.name, Regex("""\b(BasicSecureTextField|SecureTextField)\s*\(""").containsMatchIn(code))
         }
-        assertEquals(listOf("CredentialSheet.kt", "Encryption.kt", "LoginScreen.kt"), sites.sorted())
+        assertEquals(listOf("CredentialSheet.kt", "DeleteAccountSheet.kt", "Encryption.kt", "LoginScreen.kt"), sites.sorted())
     }
 
     @Test

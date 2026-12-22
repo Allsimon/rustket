@@ -17,6 +17,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -70,7 +71,7 @@ import io.github.sokolcloud.rustket.ffi.OwnProfile
  * picker; the picture is sent as picked) and "Use default"; name, nickname and bio as the facade
  * gives them (an input when editable, disabled when locked, read-only when cut), each with the
  * facade's check of what was typed under it; the user name shown, not edited; the e-mail and the
- * password, each changed in [CredentialSheet]; Save and Discard. Every control takes a tap only while no write runs and the facade can send.
+ * password, each changed in [CredentialSheet]; Save and Discard; the account's deletion ([DeleteAccountSheet]). Every control takes a tap only while no write runs and the facade can send.
  * Back with unsaved edits asks first ([AppCore.backFrom]).
  */
 @Composable
@@ -117,6 +118,8 @@ fun ProfileScreen(core: AppCore, entry: AccountEntry, me: Me?, padding: PaddingV
     if (askingReset) KeyResetWarning(core, entry)
     // The sheet that changes the password or the e-mail, or resets the keys (a secure window over this screen).
     CredentialSheet(core, entry)
+    // The sheet that deletes the account (a secure window too).
+    DeleteAccountSheet(core, entry)
 }
 
 /**
@@ -174,6 +177,8 @@ private fun Body(core: AppCore, serverId: String, model: ProfileModel, state: Pr
             modifier = Modifier.heightIn(min = 48.dp),
         ) { Text(str(R.string.account_save)) }
     }
+    HorizontalDivider(Modifier.padding(vertical = 4.dp))
+    DeletePart(core, serverId, state, profile, editable)
 }
 
 /** The avatar at a larger size, "Choose a picture" and "Use default" (absent, with the "locked" line, where changing it is off). */
@@ -337,7 +342,7 @@ private fun EmailPart(core: AppCore, serverId: String, state: ProfileState, prof
     if (state.busy == ProfileWrite.EMAIL) Busy(str(R.string.mobile_profile_changing_email))
 }
 
-/** "Change password" where the server allows it, else the "locked" line (also for an account without a password here). */
+/** "Change password" where the server allows it, else why not (an account without a password here: that it has none). */
 @Composable
 private fun PasswordPart(core: AppCore, serverId: String, state: ProfileState, profile: OwnProfile, enabled: Boolean) {
     Caption(str(R.string.account_change_password))
@@ -346,9 +351,30 @@ private fun PasswordPart(core: AppCore, serverId: String, state: ProfileState, p
             Text(str(R.string.mobile_profile_change_password))
         }
     } else {
-        Quiet(tr(CredentialRules.lockedText(CredentialKind.PASSWORD)))
+        Quiet(tr(CredentialRules.lockedText(profile, CredentialKind.PASSWORD)))
     }
     if (state.busy == ProfileWrite.PASSWORD) Busy(str(R.string.mobile_profile_changing_password))
+}
+
+/** "Delete my account…" where the server allows it, else who can do it: a person looking for it finds the way either way. */
+@Composable
+private fun DeletePart(core: AppCore, serverId: String, state: ProfileState, profile: OwnProfile, enabled: Boolean) {
+    Caption(str(R.string.legal_delete_title))
+    Quiet(str(R.string.legal_delete_help))
+    // Above the button: the part is the screen's last, a line under it would be past the edge.
+    if (state.busy == ProfileWrite.DELETE) Busy(str(R.string.mobile_delete_running))
+    if (profile.deletion.allowed) {
+        OutlinedButton(
+            onClick = { core.openDeletion(serverId) },
+            enabled = enabled,
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            modifier = Modifier.heightIn(min = 48.dp),
+        ) {
+            Text(str(R.string.legal_delete_open))
+        }
+    } else {
+        Quiet(str(R.string.legal_delete_not_allowed))
+    }
 }
 
 @Composable

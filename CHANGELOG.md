@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Android app: delete your own account. The profile screen ends with "Delete
+  my account": your password (or your user name when you sign in only through
+  another service) confirms it, and the last owner of rooms first reads which
+  rooms another member takes over and which are removed. Afterwards the app is
+  signed out of the workspace. Where the workspace does not allow it, the
+  screen says to ask its administrators.
 - Android app: the terms of use, as on the desktop. At the first start the
   app shows them before anything else, and again when their version
   changes; until you agree it adds no server, signs nobody in, does not
@@ -56,6 +62,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Android app: "Change password" is no longer offered to a person who signed
+  in only through another service and has no password on the server; the
+  profile screen says so instead.
 - Android app: with the keyboard open in landscape or in a small
   split-screen window, a room and a thread showed no message and the text
   being typed could not be read; the top bar now gives way, the field keeps

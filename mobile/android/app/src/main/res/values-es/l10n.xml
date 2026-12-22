@@ -262,6 +262,21 @@
     <string name="later_custom_past">Elige una hora futura</string>
     <string name="later_custom_set">Aplicar</string>
     <string name="later_preset_custom">Personalizado…</string>
+    <string name="legal_delete_anyway">Eliminar de todos modos</string>
+    <string name="legal_delete_confirm">Eliminar cuenta</string>
+    <string name="legal_delete_done">Tu cuenta se ha eliminado</string>
+    <string name="legal_delete_failed">No se pudo eliminar la cuenta: %1$s</string>
+    <string name="legal_delete_help">Elimina tu cuenta en este espacio de trabajo de forma definitiva. Lo que ocurra con tus mensajes depende de la configuración del espacio de trabajo.</string>
+    <string name="legal_delete_last_owner">Eres el último propietario de algunas salas.</string>
+    <string name="legal_delete_not_allowed">Este espacio de trabajo no permite eliminar tu propia cuenta. Pregunta a sus administradores.</string>
+    <string name="legal_delete_open">Eliminar mi cuenta…</string>
+    <string name="legal_delete_password">Tu contraseña</string>
+    <string name="legal_delete_rooms_new_owner">Otro miembro pasará a ser propietario de: %1$s</string>
+    <string name="legal_delete_rooms_removed">Estas salas se eliminarán: %1$s</string>
+    <string name="legal_delete_title">Eliminar mi cuenta</string>
+    <string name="legal_delete_username">Escribe tu nombre de usuario para confirmar</string>
+    <string name="legal_delete_wrong_password">Contraseña incorrecta.</string>
+    <string name="legal_delete_wrong_username">Ese no es tu nombre de usuario.</string>
     <string name="legal_privacy">Política de privacidad</string>
     <string name="legal_support">Soporte</string>
     <string name="legal_terms">Condiciones de uso</string>
@@ -357,6 +372,14 @@
     </plurals>
     <string name="mobile_connection_online">Conectado</string>
     <string name="mobile_connection_suspended">Sin conexión: la aplicación está en pausa en segundo plano</string>
+    <string name="mobile_delete_more_rooms">%2$s y %1$s más</string>
+    <string name="mobile_delete_notice">%1$s: %2$s</string>
+    <string name="mobile_delete_rooms_not_named">El servidor no indicó cuáles. Otro miembro pasará a ser propietario de cada una, o la sala se eliminará con sus mensajes.</string>
+    <string name="mobile_delete_running">Eliminando tu cuenta…</string>
+    <string name="mobile_delete_signed_out">El servidor cerró tu sesión. Pediste eliminar tu cuenta y no llegó una respuesta clara: si ya no puedes iniciar sesión, se eliminó.</string>
+    <string name="mobile_delete_unknown">No se sabe si tu cuenta se eliminó. Si es así, se cerrará tu sesión en breve.</string>
+    <string name="mobile_delete_unknown_signed_out">No se sabe si tu cuenta se eliminó. Si ya no puedes iniciar sesión, se eliminó.</string>
+    <string name="mobile_delete_unnamed_rooms">%1$s (nombres no mostrados)</string>
     <string name="mobile_details_actions">Acciones de la sala</string>
     <string name="mobile_details_archive">Archivar sala</string>
     <string name="mobile_details_busy">En curso…</string>
@@ -515,6 +538,7 @@
     <string name="mobile_profile_invalid">El perfil no se puede guardar así. Revisa los campos.</string>
     <string name="mobile_profile_maybe_saved">Puede que tu perfil se haya guardado. Compruébalo antes de volver a intentarlo.</string>
     <string name="mobile_profile_new_email">Nuevo correo electrónico</string>
+    <string name="mobile_profile_no_password">Este servidor no guarda ninguna contraseña de tu cuenta, así que aquí no hay nada que cambiar.</string>
     <string name="mobile_profile_password_changed">Se cambió tu contraseña.</string>
     <string name="mobile_profile_password_failed_why">Contraseña no cambiada: %1$s</string>
     <string name="mobile_profile_password_maybe">Puede que tu contraseña se haya cambiado. Compruébalo antes de volver a intentarlo.</string>

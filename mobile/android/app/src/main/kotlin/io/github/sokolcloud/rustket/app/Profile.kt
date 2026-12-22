@@ -52,8 +52,8 @@ interface ProfileCalls {
 /** A field of the form. */
 enum class ProfileInput { NAME, NICKNAME, BIO }
 
-/** A write of the profile screen: what the user tapped (PASSWORD, EMAIL and KEYS: the credentials' sheet, [CredentialModel]). */
-enum class ProfileWrite { SAVE, AVATAR, RESET, PASSWORD, EMAIL, KEYS }
+/** A write of the profile screen: what the user tapped (PASSWORD, EMAIL and KEYS: the credentials' sheet, [CredentialModel]; DELETE: [DeleteModel]). */
+enum class ProfileWrite { SAVE, AVATAR, RESET, PASSWORD, EMAIL, KEYS, DELETE }
 
 /** What the user typed into each field; null: untouched (the field shows the stored value). Never written out. */
 data class ProfileForm(val name: String? = null, val nickname: String? = null, val bio: String? = null) {
@@ -160,6 +160,7 @@ object ProfileRules {
             ProfileWrite.PASSWORD -> text("mobile.profile.password_changed")
             ProfileWrite.EMAIL -> text("account.verification_sent")
             ProfileWrite.KEYS -> text("e2e.account_reset_done")
+            ProfileWrite.DELETE -> text("legal.delete_done")
         },
         error = false,
     )
@@ -354,7 +355,7 @@ class ProfileModel(
     }
 
     /**
-     * A change of the credentials' sheet takes the one write slot of this screen: true when it may
+     * A change of the credentials' sheet, or the account's deletion, takes the one write slot of this screen: true when it may
      * be sent now ([takesATap]); the slot is [write]'s until [endCredential].
      */
     internal fun beginCredential(write: ProfileWrite): Boolean = synchronized(lock) {

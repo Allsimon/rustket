@@ -1,8 +1,10 @@
 package io.github.sokolcloud.rustket.app
 
+import io.github.sokolcloud.rustket.ffi.AccountDeletion
 import io.github.sokolcloud.rustket.ffi.AvatarRights
 import io.github.sokolcloud.rustket.ffi.CredentialFactor
 import io.github.sokolcloud.rustket.ffi.CredentialRights
+import io.github.sokolcloud.rustket.ffi.DeletionConfirm
 import io.github.sokolcloud.rustket.ffi.FfiException
 import io.github.sokolcloud.rustket.ffi.FieldError
 import io.github.sokolcloud.rustket.ffi.FieldState
@@ -31,6 +33,7 @@ fun ownProfile(
     canSend: Boolean = true,
     avatarChange: Boolean = true,
     maxBytes: ULong = 1_000u,
+    deletion: AccountDeletion = AccountDeletion(true, DeletionConfirm.PASSWORD),
 ) = OwnProfile(
     canSend,
     ProfileField(name, nameState, null),
@@ -40,6 +43,7 @@ fun ownProfile(
     OwnEmail("alice@example.org", true),
     AvatarRights(avatarChange, maxBytes),
     CredentialRights(FieldState.EDITABLE, FieldState.EDITABLE, CredentialFactor.NONE),
+    deletion,
 )
 
 /** The profile screen's pure rules: edits, Save, the errors' and outcomes' sentences, the limits, the avatar copies' sweep. */

@@ -667,6 +667,23 @@ account.tfa_invalid
 account.tfa_rate_limited
 account.tfa_rate_limited_soon
 
+# Deleting the own account (the profile screen's last part and its sheet; mobile.delete.* for the rest).
+legal.delete_title
+legal.delete_help
+legal.delete_open
+legal.delete_password
+legal.delete_username
+legal.delete_confirm
+legal.delete_anyway
+legal.delete_last_owner
+legal.delete_rooms_new_owner
+legal.delete_rooms_removed
+legal.delete_wrong_password
+legal.delete_wrong_username
+legal.delete_not_allowed
+legal.delete_failed
+legal.delete_done
+
 # Push notifications (mobile.push.* for the rest): the section heading, a hidden or encrypted text.
 settings.notifications
 desktop.hidden_body

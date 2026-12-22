@@ -41,8 +41,8 @@ import io.github.sokolcloud.rustket.R
 import io.github.sokolcloud.rustket.app.AccountEntry
 import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.ClockRules
+import io.github.sokolcloud.rustket.app.DeleteRules
 import io.github.sokolcloud.rustket.app.ErrorText
-import io.github.sokolcloud.rustket.app.KeyRules
 import io.github.sokolcloud.rustket.app.LoginRules
 import io.github.sokolcloud.rustket.app.LoginText
 import io.github.sokolcloud.rustket.app.StatusText
@@ -74,10 +74,13 @@ fun LoginScreen(core: AppCore, entry: AccountEntry, snapshot: AccountSnapshot, p
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        // After this account's own keys' reset: its words, whatever reason the server gave.
+        // During and after this account's deletion, or after its own keys' reset: their words, whatever reason the server gave.
+        val deleted by entry.deleted.collectAsStateWithLifecycle()
+        val deleting by entry.deletion.running.collectAsStateWithLifecycle()
+        val unsure by entry.deletionUnsure.collectAsStateWithLifecycle()
         val keysReset by entry.keysReset.collectAsStateWithLifecycle()
         (snapshot.phase as? AccountPhase.SignedOut)?.let { phase ->
-            KeyRules.signedOutLine(phase.reason, keysReset)?.let { Notice(tr(it)) }
+            DeleteRules.signedOutLine(deleted, deleting, unsure, phase.reason, keysReset)?.let { Notice(tr(it)) }
         }
         error?.let { ErrorLine(tr(it)) }
         val prompt = login.twoFactor

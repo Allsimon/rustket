@@ -43,6 +43,34 @@ fun DialogText(spacing: Dp = 8.dp, content: @Composable ColumnScope.() -> Unit) 
 }
 
 /**
+ * The time [gate] is asked with for [id], now and once its wait is over: the wait starts when this
+ * is shown with the app in front, and anew after the app was behind. A tap asks the gate again.
+ */
+@Composable
+internal fun gateClock(gate: ConfirmGate, id: ULong, clock: () -> Long): Long {
+    var now by remember(gate) { mutableLongStateOf(clock()) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(gate, id, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            try {
+                gate.shown(id, clock())
+                while (true) {
+                    now = clock()
+                    val wait = gate.msUntilEnabled(id, now)
+                    if (wait == 0L) break
+                    delay(wait)
+                }
+                awaitCancellation()
+            } finally {
+                gate.hidden()
+                now = clock()
+            }
+        }
+    }
+    return now
+}
+
+/**
  * "Sign in as …?" for a confirmation of the account's state. Accept works only after the
  * dialog has been on screen with the app in front for [ConfirmGate.DEFAULT_DELAY_MS]; a tap
  * outside does nothing, back refuses.
@@ -50,28 +78,10 @@ fun DialogText(spacing: Dp = 8.dp, content: @Composable ColumnScope.() -> Unit) 
 @Composable
 fun ConfirmDialog(core: AppCore, entry: AccountEntry, confirmation: AccountConfirmation) {
     val gate = remember { ConfirmGate() }
-    var now by remember { mutableLongStateOf(core.clock()) }
+    val now = gateClock(gate, confirmation.id, core.clock)
     // A login call of this account in flight (this answer included) locks both buttons.
     val inFlight by entry.inFlight.collectAsStateWithLifecycle()
     val answering = inFlight > 0
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(confirmation.id, lifecycle) {
-        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            try {
-                gate.shown(confirmation.id, core.clock())
-                while (true) {
-                    now = core.clock()
-                    val wait = gate.msUntilEnabled(confirmation.id, now)
-                    if (wait == 0L) break
-                    delay(wait)
-                }
-                awaitCancellation()
-            } finally {
-                gate.hidden()
-                now = core.clock()
-            }
-        }
-    }
     val enabled = gate.acceptButtonEnabled(confirmation.id, now, answering)
     fun answer(accept: Boolean) {
         if (!gate.takesAnswer(accept, confirmation.id, core.clock(), answering)) return
