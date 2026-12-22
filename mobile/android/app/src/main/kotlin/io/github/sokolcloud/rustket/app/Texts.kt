@@ -165,6 +165,10 @@ object ErrorText {
         Refusal.FILE_KEY_MISSING -> text("e2e.file_key_missing")
         Refusal.IMAGE_TOO_LARGE -> text("e2e.image_too_large")
         Refusal.FILES_MUST_BE_ENCRYPTED -> text("e2e.files_unencrypted_refused")
+        Refusal.CALLS_NO_PROVIDER -> text("videoconf.no_provider_body")
+        Refusal.CALLS_NOT_ENABLED -> text("videoconf.not_configured_body")
+        Refusal.CALL_OVER -> text("mobile.refusal.call_over")
+        Refusal.CALL_LINK_REFUSED -> text("videoconf.bad_url")
         Refusal.OTHER -> text("mobile.refusal.other")
     }
 

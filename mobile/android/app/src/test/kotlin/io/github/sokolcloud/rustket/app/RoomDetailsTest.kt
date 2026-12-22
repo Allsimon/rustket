@@ -6,6 +6,7 @@ import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.Refusal
 import io.github.sokolcloud.rustket.ffi.RoomDetails
 import io.github.sokolcloud.rustket.ffi.RoomKind
+import io.github.sokolcloud.rustket.ffi.VideoCallOffer
 import io.github.sokolcloud.rustket.waitUntil
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
@@ -122,19 +123,24 @@ class RoomDetailsTest {
             DetailsEntry.MEMBERS, DetailsEntry.PINNED, DetailsEntry.STARRED, DetailsEntry.MENTIONS, DetailsEntry.FILES,
             DetailsEntry.THREADS, DetailsEntry.SEARCH,
         )
-        assertEquals(all, DetailsRules.entries(roomDetails(), threads = true, search = true))
+        assertEquals(all, DetailsRules.entries(roomDetails(), threads = true, search = true, call = null))
         // Threads and search only where the room's bar has them.
-        assertEquals(all.take(5), DetailsRules.entries(roomDetails(), threads = false, search = false))
+        assertEquals(all.take(5), DetailsRules.entries(roomDetails(), threads = false, search = false, call = null))
         // A one-to-one direct message: no members (its partner's card), no mentions (as the desktop).
         val dm = roomDetails(kind = RoomKind.Direct, dmUsername = "bob")
-        assertEquals(all - DetailsEntry.MEMBERS - DetailsEntry.MENTIONS, DetailsRules.entries(dm, threads = true, search = true))
+        assertEquals(all - DetailsEntry.MEMBERS - DetailsEntry.MENTIONS, DetailsRules.entries(dm, threads = true, search = true, call = null))
         assertEquals("bob", DetailsRules.partner(dm))
         // A direct message of two or more: its members, no mentions.
         val group = roomDetails(kind = RoomKind.GroupDirect)
         assertNull(DetailsRules.partner(group))
-        assertEquals(all - DetailsEntry.MENTIONS, DetailsRules.entries(group, threads = true, search = true))
+        assertEquals(all - DetailsEntry.MENTIONS, DetailsRules.entries(group, threads = true, search = true, call = null))
         // A preview: the stars and mentions too (a public room's exist), as the desktop.
-        assertEquals(all - DetailsEntry.THREADS, DetailsRules.entries(roomDetails(joined = false), threads = false, search = true))
+        assertEquals(all - DetailsEntry.THREADS, DetailsRules.entries(roomDetails(joined = false), threads = false, search = true, call = null))
+        // The video call first, where the room's header has one, also one that is not available now.
+        for (offer in VideoCallOffer.entries) {
+            assertEquals(listOf(DetailsEntry.CALL) + all, DetailsRules.entries(roomDetails(), threads = true, search = true, call = offer))
+        }
+        assertNull(DetailsRules.panel(DetailsEntry.CALL))
         assertEquals(PanelKind.FILES, DetailsRules.panel(DetailsEntry.FILES))
         assertNull(DetailsRules.panel(DetailsEntry.SEARCH))
     }

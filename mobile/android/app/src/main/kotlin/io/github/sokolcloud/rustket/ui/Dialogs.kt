@@ -1,5 +1,7 @@
 package io.github.sokolcloud.rustket.ui
 
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -16,6 +18,8 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
@@ -68,6 +72,14 @@ internal fun gateClock(gate: ConfirmGate, id: ULong, clock: () -> Long): Long {
         }
     }
     return now
+}
+
+/** Each touch on this, a disabled button's included, starts the wait of [gate] again while it waits. */
+internal fun Modifier.touchesRestart(gate: ConfirmGate, clock: () -> Long): Modifier = pointerInput(gate) {
+    awaitEachGesture {
+        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        gate.touched(clock())
+    }
 }
 
 /**

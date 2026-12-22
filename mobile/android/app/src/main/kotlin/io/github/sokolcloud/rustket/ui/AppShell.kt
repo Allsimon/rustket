@@ -155,7 +155,9 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
         val beside = screen.takeIf { LayoutRules.listOpensAsk(twoPanes, it) }
         val listGate = remember(beside, core) { ListGate(beside, core::holdsLeave) }
         val snackbar = remember { SnackbarHostState() }
-        Messages(core, snackbar)
+        // Under the sheet that starts a call a message would be used up unseen.
+        val calling = entry?.let { e -> key(e) { e.calls.sheet.collectAsStateWithLifecycle().value.open } } == true
+        Messages(core, snackbar, hold = calling)
         val roomState = when {
             entry == null -> null
             screen is Screen.Room -> roomState(core, entry, screen.rid)
@@ -267,6 +269,8 @@ private fun Shell(core: AppCore, diagnostics: @Composable () -> Unit) {
         UserCardHost(core)
         // The report sheet of the account on screen, over the screen it was opened from (a change of the navigation closes it).
         if (entry != null) key(entry) { ReportSheetHost(entry) }
+        // The sheet that starts a video call, as the report sheet.
+        if (entry != null) key(entry) { CallSheetHost(entry, core.clock) }
         // The invite link over a room's members (a change of the navigation closes it, the link with it).
         InviteLinkHost(core)
         if (prefsOpen && shownPrefs != null && listVisible) {
@@ -423,6 +427,7 @@ private fun ScreenBar(
             navigationIcon = { IconAction(AppIcons.Back, str(R.string.login_back)) { core.backFrom(screen) } },
             title = { RoomTitle(core, screen.serverId, screen.rid, roomState) },
             actions = {
+                CallAction(core, screen)
                 SearchMessagesAction(core, screen)
                 ThreadsAction(core, screen)
             },
@@ -808,14 +813,14 @@ private fun WorkspaceItems(
     }
 }
 
-/** Shows the core's messages one at a time; each is removed once it has been shown. */
+/** Shows the core's messages one at a time; each is removed once it has been shown, one cut off by [hold] is shown again after it. */
 @Composable
-private fun Messages(core: AppCore, snackbar: SnackbarHostState) {
+private fun Messages(core: AppCore, snackbar: SnackbarHostState, hold: Boolean = false) {
     val messages by core.messages.collectAsStateWithLifecycle()
     val first = messages.firstOrNull()
     val resolver = LocalTexts.current
-    LaunchedEffect(first?.id) {
-        if (first == null) return@LaunchedEffect
+    LaunchedEffect(first?.id, hold) {
+        if (first == null || hold) return@LaunchedEffect
         val action = first.action
         val result = snackbar.showSnackbar(
             resolver.resolve(first.text),

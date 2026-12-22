@@ -68,6 +68,7 @@
     <string name="add_server_url_placeholder">chat.example.com</string>
     <string name="admin_delete">ลบ</string>
     <string name="admin_discard">ละทิ้งการเปลี่ยนแปลง</string>
+    <string name="admin_loading">กำลังโหลด…</string>
     <string name="admin_not_allowed">คุณไม่ได้รับอนุญาตให้ทำสิ่งนี้</string>
     <string name="admin_rooms_t_private">กลุ่มส่วนตัว</string>
     <string name="admin_unsaved_title">การเปลี่ยนแปลงที่ยังไม่บันทึก</string>
@@ -343,6 +344,16 @@
     <string name="mobile_audio_time">%2$s จาก %1$s</string>
     <string name="mobile_cache_saved">กำลังแสดงข้อมูลที่บันทึกไว้</string>
     <string name="mobile_cache_saved_from">กำลังแสดงข้อมูลที่บันทึกไว้เมื่อ %1$s</string>
+    <string name="mobile_call_expired">ไม่ได้เปิดการโทรทันเวลา แตะ \"เข้าร่วม\" บนการ์ดการโทรเพื่อเปิด</string>
+    <string name="mobile_call_joining">กำลังเปิดการโทร…</string>
+    <string name="mobile_call_maybe_started">การโทรอาจเริ่มแล้ว โปรดดูในบทสนทนาก่อนเริ่มใหม่</string>
+    <string name="mobile_call_start_hint">ทุกคนในบทสนทนานี้จะเห็นว่าคุณเริ่มการโทร และอาจได้รับการแจ้งเตือนเหมือนข้อความทั่วไป การโทรจะเปิดในเบราว์เซอร์หรือในแอปของบริการการโทรนั้น</string>
+    <string name="mobile_call_start_hint_direct">อีกฝ่ายจะเห็นในบทสนทนานี้ว่าคุณเริ่มการโทร และอาจได้รับการแจ้งเตือนเหมือนข้อความทั่วไป แต่โทรศัพท์ของเขาจะไม่ดังเหมือนมีสายเข้า การโทรจะเปิดในเบราว์เซอร์หรือในแอปของบริการการโทรนั้น</string>
+    <string name="mobile_call_started">เริ่มการโทรแล้ว แตะ \"เข้าร่วม\" บนการ์ดการโทรเพื่อเปิด</string>
+    <string name="mobile_call_started_failed">เริ่มการโทรแล้วแต่เปิดไม่ได้: %1$s</string>
+    <string name="mobile_call_started_not_joined">เริ่มการโทรแล้วแต่ยังไม่ได้เปิด หากต้องการลองอีกครั้ง แตะ \"เข้าร่วม\" บนการ์ดการโทร %1$s</string>
+    <string name="mobile_call_starting">กำลังเริ่มการโทร…</string>
+    <string name="mobile_call_unavailable">การโทรไม่พร้อมใช้งาน</string>
     <string name="mobile_card_local_time">เวลาท้องถิ่น %1$s</string>
     <string name="mobile_card_message">ส่งข้อความ</string>
     <string name="mobile_card_unknown_user">ไม่มีผู้ใช้นี้หรือถูกปิดใช้งานแล้ว</string>
@@ -558,6 +569,7 @@
     <string name="mobile_push_state_waiting">การลงทะเบียนยังไม่เสร็จ</string>
     <string name="mobile_push_switch">แสดงการแจ้งเตือนข้อความใหม่</string>
     <string name="mobile_refusal_app_command">ยังเรียกใช้คำสั่งนี้ในแอปนี้ไม่ได้</string>
+    <string name="mobile_refusal_call_over">การโทรนี้สิ้นสุดแล้วหรือไม่พร้อมใช้งานอีกต่อไป</string>
     <string name="mobile_refusal_command_not_sent">ไม่สามารถส่งคำสั่งเป็นข้อความได้</string>
     <string name="mobile_refusal_encrypted">ใช้ไม่ได้กับข้อความที่เข้ารหัส</string>
     <string name="mobile_refusal_encryption_passphrase_weak">รหัสผ่านการเข้ารหัสไม่ตรงตามข้อกำหนด</string>
@@ -1171,4 +1183,33 @@
     <string name="typing_typing_many">%1$s กำลังพิมพ์…</string>
     <string name="typing_uploading">%1$s กำลังอัปโหลด…</string>
     <string name="typing_uploading_many">%1$s กำลังอัปโหลด…</string>
+    <string name="videoconf_bad_url">ลิงก์การโทรไม่ใช่ที่อยู่เว็บที่ปลอดภัย</string>
+    <string name="videoconf_call">วิดีโอคอล</string>
+    <string name="videoconf_call_again">โทรอีกครั้ง</string>
+    <string name="videoconf_call_back">โทรกลับ</string>
+    <string name="videoconf_call_unavailable">ห้องประเภทนี้ใช้วิดีโอคอลไม่ได้</string>
+    <string name="videoconf_calling">กำลังโทร</string>
+    <string name="videoconf_cam">กล้อง</string>
+    <string name="videoconf_cancel">ยกเลิก</string>
+    <string name="videoconf_close">ปิด</string>
+    <string name="videoconf_embedded_hint_body">หากเบราว์เซอร์ขอ โปรดลงชื่อเข้าใช้เวิร์กสเปซนี้</string>
+    <string name="videoconf_ended">สิ้นสุดการโทร</string>
+    <string name="videoconf_incoming_title">สายเรียกเข้า</string>
+    <string name="videoconf_join">เข้าร่วม</string>
+    <string name="videoconf_join_failed">เข้าร่วมการโทรไม่ได้</string>
+    <plurals name="videoconf_joined">
+        <item quantity="other">เข้าร่วม %1$d คน</item>
+    </plurals>
+    <string name="videoconf_loading">กำลังโหลดการโทร…</string>
+    <string name="videoconf_mic">ไมโครโฟน</string>
+    <string name="videoconf_no_provider_body">ผู้ดูแลเวิร์กสเปซสามารถติดตั้งแอปการประชุมทางวิดีโอได้จาก Rocket.Chat Marketplace</string>
+    <string name="videoconf_no_provider_title">การประชุมทางวิดีโอไม่พร้อมใช้งาน</string>
+    <string name="videoconf_not_configured_body">ผู้ดูแลเวิร์กสเปซต้องเปิดใช้ฟีเจอร์การประชุมทางวิดีโอก่อน</string>
+    <string name="videoconf_not_configured_title">ยังไม่ได้เปิดใช้การประชุมทางวิดีโอ</string>
+    <string name="videoconf_notice_no_answer">ไม่มีผู้รับสาย</string>
+    <string name="videoconf_ongoing">กำลังโทรอยู่</string>
+    <string name="videoconf_start">เริ่มการโทร</string>
+    <string name="videoconf_start_failed">เริ่มการโทรไม่ได้</string>
+    <string name="videoconf_start_title">เริ่มการโทร</string>
+    <string name="videoconf_waiting">รอการรับสาย</string>
 </resources>

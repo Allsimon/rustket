@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rooms another member takes over and which are removed. Afterwards the app is
   signed out of the workspace. Where the workspace does not allow it, the
   screen says to ask its administrators.
+- Android app: video calls. A call in a room shows as a card with its state,
+  who joined where the server records it, and Join; "Video call" in the
+  room's top bar or in its details starts one, with the microphone and the
+  camera as you choose. The call opens in your browser or in the call's own
+  app. The phone does not ring for an incoming call yet.
 - Android app: the terms of use, as on the desktop. At the first start the
   app shows them before anything else, and again when their version
   changes; until you agree it adds no server, signs nobody in, does not

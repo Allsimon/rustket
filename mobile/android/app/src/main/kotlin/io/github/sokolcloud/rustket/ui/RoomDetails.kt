@@ -37,6 +37,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -82,6 +83,7 @@ import io.github.sokolcloud.rustket.app.AccountEntry
 import io.github.sokolcloud.rustket.app.AddPeopleModel
 import io.github.sokolcloud.rustket.app.AppCore
 import io.github.sokolcloud.rustket.app.AttachmentRules
+import io.github.sokolcloud.rustket.app.CallRules
 import io.github.sokolcloud.rustket.app.DetailsEntry
 import io.github.sokolcloud.rustket.app.DetailsRules
 import io.github.sokolcloud.rustket.app.FileAction
@@ -217,12 +219,15 @@ private fun DetailsScreen(core: AppCore, entry: AccountEntry, screen: Screen.Pan
         }
         item { HorizontalDivider(Modifier.padding(vertical = 8.dp)) }
         val threads = ThreadListRules.button(header) != null
-        for (e in DetailsRules.entries(d, threads, search = true)) {
+        val call = header?.let { CallRules.entry(it.videoCall, it.send) }
+        for (e in DetailsRules.entries(d, threads, search = true, call = header?.videoCall)) {
             item(key = e) {
-                EntryRow(entryIcon(e), entryLabel(e)) {
+                val off = call?.takeIf { e == DetailsEntry.CALL && !it.enabled }
+                EntryRow(entryIcon(e), entryLabel(e), enabled = off == null, below = off?.reason?.let { tr(it) }) {
                     val kind = DetailsRules.panel(e)
                     when {
                         kind != null -> core.openPanel(screen.room, kind)
+                        e == DetailsEntry.CALL -> core.openCall(screen.room)
                         e == DetailsEntry.THREADS -> core.openThreadList(screen.room, ThreadListRules.button(header)?.let(ThreadListRules::startQuery) ?: ThreadQuery())
                         e == DetailsEntry.SEARCH -> core.openMessageSearch(screen.room)
                     }
@@ -309,6 +314,7 @@ private fun RoomText(core: AppCore, serverId: String, heading: String, body: Str
 }
 
 private fun entryIcon(e: DetailsEntry): ImageVector = when (e) {
+    DetailsEntry.CALL -> AppIcons.VideoCall
     DetailsEntry.MEMBERS -> AppIcons.Members
     DetailsEntry.PINNED -> AppIcons.Pin
     DetailsEntry.STARRED -> AppIcons.Starred
@@ -320,6 +326,7 @@ private fun entryIcon(e: DetailsEntry): ImageVector = when (e) {
 
 @Composable
 private fun entryLabel(e: DetailsEntry): String = when (e) {
+    DetailsEntry.CALL -> str(R.string.videoconf_call)
     DetailsEntry.MEMBERS -> str(R.string.room_panel_members)
     DetailsEntry.PINNED -> str(R.string.room_panel_pinned)
     DetailsEntry.STARRED -> str(R.string.room_panel_starred)
@@ -329,19 +336,24 @@ private fun entryLabel(e: DetailsEntry): String = when (e) {
     DetailsEntry.SEARCH -> str(R.string.room_header_search)
 }
 
+/** An entry's row; not [enabled]: read out as disabled, with [below] saying why. */
 @Composable
-private fun EntryRow(icon: ImageVector, label: String, onClick: () -> Unit) {
+private fun EntryRow(icon: ImageVector, label: String, enabled: Boolean = true, below: String? = null, onClick: () -> Unit) {
+    val alpha = if (enabled) 1f else 0.38f
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(role = Role.Button, onClick = onClick)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .heightIn(min = 56.dp)
             .padding(horizontal = 16.dp),
     ) {
-        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha))
         Spacer(Modifier.width(24.dp))
-        Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+        Column(Modifier.weight(1f).padding(vertical = if (below == null) 0.dp else 8.dp)) {
+            Text(label, style = MaterialTheme.typography.bodyLarge, color = LocalContentColor.current.copy(alpha = alpha))
+            below?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        }
     }
 }
 

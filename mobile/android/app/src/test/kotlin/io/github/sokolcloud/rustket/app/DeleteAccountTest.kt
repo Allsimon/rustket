@@ -734,7 +734,7 @@ class DeleteAccountTest {
         // Touches where "Delete anyway" stands put it off, also while it is disabled.
         val holds = code.indexOf("Column(Modifier.fillMaxWidth().touchesRestart(gate, core.clock)")
         assertTrue(holds in other until anyway)
-        assertTrue(code.contains("awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)"))
+        assertTrue(file("ui/Dialogs.kt").readText().contains("awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)"))
     }
 
     @Test

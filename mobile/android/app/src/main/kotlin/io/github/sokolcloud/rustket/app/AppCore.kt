@@ -15,6 +15,7 @@ import io.github.sokolcloud.rustket.ffi.LegalLinks
 import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.LoginService
 import io.github.sokolcloud.rustket.ffi.MessagePlace
+import io.github.sokolcloud.rustket.ffi.RoomKind
 import io.github.sokolcloud.rustket.ffi.RoomListPrefs
 import io.github.sokolcloud.rustket.ffi.RoomRow
 import io.github.sokolcloud.rustket.ffi.Rustket
@@ -55,6 +56,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -137,6 +139,10 @@ class AccountEntry internal constructor(
 
     /** The report sheet ([ReportModel]): in memory only, its text gone when it closes. */
     lateinit var report: ReportModel
+        internal set
+
+    /** The account's video calls ([CallsModel]): the sheet that starts one, the joins under way; in memory only. */
+    lateinit var calls: CallsModel
         internal set
 
     /** The own profile's screen ([ProfileModel]): in memory for the life of the process. */
@@ -309,6 +315,8 @@ class AppCore(
     private val reportUser: suspend (Account, String, String) -> Unit = { account, userId, description -> account.reportUser(userId, description) },
     /** The facade's bound of a report's description (`report_max_chars`), read when first needed. */
     private val reportMax: () -> Int = { io.github.sokolcloud.rustket.ffi.reportMaxChars().toInt() },
+    /** The facade's video-call calls of an account (tests answer them). */
+    private val callCalls: (Account) -> CallCalls = CallCalls::of,
     /** The device's time zone now (read at each use: it may change while the app runs). */
     private val zone: () -> ZoneId = ZoneId::systemDefault,
     /** Android's notifications and Firebase (decisions of docs/mobile.md, Push notifications); none in tests. */
@@ -323,6 +331,10 @@ class AppCore(
     private val pushStartWaitMs: Long = PUSH_START_WAIT_MS,
     /** How long a tapped notification's room may take to arrive in its account's list. */
     private val pushRoomWaitMs: Long = PUSH_ROOM_WAIT_MS,
+    /** How long a held call's address may wait at most before its age is looked at (tests shorten it). */
+    private val callLookMs: Long = CallRules.OPEN_MS,
+    /** [CallRules.HANDED_MS] (tests shorten it). */
+    private val callHandedMs: Long = CallRules.HANDED_MS,
 ) {
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, e ->
@@ -643,6 +655,17 @@ class AppCore(
         }
         scope.launch { roomRequestFlow.collectLatest { it?.let { request -> resolve(request) } } }
         scope.launch {
+            // A held call's address that nothing took in time goes with a sentence; one taken, replaced or dropped ends the wait.
+            callOpenFlow.collectLatest { open ->
+                if (open == null) return@collectLatest
+                while (!CallRules.expired(open, clock())) delay(minOf(callLookMs, CallRules.until(open) + 1 - clock()).coerceAtLeast(1))
+                if (callOpenFlow.compareAndSet(open, null)) {
+                    callTaps.forget(open.tap)
+                    postFor(open.room, text("mobile.call.expired"))
+                }
+            }
+        }
+        scope.launch {
             // The room first: a room opened from a target takes its handle from the target's
             // session before that session ends.
             navFlow.map { Triple(it.room, it.opening, ScreenRules.stackRooms(it)) }.distinctUntilChanged().collect { (room, opening, stack) ->
@@ -670,6 +693,8 @@ class AppCore(
                 cardFlow.value?.let { c -> if (c.over != nav && navFlow.value != c.over) closeCard(c) }
                 // So does the report sheet (its text goes with it; a report under way goes on).
                 for (e in accountsFlow.value) e.report.closeUnless { over -> over == nav || navFlow.value == over }
+                // And the sheet that starts a call (a start under way goes on, nothing is joined after it).
+                for (e in accountsFlow.value) e.calls.closeUnless { over -> over == nav || navFlow.value == over }
                 // Each model below is closed only if its screen is not on screen now: decided under the
                 // model's lock against the navigation as it is then (`closeUnless`), so that this pass,
                 // if it runs late for an older state, cannot close a model opened since.
@@ -1529,6 +1554,71 @@ class AppCore(
      */
     fun openReport(serverId: String, target: ReportTarget) {
         entry(serverId)?.report?.open(target, navFlow.value)
+    }
+
+    // Video calls
+
+    private val callChoice = CallChoice()
+
+    /** The joined call's address waiting for the activity: at most one, in memory only ([CallOpen]). */
+    private val callOpenFlow = MutableStateFlow<CallOpen?>(null)
+
+    /** A joined call's address to open; the activity takes it ([takeCall]) while it is resumed. */
+    val callOpen: StateFlow<CallOpen?> = callOpenFlow.asStateFlow()
+    private val callHintSaid = java.util.concurrent.atomic.AtomicBoolean()
+
+    /** The start sheet of a call in [room] over the screen on display (the bar's button, the details' entry, a card's "Call again"). */
+    fun openCall(room: OpenRoom) {
+        val entry = entry(room.serverId) ?: return
+        entry.calls.openSheet(room, roomName(room).orEmpty(), roomHeader(room)?.kind == RoomKind.Direct, navFlow.value)
+    }
+
+    /** The taps that asked for a call, in any account: only the newest one's call opens. */
+    private val callTaps = CallTaps(clock)
+
+    /** Holds [open] for the activity in place of an older one, unless (false) a newer tap asked for another call. */
+    private fun holdCall(open: CallOpen): Boolean {
+        if (!callTaps.newest(open.tap)) return false
+        callOpenFlow.getAndUpdate { open }?.let { callTaps.forget(it.tap) }
+        return true
+    }
+
+    /**
+     * The activity, resumed, takes [open] to open it now: null when it is no longer the one held
+     * (taken, replaced, dropped at a sign-out) or a newer tap asked for another call, and with
+     * its sentence when it is too old or its address is not one this app opens. What is not opened
+     * stops counting ([CallTaps]).
+     */
+    fun takeCall(open: CallOpen): CallOpen? {
+        if (!callOpenFlow.compareAndSet(open, null)) return null
+        if (!callTaps.newest(open.tap)) {
+            callTaps.forget(open.tap)
+            return null
+        }
+        val why = when {
+            CallRules.expired(open, clock()) -> text("mobile.call.expired")
+            !CallRules.opens(open.url) -> CallRules.refused(open)
+            else -> return open
+        }
+        callTaps.forget(open.tap)
+        postFor(open.room, why)
+        return null
+    }
+
+    /** No app on the device takes the address of [open]. */
+    fun callNotOpened(open: CallOpen) {
+        callTaps.forget(open.tap)
+        postFor(open.room, CallRules.noApp(open))
+    }
+
+    /** Whether to say now that the server's own call page may ask for a sign-in: once per run of the app. */
+    fun takeCallHint(): Boolean = callHintSaid.compareAndSet(false, true)
+
+    /** Signed out or gone: its sheet, its joins and its waiting address go (the model first: no address comes after it). */
+    private fun dropCalls(entry: AccountEntry) {
+        entry.calls.signedOut()
+        val open = callOpenFlow.value?.takeIf { it.room.serverId == entry.serverId } ?: return
+        if (callOpenFlow.compareAndSet(open, null)) callTaps.forget(open.tap)
     }
 
     /** "Report user" on card [model]: the card's sheet closes (the report's outcome is said over the screen) and the report sheet opens. */
@@ -2674,6 +2764,7 @@ class AppCore(
             post = ::post,
             log = log,
         )
+        entry.calls = CallsModel(callCalls(account), scope, callChoice, taps = callTaps, open = ::holdCall, post = ::postFor, log = log, handedMs = callHandedMs)
         entry.profile = ProfileModel(
             profileCalls(account),
             scope,
@@ -2774,6 +2865,7 @@ class AppCore(
         pushCancels.account(entry.serverId)
         entry.status.close()
         entry.report.close()
+        dropCalls(entry)
         entry.credentials.close()
         entry.deletion.close()
         entry.encryption.closeScreens()
@@ -2866,6 +2958,7 @@ class AppCore(
         // A report being written is about this account's people: it goes with the sign-out (a
         // report already sent runs on and says how it ended by a notice).
         entry.report.close()
+        dropCalls(entry)
         entry.openRowFlow.value = null
         updateNav {
             it.copy(

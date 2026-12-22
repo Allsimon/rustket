@@ -184,6 +184,30 @@ class LayoutTest {
     }
 
     @Test
+    fun theCallButtonIsInTheBarWhereTheNameKeepsItsRoom() {
+        val room = Screen.Room("S", "R")
+        fun shown(width: Int, font: Float, height: Int = 800) = LayoutRules.callInBar(LayoutRules.screenPaneDp(width, height, room), font)
+        // width: at font 1.0, 1.3, 2.0
+        val table = mapOf(
+            320 to listOf(false, false, false),
+            355 to listOf(false, false, false),
+            356 to listOf(true, false, false),
+            360 to listOf(true, false, false),
+            411 to listOf(true, true, false),
+            600 to listOf(true, true, true),
+        )
+        for ((width, want) in table) assertEquals("$width", want, listOf(1.0f, 1.3f, 2.0f).map { shown(width, it) })
+        // A font below the usual one takes nothing from the name.
+        assertFalse(shown(355, 0.85f))
+        // Two panes at 840: the screen's pane is the window less the list.
+        assertEquals(840 - LayoutRules.listPaneDp(840), LayoutRules.screenPaneDp(840, 800, room))
+        assertEquals(listOf(true, true, true), listOf(1.0f, 1.3f, 2.0f).map { shown(840, it) })
+        // A window too low for two panes, or a screen that takes it all.
+        assertEquals(840, LayoutRules.screenPaneDp(840, 400, room))
+        assertEquals(840, LayoutRules.screenPaneDp(840, 800, Screen.Account("S")))
+    }
+
+    @Test
     fun theSidePaddingCentresContentInAWiderPane() {
         assertEquals(0, LayoutRules.sidePaddingDp(411, LayoutRules.LIST_DP))
         assertEquals(0, LayoutRules.sidePaddingDp(720, LayoutRules.LIST_DP))

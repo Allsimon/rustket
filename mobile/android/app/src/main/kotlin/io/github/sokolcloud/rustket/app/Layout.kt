@@ -74,6 +74,23 @@ object LayoutRules {
     fun listPaneDp(windowWidthDp: Int): Int =
         (windowWidthDp * LIST_PANE_SHARE).roundToInt().coerceIn(LIST_PANE_MIN_DP, LIST_PANE_MAX_DP)
 
+    /** The room's top bar (dp) without its title's text: Back, the avatar, three actions and the gaps. */
+    const val ROOM_BAR_DP = 260
+
+    /** The width (dp, at the usual font) the room's name keeps in its bar: about a dozen characters. */
+    const val ROOM_NAME_DP = 96
+
+    /** The width (dp) [screen] has in a window [widthDp] by [heightDp]: the window's, less the list beside it. */
+    fun screenPaneDp(widthDp: Int, heightDp: Int, screen: Screen): Int =
+        if (twoPanes(widthDp, heightDp, screen)) widthDp - listPaneDp(widthDp) else widthDp
+
+    /**
+     * Whether the room's top bar has room for "Video call" beside search and threads in a pane
+     * [paneDp] wide: the name keeps [ROOM_NAME_DP], more at a larger font. Where it has not, the
+     * room's details have the entry.
+     */
+    fun callInBar(paneDp: Int, fontScale: Float): Boolean = paneDp - ROOM_BAR_DP >= ROOM_NAME_DP * maxOf(1f, fontScale)
+
     /**
      * Whether the room list is on screen: [screen] is the list (one pane), or the window shows
      * two panes ([twoPanes]) and the list is their start pane. The list's sheets, its "+" button

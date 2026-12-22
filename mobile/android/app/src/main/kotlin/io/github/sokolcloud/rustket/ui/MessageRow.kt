@@ -220,6 +220,8 @@ fun MessageLine(
     shown: Boolean = false,
     /** A tap on the collapsed line: the row is shown (kept with the timeline's memory). */
     onShow: () -> Unit = {},
+    /** What a video call's card needs from the screen; null: no card is drawn. */
+    calls: CallContext? = null,
 ) {
     val row = item.row
     val model = item.model
@@ -274,7 +276,11 @@ fun MessageLine(
     Box(modifier = Modifier.fillMaxWidth().drawBehind { if (markAlpha > 0f) drawRect(markColor.copy(alpha = markAlpha)) }) {
         val body = row.body
         if (body is MessageBody.System) {
-            SystemLine(resolver.resolve(body.text), formats.time(row.tsMs), longPress)
+            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                SystemLine(resolver.resolve(body.text), formats.time(row.tsMs), longPress)
+                val call = row.call
+                if (call != null && calls != null) CallCardView(serverId, call, calls, openMenu, menuLabel, core.clock)
+            }
         } else {
             Row(
                 modifier = longPress

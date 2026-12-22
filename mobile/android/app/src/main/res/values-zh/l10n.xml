@@ -68,6 +68,7 @@
     <string name="add_server_url_placeholder">chat.example.com</string>
     <string name="admin_delete">删除</string>
     <string name="admin_discard">放弃更改</string>
+    <string name="admin_loading">正在加载…</string>
     <string name="admin_not_allowed">你无权执行此操作。</string>
     <string name="admin_rooms_t_private">私人组</string>
     <string name="admin_unsaved_title">未保存的更改</string>
@@ -343,6 +344,16 @@
     <string name="mobile_audio_time">%2$s / %1$s</string>
     <string name="mobile_cache_saved">显示已保存的数据</string>
     <string name="mobile_cache_saved_from">显示 %1$s 保存的数据</string>
+    <string name="mobile_call_expired">通话未能及时打开。请点按通话卡片上的“加入”打开。</string>
+    <string name="mobile_call_joining">正在打开通话…</string>
+    <string name="mobile_call_maybe_started">通话可能已发起。再次发起前，请先查看会话。</string>
+    <string name="mobile_call_start_hint">此会话中的所有人都会看到你发起了通话，并可能像收到消息一样收到通知。通话将在浏览器或通话服务自己的应用中打开。</string>
+    <string name="mobile_call_start_hint_direct">对方会在此会话中看到你发起了通话，并可能像收到消息一样收到通知，但手机不会像来电那样响铃。通话将在浏览器或通话服务自己的应用中打开。</string>
+    <string name="mobile_call_started">通话已发起。请点按通话卡片上的“加入”打开。</string>
+    <string name="mobile_call_started_failed">通话已发起，但无法打开：%1$s</string>
+    <string name="mobile_call_started_not_joined">通话已发起，但未打开。请点按通话卡片上的“加入”重试。%1$s</string>
+    <string name="mobile_call_starting">正在发起通话…</string>
+    <string name="mobile_call_unavailable">通话不可用</string>
     <string name="mobile_card_local_time">当地时间 %1$s</string>
     <string name="mobile_card_message">发消息</string>
     <string name="mobile_card_unknown_user">此用户不存在或已被停用。</string>
@@ -558,6 +569,7 @@
     <string name="mobile_push_state_waiting">注册尚未完成</string>
     <string name="mobile_push_switch">显示新消息通知</string>
     <string name="mobile_refusal_app_command">暂时无法在本应用中执行此命令。</string>
+    <string name="mobile_refusal_call_over">此通话已结束或不再可用。</string>
     <string name="mobile_refusal_command_not_sent">命令不能作为消息发送。</string>
     <string name="mobile_refusal_encrypted">不适用于加密消息。</string>
     <string name="mobile_refusal_encryption_passphrase_weak">加密密码不符合要求。</string>
@@ -1171,4 +1183,33 @@
     <string name="typing_typing_many">%1$s 正在输入…</string>
     <string name="typing_uploading">%1$s 正在上传…</string>
     <string name="typing_uploading_many">%1$s 正在上传…</string>
+    <string name="videoconf_bad_url">通话链接不是安全的网址。</string>
+    <string name="videoconf_call">视频通话</string>
+    <string name="videoconf_call_again">再次呼叫</string>
+    <string name="videoconf_call_back">回拨</string>
+    <string name="videoconf_call_unavailable">此类型的聊天室不支持视频通话</string>
+    <string name="videoconf_calling">呼叫中</string>
+    <string name="videoconf_cam">摄像头</string>
+    <string name="videoconf_cancel">取消</string>
+    <string name="videoconf_close">关闭</string>
+    <string name="videoconf_embedded_hint_body">如果浏览器提示，请登录此工作区。</string>
+    <string name="videoconf_ended">通话已结束</string>
+    <string name="videoconf_incoming_title">来电</string>
+    <string name="videoconf_join">加入</string>
+    <string name="videoconf_join_failed">无法加入通话</string>
+    <plurals name="videoconf_joined">
+        <item quantity="other">%1$d 人已加入</item>
+    </plurals>
+    <string name="videoconf_loading">正在加载通话…</string>
+    <string name="videoconf_mic">麦克风</string>
+    <string name="videoconf_no_provider_body">工作区管理员可以从 Rocket.Chat 应用市场安装视频会议应用。</string>
+    <string name="videoconf_no_provider_title">视频会议不可用</string>
+    <string name="videoconf_not_configured_body">需要工作区管理员先启用视频会议功能。</string>
+    <string name="videoconf_not_configured_title">视频会议未启用</string>
+    <string name="videoconf_notice_no_answer">无人接听</string>
+    <string name="videoconf_ongoing">通话中</string>
+    <string name="videoconf_start">发起通话</string>
+    <string name="videoconf_start_failed">无法发起通话</string>
+    <string name="videoconf_start_title">发起通话</string>
+    <string name="videoconf_waiting">等待接听</string>
 </resources>

@@ -1,7 +1,5 @@
 package io.github.sokolcloud.rustket.ui
 
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,8 +37,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.autofill.ContentType
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentType
 import androidx.compose.ui.semantics.error
@@ -148,14 +144,6 @@ fun DeleteAccountSheet(core: AppCore, entry: AccountEntry) {
                 }
             }
         }
-    }
-}
-
-/** Each touch on this, a disabled button's included, starts the wait of [gate] again while it waits. */
-private fun Modifier.touchesRestart(gate: ConfirmGate, clock: () -> Long): Modifier = pointerInput(gate) {
-    awaitEachGesture {
-        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-        gate.touched(clock())
     }
 }
 

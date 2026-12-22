@@ -710,3 +710,35 @@ moderation.confirm_block
 moderation.done_blocked
 moderation.done_unblocked
 moderation.message_blocked
+
+# Video calls: the card, the button, the sheet that starts a call, their failures (mobile.call.* for
+# the rest). Nothing of ringing, and not start_hint and embedded_hint_title ("your default browser":
+# the call's own app may take the address).
+videoconf.call
+videoconf.call_unavailable
+videoconf.no_provider_title
+videoconf.no_provider_body
+videoconf.not_configured_title
+videoconf.not_configured_body
+videoconf.embedded_hint_body
+videoconf.join_failed
+videoconf.bad_url
+videoconf.start_failed
+videoconf.mic
+videoconf.cam
+videoconf.joined
+videoconf.loading
+videoconf.calling
+videoconf.incoming_title
+videoconf.waiting
+videoconf.join
+videoconf.ongoing
+videoconf.ended
+videoconf.call_again
+videoconf.call_back
+videoconf.notice_no_answer
+videoconf.start_title
+videoconf.start
+videoconf.cancel
+videoconf.close
+admin.loading

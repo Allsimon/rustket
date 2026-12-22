@@ -118,6 +118,7 @@ import io.github.sokolcloud.rustket.app.RowRules
 import io.github.sokolcloud.rustket.app.Screen
 import io.github.sokolcloud.rustket.app.ScrollTarget
 import io.github.sokolcloud.rustket.app.SendText
+import io.github.sokolcloud.rustket.app.StatusText
 import io.github.sokolcloud.rustket.app.SuggestRules
 import io.github.sokolcloud.rustket.app.TimelineItem
 import io.github.sokolcloud.rustket.app.TimelineRules
@@ -257,6 +258,7 @@ private fun Room(
     }
     // An encrypted room's body in place of (or above) its messages, as the facade says.
     val encryptedBody = snapshot?.header?.let { EncryptionRules.body(it.encryption, it.name) }
+    val calls = rememberCallContext(core, entry, session.key, StatusText.online(timed.snapshot))
     // The pickers belong to the screen, so that an answer after a rotation finds them.
     val attach = rememberAttach(core, session)
     var attachOpen by rememberSaveable { mutableStateOf(false) }
@@ -298,7 +300,7 @@ private fun Room(
                         EncryptedBodyView(core, entry.serverId, encryptedBody, Modifier.fillMaxWidth(), compact = true)
                         Box(Modifier.weight(1f).fillMaxWidth()) {
                             // The body says why: locked and waiting rows are one short line each.
-                            Messages(core, entry.serverId, session, view, snapshot.header.canReact, onUnlock, explained = true)
+                            Messages(core, entry.serverId, session, view, snapshot.header.canReact, onUnlock, explained = true, calls = calls)
                         }
                     }
                     // The first page still loading (also when a live message came meanwhile), unless
@@ -307,7 +309,7 @@ private fun Room(
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Progress(str(R.string.room_timeline_loading))
                         }
-                    else -> Messages(core, entry.serverId, session, view, snapshot.header.canReact, onUnlock)
+                    else -> Messages(core, entry.serverId, session, view, snapshot.header.canReact, onUnlock, calls = calls)
                 }
             }
         },
@@ -440,6 +442,7 @@ private fun Messages(
     canReact: Boolean,
     onUnlock: (() -> Unit)?,
     explained: Boolean = false,
+    calls: CallContext,
 ) {
     // The place and what the list follows are kept by the session as plain data (a rotation,
     // another screen over the room); the list's state itself lives only in this composition.
@@ -579,6 +582,7 @@ private fun Messages(
                         encryptedExplained = explained,
                         shown = item.row.id in shownRows,
                         onShow = { memory.show(item.row.id) },
+                        calls = calls,
                     )
                     is TimelineItem.Day -> DaySeparator(item, formats)
                     is TimelineItem.Divider -> UnreadDivider()

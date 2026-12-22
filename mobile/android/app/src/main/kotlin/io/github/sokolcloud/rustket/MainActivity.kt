@@ -73,8 +73,10 @@ import io.github.sokolcloud.rustket.ui.AppShell
 import io.github.sokolcloud.rustket.ui.LocalPictures
 import io.github.sokolcloud.rustket.ui.ProvideClock
 import io.github.sokolcloud.rustket.ui.RustketTheme
+import io.github.sokolcloud.rustket.ui.openCall
 import io.github.sokolcloud.rustket.ui.rustketColors
 import java.util.Locale
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -155,6 +157,12 @@ class MainActivity : ComponentActivity() {
                     // login is still pending.
                     if (core.stillOpens(open)) openInBrowser(open.url)
                 }
+            }
+        }
+        lifecycleScope.launch {
+            // A joined call's address, resumed only as above; it is taken once and not kept.
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                core.callOpen.filterNotNull().collect { open -> core.takeCall(open)?.let { openCall(core, it) } }
             }
         }
         setContent {

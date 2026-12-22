@@ -9,6 +9,7 @@ import io.github.sokolcloud.rustket.ffi.Refusal
 import io.github.sokolcloud.rustket.ffi.RoomDetails
 import io.github.sokolcloud.rustket.ffi.RoomEncryption
 import io.github.sokolcloud.rustket.ffi.RoomKind
+import io.github.sokolcloud.rustket.ffi.VideoCallOffer
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -40,6 +41,7 @@ enum class RoomAction {
 
 /** An entry of the details screen: a list over the details, or one of the room's own screens. */
 enum class DetailsEntry {
+    CALL,
     MEMBERS,
     PINNED,
     STARRED,
@@ -93,12 +95,14 @@ object DetailsRules {
     fun partner(d: RoomDetails): String? = d.dmUsername?.takeIf { it.isNotEmpty() }
 
     /**
-     * The entries, in order, as the desktop's: the members (not of a one-to-one direct message),
+     * The entries, in order, as the desktop's: the video call where the room has them ([call], the
+     * header's offer, also one that is not available now), the members (not of a one-to-one direct message),
      * the pinned and starred messages, the mentions (not in a direct message, of two or more),
      * the files, and the thread list and the search where the room's top bar has them
      * ([threads], [search]). A preview has them all: a public room's stars and mentions exist.
      */
-    fun entries(d: RoomDetails, threads: Boolean, search: Boolean): List<DetailsEntry> = buildList {
+    fun entries(d: RoomDetails, threads: Boolean, search: Boolean, call: VideoCallOffer?): List<DetailsEntry> = buildList {
+        if (call != null) add(DetailsEntry.CALL)
         if (partner(d) == null) add(DetailsEntry.MEMBERS)
         add(DetailsEntry.PINNED)
         add(DetailsEntry.STARRED)
@@ -115,7 +119,7 @@ object DetailsRules {
         DetailsEntry.STARRED -> PanelKind.STARRED
         DetailsEntry.MENTIONS -> PanelKind.MENTIONS
         DetailsEntry.FILES -> PanelKind.FILES
-        DetailsEntry.THREADS, DetailsEntry.SEARCH -> null
+        DetailsEntry.CALL, DetailsEntry.THREADS, DetailsEntry.SEARCH -> null
     }
 
     /**

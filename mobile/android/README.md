@@ -197,7 +197,11 @@ directory, i.e. `sdk.dir` or `ANDROID_HOME` and `ndkVersion`, unless it is alrea
   field's bound and its "characters left", "Report" enabled and sent once, each end and its
   sentence, what is kept and what goes, a sheet closed while its report runs; source guards: the
   sheet opened only from the menu's two entries and the card's row, the description in no log
-  line, saved state or file), `CollapsedRowsTest` (the line of an ignored or blocked author's row
+  line, saved state or file), `CallsTest` and `CallsCoreTest` (video calls: the card in every
+  state, the start sheet and when it can be left, each failure's sentence, one start and one join
+  at a time, the newest tap's call, a tap that stops counting, the address held for the
+  activity, taken once and dropped; source guards: nothing saved, the intent's flags, no camera or microphone permission),
+  `CollapsedRowsTest` (the line of an ignored or blocked author's row
   and what a tap does, what such a row draws and what not, a shown row kept with the timeline's
   memory; a source guard over the row composable), `FindTest` (the search's sections and lines, which answer belongs
   to which text, a `Cancelled` answer, a partial answer and its Retry, the text's limit),
@@ -815,7 +819,8 @@ The record is `Room.details()` on the room's handle, read when the screen opens 
 new `RoomHeader.details_digest` (`RoomDetailsModel`); a failed read says why, with Retry. The
 details keep their place (the model's `position`): Back from an entry returns to them as they were.
 
-Entries, as the desktop's: Members (not in a 1:1 DM), Pinned, Starred, Mentions (not in a direct
+Entries, as the desktop's: Video call (where the room's header has one; disabled with its reason
+while the room takes none: Video calls), Members (not in a 1:1 DM), Pinned, Starred, Mentions (not in a direct
 message, of two or more), Files, and Threads and Search where the top bar has them; a preview has
 them too. Each opens over the details (a stack of kinds, `OpenPanels.kinds`); Back returns through
 them. Opening the details from the title replaces what was left behind the room (a search's or a
@@ -1014,6 +1019,68 @@ hidden from you."), "Unblock" does not; the outcome is the card's line ("Bob is 
 unblocked", or a refusal's), and the card read again offers the other one. The room's composer
 says the blocked line it already has (`RoomHeader.send` `YouBlocked`), and the partner's messages
 are collapsed (Showing a message).
+
+## Video calls
+
+What a call is, its states and its errors are the facade's (`docs/mobile.md`, "Video calls"); the
+app adds no rule of its own to them. `app/Calls` (`CallRules`, `CallsModel`), `ui/Calls`.
+
+**The card.** A call's row is a system row, "... started a video conference", with the card under it
+(`MessageRow.call`, `CallRules.card`): ongoing with "3 joined" and Join, calling, ended (missed,
+with "Call again" or "Call back"), not available, loading (without a connection only "Video call").
+The number counts those who joined among the call's newest 1,000 members and is left out at zero;
+the faces are the first people of it. The head (title, second line) has the same height in every
+state, so a card that loads or changes moves nothing above it; a button adds a footer, where the
+faces give way before the button's text is cut. A thread draws the card too; a search's or a list's
+row does not. The card is loaded by `message_shown`, as any row on screen reports itself.
+
+**Join** asks for the address with the microphone on and the camera off; a call started here is
+joined with the switches of its sheet. Once per call at a time (`CallsModel.joining`), two different
+calls side by side. A second tap while the address is asked for sends nothing but counts as the
+newest tap (Opening, below); a start's tap newer than the Join on its call's card counts for that
+Join too. Once the address was handed over the button stays busy for three seconds, until the
+browser covers the app, and a tap does nothing, unless another call was tapped since: then the
+address is asked for again. An address that was dropped for a newer tap frees the button at once. A
+failure is a notice.
+
+**Starting a call.** "Video call" is the first action of the room's top bar where the header offers
+it (`RoomHeader.video_call`) and the bar has the room (`LayoutRules.callInBar`: the name keeps 96
+dp, more at a larger font; the pane's width counts, not the window's), and, wherever the header has
+an offer, the first entry of the room's details, also while the room takes no call, disabled with
+the reason. Both, and a card's "Call again" and "Call back", open a sheet: what will happen,
+"Microphone" and "Camera" where the provider takes them, "Start call"; nothing is started before
+that button. The switches are kept for the next sheet in memory only. The start is sent once, and
+never again by itself: when it is not known whether the call was started, the sheet says so. After a
+start that failed "Start call" works again only a second later (`ConfirmGate`; each touch on the
+buttons' row meanwhile starts the wait again), so that quick taps do not start a call each before
+that line can be read; after "Retry", whose place it takes, it waits too.
+Started: the call is joined with the sheet's switches, and the sheet stays, busy, until that has
+ended. It cannot be dismissed before the start was answered; while it says "Opening the call…" it
+can (Back, a drag, a tap outside; `CallRules.canLeave`), and "Cancel" stays disabled, since it would
+not cancel the call. A sheet that the navigation closed before the start's answer (a notification's
+tap) lets the start end, joins nothing and says that the call was started (not when Join was tapped
+on its card meanwhile), and its tap stops counting at once (Opening, below); closed or dismissed
+later, the join goes on and opens. Opened again for that room meanwhile, the sheet shows the running
+start and its end.
+
+**Opening.** The address may let whoever has it into the call as the user. It lives in memory
+(`CallOpen`, at most one, `AppCore.callOpen`), never in a log line, a notice, a `toString` or saved
+state, and waits for the activity to be resumed: a start from the background would be blocked in
+silence. The activity takes it once (`AppCore.takeCall`); a sign-out drops it. The call tapped last
+opens, where a tap counts until it ended without its call being opened (`CallTaps`): when the newest
+tap fails, the newest join still running opens; one that was answered and dropped before does not
+come back. An address opens only within 60 seconds of its own tap (`CallTap`; two minutes for one
+started here), so that a call never begins when the person returns much later; one that is too old
+is dropped with a sentence, one that lost to a newer tap without. It is opened as a web address
+(`ACTION_VIEW`, `BROWSABLE`, only `http` and `https`): the browser, or the call's own app where it
+is installed. Not a Custom Tab, unlike links: the tab would lie in the app's task, `MainActivity` is
+`singleTask`, and a tap on one of the app's notifications would end the call; hence also
+`FLAG_ACTIVITY_NEW_TASK`. A call on the server's own page may ask for a sign-in in the browser; the
+sheet says so, and a system toast once per run (a notice of the app would be under the browser).
+
+Not there: ringing, a notification with "Answer" or "Decline", "Join" on a call's push
+notification (its tap opens the room, where the card is), a call inside the app. The app therefore asks for neither the camera
+nor the microphone (`CallsTest` guards the manifest).
 
 ## Room settings
 
@@ -1663,6 +1730,9 @@ and the suggestions' popup: `LayoutTest` checks it).
   only while nothing is over the list.
   `ScreenRules.listInFront` (the core asks the search's people and rooms again when the list
   comes back to the front) keeps meaning "nothing over the list".
+- **"Video call" in the room's bar** (`callInBar`, `screenPaneDp`): shown where the room's name
+  keeps 96 dp (times the font scale above 1.0) beside Back, the avatar and three actions (260 dp),
+  in the width of the screen's own pane. Elsewhere the room's details have the entry.
 - **Readable widths** (`Widths` in `ui/Common`, `sidePaddingDp`): forms 560 dp
   (`ScreenColumn`), lists 720 dp, the chat 840 dp, centred in their pane or window. A scrolling
   list is bounded by its content padding (`BoundedRows`), never by bounding the list itself, so
@@ -1746,7 +1816,8 @@ and decide in `LayoutRules.besideList` whether it belongs beside the list (then 
   quote with author, time, text and its own attachments, tappable when it names a message (shown
   where it lives: Showing a message); an integration's card and a link preview with their link through the safe path; a
   removed file as one quiet line. The top bar's search opens the room's message search (Searching
-  a room), its title the room's details (Room details: `app/RoomDetails`, `app/Panels`,
+  a room), beside it "Video call" where there is one (Video calls; a joined call's address is held
+  by `AppCore.callOpen` until the resumed activity takes it), its title the room's details (Room details: `app/RoomDetails`, `app/Panels`,
   `app/People`; `ui/RoomDetails`, `ui/People`; its administration: `app/Admin`, `app/Settings`,
   `ui/Admin`, `ui/Settings`), and a tap on a message's author or a `@user`
   mention the person's card. Reactions show custom emoji as pictures (an empty place of the

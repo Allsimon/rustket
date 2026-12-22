@@ -32,6 +32,8 @@ import io.github.sokolcloud.rustket.ffi.ThreadInfo
 import io.github.sokolcloud.rustket.ffi.ThreadSummary
 import io.github.sokolcloud.rustket.ffi.TimelineSnapshot
 import io.github.sokolcloud.rustket.ffi.UploadAvailability
+import io.github.sokolcloud.rustket.ffi.VideoCallCard
+import io.github.sokolcloud.rustket.ffi.VideoCallOffer
 
 fun span(
     text: String,
@@ -76,6 +78,7 @@ fun message(
     thread: ThreadSummary? = null,
     tmid: String? = null,
     inThread: String? = null,
+    call: VideoCallCard? = null,
 ) = MessageRow(
     id = id,
     revision = revision,
@@ -93,6 +96,7 @@ fun message(
     moreReactions = moreReactions,
     delivery = delivery,
     ephemeral = ephemeral,
+    call = call,
 )
 
 fun header(
@@ -105,9 +109,12 @@ fun header(
     join: JoinOffer? = null,
     canReact: Boolean = true,
     detailsDigest: ULong = 0u,
+    videoCall: VideoCallOffer? = null,
+    kind: RoomKind = RoomKind.Channel,
 ) = RoomHeader(
-    "room", RoomKind.Channel, "https://chat.example.com/avatar/room/R", null, send, canReact, null, threads, threadsUnread, unreadThreads,
+    "room", kind, "https://chat.example.com/avatar/room/R", null, send, canReact, null, threads, threadsUnread, unreadThreads,
     upload, uploadMaxBytes, join, detailsDigest, RoomEncryption(false, RoomKeyState.OFF, null, SendEncryption.OFF),
+    videoCall = videoCall,
 )
 
 /** Every way the composer may be blocked or allowed, one value of each. */

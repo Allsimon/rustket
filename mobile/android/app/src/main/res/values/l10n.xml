@@ -68,6 +68,7 @@
     <string name="add_server_url_placeholder">chat.example.com</string>
     <string name="admin_delete">Delete</string>
     <string name="admin_discard">Discard changes</string>
+    <string name="admin_loading">Loading…</string>
     <string name="admin_not_allowed">You are not allowed to do this.</string>
     <string name="admin_rooms_t_private">Private group</string>
     <string name="admin_unsaved_title">Unsaved changes</string>
@@ -343,6 +344,16 @@
     <string name="mobile_audio_time">%2$s of %1$s</string>
     <string name="mobile_cache_saved">Showing saved data</string>
     <string name="mobile_cache_saved_from">Showing data saved at %1$s</string>
+    <string name="mobile_call_expired">The call was not opened in time. To open it, tap “Join” on its card.</string>
+    <string name="mobile_call_joining">Opening the call…</string>
+    <string name="mobile_call_maybe_started">The call may have been started. Look in the conversation before you start another one.</string>
+    <string name="mobile_call_start_hint">Everyone in this conversation sees that you started a call and may get a notification, as for a message. The call opens in your browser or in the call\'s own app.</string>
+    <string name="mobile_call_start_hint_direct">The other person sees in this conversation that you started a call and may get a notification, as for a message; their phone does not ring as for a call. The call opens in your browser or in the call\'s own app.</string>
+    <string name="mobile_call_started">The call was started. To open it, tap “Join” on its card.</string>
+    <string name="mobile_call_started_failed">The call was started but could not be opened: %1$s</string>
+    <string name="mobile_call_started_not_joined">The call was started but not opened. To try again, tap “Join” on the call\'s card. %1$s</string>
+    <string name="mobile_call_starting">Starting the call…</string>
+    <string name="mobile_call_unavailable">Call unavailable</string>
     <string name="mobile_card_local_time">Local time %1$s</string>
     <string name="mobile_card_message">Message</string>
     <string name="mobile_card_unknown_user">This user does not exist or is deactivated.</string>
@@ -563,6 +574,7 @@
     <string name="mobile_push_state_waiting">Registration pending</string>
     <string name="mobile_push_switch">Show notifications of new messages</string>
     <string name="mobile_refusal_app_command">This command cannot be run in this app yet.</string>
+    <string name="mobile_refusal_call_over">This call has ended or is no longer available.</string>
     <string name="mobile_refusal_command_not_sent">Commands cannot be sent as a message.</string>
     <string name="mobile_refusal_encrypted">Not available for encrypted messages.</string>
     <string name="mobile_refusal_encryption_passphrase_weak">The encryption password does not meet the rules.</string>
@@ -1193,4 +1205,34 @@
     <string name="typing_typing_many">%1$s are typing…</string>
     <string name="typing_uploading">%1$s is uploading…</string>
     <string name="typing_uploading_many">%1$s are uploading…</string>
+    <string name="videoconf_bad_url">The call link is not a secure web address.</string>
+    <string name="videoconf_call">Video call</string>
+    <string name="videoconf_call_again">Call again</string>
+    <string name="videoconf_call_back">Call back</string>
+    <string name="videoconf_call_unavailable">Video call unavailable for this type of room</string>
+    <string name="videoconf_calling">Calling</string>
+    <string name="videoconf_cam">Camera</string>
+    <string name="videoconf_cancel">Cancel</string>
+    <string name="videoconf_close">Close</string>
+    <string name="videoconf_embedded_hint_body">Sign in to this workspace in the browser if it asks you to.</string>
+    <string name="videoconf_ended">Call ended</string>
+    <string name="videoconf_incoming_title">Incoming call</string>
+    <string name="videoconf_join">Join</string>
+    <string name="videoconf_join_failed">Could not join the call</string>
+    <plurals name="videoconf_joined">
+        <item quantity="one">%1$d joined</item>
+        <item quantity="other">%1$d joined</item>
+    </plurals>
+    <string name="videoconf_loading">Loading call…</string>
+    <string name="videoconf_mic">Microphone</string>
+    <string name="videoconf_no_provider_body">Conference call apps can be installed in the Rocket.Chat marketplace by a workspace admin.</string>
+    <string name="videoconf_no_provider_title">Conference call not available</string>
+    <string name="videoconf_not_configured_body">A workspace admin needs to enable the conference call feature first.</string>
+    <string name="videoconf_not_configured_title">Conference call not enabled</string>
+    <string name="videoconf_notice_no_answer">No answer</string>
+    <string name="videoconf_ongoing">Call ongoing</string>
+    <string name="videoconf_start">Start call</string>
+    <string name="videoconf_start_failed">Could not start the call</string>
+    <string name="videoconf_start_title">Start a call</string>
+    <string name="videoconf_waiting">Waiting for answer</string>
 </resources>

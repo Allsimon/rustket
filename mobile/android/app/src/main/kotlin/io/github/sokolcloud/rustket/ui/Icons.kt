@@ -270,6 +270,17 @@ object AppIcons {
             "c0,-2.48 1.51,-4.5 4,-4.5s4,2.02 4,4.5v6z",
     )
 
+    // A video call and one that is over (videocam, videocam_off).
+    val VideoCall = filled(
+        "video_call",
+        "M17,10.5V7c0,-0.55 -0.45,-1 -1,-1H4c-0.55,0 -1,0.45 -1,1v10c0,0.55 0.45,1 1,1h12c0.55,0 1,-0.45 1,-1v-3.5l4,4v-11l-4,4z",
+    )
+    val VideoCallOff = filled(
+        "video_call_off",
+        "M21,6.5l-4,4V7c0,-0.55 -0.45,-1 -1,-1H9.82L21,17.18V6.5zM3.27,2L2,3.27 4.73,6H4c-0.55,0 -1,0.45 -1,1v10" +
+            "c0,0.55 0.45,1 1,1h12c0.21,0 0.39,-0.08 0.54,-0.18L19.73,21 21,19.73 3.27,2z",
+    )
+
     fun kind(kind: KindIcon): ImageVector = when (kind) {
         KindIcon.CHANNEL -> Hash
         KindIcon.PRIVATE -> Lock
