@@ -58,6 +58,9 @@ class RustketApp : Application() {
         } catch (e: FfiException) {
             Log.w(TAG, "log sink not installed: ${e.message}")
         }
+        val push = AndroidPush(this) { core.appSettings.value.language }
+        // Every version of the app makes this directory at its first start (hostDirs, below).
+        push.prefs.processStarted(ranBefore = File(filesDir, CONFIG_DIR).exists())
         rustket = Rustket.withHostSecrets(hostDirs(), KeystoreSecretStore(this))
         // Only a debug build talks to http:// servers that are not this device (the dev server).
         rustket.setAllowCleartext(BuildConfig.DEBUG)
@@ -94,7 +97,7 @@ class RustketApp : Application() {
             outgoingDir = File(File(cacheDir, CACHE_DIR), OUTGOING_DIR),
             extensionOf = { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) },
             // Notifications in the app's language; the gateway routes by the package name.
-            push = AndroidPush(this) { core.appSettings.value.language },
+            push = push,
             pushCalls = PushCalls.of(rustket, packageName),
         )
         core.launch()
@@ -179,7 +182,7 @@ class RustketApp : Application() {
             if (!old.deleteRecursively()) Log.w(TAG, "old cache directory not removed")
         }
         return HostDirs(
-            configDir = dir(filesDir, "config"),
+            configDir = dir(filesDir, CONFIG_DIR),
             dataDir = dir(filesDir, "data"),
             // In the system's cache: it may clear it, Settings counts it as cache, and the
             // file provider serves the downloads from it (res/xml/file_paths.xml).
@@ -189,6 +192,9 @@ class RustketApp : Application() {
 
     private companion object {
         const val TAG = "RustketApp"
+
+        /** The core's configuration directory under the app's files. */
+        const val CONFIG_DIR = "config"
 
         /** The core's cache directory under the app's cache (`<cacheDir>/rustket`). */
         const val CACHE_DIR = "rustket"

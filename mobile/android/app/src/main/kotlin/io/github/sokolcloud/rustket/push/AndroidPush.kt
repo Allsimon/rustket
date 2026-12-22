@@ -53,6 +53,16 @@ class AndroidPush(
 
     override fun allowed(): Boolean = NotificationManagerCompat.from(context).areNotificationsEnabled()
 
+    /**
+     * The package Firebase itself looks up. Without it a token call fails too, but only after it
+     * registered an installation ID.
+     */
+    override fun delivers(): Boolean = try {
+        context.packageManager.getApplicationInfo(PLAY_SERVICES, 0).enabled
+    } catch (_: PackageManager.NameNotFoundException) {
+        false
+    }
+
     override fun mayAsk(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
 
@@ -70,6 +80,11 @@ class AndroidPush(
         override fun permissionAsked(): Boolean = store.getBoolean(KEY_ASKED, false)
 
         override fun markPermissionAsked() = store.edit { putBoolean(KEY_ASKED, true) }
+
+        override fun mayHoldToken(): Boolean = store.getBoolean(KEY_MAY_HOLD_TOKEN, true)
+
+        // Written at once: the mark must be there before Firebase is asked.
+        override fun setMayHoldToken(may: Boolean) = store.edit(commit = true) { putBoolean(KEY_MAY_HOLD_TOKEN, may) }
 
         override fun clearPending(): Boolean = store.getBoolean(KEY_CLEAR_PENDING, false)
 
@@ -171,8 +186,10 @@ class AndroidPush(
     }
 
     private companion object {
+        const val PLAY_SERVICES = "com.google.android.gms"
         const val PREFS = "push"
         const val KEY_ASKED = "permission_asked"
         const val KEY_CLEAR_PENDING = "clear_pending"
+        const val KEY_MAY_HOLD_TOKEN = "may_hold_token"
     }
 }

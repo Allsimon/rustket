@@ -40,6 +40,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   switch and the reset of the room's key where the server allows them, and
   a new private room can be created encrypted.
 
+### Changed
+
+- Android app: it contacts Google's Firebase, which delivers notifications,
+  only while an account is signed in and notifications are on (and after an
+  update, to delete what an earlier version got). When the last account signs
+  out or notifications are turned off, it asks Google to delete the device's
+  token and its Firebase installation ID; without a connection, or when
+  notifications are blocked in Android's settings, the next time it is
+  opened. The token is no longer registered with a server that sends
+  notifications through Rocket.Chat's own gateway, which reaches only
+  Rocket.Chat's own apps, and the settings say so; such a server is asked to
+  forget a token registered earlier. When a notification starts the app in
+  the background, a server you are not signed in to is no longer contacted.
+
 ### Fixed
 
 - Android app: with the keyboard open in landscape or in a small

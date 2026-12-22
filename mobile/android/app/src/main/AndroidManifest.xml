@@ -53,7 +53,8 @@
         </provider>
 
         <!-- Push (docs/mobile.md, Push notifications): the app sets Firebase up itself, only
-             when the build has a Firebase project and notifications are on (FirebasePush), so
+             when the build has a Firebase project, an account is signed in and notifications are
+             on, or to delete what it got before (PushTokens, FirebasePush), so
              Firebase's start-up provider goes and its automatic token is off: nothing talks to
              Google before that. -->
         <provider

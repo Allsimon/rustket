@@ -1,5 +1,6 @@
 package io.github.sokolcloud.rustket.app
 
+import io.github.sokolcloud.rustket.ffi.AccountPhase
 import io.github.sokolcloud.rustket.ffi.LocalizedText
 import io.github.sokolcloud.rustket.ffi.PushNote
 import io.github.sokolcloud.rustket.ffi.PushNoteKind
@@ -8,9 +9,12 @@ import io.github.sokolcloud.rustket.ffi.PushStatus
 import io.github.sokolcloud.rustket.ffi.PushTokenKind
 import io.github.sokolcloud.rustket.ffi.Rustket
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.completeWith
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
@@ -21,7 +25,7 @@ import kotlinx.coroutines.withTimeout
 
 /**
  * The four Firebase values a build was given (`RUSTKET_FCM_*`, BuildConfig). With all four the
- * app sets Firebase up itself when notifications are wanted; with any missing it never touches
+ * app sets Firebase up itself when a token is wanted ([PushTokens]); with any missing it never touches
  * Firebase.
  */
 class PushConfig(val appId: String, val apiKey: String, val projectId: String, val senderId: String) {
@@ -30,13 +34,16 @@ class PushConfig(val appId: String, val apiKey: String, val projectId: String, v
     override fun toString(): String = "PushConfig(configured=$configured)"
 }
 
-/** Firebase Messaging's token calls ([io.github.sokolcloud.rustket.push.FirebasePush]; tests fake it). */
+/** Firebase's token and installation calls ([io.github.sokolcloud.rustket.push.FirebasePush]; tests fake it). */
 interface PushMessaging {
     /** The device token (Firebase sets itself up first). */
     suspend fun token(): String
 
     /** Deletes the device token at Firebase, so that a cleared registration sticks. */
     suspend fun deleteToken()
+
+    /** Deletes the Firebase installation (its ID at Google); a token asked for later makes a new one. */
+    suspend fun deleteInstallation()
 }
 
 /** The facade's push calls (tests answer them). */
@@ -68,18 +75,41 @@ interface NotificationShelf {
 }
 
 /**
- * What the app keeps on the device about push: whether it asked for the permission once, and
- * whether a clear of the token still waits for Firebase's delete. Never the token.
+ * What the app keeps on the device about push: whether it asked for the permission once, whether
+ * Firebase may hold a token of this installation, and whether a clear of the token still waits for
+ * Firebase's deletes. Never the token.
  */
 interface PushPrefs {
     fun permissionAsked(): Boolean
 
     fun markPermissionAsked()
 
-    /** A clear (the switch off, notifications blocked) was begun and Firebase's delete has not yet succeeded. */
+    /**
+     * This installation may hold a token at Firebase: set before the first request, unset when a
+     * clear completed. Never written: true (an earlier version of the app may have asked for one).
+     */
+    fun mayHoldToken(): Boolean
+
+    /** Stored before it returns. */
+    fun setMayHoldToken(may: Boolean)
+
+    /** A clear (no token is wanted any more) was begun and Firebase's deletes have not yet both succeeded. */
     fun clearPending(): Boolean
 
     fun setClearPending(pending: Boolean)
+
+    /** Notifications are being switched off: marks the clear before it begins; with nothing held there is none. */
+    fun markClear() {
+        if (mayHoldToken()) setClearPending(true)
+    }
+
+    /**
+     * At the process's start, before the core's directories are made: an app that never ran here
+     * ([ranBefore] false: a new installation) holds no token, so nothing is ever cleared for it.
+     */
+    fun processStarted(ranBefore: Boolean) {
+        if (!ranBefore) setMayHoldToken(false)
+    }
 }
 
 /** The platform's side of push (Android's notifications and Firebase); tests fake it. */
@@ -90,10 +120,13 @@ interface PushPlatform {
     /** Whether the system lets the app show notifications now (permission, app not blocked). */
     fun allowed(): Boolean
 
+    /** Whether a token asked for now could bring a push: Firebase delivers through Google Play services. */
+    fun delivers(): Boolean = true
+
     /** Whether asking for the permission makes sense now: Android 13 or later, not granted. */
     fun mayAsk(): Boolean
 
-    /** Firebase's token calls; asked only when configured and notifications are wanted. */
+    /** Firebase's calls; asked only when configured, for a token wanted or one to delete. */
     fun messaging(): PushMessaging
 
     val shelf: NotificationShelf
@@ -125,6 +158,10 @@ interface PushPlatform {
 
                 override fun markPermissionAsked() = Unit
 
+                override fun mayHoldToken() = false
+
+                override fun setMayHoldToken(may: Boolean) = Unit
+
                 override fun clearPending() = false
 
                 override fun setClearPending(pending: Boolean) = Unit
@@ -136,35 +173,50 @@ interface PushPlatform {
 }
 
 /**
- * The device token's way into the facade (decision 3 of the push brief). The token is asked for
- * (and given with `set_push_token`) when the core has started, the build is [configured], the
- * switch is on and the system allows notifications ([allowed], read at each check): at the start,
- * at each return to the foreground ([check]) and whenever Firebase reports a new one
- * ([newToken]). Whenever a token stops being wanted (the switch from on to off, the system's
- * permission lost), and at the first check of a process with the switch on and notifications
- * blocked, the token is cleared in the facade and deleted at Firebase, whatever this process
- * believes it gave (an earlier process may have registered the same token). A clear is marked on
- * the device ([PushPrefs.clearPending]) before it begins (at the [switch] call itself for a switch
- * from on to off, so that a process ending before the event is handled leaves the mark) and
- * unmarked only once Firebase's delete of a clear succeeded or a token was given again (never
- * when one is merely wanted): while marked and no token is wanted, the start and
- * each check clear again (one try each), in this process or the next; while marked and a token is
- * wanted, the delete is made again before the token is asked. Firebase runs each delete on a
- * thread of its own, so a timed-out delete may still land after the next token was given: the
- * worst case is a dead token, so pushes are lost until the next return to the foreground
- * registers one again; never pushes to a device that says off. Otherwise nothing
- * touches Firebase while the switch is off or the build has no project. Each Firebase call is
- * bounded by [firebaseTimeoutMs] (run out: a failure; its late answer is dropped); a failed or
- * cancelled call ends only its event. Events are handled one at a time, in order, on [scope]. The
- * token is never logged or kept here.
+ * The device token's way into the facade (decision 3 of the push brief). A token is wanted while
+ * the core has started, the build is [configured], the switch is on, an account is signed in
+ * ([signedIn]) and the system allows notifications ([allowed]); both are read at each event, and
+ * again before the token is asked when that had to wait. Then it is asked for and given with
+ * `set_push_token`: at the start, at each return to the foreground ([check]), when the switch is
+ * turned on, when the first account signs in ([accountsChanged]) and whenever Firebase reports a
+ * new one ([newToken]: only a signal, the current token is asked for then, since the reported one
+ * may have been deleted meanwhile). It is not asked for where no push can arrive ([delivers]).
+ *
+ * While only the accounts can decide and [signedIn] is not known (an account is still being
+ * restored) nothing is asked and nothing is cleared; [accountsChanged] follows when it is.
+ *
+ * The device remembers whether this installation may hold a token at Firebase
+ * ([PushPrefs.mayHoldToken]): marked before the first request, unmarked when a clear completed.
+ * Not wanted and marked: the token is cleared in the facade, then the token and the installation
+ * are deleted at Firebase, whatever this process believes it gave. Not wanted and not marked:
+ * nothing touches Firebase.
+ *
+ * A clear is also marked itself ([PushPrefs.clearPending]) before it begins (at the [switch] call
+ * for a switch from on to off, so that a process ending before the event is handled leaves the
+ * mark) and unmarked only once both deletes succeeded or a token was given again (never when one
+ * is merely wanted): while marked and no token is wanted, the start and each check clear again
+ * (one try each), in this process or the next; while marked and a token is wanted, the deletes are
+ * made again before the token is asked, except when only [newToken] asks for it.
+ *
+ * Each Firebase call is waited for at most [firebaseTimeoutMs] (run out: a failure). Firebase does
+ * not order its calls and none can be stopped, so one given up goes on there, and the next call
+ * waits for its end first, as long again; if that runs out too, the next call fails without being
+ * made and the marks stay. The late answer itself is not used: a token made late comes through
+ * [newToken], and is cleared at once when none is wanted. A failed or cancelled call ends only its
+ * event. Events are handled one at a time, in order, on [scope]. The token is never logged or kept
+ * here.
  */
 class PushTokens(
-    scope: CoroutineScope,
+    private val scope: CoroutineScope,
     private val configured: Boolean,
     private val allowed: () -> Boolean,
+    /** Whether an account is signed in; null while that is not known yet ([PushAccounts.signedIn]). */
+    private val signedIn: () -> Boolean?,
     private val messaging: () -> PushMessaging,
     private val calls: PushCalls,
     private val prefs: PushPrefs,
+    /** Whether a token asked for now could bring a push ([PushPlatform.delivers]). */
+    private val delivers: () -> Boolean = { true },
     private val firebaseTimeoutMs: Long = FIREBASE_TIMEOUT_MS,
     /** Each event as it is handled (tests read what the flow carries). */
     private val trace: (Any) -> Unit = {},
@@ -177,23 +229,23 @@ class PushTokens(
 
         data object Check : Event
 
-        class NewToken(val token: String) : Event {
-            override fun toString(): String = "NewToken"
-        }
+        data object Accounts : Event
+
+        data object NewToken : Event
     }
 
     private val events = Channel<Event>(Channel.UNLIMITED)
     private var started = false
     private var switchOn: Boolean? = null
 
-    /** A token was wanted at the last event handled after the start (or was given). */
-    private var lastWanted = false
+    /** The facade holds a token given since the last event that asked, cleared or could not decide. */
+    private var given = false
 
-    /** The last [switch] call's value, for the mark of a switch from on to off. */
+    /** The last [switch] call's value, known before its event is handled. */
     @Volatile private var lastSwitchCall: Boolean? = null
 
-    /** The clear of a process that found notifications blocked was made. */
-    private var blockedCleared = false
+    /** The last Firebase call, which may have been given up and still run there; not its result. */
+    private var last: Job? = null
 
     init {
         scope.launch {
@@ -212,7 +264,7 @@ class PushTokens(
         }
     }
 
-    override fun toString(): String = "PushTokens(started=$started, switch=$switchOn, wanted=$lastWanted)"
+    override fun toString(): String = "PushTokens(started=$started, switch=$switchOn, given=$given)"
 
     fun started() {
         events.trySend(Event.Started)
@@ -220,7 +272,7 @@ class PushTokens(
 
     fun switch(on: Boolean) {
         // From on to off: marked now, before the event waits its turn (the process may end first).
-        if (configured && lastSwitchCall == true && !on) prefs.setClearPending(true)
+        if (configured && lastSwitchCall == true && !on) prefs.markClear()
         lastSwitchCall = on
         events.trySend(Event.Switch(on))
     }
@@ -230,41 +282,90 @@ class PushTokens(
         events.trySend(Event.Check)
     }
 
-    /** Firebase's `onNewToken`. */
-    fun newToken(token: String) {
-        events.trySend(Event.NewToken(token))
+    /** What [signedIn] answers may have changed (a sign-in, a sign-out, a removed server, a restored account). */
+    fun accountsChanged() {
+        events.trySend(Event.Accounts)
     }
 
-    private fun wanted(): Boolean = started && configured && switchOn == true && allowed()
+    /** Firebase's `onNewToken`: it made a token, which may be deleted before this event is handled. */
+    fun newToken() {
+        events.trySend(Event.NewToken)
+    }
 
     private suspend fun handle(e: Event) {
         when (e) {
             Event.Started -> started = true
             is Event.Switch -> switchOn = e.on
-            Event.Check -> Unit
-            is Event.NewToken -> {
-                if (wanted()) give(e.token)
-                return
-            }
+            // Firebase holds one now, whoever asked.
+            Event.NewToken -> markHeld()
+            Event.Check, Event.Accounts -> Unit
         }
         if (!started || !configured) return
-        val now = wanted()
-        val was = lastWanted
-        lastWanted = now
-        if (now) {
-            // A clear not confirmed is made again first. A timed-out delete still running at
-            // Firebase may land after the token is given (its deletes are not ordered): pushes are
-            // then lost until the next check gives a token again, never sent to a device that is off.
-            if (prefs.clearPending()) firebase { messaging().deleteToken() }
-            give(firebase { messaging().token() })
-        } else if (switchOn != null && (was || prefs.clearPending() || switchOn == true && !blockedCleared)) {
-            clear()
+        if (switchOn == null) return
+        when (wanted()) {
+            // Not decided: what this event would have asked is asked when the accounts are known.
+            null -> if (e != Event.Accounts) given = false
+            true -> when {
+                // Without the repeated deletes: they would make Firebase report a new token, and so
+                // repeat themselves for as long as the facade refuses it.
+                e == Event.NewToken -> ask(clearFirst = false)
+                // Another account signed in or out while one stays signed in: nothing changes.
+                e == Event.Accounts && given -> Unit
+                else -> ask()
+            }
+            false -> if (prefs.mayHoldToken() || prefs.clearPending()) clear()
         }
     }
 
-    /** A Firebase call, bounded: one that does not answer in time fails. */
-    private suspend fun <T> firebase(call: suspend () -> T): T = try {
-        withTimeout(firebaseTimeoutMs) { call() }
+    /** Whether a token is wanted now; null while only the accounts can say and are not known yet. */
+    private fun wanted(): Boolean? =
+        if (switchOn != true || lastSwitchCall == false || !allowed()) false else signedIn()
+
+    private suspend fun ask(clearFirst: Boolean = prefs.clearPending()) {
+        given = false
+        if (clearFirst || last?.isCompleted == false) {
+            lastEnded()
+            // A clear not confirmed is made again first.
+            if (clearFirst) deleteAtFirebase()
+            // Minutes may have passed. What changed meanwhile has its own event, which clears.
+            if (wanted() != true) return
+        }
+        if (!delivers()) return
+        markHeld()
+        give(firebase { messaging().token() })
+    }
+
+    /** Written before the token is asked for, so that a process ending meanwhile leaves the mark. */
+    private fun markHeld() {
+        if (configured && !prefs.mayHoldToken()) prefs.setMayHoldToken(true)
+    }
+
+    /** The token first: deleting it needs the installation, and would make a new one. */
+    private suspend fun deleteAtFirebase() {
+        firebase { messaging().deleteToken() }
+        firebase { messaging().deleteInstallation() }
+    }
+
+    /**
+     * A Firebase call, made after the last one ended: one that does not answer in time fails, and
+     * goes on in a job of its own.
+     */
+    private suspend fun <T> firebase(call: suspend () -> T): T {
+        lastEnded()
+        val answer = CompletableDeferred<T>()
+        // Whatever the call throws, a cancellation too, is its answer and never ends the scope.
+        val running = scope.launch { answer.completeWith(runCatching { call() }) }
+        last = running
+        return bounded {
+            running.join()
+            answer.await()
+        }
+    }
+
+    private suspend fun lastEnded() = bounded { last?.join() }
+
+    private suspend fun <T> bounded(wait: suspend () -> T): T = try {
+        withTimeout(firebaseTimeoutMs) { wait() }
     } catch (e: TimeoutCancellationException) {
         throw FirebaseTimeout()
     }
@@ -276,27 +377,46 @@ class PushTokens(
         calls.setToken(token)
         // Only now is a clear still marked moot: the facade holds the token given anew.
         if (prefs.clearPending()) prefs.setClearPending(false)
-        lastWanted = true
-        blockedCleared = false
+        given = true
         log("push token given")
     }
 
     private suspend fun clear() {
-        blockedCleared = true
+        given = false
         prefs.setClearPending(true)
         try {
             calls.clearToken()
         } finally {
             // Also when the facade's clear failed: the delete at Firebase is what makes it stick.
-            firebase { messaging().deleteToken() }
+            deleteAtFirebase()
+            // A process ending between the two writes clears once more.
+            prefs.setMayHoldToken(false)
             prefs.setClearPending(false)
             log("push token cleared")
         }
     }
 
     companion object {
-        /** How long one Firebase call may take before it counts as failed. */
+        /** How long one Firebase call is waited for before it counts as failed. */
         const val FIREBASE_TIMEOUT_MS = 30_000L
+    }
+}
+
+/** What the accounts' phases say to [PushTokens]. */
+object PushAccounts {
+    /** Whether an account in [phase] is signed in; null while its stored token is still being read. */
+    fun signedIn(phase: AccountPhase): Boolean? = when (phase) {
+        AccountPhase.Restoring, AccountPhase.WaitingForSecrets -> null
+        else -> KeyRules.signedIn(phase)
+    }
+
+    /**
+     * Whether any of the accounts is signed in; null (not known yet) when none is and any of them is
+     * still being restored: "not signed in yet" must not delete the token a restored account needs.
+     */
+    fun signedIn(phases: List<AccountPhase>): Boolean? {
+        val each = phases.map(::signedIn)
+        return if (true in each) true else if (null in each) null else false
     }
 }
 
@@ -479,6 +599,7 @@ object PushSettingsRules {
             PushStatus.WAITING -> "mobile.push.state_waiting"
             PushStatus.FAILED -> "mobile.push.state_failed"
             PushStatus.SERVER_OFF -> "mobile.push.state_server_off"
+            PushStatus.OFFICIAL_GATEWAY -> "mobile.push.official_gateway"
             PushStatus.NO_TOKEN -> "mobile.push.state_no_token"
         },
     )
@@ -496,7 +617,8 @@ object PushSettingsRules {
                     a.serverId,
                     a.name,
                     stateText(a.push.status),
-                    if (a.push.officialGateway == true) text("mobile.push.official_gateway") else null,
+                    // The state's own words say it already with OFFICIAL_GATEWAY.
+                    if (a.push.officialGateway == true && a.push.status != PushStatus.OFFICIAL_GATEWAY) text("mobile.push.official_gateway") else null,
                 )
             }
         },

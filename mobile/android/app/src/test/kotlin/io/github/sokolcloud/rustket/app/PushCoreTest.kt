@@ -4,12 +4,14 @@ import io.github.sokolcloud.rustket.HostLibrary
 import io.github.sokolcloud.rustket.RestStub
 import io.github.sokolcloud.rustket.await
 import io.github.sokolcloud.rustket.ffi.AccountPhase
+import io.github.sokolcloud.rustket.ffi.HostDirs
 import io.github.sokolcloud.rustket.ffi.PushNoteKind
 import io.github.sokolcloud.rustket.ffi.PushState
 import io.github.sokolcloud.rustket.ffi.PushStatus
 import io.github.sokolcloud.rustket.ffi.Rustket
 import io.github.sokolcloud.rustket.waitUntil
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -195,11 +197,13 @@ class PushCoreTest {
     }
 
     @Test
-    fun theTokenFollowsTheStartTheSwitchAndTheForeground() = runBlocking<Unit> {
+    fun theTokenFollowsTheSignInTheSwitchAndTheForeground() = runBlocking<Unit> {
+        platform.prefs.held = false
         val core = core()
-        core.launch()
-        waitUntil("the token given at the start") { calls.given.size == 1 }
+        signedIn(core)
+        waitUntil("the token given after the sign-in") { calls.given.size == 1 }
         assertEquals(MARKER_TOKEN, calls.given.single())
+        core.toBackground()
         core.toForeground()
         waitUntil("given again in the foreground") { calls.given.size == 2 }
         core.setNotifications(false)
@@ -207,7 +211,8 @@ class PushCoreTest {
         assertEquals(1, calls.clears.get())
         core.setNotifications(true)
         waitUntil("given again") { calls.given.size == 3 }
-        core.pushTokenRenewed("$MARKER_TOKEN-new")
+        platform.fakeMessaging.token = "$MARKER_TOKEN-new"
+        core.pushTokenRenewed()
         waitUntil("the new one given") { calls.given.size == 4 }
         assertEquals("$MARKER_TOKEN-new", calls.given.last())
         // The system blocks notifications: the next check clears.
@@ -218,10 +223,29 @@ class PushCoreTest {
     }
 
     @Test
+    fun aDeviceWithoutPlayServicesIsAskedForNoToken() = runBlocking<Unit> {
+        platform.prefs.held = false
+        platform.deliversNow = false
+        val core = core()
+        signedIn(core)
+        waitUntil("the sign-in handled") { platform.deliversReads.get() > 0 }
+        val before = platform.deliversReads.get()
+        core.toBackground()
+        core.toForeground()
+        waitUntil("the check handled") { platform.deliversReads.get() > before }
+        assertEquals(emptyList<String>(), platform.fakeMessaging.order.toList())
+        assertEquals(false, platform.prefs.held)
+        platform.deliversNow = true
+        core.toBackground()
+        core.toForeground()
+        waitUntil("the token given") { calls.given.isNotEmpty() }
+    }
+
+    @Test
     fun aSwitchOffIsMarkedBeforeTheSettingIsSaved() = runBlocking<Unit> {
         val core = core()
-        core.launch()
-        core.lifecycle.state.await("started") { it == StartState.Started }
+        signedIn(core)
+        waitUntil("the token given") { calls.given.isNotEmpty() }
         core.appSettings.await("on") { it.notifications }
         // The switch's value at each write of the mark.
         val marks = CopyOnWriteArrayList<Boolean>()
@@ -270,18 +294,120 @@ class PushCoreTest {
 
     /** A started core, in the foreground, with one account signed in on the stub (no session: its WebSocket answers 404). */
     private suspend fun signedIn(core: AppCore): Pair<String, RestStub> {
-        val s = RestStub().also { stubs += it }
-        s.route("POST", "/api/v1/login", RestStub.Reply.fixture(200, "login_success.json"))
-        s.route("POST", "/api/v1/logout", RestStub.Reply.json(200, """{"status":"success","data":{}}"""))
+        val s = signInStub().also { stubs += it }
         core.launch()
         core.toForeground()
         core.lifecycle.state.await("started") { it == StartState.Started }
-        core.probe(s.url).use { core.addServer(it) }
+        return signInOn(core, s) to s
+    }
+
+    /** A process started without an activity, over [dirs] and [store] as an earlier process left them. */
+    private fun restarted(dirs: HostDirs, store: MapStore): AppCore {
+        val r = Rustket.withHostSecrets(dirs, store).also { rustkets += it }
+        return AppCore(r, debug = false, clock = { System.nanoTime() / 1_000_000 }, log = { logs += it }, push = platform, pushCalls = calls)
+    }
+
+    @Test
+    fun aRestoredAccountKeepsItsToken() = runBlocking<Unit> {
+        val s = signInStub().also { stubs += it }
+        val dirs = HostLibrary.tempDirs()
+        val store = MapStore()
+        savedSignIn(s, dirs, store)
+        platform.prefs.held = true
+        // The next process, for a push: its account's stored token cannot be read yet.
+        val gate = CountDownLatch(1)
+        store.gate = gate
+        try {
+            val core = restarted(dirs, store)
+            core.launch()
+            core.lifecycle.state.await("started") { it == StartState.Started }
+            val entry = core.accounts.value.single()
+            assertEquals(AccountPhase.Restoring, entry.timed.value.snapshot.phase)
+            // A push is shown meanwhile, and nothing of the token is touched (a window).
+            calls.answer = { note(account = entry.serverId) }
+            core.pushArrived(emptyMap())
+            assertEquals(1, platform.shown.size)
+            Thread.sleep(500)
+            assertEquals(emptyList<String>(), platform.fakeMessaging.order.toList())
+            assertEquals(0, calls.clears.get())
+            gate.countDown()
+            entry.timed.await("restored, suspended") { it.snapshot.phase == AccountPhase.Suspended }
+            waitUntil("the token given") { calls.given.size == 1 }
+        } finally {
+            gate.countDown()
+        }
+        assertEquals(listOf("token"), platform.fakeMessaging.order.toList())
+        assertEquals(0, calls.clears.get())
+    }
+
+    @Test
+    fun theLastAccountToLeaveClearsTheToken() = runBlocking<Unit> {
+        platform.prefs.held = false
+        val core = core()
+        val order = platform.fakeMessaging.order
+        val (first, _) = signedIn(core)
+        waitUntil("the token given") { calls.given.isNotEmpty() }
+        assertEquals("nothing before the sign-in", 0, platform.fakeMessaging.deleteTries.get())
+        val second = signInOn(core, signInStub().also { stubs += it })
+        val asked = order.size
+        // One signs out, the other stays: nothing changes (a window).
+        core.logout(first)
+        core.accounts.value.single { it.serverId == first }.timed.await("signed out") { it.snapshot.phase is AccountPhase.SignedOut }
+        Thread.sleep(500)
+        assertEquals(asked, order.size)
+        assertEquals(0, calls.clears.get())
+        // The last one signs out.
+        core.logout(second)
+        waitUntil("cleared") { logs.contains("push token cleared") }
+        assertEquals(listOf("delete", "installation"), order.drop(asked))
+        assertEquals(1, calls.clears.get())
+    }
+
+    @Test
+    fun removingTheLastSignedInServerClearsTheToken() = runBlocking<Unit> {
+        val core = core()
+        val (sid, _) = signedIn(core)
+        waitUntil("the token given") { calls.given.isNotEmpty() }
+        val before = calls.clears.get()
+        core.removeServer(sid)
+        waitUntil("cleared") { calls.clears.get() == before + 1 }
+        waitUntil("no longer held") { platform.prefs.held == false }
+    }
+
+    /** Also when the removal is all that says so: no state of the account tells of a sign-out first. */
+    @Test
+    fun aServerGoneWithoutASignOutStateClearsTheToken() = runBlocking<Unit> {
+        platform.prefs.held = false
+        val core = core()
+        val sid = withAccount(core)
+        core.toForeground()
         val entry = core.accounts.value.single()
-        entry.timed.await("signed out with options") { it.snapshot.phase is AccountPhase.SignedOut && it.snapshot.login?.options != null }
-        core.loginPassword(entry.serverId, "alice", "alicepass")
-        entry.timed.await("signed in") { it.snapshot.phase == AccountPhase.SignedIn }
-        return entry.serverId to s
+        // The last state before the removal: the stub knows no login options.
+        entry.timed.await("the options answered") { it.snapshot.login?.let { l -> l.options != null || l.optionsError != null } == true }
+        val t = entry.timedFlow.value
+        entry.timedFlow.value = TimedSnapshot(t.snapshot.copy(phase = AccountPhase.SignedIn), t.receivedAtMs)
+        core.pushTokenRenewed()
+        waitUntil("the token given") { calls.given.isNotEmpty() }
+        core.removeServer(sid)
+        waitUntil("no longer held") { platform.prefs.held == false }
+        assertEquals(1, calls.clears.get())
+    }
+
+    @Test
+    fun aNewInstallationWithNobodySignedInNeverTouchesFirebase() = runBlocking<Unit> {
+        platform.prefs.processStarted(ranBefore = false)
+        val core = core()
+        withAccount(core)
+        core.toForeground()
+        core.setNotifications(false)
+        core.setNotifications(true)
+        core.toBackground()
+        core.toForeground()
+        // A window in which nothing may happen.
+        Thread.sleep(500)
+        assertEquals(emptyList<String>(), platform.fakeMessaging.order.toList())
+        assertEquals(0, calls.clears.get())
+        assertTrue(calls.given.isEmpty())
     }
 
     @Test

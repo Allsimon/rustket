@@ -62,8 +62,8 @@ daemon's environment (up to 3 hours) and in the shell.
 
 `release-artifacts.sh` checks, signs and verifies an APK and a bundle with the SDK tools
 (`check`: package, version, neither file debuggable, recorded commit (`EXPECT_REVISION`),
-libraries, their GNU build IDs and the bundle's symbol files (with a `.symtab`), the third-party
-notices in both, and 16 KB alignment of both;
+no Firebase start-up provider in either manifest, libraries, their GNU build IDs and the bundle's
+symbol files (with a `.symtab`), the third-party notices in both, and 16 KB alignment of both;
 `sign`: apksigner and jarsigner with the same `RUSTKET_ANDROID_*` variables; `verify`: signatures and the
 certificate's SHA-256 against `EXPECT_CERT_SHA256`). The release workflow signs with it, and
 `mobile.yml` runs all three with a key made for the job. A build records its commit only when
@@ -147,9 +147,12 @@ directory, i.e. `sdk.dir` or `ANDROID_HOME` and `ndkVersion`, unless it is alrea
   generated sentence), `LinkRouterTest` (every `LinkOutcome`, a link handled once),
   `AppLifecycleTest` (rotation is no move to the background, the process's first start is a move
   to the foreground, the order of the lifecycle calls, network reports), the push classes
-  (`PushTokensTest`: the token's conditions and transitions, a clear retried after a failed
-  delete or in the next process, a failed, cancelled or unanswered Firebase call, the token in
-  nothing the flow carries, logs or holds; `PushRulesTest`: the notification rules over a table
+  (`PushTokensTest`: the token's conditions and transitions, nothing at all for a new
+  installation nobody signed in to, nothing asked or cleared while only accounts not known yet can
+  say, a clear retried after a failed delete (the token's or the installation's) or in the next
+  process, a failed, cancelled or unanswered Firebase call, a call given up that ends late (the
+  waits run out by hand, `HandTime`), the token in nothing the flow carries, logs or holds;
+  `PushGuardTest`: the manifest's and the sources' lines that no JVM test runs; `PushRulesTest`: the notification rules over a table
   of notes; `PushTapTest`: the tap's extras with hostile values, one data address per room, no
   replay from Recents; `PushSettingsTest`: the settings' lines, the permission's rules, the
   cancels; `PushCoreTest`: `AppCore` over a real `Rustket`, a start that resumes nothing until an
@@ -1394,28 +1397,70 @@ messages; the app makes every notification itself.
 `BuildConfig` (letters, digits, `:`, `.`, `_` and `-` only; anything else fails the build) and
 never into the repository: no `google-services` plugin, no `google-services.json` (the release
 workflow takes them from repository variables of the same names, docs/mobile.md, Releasing for
-Android). With all
-four the app sets Firebase up itself (`FirebaseOptions`, the default app; `push/FirebasePush.kt`)
-when notifications are wanted; with any missing it never touches Firebase, the switch is
-disabled and the settings say that this build cannot receive notifications. The merged manifest
-removes Firebase's start-up provider (`FirebaseInitProvider`) and turns messaging's automatic
-token off (`firebase_messaging_auto_init_enabled` false), so neither the app's code nor Firebase
-talks to Google before the person has notifications on (but see the emoji font below).
+Android). With all four the app sets Firebase up itself (`FirebaseOptions`, the default app;
+`push/FirebasePush.kt`) when a token is wanted or one is to be deleted; with any missing it never
+touches Firebase, the switch is disabled and the settings say that this build cannot receive
+notifications. The merged manifest removes Firebase's start-up provider (`FirebaseInitProvider`) and
+turns messaging's automatic token off (`firebase_messaging_auto_init_enabled` false), so neither the
+app's code nor Firebase talks to Google before a person is signed in with notifications on, except
+to delete what an earlier version of the app got (but see the emoji font below).
 
-**What goes to Google, and when.** Only once notifications are on (the switch, on by default,
-and the system's permission) in a build with a project: Firebase creates an installation id and
-the device token (`getToken`), at the start and at each return to the foreground. The
-messages' titles and texts pass through Firebase on their way from the gateway unless the server
-is set to send ids only (`message-id-only`; the notification then says "New message"). Switching notifications off clears the token in the core (`clearPushToken`) and
-deletes it at Firebase (`deleteToken`); so does a system that no longer allows notifications.
-Every change from wanting a token to not wanting one (the switch from on to off, the permission
-lost) clears, whatever this process gave: an earlier process may have registered the same token.
-A clear is marked on the device (`clear_pending` in the shared preferences `push`; for the switch
-already when it is turned off) and unmarked only once Firebase's delete succeeded or a token was
-given again: while it is marked and no token is wanted, the start and each return to the
-foreground clear again (one try each), also in a later process; while it is marked and a token is
-wanted, the delete is made again before the token is asked. Each Firebase call has 30 s; one that
-runs out, fails or is cancelled ends only its own event, and its late answer is dropped.
+**What goes to Google, and when.** In a build with a project, once the terms are accepted:
+
+| The app | What is asked of Firebase |
+|---|---|
+| An account is signed in, the switch is on (the default) and the system allows notifications | The device token (`getToken`; Firebase makes an installation ID for it): at the start, at the first sign-in, when the restored accounts become known, when the switch is turned on or the permission given, at each return to the foreground, when Firebase reports a new one |
+| The same, on a device without Google Play services (or with them disabled) | No token: no push could arrive. Nothing is deleted for it either |
+| Another account signs in or out while one stays signed in | Nothing, unless the last request failed: then it is made again |
+| Not known yet: the switch is on and notifications are allowed, no account is signed in and one is still being restored (`Restoring`, `WaitingForSecrets`) | Nothing, neither a token nor a delete, until one is signed in or every account has left these phases |
+| No token wanted (the last account signed out or was removed, the switch off, notifications blocked) and one may be held there | The token is deleted, then the installation ID; tried again at each check until both succeeded |
+| No token wanted and none held | Nothing: Firebase is not even set up |
+
+The messages' titles and texts pass through Firebase on their way from the gateway unless the
+server is set to send ids only (`message-id-only`; the notification then says "New message").
+A token that is no longer wanted is cleared in the core (`clearPushToken`), then deleted at Firebase
+(`deleteToken`), then the installation is (`FirebaseInstallations.delete`), whatever this process
+gave: an earlier process may have registered the same token. Two marks in the shared preferences
+`push`, each stored before the step it covers, make that survive the end of the process:
+
+- `may_hold_token`: this installation may hold a token at Firebase. Set before the first request
+  and when Firebase reports a token, unset when both deletes succeeded. A missing mark counts as
+  set, so an app updated from a version without it clears once when no token is wanted. A new
+  installation unsets it at its first start (`RustketApp`: the core's `config` directory, which
+  every version makes, is not there yet), so without a sign-in it never contacts Firebase.
+- `clear_pending`: a clear was begun (for the switch already when it is turned off) and not both
+  deletes succeeded. While it is set and no token is wanted, the start and each return to the
+  foreground clear again (one try each), also in a later process; while it is set and a token is
+  wanted, both deletes are made again before the token is asked (not for one asked because
+  Firebase reported a new one). A token given unsets it.
+
+A switch turned off clears at once and a block at the next check, also while an account is not
+restored yet; one signed-in account is enough for a token, whatever the others wait for. An account the core
+stopped after an internal error (`Failed`) counts as not signed in. A token asked for after the
+installation was deleted relies on Firebase making a new installation by itself; this was not seen
+on a device (debug builds have no Firebase project).
+
+Each Firebase call is waited for at most 30 s; one that runs out, fails or is cancelled ends only
+its own event. A call given up still runs at Firebase, which neither stops nor orders its calls:
+the next one waits for its end, at most 30 s more, and if that runs out too it is not made and
+the marks stay. So a late delete cannot take a newer token's installation, and a clear never
+overlooks a token still being made. A late answer is not used. Firebase's `onNewToken` is taken only
+as a signal: the current token is asked for and given (Firebase answers from the phone unless it was
+deleted meanwhile), or cleared at once when none is wanted. When the wait for an earlier call or a
+repeated delete is over, the conditions are read again before a token is asked for.
+
+What the app cannot delete, or not at once:
+
+- Without a connection the deletion fails and is made again at the next start (a push that starts
+  the process is one) or return to the foreground, not when the network comes back.
+- Notifications blocked in Android's settings are noticed at the next start or return to the
+  foreground.
+- After an uninstall or "clear data" none of the app's code runs, and the next start counts as a
+  new installation: the token and the ID stay at Google. Signing out of every account, or turning
+  notifications off, before that deletes them.
+- An installation ID whose registration reached Google while its answer did not reach the phone, or
+  arrived only after the delete: Firebase sends a delete only for an installation it knows as
+  registered. It stays when the person signs out before a later token request succeeded.
 
 One contact with Google Play services is not push's and comes before any of this: AndroidX's emoji
 support (`androidx.emoji2`, which Compose brings in; the merged manifest starts its
@@ -1429,12 +1474,15 @@ described here.
 **The pieces** (logic in `app/Push.kt` with JVM tests, Android in `push/`):
 
 - `PushTokens`: the token is asked for when the core has started, the build is configured, the
-  switch is on and the system allows notifications (`areNotificationsEnabled`: the
-  `POST_NOTIFICATIONS` permission from Android 13, the app's notifications not blocked before);
-  at the start, at each return to the foreground and with Firebase's `onNewToken`; it goes to
-  `setPushToken(FCM, token, <package name>)`. It is never logged, stored or kept in a state;
-  every push log line has one of a few fixed forms (a counter, the note's kind, an exception's
-  class), which the tests check.
+  switch is on, an account is signed in (`PushAccounts`; `AppCore.watchState` reports each change),
+  the system allows notifications (`areNotificationsEnabled`: the `POST_NOTIFICATIONS` permission
+  from Android 13, the app's notifications not blocked before) and Google Play services are there
+  (`PushPlatform.delivers`: the package is installed and enabled); at the start, at the first
+  sign-in, when the restored accounts become known, when the switch is turned on or the permission
+  given, at each return to the foreground and with Firebase's `onNewToken`; it goes to
+  `setPushToken(FCM, token, <package name>)`. It is never logged, stored or kept in a state; every
+  push log line has one of a few fixed forms (a counter, the note's kind, an exception's class),
+  which the tests check.
 - The permission (Android 13 and later) is asked when the person turns the switch on, and once
   after a sign-in while the switch is on and it was never asked (`permission_asked` in the shared
   preferences `push`, set when an activity shows the system's dialog, so an ask made in a process
@@ -1474,8 +1522,9 @@ described here.
   (`ForegroundTracker` counts the process's first start as a move to the foreground).
 - Settings, "Notifications": the switch (`AppSettings.notifications`, the config's
   `ui.desktop_notifications`), a line when the build cannot receive notifications, a line and a
-  button when the system blocks them, and each signed-in account's `push` state in words, with a
-  note when `officialGateway` is true (the server sends only to Rocket.Chat's official apps).
+  button when the system blocks them, and each signed-in account's `push` state in words; for
+  `OFFICIAL_GATEWAY` the state's own line says that the server sends only to Rocket.Chat's
+  official apps; in other states a separate note says it when `officialGateway` is true.
 
 **Trying it on the emulator** (no Google services there): debug builds have
 `push/PushFeedReceiver` (in `src/debug`, guarded by `android.permission.DUMP`, which only the

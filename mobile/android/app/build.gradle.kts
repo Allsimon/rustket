@@ -92,8 +92,8 @@ if (releaseSigningEnv.isNotEmpty() && releaseSigningMissing.isNotEmpty()) {
 
 // The Firebase project of push notifications (docs/mobile.md, Push notifications): four values
 // as Gradle properties or environment variables of these names, empty by default. With all four
-// the app sets Firebase up itself when notifications are on; with any missing it never touches
-// Firebase. None of them is in the repository.
+// the app sets Firebase up itself when a token is wanted or one is to be deleted; with any missing
+// it never touches Firebase. None of them is in the repository.
 val fcmValueNames = listOf(
     "RUSTKET_FCM_APP_ID",
     "RUSTKET_FCM_API_KEY",
@@ -469,8 +469,10 @@ dependencies {
     implementation(libs.androidx.browser)
     implementation(libs.kotlinx.coroutines.android)
     // Push notifications (docs/mobile.md, Push notifications): no google-services plugin; the
-    // app initialises Firebase itself and only when the build was given a project.
+    // app initialises Firebase itself and only when the build was given a project. Installations
+    // comes with messaging; named for the delete of the installation ID.
     implementation(libs.firebase.messaging)
+    implementation(libs.firebase.installations)
     // The AAR carries libjnidispatch.so for Android ABIs; unit tests use the plain jar with
     // the host's libjnidispatch.
     implementation(libs.jna) { artifact { type = "aar" } }

@@ -494,7 +494,17 @@ class AppCore(
 
     private val pushAllowedFlow = MutableStateFlow(push.allowed())
     private val permissionAskChannel = Channel<Unit>(Channel.CONFLATED)
-    private val pushTokens = PushTokens(scope, push.configured, push::allowed, push::messaging, pushCalls, push.prefs, log = log)
+    private val pushTokens = PushTokens(
+        scope,
+        push.configured,
+        push::allowed,
+        ::someoneSignedIn,
+        push::messaging,
+        pushCalls,
+        push.prefs,
+        push::delivers,
+        log = log,
+    )
     private val pushCancels = PushCancels(push.shelf)
     private val pushCount = AtomicLong()
 
@@ -709,8 +719,8 @@ class AppCore(
         if (pushAllowedFlow.getAndUpdate { allowed } != allowed) pushTokens.check()
     }
 
-    /** Firebase renewed the device token (`onNewToken`); it is never logged or kept here. */
-    fun pushTokenRenewed(token: String) = pushTokens.newToken(token)
+    /** Firebase made a new device token (`onNewToken`): the current one is asked for. */
+    fun pushTokenRenewed() = pushTokens.newToken()
 
     /**
      * A push arrived (the messaging service, or the debug receiver): read by the facade, shown
@@ -766,7 +776,7 @@ class AppCore(
     fun setNotifications(on: Boolean) {
         // A switch-off is marked before the setting is saved: a process that ends in between
         // clears at its next start (PushTokens; with the switch still on: a delete, then a new token).
-        if (!on && push.configured && appSettings.value.notifications) push.prefs.setClearPending(true)
+        if (!on && push.configured && appSettings.value.notifications) push.prefs.markClear()
         appSettingsModel.update { it.copy(notifications = on) }
         if (PermissionRules.askOnSwitchOn(on, push.configured && push.mayAsk())) askPermission()
     }
@@ -2533,6 +2543,8 @@ class AppCore(
         }
         val gone = current.values.filter { old -> next.none { it === old } }
         accountsFlow.value = next
+        // A removed server may have been the last one signed in.
+        pushTokens.accountsChanged()
         gone.forEach(::closeEntry)
         opened.forEach { (id, account) -> if (next.none { it.serverId == id && it.account === account }) account.close() }
     }
@@ -2672,11 +2684,18 @@ class AppCore(
         entry.account.close()
     }
 
+    /**
+     * Whether an account is signed in, for the device token ([PushAccounts.signedIn]); from the
+     * states [watchState] took, so that each change of the answer is followed by its event.
+     */
+    private fun someoneSignedIn(): Boolean? = PushAccounts.signedIn(accountsFlow.value.map { it.timedFlow.value.snapshot.phase })
+
     private suspend fun watchState(entry: AccountEntry) {
         var lastPhase: String? = null
         var wasSignedIn = false
         var lastUser: String? = null
         var wasOnline = false
+        var lastForPush: Boolean? = null
         entry.flows.state.collect { snapshot ->
             val phase = snapshot.phase.javaClass.simpleName
             if (phase != lastPhase) {
@@ -2689,6 +2708,10 @@ class AppCore(
             val info = entry.account.info()
             if (info.url.isNotEmpty() && info != entry.infoFlow.value) entry.infoFlow.value = info
             entry.timedFlow.value = TimedSnapshot(snapshot, clock())
+            // After the state it is read from ([someoneSignedIn]); not for each suspend and resume.
+            val forPush = PushAccounts.signedIn(snapshot.phase)
+            if (forPush != lastForPush) pushTokens.accountsChanged()
+            lastForPush = forPush
             if (snapshot.phase is AccountPhase.SignedIn) entry.errorFlow.value = null
             val signedIn = snapshot.phase == AccountPhase.SignedIn || snapshot.phase == AccountPhase.Suspended
             val user = snapshot.me?.userId

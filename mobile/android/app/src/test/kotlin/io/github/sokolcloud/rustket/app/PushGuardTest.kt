@@ -1,0 +1,66 @@
+package io.github.sokolcloud.rustket.app
+
+import java.io.File
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Source guards of what no JVM test runs and the promise about Firebase rests on
+ * (mobile/android/README.md, What goes to Google, and when): Firebase does not start by itself,
+ * a new installation is told from an updated one, no token is asked without Google Play
+ * services, and Firebase is reached at one place.
+ */
+class PushGuardTest {
+    private fun file(path: String): File =
+        listOf(File(path), File("app/$path")).firstOrNull { it.exists() } ?: error("$path not found")
+
+    private val main = "src/main/kotlin/io/github/sokolcloud/rustket/"
+
+    private fun source(path: String) = SourceGuard.stripComments(file("$main$path").readText())
+
+    @Test
+    fun firebaseDoesNotStartByItself() {
+        val manifest = file("src/main/AndroidManifest.xml").readText().replace(Regex("""<!--[\s\S]*?-->"""), "")
+        val provider = Regex("""<provider\b[^>]*>""").findAll(manifest).map { it.value }
+            .single { "\"com.google.firebase.provider.FirebaseInitProvider\"" in it }
+        assertTrue(provider, "tools:node=\"remove\"" in provider)
+        val auto = Regex("""<meta-data\b[^>]*>""").findAll(manifest).map { it.value }
+            .single { "\"firebase_messaging_auto_init_enabled\"" in it }
+        assertTrue(auto, "android:value=\"false\"" in auto)
+    }
+
+    @Test
+    fun aNewInstallationIsToldBeforeTheCoresDirectoriesAreMade() {
+        val app = source("RustketApp.kt")
+        val told = app.indexOf("push.prefs.processStarted(ranBefore = File(filesDir, CONFIG_DIR).exists())")
+        assertTrue("told", told >= 0)
+        assertTrue("before the directories", told < app.indexOf("hostDirs()"))
+        assertTrue(app.contains("configDir = dir(filesDir, CONFIG_DIR)"))
+    }
+
+    @Test
+    fun aMissingMarkCountsAsHeld() {
+        assertTrue(source("push/AndroidPush.kt").contains("store.getBoolean(KEY_MAY_HOLD_TOKEN, true)"))
+    }
+
+    @Test
+    fun aTokenIsAskedOnlyWherePlayServicesAreEnabled() {
+        val push = source("push/AndroidPush.kt")
+        assertTrue(push.contains("getApplicationInfo(PLAY_SERVICES, 0).enabled"))
+        assertTrue(push.contains("PLAY_SERVICES = \"com.google.android.gms\""))
+    }
+
+    @Test
+    fun firebaseIsReachedAtOnePlace() {
+        val uses = mapOf(
+            "FirebaseMessaging.getInstance" to setOf("FirebasePush.kt"),
+            "FirebaseInstallations.getInstance" to setOf("FirebasePush.kt"),
+            "FirebaseApp.initializeApp" to setOf("FirebasePush.kt"),
+            "ensureApp(" to setOf("FirebasePush.kt", "PushService.kt"),
+        )
+        val sources = file("src/main/kotlin").walk().filter { it.isFile && it.extension == "kt" }
+            .associate { it.name to SourceGuard.stripComments(it.readText()) }
+        for ((call, files) in uses) assertEquals(call, files, sources.filterValues { call in it }.keys)
+    }
+}

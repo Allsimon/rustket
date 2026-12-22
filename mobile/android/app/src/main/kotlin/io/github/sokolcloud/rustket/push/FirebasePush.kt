@@ -4,6 +4,7 @@ import android.content.Context
 import com.google.android.gms.tasks.Task
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
+import com.google.firebase.installations.FirebaseInstallations
 import com.google.firebase.messaging.FirebaseMessaging
 import io.github.sokolcloud.rustket.BuildConfig
 import io.github.sokolcloud.rustket.app.PushConfig
@@ -13,11 +14,12 @@ import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
 
 /**
- * Firebase Messaging's token calls, and Firebase's set-up: the one place that names
- * `FirebaseMessaging`. Firebase is set up by the app itself ([ensureApp]) from the build's four
- * values, only when they are all there and only when it is first needed (the token asked while
- * notifications are on, or a message delivered for a token asked before): the manifest removes
- * Firebase's start-up provider and turns its automatic token off.
+ * Firebase's token and installation calls, and Firebase's set-up: the one place that names
+ * `FirebaseMessaging` and `FirebaseInstallations`. Firebase is set up by the app itself
+ * ([ensureApp]) from the build's four values, only when they are all there and only when it is
+ * first needed (a token wanted or to be deleted, [io.github.sokolcloud.rustket.app.PushTokens], or
+ * a message delivered for a token asked before): the manifest removes Firebase's start-up provider
+ * and turns its automatic token off.
  */
 class FirebasePush(private val context: Context) : PushMessaging {
     override suspend fun token(): String {
@@ -28,6 +30,11 @@ class FirebasePush(private val context: Context) : PushMessaging {
     override suspend fun deleteToken() {
         check(ensureApp(context)) { "no Firebase project in this build" }
         FirebaseMessaging.getInstance().deleteToken().await()
+    }
+
+    override suspend fun deleteInstallation() {
+        check(ensureApp(context)) { "no Firebase project in this build" }
+        FirebaseInstallations.getInstance().delete().await()
     }
 
     companion object {

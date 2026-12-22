@@ -7,10 +7,11 @@
 #       EXPECT_VERSION_NAME, EXPECT_VERSION_CODE when set), neither of them debuggable, the
 #       revision both record (the manifest entry io.github.sokolcloud.rustket.revision under
 #       <application>: equal, and EXPECT_REVISION when set), the APK's 16 KB alignment, the
-#       LOAD alignment of the 64-bit libraries, the bundle's 16 KB page alignment setting, the
-#       same libraries in both, one GNU build ID in each library and the same one in its symbol
-#       file in the bundle (which has a .symtab and the library's machine), the third-party
-#       notices (assets/THIRD-PARTY-NOTICES.txt in both, equal, with the shape
+#       LOAD alignment of the 64-bit libraries, no Firebase start-up provider in either manifest
+#       (the app sets Firebase up itself, when it needs it), the bundle's 16 KB page alignment
+#       setting, the same libraries in both, one GNU build ID in each library and the same one
+#       in its symbol file in the bundle (which has a .symtab and the library's machine), the
+#       third-party notices (assets/THIRD-PARTY-NOTICES.txt in both, equal, with the shape
 #       packaging/notices.py --android gives them: its title, Rust crates, Android library
 #       families, the Apache license text). With CHECK_RESULT=<file>, appends package=,
 #       version_name=, version_code= and revision= (empty for a build without one) lines to it
@@ -90,6 +91,16 @@ no_line_breaks() {
         || die "aapt2 cannot read the manifest of $3"
     [ -n "$count" ] || die "cannot read the string pool of the manifest of $3"
     [ "$count" -eq "$((lines - 1))" ] || die "the manifest of $3 has a string with a line break"
+}
+
+# The app's manifest removes Firebase's start-up provider; a library must not bring it back.
+no_firebase_provider() {
+    local strings
+    strings="$("$1/aapt2" dump xmlstrings --file AndroidManifest.xml "$2")" \
+        || die "aapt2 cannot read the manifest of $3"
+    if grep -q 'FirebaseInitProvider' <<<"$strings"; then
+        die "the manifest of $3 has Firebase's start-up provider (FirebaseInitProvider)"
+    fi
 }
 
 # Every manifest entry <meta-data android:name="$REVISION_ENTRY"> directly under <application>
@@ -281,6 +292,8 @@ cmd_check() {
     local rev brev
     no_line_breaks "$tools" "$apk" "$apk"
     no_line_breaks "$tools" "$TMP/base.apk" "$aab"
+    no_firebase_provider "$tools" "$apk" "$apk"
+    no_firebase_provider "$tools" "$TMP/base.apk" "$aab"
     rev="$(revision_of "$(manifest_revisions "$tools" "$apk")" "$apk")"
     brev="$(revision_of "$(manifest_revisions "$tools" "$TMP/base.apk")" "$aab")"
     echo "revision: ${rev:-none (unknown)}"
@@ -436,7 +449,7 @@ cmd_verify() {
 TMP="$(mktemp -d)"
 trap 'rm -rf -- "$TMP"' EXIT
 
-[ $# -ge 1 ] || { sed -n '2,28s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+[ $# -ge 1 ] || { sed -n '2,29s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 cmd="$1"
 shift
 case "$cmd" in

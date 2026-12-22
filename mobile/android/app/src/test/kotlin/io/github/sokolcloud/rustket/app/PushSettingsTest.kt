@@ -19,6 +19,7 @@ class PushSettingsTest {
             PushStatus.WAITING to "mobile.push.state_waiting",
             PushStatus.FAILED to "mobile.push.state_failed",
             PushStatus.SERVER_OFF to "mobile.push.state_server_off",
+            PushStatus.OFFICIAL_GATEWAY to "mobile.push.official_gateway",
             PushStatus.NO_TOKEN to "mobile.push.state_no_token",
         )
         for (status in PushStatus.entries) {
@@ -33,6 +34,10 @@ class PushSettingsTest {
     fun theOfficialGatewayIsSaid() {
         assertEquals("mobile.push.official_gateway", PushSettingsRules.section(true, true, true, listOf(account(PushStatus.REGISTERED, true))).accounts.single().gatewayNote?.key)
         assertNull(PushSettingsRules.section(true, true, true, listOf(account(PushStatus.REGISTERED, false))).accounts.single().gatewayNote)
+        // Once: the state's own line says it (the facade always gives both).
+        val line = PushSettingsRules.section(true, true, true, listOf(account(PushStatus.OFFICIAL_GATEWAY, true))).accounts.single()
+        assertEquals("mobile.push.official_gateway", line.state.key)
+        assertNull(line.gatewayNote)
     }
 
     @Test

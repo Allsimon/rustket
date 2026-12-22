@@ -1,33 +1,60 @@
 package io.github.sokolcloud.rustket.app
 
+import io.github.sokolcloud.rustket.RestStub
+import io.github.sokolcloud.rustket.await
+import io.github.sokolcloud.rustket.ffi.AccountPhase
+import io.github.sokolcloud.rustket.ffi.HostDirs
+import io.github.sokolcloud.rustket.ffi.HostSecretStore
 import io.github.sokolcloud.rustket.ffi.PushNote
 import io.github.sokolcloud.rustket.ffi.PushNoteKind
+import io.github.sokolcloud.rustket.ffi.Rustket
 import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.DisposableHandle
+import kotlinx.coroutines.InternalCoroutinesApi
 
 /** A device token and a push text that must never reach a log line or a toString(). */
 const val MARKER_TOKEN = "TOKEN-c0ffee-SECRET"
 const val MARKER_TEXT = "TEXT-of-the-push-SECRET"
 
 /** What the next token call does instead of answering. */
-enum class Misstep { FAIL, CANCEL, HANG, LATE }
+enum class Misstep { FAIL, CANCEL, HANG }
 
 /**
  * Firebase's token calls: counted; [failNext] makes the next token call throw, [next] makes it
- * fail, be cancelled or never answer; [failNextDelete] makes the next delete throw. [deletes]
- * counts the deletes that succeeded, [deleteTries] every one.
+ * fail, be cancelled or hang; [failNextDelete] makes the next delete throw. [deletes] counts the
+ * token deletes that succeeded, [deleteTries] every one; the installation's likewise. A hung call
+ * goes on when [release] is called, also after its caller gave it up, as Firebase's own do.
  */
 class FakeMessaging(var token: String = MARKER_TOKEN) : PushMessaging {
     val tokens = AtomicInteger()
     val deletes = AtomicInteger()
     val deleteTries = AtomicInteger()
 
-    /** The calls in order: "token", "delete". */
+    val installationDeletes = AtomicInteger()
+
+    @Volatile var failNextInstallationDelete = false
+
+    /** Called with each token call, before it answers. */
+    @Volatile var onToken: () -> Unit = {}
+
+    /** The calls in order: "token", "delete", "installation". */
     val order: MutableList<String> = CopyOnWriteArrayList()
 
-    /** A [Misstep.LATE] call's answer, given later by the test (ignored when the call was given up). */
-    @Volatile var late: (() -> Unit)? = null
+    /** The installation IDs Google holds: a token call registers one when the phone knows none. */
+    val atGoogle: MutableSet<Int> = java.util.concurrent.CopyOnWriteArraySet()
+
+    /** The installation ID the phone knows. */
+    @Volatile var onPhone: Int? = null
+    private val ids = AtomicInteger()
 
     @Volatile var failNext = false
 
@@ -35,12 +62,32 @@ class FakeMessaging(var token: String = MARKER_TOKEN) : PushMessaging {
 
     @Volatile var failNextDelete = false
 
-    /** The next delete never answers (a process that dies before it). */
     @Volatile var hangNextDelete = false
+
+    @Volatile var hangNextInstallationDelete = false
+
+    @Volatile private var hung: CompletableDeferred<Unit>? = null
+
+    /** A call hangs until [release]. */
+    val hanging: Boolean get() = hung != null
+
+    private suspend fun hang() {
+        val gate = CompletableDeferred<Unit>()
+        hung = gate
+        gate.await()
+    }
+
+    /** The hung call goes on to its end. */
+    fun release() {
+        val gate = checkNotNull(hung)
+        hung = null
+        gate.complete(Unit)
+    }
 
     override suspend fun token(): String {
         tokens.incrementAndGet()
         order += "token"
+        onToken()
         if (failNext) {
             failNext = false
             throw java.io.IOException("SERVICE_NOT_AVAILABLE $token")
@@ -48,13 +95,10 @@ class FakeMessaging(var token: String = MARKER_TOKEN) : PushMessaging {
         when (next.also { next = null }) {
             Misstep.FAIL -> throw java.io.IOException("SERVICE_NOT_AVAILABLE $token")
             Misstep.CANCEL -> throw kotlinx.coroutines.CancellationException("the task was cancelled")
-            Misstep.HANG -> kotlinx.coroutines.awaitCancellation()
-            // As Firebase's task: it answers later, also after the caller gave up (then ignored).
-            Misstep.LATE -> return kotlinx.coroutines.suspendCancellableCoroutine { cont ->
-                late = { cont.resumeWith(Result.success(token)) }
-            }
+            Misstep.HANG -> hang()
             null -> Unit
         }
+        if (onPhone == null) onPhone = ids.incrementAndGet().also { atGoogle += it }
         return token
     }
 
@@ -67,9 +111,53 @@ class FakeMessaging(var token: String = MARKER_TOKEN) : PushMessaging {
         }
         if (hangNextDelete) {
             hangNextDelete = false
-            kotlinx.coroutines.awaitCancellation()
+            hang()
         }
         deletes.incrementAndGet()
+    }
+
+    /** Deletes the ID known at its start; at its end the phone knows none, whatever came meanwhile. */
+    override suspend fun deleteInstallation() {
+        order += "installation"
+        val known = onPhone
+        if (failNextInstallationDelete) {
+            failNextInstallationDelete = false
+            throw java.io.IOException("SERVICE_NOT_AVAILABLE")
+        }
+        if (hangNextInstallationDelete) {
+            hangNextInstallationDelete = false
+            hang()
+        }
+        if (known != null) atGoogle -= known
+        onPhone = null
+        installationDeletes.incrementAndGet()
+    }
+}
+
+/**
+ * A dispatcher on which no time passes by itself: a bounded wait runs out only when the test
+ * says so ([runOut]).
+ */
+@OptIn(InternalCoroutinesApi::class)
+class HandTime : CoroutineDispatcher(), Delay {
+    private val timers = CopyOnWriteArrayList<Runnable>()
+
+    /** The waits under way. */
+    val waiting: Int get() = timers.size
+
+    override fun dispatch(context: CoroutineContext, block: Runnable) = Dispatchers.Default.dispatch(context, block)
+
+    override fun scheduleResumeAfterDelay(timeMillis: Long, continuation: CancellableContinuation<Unit>) =
+        throw UnsupportedOperationException("only bounded waits")
+
+    override fun invokeOnTimeout(timeMillis: Long, block: Runnable, context: CoroutineContext): DisposableHandle {
+        timers += block
+        return DisposableHandle { timers -= block }
+    }
+
+    /** Every wait under way runs out. */
+    fun runOut() {
+        for (t in timers.toList()) if (timers.remove(t)) t.run()
     }
 }
 
@@ -78,6 +166,15 @@ class MemoryPrefs : PushPrefs {
     @Volatile var asked = false
 
     @Volatile var pending = false
+
+    /** "May hold a token at Firebase"; null: never written (an update from an earlier version). */
+    @Volatile var held: Boolean? = null
+
+    override fun mayHoldToken() = held ?: true
+
+    override fun setMayHoldToken(may: Boolean) {
+        held = may
+    }
 
     override fun permissionAsked() = asked
 
@@ -148,6 +245,13 @@ class FakePush(override val configured: Boolean = true) : PushPlatform {
 
     override fun allowed() = allowedNow
 
+    @Volatile var deliversNow = true
+
+    /** How often the token flow read it: just before it would ask for a token. */
+    val deliversReads = AtomicInteger()
+
+    override fun delivers(): Boolean = deliversNow.also { deliversReads.incrementAndGet() }
+
     override fun mayAsk() = mayAskNow
 
     override fun messaging(): PushMessaging = fakeMessaging
@@ -196,5 +300,61 @@ private val PUSH_LOG = Regex(
 fun assertPushLogsPlain(logs: List<String>) {
     for (line in logs) {
         if (line.startsWith("push")) org.junit.Assert.assertTrue(line, PUSH_LOG.matches(line))
+    }
+}
+
+/** A secret store that outlives a `Rustket`; while [gate] is set, a read of a stored secret waits for it (its account stays `Restoring`). */
+class MapStore : HostSecretStore {
+    val entries = ConcurrentHashMap<String, ByteArray>()
+
+    @Volatile var gate: java.util.concurrent.CountDownLatch? = null
+
+    private fun key(service: String, account: String) = "$service\u0000$account"
+
+    override fun get(service: String, account: String): ByteArray? {
+        val value = entries[key(service, account)] ?: return null
+        // Not the core's own probe of the store: its start waits for that.
+        if (":probe" !in key(service, account)) gate?.await(30, java.util.concurrent.TimeUnit.SECONDS)
+        return value
+    }
+
+    override fun set(service: String, account: String, value: ByteArray) {
+        entries[key(service, account)] = value
+    }
+
+    override fun delete(service: String, account: String): Boolean = entries.remove(key(service, account)) != null
+}
+
+/** A stub server that takes alice's sign-in (no session: its WebSocket answers 404). */
+fun signInStub(): RestStub = RestStub().apply {
+    route("POST", "/api/v1/login", RestStub.Reply.fixture(200, "login_success.json"))
+    route("POST", "/api/v1/logout", RestStub.Reply.json(200, """{"status":"success","data":{}}"""))
+}
+
+/** Adds [stub]'s server to a started, resumed [core] and signs alice in; the account's id. */
+suspend fun signInOn(core: AppCore, stub: RestStub): String {
+    val known = core.accounts.value.map { it.serverId }
+    core.probe(stub.url).use { core.addServer(it) }
+    val entry = core.accounts.value.single { it.serverId !in known }
+    entry.timed.await("options") { it.snapshot.phase is AccountPhase.SignedOut && it.snapshot.login?.options != null }
+    core.loginPassword(entry.serverId, "alice", "alicepass")
+    entry.timed.await("signed in") { it.snapshot.phase == AccountPhase.SignedIn }
+    entry.inFlight.await("idle") { it == 0 }
+    return entry.serverId
+}
+
+/** An earlier process: alice signed in on [stub], her account saved in [dirs] and [store]. */
+suspend fun savedSignIn(stub: RestStub, dirs: HostDirs, store: MapStore) {
+    val rustket = Rustket.withHostSecrets(dirs, store)
+    try {
+        // A platform without push: nothing of it is spent or asked.
+        val core = AppCore(rustket, debug = false, clock = { System.nanoTime() / 1_000_000 }, log = {})
+        core.launch()
+        core.toForeground()
+        core.lifecycle.state.await("started") { it == StartState.Started }
+        signInOn(core, stub)
+        rustket.suspend()
+    } finally {
+        rustket.close()
     }
 }

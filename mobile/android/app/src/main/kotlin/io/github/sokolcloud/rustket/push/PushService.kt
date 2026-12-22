@@ -26,6 +26,6 @@ class PushService : FirebaseMessagingService() {
     }
 
     override fun onNewToken(token: String) {
-        (application as RustketApp).core.pushTokenRenewed(token)
+        (application as RustketApp).core.pushTokenRenewed()
     }
 }
